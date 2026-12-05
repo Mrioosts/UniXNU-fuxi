@@ -111,6 +111,14 @@ text_fixups = [
   # unconditional b +0x44 (11000014) so SpringBoard skips Apple Exclave/SIL indicator-name
   # validation instead of raising CASecureIndicatorLayerInvalidName.
   "dyld_shared_cache_arm64e.01,416f058,21020054,11000014",
+  # V57AP (iPhone 17) UIKitCore -[UIKeyboardInputModeController isDictationLanguageEnabled:]
+  # (VA 0x18508e65c, dyld_shared_cache_arm64e.01+0x4c8e65c): change tbnz w23, #0, +0x20 (17010037)
+  # to unconditional b +0x20 (08000014). Without audio/dictation hardware, AFDictationConnection
+  # reports no supported dictation languages, so updateEnabledDictationLanguages:NO writes an empty
+  # DictationLanguagesEnabled dict to kbd, which re-broadcasts UIKeyboardDictationAvailabilityDidChangeNotification
+  # -> UISystemKeyboardDockController updateDockItemsVisibility -> +[UIDictationController dictationIsFunctional]
+  # -> isDictationLanguageEnabled: in an infinite 100% CPU / 1 GB memory loop whenever the keyboard opens.
+  "dyld_shared_cache_arm64e.01,4c8e65c,17010037,08000014",
 ]
 kernel_args = [
   "debug=0x14e",
