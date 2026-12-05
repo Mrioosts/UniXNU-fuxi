@@ -10,7 +10,7 @@ description = "Xiaomi 13 (fuxi) SM8550 bring-up"
 kit = "fuxi"
 
 [components]
-include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "Adreno740", "AdrenoMetal", "AirNir", "QcomGeniSpi"]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "Adreno740", "AdrenoMetal", "AirNir", "QcomGeniSpi", "Ath12kWifi"]
 
 [kernel]
 defconfig = "fuxi_defconfig"
@@ -163,9 +163,12 @@ kernel_args = [
   "fuxi-touch=4",
   "offline-hid-input=1",
   "offline-hid-home=1",
+  "buttons=1",
+  "backlight=1",
+  "wifi=5",
   "touch-hid=1",
   "thermal=1",
-  "thermal-ms=200",
+  # thermal-ms=200 dropped: same as ThermalProbe.cpp default, keeps the command line under 1000 bytes
   "cpufreq=4",
   "cpufreq-boost=1",
   "cpufreq-boost-max-c=85",

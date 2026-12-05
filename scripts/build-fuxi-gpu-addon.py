@@ -196,7 +196,316 @@ def adapt_fuxi_plugin(source):
             streamText(*gpu, text);'''
     if source.count(old_report) != 1:
         raise SystemExit('Cannot locate the AdrenoMetal device-open failure report')
-    return source.replace(old_report, new_report, 1)
+    source = source.replace(old_report, new_report, 1)
+
+    # fuxi panel brightness (docs/zh/porting/display.md, "iPadOS 27 virtual platform"): the board sets ADT vmm-present, so CoreBrightness
+    # in backboardd picks VMBLControl, which drops every brightness request. UniXNU scripts/appsync/BacklightMode.m makes initBLControl:
+    # take the physical mode (1 instead of 3); fuxi loads no AppSync, and this plugin already runs in backboardd, so the same swizzle
+    # goes here. Inactive unless the method has the ABI BacklightMode.m expects.
+    source += r'''
+#include <objc/runtime.h>
+#include <dlfcn.h>
+static BOOL (*fuxiOriginalInitBLControl)(id, SEL, long long);
+static BOOL fuxiInitBLControl(id self, SEL command, long long mode) {
+    return fuxiOriginalInitBLControl(self, command, mode == 3 ? 1 : mode);
+}
+__attribute__((constructor)) static void fuxiBacklightMode(void) {
+    if (strcmp(getprogname(), "backboardd")) return;
+    @autoreleasepool {
+        dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_NOW);
+        Method method = class_getInstanceMethod(objc_getClass("BrightnessSystemInternal"), sel_registerName("initBLControl:"));
+        char type[16] = "";
+        if (method) method_getArgumentType(method, 2, type, sizeof(type));
+        if (!method || method_getNumberOfArguments(method) != 3 || !type[0] || !strchr("qQlL", type[0])) {
+            NSLog(@"[fuxi backlight] initBLControl: ABI mismatch; inactive");
+            return;
+        }
+        fuxiOriginalInitBLControl = (BOOL (*)(id, SEL, long long))method_setImplementation(method, (IMP)fuxiInitBLControl);
+        NSLog(@"[fuxi backlight] physical brightness control selected");
+    }
+}
+'''
+    # fuxi status bar: V57AP is an island phone, so StatusKitUI (SpringBoard) and UIKit (apps) pick a DynamicSplit provider laid out
+    # around the island of a 1206-pixel-wide screen; on this 1080x2400 panel only the battery shows. Both frameworks carry Split1080,
+    # the provider of 1080-pixel-wide notch screens: when the chosen class is a DynamicSplit one or the Fallback, use that instead.
+    source += r'''
+static char fuxiChosenProvider[48] = "none";
+static char fuxiLiveProvider[40] = "none";
+static Class (*fuxiOriginalSTUIProvider)(id, SEL);
+static Class (*fuxiOriginalUIKitProvider)(id, SEL);
+static Class fuxiPickProvider(Class chosen, const char *split1080) {
+    const char *name = chosen ? class_getName(chosen) : "";
+    const char *tail = strstr(name, "Provider_");
+    strlcpy(fuxiChosenProvider, tail ? tail + 9 : name, sizeof fuxiChosenProvider);
+    if (strstr(name, "DynamicSplit") || strstr(name, "Fallback")) {
+        Class replacement = objc_getClass(split1080);
+        if (replacement) return replacement;
+    }
+    return chosen;
+}
+static Class fuxiSTUIProvider(id self, SEL command) {
+    return fuxiPickProvider(fuxiOriginalSTUIProvider(self, command), "STUIStatusBarVisualProvider_Split1080");
+}
+static Class fuxiUIKitProvider(id self, SEL command) {
+    return fuxiPickProvider(fuxiOriginalUIKitProvider(self, command), "_UIStatusBarVisualProvider_Split1080");
+}
+// Status bars made before this plugin loaded keep the provider they picked: on their next layout, one whose provider is a DynamicSplit
+// or the Fallback is reset once (resetVisualProvider asks _visualProviderClass again, now hooked).
+static void (*fuxiOriginalSTUILayout)(id, SEL);
+static void (*fuxiOriginalUIKitLayout)(id, SEL);
+static char fuxiResetKey;
+static void fuxiResetIfNeeded(id self) {
+    {
+        id live = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("visualProvider"));
+        const char *n = live ? object_getClassName(live) : "nil";
+        const char *t = strstr(n, "Provider_");
+        strlcpy(fuxiLiveProvider, t ? t + 9 : n, sizeof fuxiLiveProvider);
+    }
+    if (objc_getAssociatedObject(self, &fuxiResetKey)) return;
+    objc_setAssociatedObject(self, &fuxiResetKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    id provider = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("visualProvider"));
+    const char *name = provider ? object_getClassName(provider) : "";
+    const char *tail = strstr(name, "Provider_");
+    strlcpy(fuxiChosenProvider, tail ? tail + 9 : name, sizeof fuxiChosenProvider);
+    if ((strstr(name, "DynamicSplit") || strstr(name, "Fallback")) && [self respondsToSelector:sel_registerName("resetVisualProvider")])
+        ((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("resetVisualProvider"));
+}
+// Round 16: on this panel the Split1080 regions sit in the rounded corners at the top edge (photo): after each layout the leading
+// region moves right, the trailing one left, both down (points). Only contentView transforms change; frames stay the provider's.
+static int fuxiNudged;
+static void fuxiNudgeRegions(id bar) {
+    SEL regionsSel = sel_registerName("regions");
+    if (![bar respondsToSelector:regionsSel]) return;
+    id regions = ((id (*)(id, SEL))objc_msgSend)(bar, regionsSel);
+    NSArray *list = [regions isKindOfClass:[NSDictionary class]] ? [(NSDictionary *)regions allValues] :
+                    [regions isKindOfClass:[NSArray class]] ? (NSArray *)regions : nil;
+    for (id region in list) {
+        if (![region respondsToSelector:@selector(identifier)] || ![region respondsToSelector:sel_registerName("contentView")]) continue;
+        id ident = ((id (*)(id, SEL))objc_msgSend)(region, @selector(identifier));
+        if (![ident isKindOfClass:[NSString class]]) continue;
+        NSString *name = [(NSString *)ident lowercaseString];
+        double dx = 0;
+        if ([name containsString:@"leading"]) dx = 18;
+        else if ([name containsString:@"trailing"]) dx = -18;
+        else continue;
+        id view = ((id (*)(id, SEL))objc_msgSend)(region, sel_registerName("contentView"));
+        Class viewClass = objc_getClass("UIView");
+        SEL setTransform = sel_registerName("setTransform:");
+        if (!view || !viewClass || ![view isKindOfClass:viewClass] || ![view respondsToSelector:setTransform]) continue;
+        struct FuxiAffine { double a, b, c, d, tx, ty; } move = {1, 0, 0, 1, dx, 7};
+        ((void (*)(id, SEL, struct FuxiAffine))objc_msgSend)(view, setTransform, move);
+        ++fuxiNudged;
+    }
+}
+static void fuxiSTUILayout(id self, SEL command) {
+    fuxiResetIfNeeded(self);
+    fuxiOriginalSTUILayout(self, command);
+    fuxiNudgeRegions(self);
+}
+static void fuxiUIKitLayout(id self, SEL command) {
+    fuxiResetIfNeeded(self);
+    fuxiOriginalUIKitLayout(self, command);
+    fuxiNudgeRegions(self);
+}
+// The provider class is picked in two steps: the status bar's _visualProviderClass gives a family (iOS, Phone, Split, DynamicSplit),
+// then the family's +visualProviderSubclassForScreen:visualProviderInfo: picks one for the screen; for this 1080x2400 screen that is
+// the Fallback (only the battery). Each family's class method is wrapped: a Fallback answer becomes the family's Split1080.
+static int fuxiSubclassHooks;
+static void fuxiHookSubclassPicker(const char *family, const char *split1080) {
+    Class meta = objc_getMetaClass(family);
+    SEL picker = sel_registerName("visualProviderSubclassForScreen:visualProviderInfo:");
+    Method m = meta ? class_getInstanceMethod(meta, picker) : NULL;
+    if (!m || method_getImplementation(m) == NULL) return;
+    // Only a method this class itself defines (not inherited) is wrapped, once.
+    unsigned count = 0; BOOL own = NO;
+    Method *list = class_copyMethodList(meta, &count);
+    for (unsigned i = 0; i < count; ++i) if (list[i] == m) own = YES;
+    free(list);
+    if (!own) return;
+    typedef Class (*Picker)(id, SEL, id, id);
+    __block Picker original = (Picker)method_getImplementation(m);
+    const char *target = split1080;
+    IMP wrapped = imp_implementationWithBlock(^Class(id cls, id screen, id info) {
+        Class chosen = original(cls, picker, screen, info);
+        const char *name = chosen ? class_getName(chosen) : "";
+        const char *tail = strstr(name, "Provider_");
+        strlcpy(fuxiChosenProvider, tail ? tail + 9 : name, sizeof fuxiChosenProvider);
+        if (strstr(name, "Fallback") || strstr(name, "DynamicSplit")) {
+            Class replacement = objc_getClass(target);
+            if (replacement) return replacement;
+        }
+        return chosen;
+    });
+    if (method_setImplementation(m, wrapped)) ++fuxiSubclassHooks;
+}
+// Round 13: the picker hooks did not change what shows (the probe kept the name before replacement, so it could not tell).
+// Whatever path picks the Fallback, its instances are made by +allocWithZone:; that answer becomes a Split1080 instance (both are
+// initialized by -initWithStatusBar:). fuxiAllocSwaps counts the swaps; fuxiLiveProvider is the class a laid-out status bar holds.
+static int fuxiAllocSwaps;
+static void fuxiHookFallbackAlloc(const char *fallback, const char *split1080) {
+    Class meta = objc_getMetaClass(fallback);
+    Class target = objc_getClass(split1080);
+    if (!meta || !target) return;
+    SEL sel = sel_registerName("allocWithZone:");
+    IMP swap = imp_implementationWithBlock(^id(id cls, void *zone) {
+        (void)cls;
+        ++fuxiAllocSwaps;
+        return ((id (*)(id, SEL, void *))objc_msgSend)((id)target, sel, zone);
+    });
+    Method m = class_getInstanceMethod(meta, sel);
+    if (m && !class_addMethod(meta, sel, swap, method_getTypeEncoding(m))) {
+        unsigned count = 0; BOOL own = NO;
+        Method *list = class_copyMethodList(meta, &count);
+        for (unsigned i = 0; i < count; ++i) if (list[i] == m) own = YES;
+        free(list);
+        if (own) method_setImplementation(m, swap);
+    }
+}
+// Round 14: Split1080 lays the 1080-wide notch screen out; on this punch-hole panel with large corner radii the time sits in the
+// rounded corner. Its class geometry is adjusted: the notch narrower (each ear's centre moves inward) and the bar taller (content
+// moves down). The original values go to the probe name.
+static double fuxiNotchW = -1, fuxiNotchH = -1, fuxiBarH = -1, fuxiLead = -1;
+static void fuxiHookSplitGeometry(const char *name) {
+    Class meta = objc_getMetaClass(name);
+    if (!meta) return;
+    SEL notch = sel_registerName("notchSize"), height = sel_registerName("height");
+    Method mn = class_getInstanceMethod(meta, notch), mh = class_getInstanceMethod(meta, height);
+    Method ml = class_getInstanceMethod(meta, sel_registerName("leadingCenteringOffset"));
+    if (ml) fuxiLead = ((double (*)(id, SEL))method_getImplementation(ml))((id)objc_getClass(name), sel_registerName("leadingCenteringOffset"));
+    if (mn) {
+        __block CGSize (*original)(id, SEL) = (CGSize (*)(id, SEL))method_getImplementation(mn);
+        method_setImplementation(mn, imp_implementationWithBlock(^CGSize(id cls) {
+            CGSize size = original(cls, notch);
+            fuxiNotchW = size.width; fuxiNotchH = size.height;
+            return size;
+        }));
+    }
+    if (mh) {
+        __block CGFloat (*original)(id, SEL) = (CGFloat (*)(id, SEL))method_getImplementation(mh);
+        method_setImplementation(mh, imp_implementationWithBlock(^CGFloat(id cls) {
+            CGFloat value = original(cls, height);
+            fuxiBarH = value;
+            return value;
+        }));
+    }
+}
+static void fuxiHookStatusBars(void) {
+    static BOOL allocHooked;
+    static BOOL geometryHooked;
+    if (!geometryHooked && objc_getClass("STUIStatusBarVisualProvider_Split1080")) {
+        geometryHooked = YES;
+        fuxiHookSplitGeometry("STUIStatusBarVisualProvider_Split1080");
+        fuxiHookSplitGeometry("_UIStatusBarVisualProvider_Split1080");
+    }
+    if (!allocHooked && objc_getClass("STUIStatusBarVisualProvider_Fallback")) {
+        allocHooked = YES;
+        fuxiHookFallbackAlloc("STUIStatusBarVisualProvider_Fallback", "STUIStatusBarVisualProvider_Split1080");
+        fuxiHookFallbackAlloc("_UIStatusBarVisualProvider_Fallback", "_UIStatusBarVisualProvider_Split1080");
+    }
+    if (!fuxiSubclassHooks) {
+        static const char *const stui[] = {"STUIStatusBarVisualProvider_iOS", "STUIStatusBarVisualProvider_Phone",
+                                           "STUIStatusBarVisualProvider_Split", "STUIStatusBarVisualProvider_DynamicSplit"};
+        static const char *const uikit[] = {"_UIStatusBarVisualProvider_iOS", "_UIStatusBarVisualProvider_Phone",
+                                            "_UIStatusBarVisualProvider_Split", "_UIStatusBarVisualProvider_DynamicSplit"};
+        for (unsigned i = 0; i < 4; ++i) {
+            fuxiHookSubclassPicker(stui[i], "STUIStatusBarVisualProvider_Split1080");
+            fuxiHookSubclassPicker(uikit[i], "_UIStatusBarVisualProvider_Split1080");
+        }
+    }
+    SEL layout = sel_registerName("layoutSubviews");
+    if (!fuxiOriginalSTUILayout && objc_getClass("STUIStatusBar")) {
+        Class c = objc_getClass("STUIStatusBar");
+        Method m = class_getInstanceMethod(c, layout);
+        if (m) {
+            if (class_addMethod(c, layout, (IMP)fuxiSTUILayout, method_getTypeEncoding(m))) fuxiOriginalSTUILayout = (void (*)(id, SEL))method_getImplementation(m);
+            else fuxiOriginalSTUILayout = (void (*)(id, SEL))method_setImplementation(m, (IMP)fuxiSTUILayout);
+        }
+    }
+    if (!fuxiOriginalUIKitLayout && objc_getClass("_UIStatusBar")) {
+        Class c = objc_getClass("_UIStatusBar");
+        Method m = class_getInstanceMethod(c, layout);
+        if (m) {
+            if (class_addMethod(c, layout, (IMP)fuxiUIKitLayout, method_getTypeEncoding(m))) fuxiOriginalUIKitLayout = (void (*)(id, SEL))method_getImplementation(m);
+            else fuxiOriginalUIKitLayout = (void (*)(id, SEL))method_setImplementation(m, (IMP)fuxiUIKitLayout);
+        }
+    }
+    SEL selector = sel_registerName("_visualProviderClass");
+    if (!fuxiOriginalSTUIProvider) {
+        Method m = class_getInstanceMethod(objc_getClass("STUIStatusBar"), selector);
+        if (m && method_getNumberOfArguments(m) == 2) fuxiOriginalSTUIProvider = (Class (*)(id, SEL))method_setImplementation(m, (IMP)fuxiSTUIProvider);
+    }
+    if (!fuxiOriginalUIKitProvider) {
+        Method m = class_getInstanceMethod(objc_getClass("_UIStatusBar"), selector);
+        if (m && method_getNumberOfArguments(m) == 2) fuxiOriginalUIKitProvider = (Class (*)(id, SEL))method_setImplementation(m, (IMP)fuxiUIKitProvider);
+    }
+}
+// Probe: a parked thread whose name says whether the hooks are in and which provider the frameworks chose; the kernel's stall
+// diagnostics print "fx..." thread names of the watched processes (BootProcessProbe.c).
+#include <pthread.h>
+#include <objc/message.h>
+static void *fuxiStatusBarReport(void *unused) {
+    (void)unused;
+    for (;;) {
+        char name[64];
+        snprintf(name, sizeof name, "fx A%d %s g%d h%.0f l%.0f", fuxiAllocSwaps, fuxiLiveProvider, fuxiNudged, fuxiBarH, fuxiLead);
+        pthread_setname_np(name);
+        sleep(5);
+    }
+    return NULL;
+}
+// Round 15 brightness: V57AP has an always-on display, so CoreBrightness (in backboardd) moves to its AOD state when the screen
+// goes off; this panel has no AOD path and after wake it kept sending NitsPhysical 0 and slider 0. Its AOD support is answered NO
+// (CBAODState isAODSupported, CBAODModule aodEnabled). The probe name gives the original answers and how often each was asked.
+static int fuxiAodHooks, fuxiAodAsked, fuxiAodWas = -1, fuxiAodEnAsked, fuxiAodEnWas = -1;
+static void fuxiHookBoolGetter(const char *cls, const char *name, int *asked, int *was) {
+    Class c = objc_getClass(cls);
+    SEL sel = sel_registerName(name);
+    Method m = c ? class_getInstanceMethod(c, sel) : NULL;
+    if (!m) return;
+    __block BOOL (*original)(id, SEL) = (BOOL (*)(id, SEL))method_getImplementation(m);
+    method_setImplementation(m, imp_implementationWithBlock(^BOOL(id self) {
+        *was = original(self, sel);
+        ++*asked;
+        return NO;
+    }));
+    ++fuxiAodHooks;
+}
+static void fuxiHookAod(void) {
+    static BOOL done;
+    if (done || !objc_getClass("CBAODState")) return;
+    done = YES;
+    fuxiHookBoolGetter("CBAODState", "isAODSupported", &fuxiAodAsked, &fuxiAodWas);
+    fuxiHookBoolGetter("CBAODModule", "aodEnabled", &fuxiAodEnAsked, &fuxiAodEnWas);
+}
+static void *fuxiAodReport(void *unused) {
+    (void)unused;
+    for (;;) {
+        char name[64];
+        snprintf(name, sizeof name, "fx aod h%d s%d/%d e%d/%d", fuxiAodHooks, fuxiAodWas, fuxiAodAsked, fuxiAodEnWas, fuxiAodEnAsked);
+        pthread_setname_np(name);
+        sleep(5);
+    }
+    return NULL;
+}
+__attribute__((constructor)) static void fuxiStatusBarLayout(void) {
+    if (!strcmp(getprogname(), "backboardd")) {
+        fuxiHookAod();
+        for (int i = 1; i <= 20; ++i)
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)i * 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ fuxiHookAod(); });
+        pthread_t thread;
+        if (!pthread_create(&thread, NULL, fuxiAodReport, NULL)) pthread_detach(thread);
+    }
+    if (!strcmp(getprogname(), "SpringBoard") || !strcmp(getprogname(), "Preferences")) {
+        pthread_t thread;
+        if (!pthread_create(&thread, NULL, fuxiStatusBarReport, NULL)) pthread_detach(thread);
+    }
+    fuxiHookStatusBars();
+    // StatusKitUI may load after this plugin: retry a few times on the main queue (no work inside dyld callbacks).
+    for (int i = 1; i <= 5; ++i)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)i * 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ fuxiHookStatusBars(); });
+}
+'''
+    return source
 
 
 def main():

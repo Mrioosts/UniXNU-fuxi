@@ -63,6 +63,7 @@ extern "C" volatile int native_staged_union_stage, native_staged_union_status,
                         native_ls_store_status, native_gestalt_cache_status;
 extern "C" void native_source_storage_mark_internal(void);
 extern "C" void fuxi_stall_diag_tick(unsigned sec);
+extern "C" {extern volatile uint32_t native_wifi_stats[29]; extern volatile uint32_t native_wifi_ep[16]; extern volatile uint32_t native_wifi_mhi[16];}
 extern "C" volatile uint32_t native_touch_contacts, native_touch_hid_reports, native_touch_irq_stats[4];
 extern "C" volatile int native_touch_last_x, native_touch_last_y;
 
@@ -607,8 +608,16 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
     if (interval > 60) interval = 60;
     IOSleep(35000);
     unsigned sec = 35;
-    for (unsigned round = 0; round < 30; ++round) {
+    // Round 15: keep sampling for the whole run (keyboard lag shows up minutes after boot), every 5 s after the first 30 rounds.
+    for (unsigned round = 0; ; ++round) {
+        if (round == 30) interval = 5;
         fuxi_stall_diag_tick(sec);
+        // fuxi probe: WiFi bring-up state (WifiProbe.cpp stats/endpoint/MHI words, layouts documented there).
+        printf("[fuxi-wifi t=%us] st=%d link=%x id=%x ms=%u | ep=%d %x %x | mhi=%d %x %x %x %x %x %x %x\n", sec,
+               (int)native_wifi_stats[0], native_wifi_stats[13], native_wifi_stats[15], native_wifi_stats[16],
+               (int)native_wifi_ep[0], native_wifi_ep[2], native_wifi_ep[3],
+               (int)native_wifi_mhi[0], native_wifi_mhi[1], native_wifi_mhi[3], native_wifi_mhi[4], native_wifi_mhi[5],
+               native_wifi_mhi[6], native_wifi_mhi[7], native_wifi_mhi[8]);
         const volatile uint32_t *d = native_legacy_direct;
         printf("[fuxi-snap-io t=%us] touch n=%u raw=(%d,%d) hid=%u irq=%u/%u | dpu flips=%u fence=%u(max=%uus to=%u slow=%u)\n",
                sec, native_touch_contacts, native_touch_last_x, native_touch_last_y,
