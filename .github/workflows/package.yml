@@ -124,16 +124,58 @@ jobs:
         with:
           path: UniXNU/build/adreno-metal-bridge/ios27
           key: m2v-bridge-ios27-${{ hashFiles('UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/drivers/AdrenoMetal/bridge/*.rs', 'UniXNU/drivers/AdrenoMetal/bridge/patches/*.patch', 'UniXNU/drivers/AdrenoMetal/shaders/*.ll', 'UniXNU/scripts/build-adreno-metal-bridge.py') }}
+      - name: pin ath12k freebsd sources
+        # Ath12kWifi tools/fetch-sources.py clones the branch named by source-lock.json "ref" and
+        # then requires its head to equal the locked commit. releng/15.1 moves, so the check fails
+        # as soon as upstream commits. Pre-seed deps/freebsd at the locked commit before
+        # build-wifi-userspace.py / build-ath12k-wifi.py run fetch-sources.sh.
+        if: ${{ !inputs.root_image_only }}
+        env:
+          FREEBSD_LOCKED: 95719d8a895bf8170851e9844d9b4092b1d2b6fe
+        run: |
+          deps=UniXNU/out/feeds/Ath12kWifi-eb060acf/deps/freebsd
+          if [ -d "$deps/.git" ] && [ "$(git -C "$deps" rev-parse HEAD)" = "$FREEBSD_LOCKED" ]; then
+            echo "freebsd already at $FREEBSD_LOCKED"
+            exit 0
+          fi
+          rm -rf "$deps"
+          git init -q "$deps"
+          git -C "$deps" remote add origin https://github.com/freebsd/freebsd-src.git
+          git -C "$deps" fetch --depth 1 --filter=blob:none origin "$FREEBSD_LOCKED"
+          git -C "$deps" checkout -q FETCH_HEAD
+          git -C "$deps" sparse-checkout init --no-cone
+          test "$(git -C "$deps" rev-parse HEAD)" = "$FREEBSD_LOCKED"
+          echo "freebsd pinned at $FREEBSD_LOCKED"
+      - name: restore wcn7850 firmware cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU-fuxi/.cache/firmware/wcn7850
+          key: fuxi-wcn7850-fw-${{ hashFiles('UniXNU-fuxi/firmware/wcn7850/manifest.json') }}
+      - name: restore os launchd.plist cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/xpc/os-launchd.plist
+          key: fuxi-os-launchd-plist-${{ inputs.os }}-v1
       - name: gpu addon and owner trust
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
         run: |
+          extra=()
+          if [ "${{ inputs.root_image }}" = "true" ]; then
+            extra+=(--keep-dmg)
+          fi
           python3 scripts/build-fuxi-gpu-addon.py \
             --unixnu ../UniXNU \
             --apple-trust "$RUNNER_TEMP/apple-trust.bundle" \
             --output-addon "$RUNNER_TEMP/gpuaddon.bin" \
             --output-trust "$RUNNER_TEMP/owner-trust.bundle" \
-            --target ios27
+            --target ios27 \
+            --wifi \
+            --os "${{ inputs.os }}" \
+            --os-launchd-plist "../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/xpc/os-launchd.plist" \
+            "${extra[@]}"
       - name: check rust metal bridge output
         id: bridge-output
         if: always() && !inputs.root_image_only && steps.bridge-cache.outputs.cache-hit != 'true'
@@ -193,32 +235,6 @@ jobs:
         with:
           path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root/fuxi-data.dbr
           key: ${{ steps.data-seed-cache.outputs.cache-primary-key }}
-      - name: pin ath12k freebsd sources
-        # Ath12kWifi tools/fetch-sources.py clones the branch named by source-lock.json "ref" and
-        # then requires its head to equal the locked commit. releng/15.1 moves, so the check fails
-        # as soon as upstream commits. Pre-seed deps/freebsd at the locked commit: the script keeps
-        # an existing checkout (it clones only when the directory is missing) and then verifies HEAD,
-        # which is what the lock actually pins.
-        if: ${{ !inputs.root_image_only }}
-        env:
-          FREEBSD_LOCKED: 95719d8a895bf8170851e9844d9b4092b1d2b6fe
-        run: |
-          deps=UniXNU/out/feeds/Ath12kWifi-eb060acf/deps/freebsd
-          if [ -d "$deps/.git" ] && [ "$(git -C "$deps" rev-parse HEAD)" = "$FREEBSD_LOCKED" ]; then
-            echo "freebsd already at $FREEBSD_LOCKED"
-            exit 0
-          fi
-          rm -rf "$deps"
-          git init -q "$deps"
-          git -C "$deps" remote add origin https://github.com/freebsd/freebsd-src.git
-          git -C "$deps" fetch --depth 1 --filter=blob:none origin "$FREEBSD_LOCKED"
-          git -C "$deps" checkout -q FETCH_HEAD
-          # fetch-sources.py runs "git sparse-checkout add" afterwards, which needs a sparse
-          # checkout already configured. A plain "git init" has none ("no sparse-checkout to
-          # add to"), and "git clone --sparse" is what normally provides it.
-          git -C "$deps" sparse-checkout init --no-cone
-          test "$(git -C "$deps" rev-parse HEAD)" = "$FREEBSD_LOCKED"
-          echo "freebsd pinned at $FREEBSD_LOCKED"
       - name: package
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi

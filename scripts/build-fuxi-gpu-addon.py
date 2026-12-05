@@ -508,6 +508,35 @@ __attribute__((constructor)) static void fuxiStatusBarLayout(void) {
     return source
 
 
+def ensure_os_launchd_plist(unixnu, device, os_profile, dest, keep_dmg, mod, work):
+    if dest.is_file():
+        return dest
+    sys.path.insert(0, str(unixnu / 'scripts'))
+    from unixnu.cli import parser as cli_parser
+    from unixnu.config import Context
+    from unixnu.ipsw import Ipsw
+
+    cli = cli_parser().parse_args(['build', 'kernel', '--os', os_profile, '-D', str(device)])
+    ctx = Context(cli)
+    os_dmg = Ipsw(ctx).disk_image('OS')
+    aea = os_dmg.with_suffix(os_dmg.suffix + '.aea')
+    if aea.is_file() and aea.with_suffix(aea.suffix + '.json').is_file():
+        aea.unlink()
+    try:
+        mount_work = work / 'os-launchd-mount'
+        mount_work.mkdir(parents=True, exist_ok=True)
+        with mod.os_mount(os_dmg, mount_work) as mount:
+            src = mount / 'System/Library/xpc/launchd.plist'
+            if not src.is_file():
+                raise SystemExit(f'Missing System/Library/xpc/launchd.plist in mounted OS image {mount}')
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(src.read_bytes())
+    finally:
+        if not keep_dmg and os_dmg.is_file():
+            os_dmg.unlink()
+    return dest
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--unixnu', type=Path, required=True, help='Path to the UniXNU checkout')
@@ -515,8 +544,13 @@ def main():
     parser.add_argument('--output-addon', type=Path, required=True, help='Output NGPUADD2 gpuaddon.bin path')
     parser.add_argument('--output-trust', type=Path, required=True, help='Output owner trust bundle path')
     parser.add_argument('--target', choices=('ios27', 'ios', 'macos27'), default='ios27')
+    parser.add_argument('--wifi', action='store_true', help='Bundle signed unixnu-wpa_supplicant, WCN7850 firmware, and merged launchd cache')
+    parser.add_argument('--os', default='ios-27.0.1-24A446-v57ap', help='OS profile name for launchd.plist extraction when --wifi is set')
+    parser.add_argument('--os-launchd-plist', type=Path, default=None, help='Cached original System/Library/xpc/launchd.plist path')
+    parser.add_argument('--keep-dmg', action='store_true', help='Keep downloaded OS DMG after extracting launchd.plist')
     args = parser.parse_args()
 
+    device = Path(__file__).resolve().parents[1]
     unixnu = args.unixnu.expanduser().resolve()
     apple_trust = args.apple_trust.expanduser().resolve()
     out_addon = args.output_addon.expanduser().resolve()
@@ -576,6 +610,8 @@ def main():
     finally:
         for path, original in restores:
             path.write_text(original)
+    wifi_report = None
+    wifi_cache_report = None
     with tempfile.TemporaryDirectory(prefix='fuxi-gpu-addon-', dir=out_addon.parent) as td:
         work = Path(td)
         candidate_addon = work / 'gpuaddon.bin'
@@ -585,6 +621,40 @@ def main():
             env=dict(os.environ, ADRENO_PLUGIN_DIR=str(plugin)),
             check=True,
         )
+        if args.wifi:
+            wifi_dir = work / 'wifi'
+            subprocess.run(
+                [sys.executable, str(device / 'scripts/build-wifi-userspace.py'),
+                 str(wifi_dir), args.target, '--unixnu', str(unixnu)],
+                cwd=device,
+                check=True,
+            )
+            wifi_report = json.loads((wifi_dir / 'report.json').read_text())
+            extra = []
+            if wifi_report.get('firmware_prefix'):
+                extra += [wifi_report['firmware_prefix'], str(wifi_dir / 'firmware')]
+            if args.target != 'macos27':
+                plist_path = (args.os_launchd_plist.expanduser().resolve()
+                              if args.os_launchd_plist else (work / 'os-launchd.plist'))
+                ensure_os_launchd_plist(unixnu, device, args.os, plist_path, args.keep_dmg, mod, work)
+                wifi_cache_report = mod.merge_launchd_cache(
+                    plist_path, wifi_dir / 'daemons', wifi_dir / 'xpc/launchd.plist',
+                )
+                wifi_cache_report.update(mod.sign_launchd_cache(wifi_dir / 'xpc/launchd.plist'))
+                extra += ['xpc', str(wifi_dir / 'xpc')]
+            combined_addon = work / 'gpuaddon-wifi.bin'
+            bin_prefix = 'bin' if args.target == 'macos27' else 'wifi-bin'
+            subprocess.run(
+                [sys.executable, str(unixnu / 'scripts/addon-add-dir.py'),
+                 str(candidate_addon), str(combined_addon),
+                 bin_prefix, str(wifi_dir / 'bin'),
+                 'etc/wifi', str(wifi_dir / 'etc/wifi'),
+                 wifi_report.get('daemons_prefix', 'daemons'), str(wifi_dir / 'daemons'),
+                 *extra],
+                cwd=unixnu,
+                check=True,
+            )
+            candidate_addon = combined_addon
         hashes = mod.addon_hashes(candidate_addon, work / 'addon')
         if not hashes:
             raise SystemExit('No verified executable CDHashes extracted from GPU addon')
@@ -605,8 +675,12 @@ def main():
         'owner_trust': str(out_trust),
         'cdhashes': hashes,
     }
+    if wifi_report is not None:
+        report['wifi'] = wifi_report
+    if wifi_cache_report is not None:
+        report['wifi_launchd_cache'] = wifi_cache_report
     out_addon.with_suffix('.json').write_text(json.dumps(report, indent=2) + '\n')
-    print(f'PASS: fuxi GPU addon ({out_addon.stat().st_size} bytes) + owner trust ({len(hashes)} CDHashes)')
+    print(f'PASS: fuxi GPU+WiFi addon ({out_addon.stat().st_size} bytes) + owner trust ({len(hashes)} CDHashes)')
 
 
 if __name__ == '__main__':

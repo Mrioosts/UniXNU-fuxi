@@ -192,8 +192,10 @@ void buttonsThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "fuxi-buttons");
     if (!setup()) return;
     uint32_t seen = gEvents, last = 0;
+    uint64_t lastPressNs[4] = {};
     uint64_t lastReleaseNs[4] = {};
-    constexpr uint64_t kBounceGuardNs = 50000000ULL; // 50 ms guard so release contact bounce does not synthesize a phantom second click.
+    constexpr uint64_t kBounceGuardNs = 50000000ULL;  // 50 ms guard so release contact bounce does not synthesize a phantom second click.
+    constexpr uint64_t kMinHoldNs = 45000000ULL;      // 45 ms minimum press hold so NativeHidInput workloop never coalesces press+release.
     for (;;) {
         const uint64_t now = nowNs();
         const uint32_t mask = pressed();
@@ -209,7 +211,7 @@ void buttonsThread(void *, wait_result_t) {
         if (missed) {
             gMissed += __builtin_popcount(missed);
             void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
-            if (sink) {sink(gSinkContext, last | missed); IOSleep(30); sink(gSinkContext, last); native_buttons_stats[2] = native_buttons_stats[2] + 2;}
+            if (sink) {sink(gSinkContext, last | missed); IOSleep(45); sink(gSinkContext, last); native_buttons_stats[2] = native_buttons_stats[2] + 2;}
             const uint64_t done = nowNs();
             for (unsigned bit = 1; bit < 4; ++bit) {
                 if (missed & (1u << bit)) lastReleaseNs[bit] = done;
@@ -217,15 +219,29 @@ void buttonsThread(void *, wait_result_t) {
             printf("[fuxi-buttons] missed click 0x%x reported (missed=%u)\n", missed, gMissed);
         }
         if (mask != last) {
+            const uint32_t newlyPressed = mask & ~last;
             const uint32_t released = last & ~mask;
+            uint64_t waitMs = 0;
             for (unsigned bit = 1; bit < 4; ++bit) {
-                if (released & (1u << bit)) lastReleaseNs[bit] = now;
+                if (newlyPressed & (1u << bit)) lastPressNs[bit] = now;
+                if ((released & (1u << bit)) && lastPressNs[bit] && now > lastPressNs[bit]) {
+                    const uint64_t held = now - lastPressNs[bit];
+                    if (held < kMinHoldNs) {
+                        const uint64_t rem = (kMinHoldNs - held + 999999ULL) / 1000000ULL;
+                        if (rem > waitMs) waitMs = rem;
+                    }
+                }
+            }
+            if (waitMs) IOSleep((uint32_t)waitMs);
+            const uint64_t ts = waitMs ? nowNs() : now;
+            for (unsigned bit = 1; bit < 4; ++bit) {
+                if (released & (1u << bit)) lastReleaseNs[bit] = ts;
             }
             last = mask;
             native_buttons_stats[3] = (int32_t)mask;
-            printf("[fuxi-buttons] mask=0x%x (power=%u up=%u down=%u) irqs=%d spurious=%d other=%d sink=%d missed=%u\n", mask, !!(mask & kReportPower),
+            printf("[fuxi-buttons] mask=0x%x (power=%u up=%u down=%u) irqs=%d spurious=%d other=%d sink=%d missed=%u holdPad=%llums\n", mask, !!(mask & kReportPower),
                    !!(mask & kReportVolumeUp), !!(mask & kReportVolumeDown), native_buttons_stats[1], native_buttons_stats[9], native_buttons_stats[6],
-                   gSink != nullptr, gMissed);
+                   gSink != nullptr, gMissed, (unsigned long long)waitMs);
             void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
             if (sink) {sink(gSinkContext, mask); native_buttons_stats[2] = native_buttons_stats[2] + 1;}
         }

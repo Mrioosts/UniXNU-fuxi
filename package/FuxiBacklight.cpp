@@ -18,6 +18,7 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSCollectionIterator.h>
 #include <libkern/c++/OSSymbol.h>
 #include <string.h>
 #include <pexpert/pexpert.h>
@@ -26,6 +27,7 @@ extern "C" uint64_t mach_continuous_time(void);
 static volatile uint32_t gLastLit = 0x3da;
 static volatile bool gDisplayPowered = true;
 static volatile bool gGotNitsSinceWake = true;
+static volatile uint32_t gWakeKeyLogs = 0;
 static volatile bool gReqScheduled = false;
 static volatile bool gForceSend = false;
 static uint32_t gLastSentLevel = 0xffffffffu;
@@ -244,6 +246,7 @@ public:
         __atomic_store_n(&gDisplayPowered, on, __ATOMIC_RELEASE);
         if (on) {
             __atomic_store_n(&gGotNitsSinceWake, false, __ATOMIC_RELEASE);
+            __atomic_store_n(&gWakeKeyLogs, 8u, __ATOMIC_RELEASE);
             uint32_t restore = __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE);
             if (restore < kMinLevel) restore = 0x3da;
             setProperty("displayOnContinuousTimestamp", (unsigned long long)mach_continuous_time(), 64);
@@ -270,6 +273,21 @@ public:
     IOReturn setProperties(OSObject *properties) override {
         OSDictionary *dictionary = OSDynamicCast(OSDictionary, properties);
         if (!dictionary) return kIOReturnBadArgument;
+        uint32_t remLogs = __atomic_load_n(&gWakeKeyLogs, __ATOMIC_ACQUIRE);
+        while (remLogs && !__atomic_compare_exchange_n(&gWakeKeyLogs, &remLogs, remLogs - 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+        if (remLogs) {
+            if (OSCollectionIterator *keys = OSCollectionIterator::withCollection(dictionary)) {
+                printf("[fuxi-backlight] post-wake keys:");
+                while (OSSymbol *key = OSDynamicCast(OSSymbol, keys->getNextObject())) {
+                    const char *k = key->getCStringNoCopy();
+                    OSNumber *num = OSDynamicCast(OSNumber, dictionary->getObject(key));
+                    if (num) printf(" %s=0x%llx", k, (unsigned long long)num->unsigned64BitValue());
+                    else printf(" %s", k);
+                }
+                printf("\n");
+                keys->release();
+            }
+        }
         uint32_t goal;
         uint64_t milliseconds = 0;
         // Accept authoritative brightness-nits (iOS 27 signed 16.16) or brightness/FadePeriod (iOS 17).
