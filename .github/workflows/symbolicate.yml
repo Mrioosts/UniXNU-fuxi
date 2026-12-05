@@ -27,11 +27,11 @@ jobs:
       - name: tools
         run: |
           brew install blacktop/tap/ipsw
-      - name: inspect UISystemKeyboardDockController and dictation loop in UIKitCore
+      - name: disassemble UISystemKeyboardDockController and dictation loop
         working-directory: UniXNU-fuxi
         run: |
           python3 - <<'PY'
-          import plistlib, re, subprocess, sys, tempfile
+          import plistlib, re, struct, subprocess, sys, tempfile
           from pathlib import Path
 
           root = Path.cwd()
@@ -70,47 +70,87 @@ jobs:
                   out_dir.mkdir()
                   subprocess.run(['ipsw', 'dyld', 'extract', dsc, 'UIKitCore', '--output', str(out_dir)], check=True)
                   uikit = next(out_dir.rglob('UIKitCore'))
-                  nm = subprocess.run(['xcrun', 'nm', '-n', str(uikit)], text=True, capture_output=True).stdout
-                  syms = []
-                  for line in nm.splitlines():
-                      parts = line.split(None, 2)
-                      if len(parts) == 3 and re.fullmatch(r'[0-9a-fA-F]+', parts[0]):
-                          syms.append((int(parts[0], 16), parts[2]))
+                  buf = uikit.read_bytes()
 
-                  print('=== MATCHING SYMBOLS IN UIKitCore ===', flush=True)
-                  wanted = (
-                      'UISystemKeyboardDockController',
-                      'dictationIsFunctional',
-                      'activeDictationSupportedInputModeIdentifiers',
-                      'isDictationLanguageEnabled:',
-                      'UIKeyboardInputMode dictationLanguage]',
-                  )
-                  targets = []
-                  for idx, (addr, name) in enumerate(syms):
-                      if any(w in name for w in wanted):
-                          nxt = syms[idx + 1][0] if idx + 1 < len(syms) else addr + 0x200
-                          size = min(nxt - addr, 0x900)
-                          print(f'  {hex(addr)} (size={hex(size)}) {name}', flush=True)
-                          if any(k in name for k in (
-                              'UISystemKeyboardDockController init',
-                              'UISystemKeyboardDockController loadView',
-                              'UISystemKeyboardDockController viewDidLoad',
-                              'UISystemKeyboardDockController updateDockItemsVisibility]',
-                              'UISystemKeyboardDockController updateDockItemsVisibilityWithCustomDictationAction:]',
-                              'dictationIsFunctional]',
-                              'activeDictationSupportedInputModeIdentifiers]',
-                          )):
-                              targets.append((addr, addr + size, name))
+                  # Build VA -> fileoff map from extracted UIKitCore Mach-O
+                  _, _, _, _, ncmds, _, _, _ = struct.unpack_from('<IIIIIIII', buf, 0)
+                  segs = []
+                  off = 32
+                  for _ in range(ncmds):
+                      cmd, sz = struct.unpack_from('<II', buf, off)
+                      if cmd == 0x19:
+                          vmaddr, vmsize, foff, fsz = struct.unpack_from('<QQQQ', buf, off + 24)
+                          segs.append((vmaddr, vmsize, foff, fsz))
+                      off += sz
 
-                  # Disassemble the target methods with xcrun objdump (fast, offline!)
+                  def va_to_off(va):
+                      for vm, vs, fo, fs in segs:
+                          if vm <= va < vm + min(vs, fs):
+                              return fo + (va - vm)
+                      return None
+
+                  def read_cstr(va):
+                      o = va_to_off(va)
+                      if o is None:
+                          return None
+                      end = buf.find(b'\0', o, o + 128)
+                      if end <= o:
+                          return None
+                      s = buf[o:end]
+                      if all(32 <= b < 127 for b in s):
+                          return s.decode('ascii')
+                      return None
+
+                  def describe_va(va):
+                      # Direct C string?
+                      s = read_cstr(va)
+                      if s and len(s) >= 3:
+                          return f'cstr:"{s}"'
+                      o = va_to_off(va)
+                      if o is None or o + 24 > len(buf):
+                          return None
+                      # CFString struct? (isa, flags, cstr_ptr, len)
+                      w0, w1, w2, w3 = struct.unpack_from('<QQQQ', buf, o)
+                      p2 = w2 & 0x0000000fffffffff
+                      if 1 <= w3 <= 128:
+                          cs = read_cstr(p2)
+                          if cs:
+                              return f'NSString:@"{cs}"'
+                      # Pointer to C string (selref / stub)?
+                      p0 = w0 & 0x0000000fffffffff
+                      cs = read_cstr(p0)
+                      if cs and len(cs) >= 3:
+                          return f'ptr->"{cs}"'
+                      return None
+
+                  targets = [
+                      (0x184f5e540, 0x184f5e610, '-[UISystemKeyboardDockController viewDidLoad]'),
+                      (0x18492ccbc, 0x18492cd38, '-[UISystemKeyboardDockController updateDockItemsVisibility]'),
+                      (0x1849862fc, 0x184986a88, '-[UISystemKeyboardDockController updateDockItemsVisibilityWithCustomDictationAction:]'),
+                      (0x1858164c8, 0x185816624, '+[UIDictationController dictationIsFunctional]'),
+                      (0x185720138, 0x1857202ec, '-[UIKeyboardInputModeController activeDictationSupportedInputModeIdentifiers]'),
+                  ]
+
                   for start, stop, name in targets:
                       print(f'\n=== DISASM {name} ({hex(start)}..{hex(stop)}) ===', flush=True)
                       p = subprocess.run([
-                          'xcrun', 'objdump', '--disassemble', '--macho',
+                          'xcrun', 'objdump', '--disassemble',
                           f'--start-address={hex(start)}', f'--stop-address={hex(stop)}',
                           str(uikit),
                       ], text=True, capture_output=True)
-                      print((p.stdout or p.stderr)[:5500], flush=True)
+                      pages = {}
+                      for line in (p.stdout or p.stderr).splitlines():
+                          m_adrp = re.search(r'adrp\s+(x\d+),\s+0x([0-9a-fA-F]+)', line)
+                          if m_adrp:
+                              pages[m_adrp.group(1)] = int(m_adrp.group(2), 16)
+                          note = ''
+                          m_ref = re.search(r'(?:add|ldr)\s+(x\d+),\s+\[?(x\d+),\s+#0x([0-9a-fA-F]+)\]?', line)
+                          if m_ref and m_ref.group(2) in pages:
+                              va = pages[m_ref.group(2)] + int(m_ref.group(3), 16)
+                              desc = describe_va(va)
+                              if desc:
+                                  note = f'  ;; {hex(va)} {desc}'
+                          print(line + note, flush=True)
               finally:
                   subprocess.run(['hdiutil', 'detach', sysos_dev], capture_output=True)
           PY
