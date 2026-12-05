@@ -11,7 +11,7 @@ on:
       addrs:
         description: "Optional comma-separated unslid shared-cache hex VAs to symbolicate"
         type: string
-        default: "0x237ef8cd4,0x237efc308,0x237efc228,0x237efc074,0x1ab152120,0x1ab15203c,0x1ab14065c,0x1aeb0cfb4,0x1aeaf5b60,0x1ab13ee78,0x1c0b5306c,0x1c0a97bcc,0x181c1a3b4,0x237ef8a54,0x1aeb166c4,0x22800088c,0x224b30738"
+        default: "0x180548390,0x18054a060,0x18060f230,0x18060ae14,0x237efe46c,0x184c62250,0x184c61f1c,0x184cf7290,0x1848f19d4,0x184f5d5a4,0x1849867d8,0x18492cd08,0x180697668,0x1806500ec,0x185720198,0x18508e66c,0x184d149f4,0x1858165d4,0x184986944,0x180b31b84,0x1806391ec,0x18f503e40"
 
 permissions:
   contents: read
@@ -79,11 +79,6 @@ jobs:
                       p = subprocess.run(['ipsw', 'dyld', 'a2s', dsc, va], text=True, capture_output=True)
                       out = (p.stdout + p.stderr).strip()
                       print(f'[{idx:02d}] {va} => {out}', flush=True)
-
-                  print('\n=== DISASSEMBLY AROUND KEY PREFERENCES & SPOTLIGHT FRAMES ===', flush=True)
-                  for va in addrs[4:12] + addrs[14:15]:
-                      p = subprocess.run(['ipsw', 'dyld', 'disass', dsc, '--vaddr', va, '--count', '25'], text=True, capture_output=True)
-                      print(f'\n--- disass {va} ---\n{(p.stdout or p.stderr)[:3000]}', flush=True)
               finally:
                   subprocess.run(['hdiutil', 'detach', sysos_dev], capture_output=True)
           PY
