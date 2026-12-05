@@ -101,7 +101,7 @@ SHIP_MODE = "FALSE"
 
 [payload]
 volume = "FUXIESP"
-size_mib = 192
+size_mib = 122
 loader = "firmware"
 title = "UniXNU"
 panic_screen = true
