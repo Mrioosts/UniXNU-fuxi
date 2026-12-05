@@ -32,6 +32,9 @@ extern "C" const unsigned native_legacy_request_layout[6];
 extern "C" void sheng_software_aes_probe(void);
 extern "C" volatile int sheng_software_aes_state;
 extern "C" volatile uint32_t native_aes_registered, native_aes_kat_status, native_aes_nonce_key_uses, native_aes_completed;
+extern "C" void fuxi_network_stack_probe(void);
+extern "C" volatile int fuxi_netstack_state;
+extern "C" volatile uint32_t fuxi_netstack_opens, fuxi_netstack_props;
 extern "C" void native_keystore_probe(void);
 extern "C" void sheng_thermal_probe(void);
 extern "C" void sheng_cpufreq_probe(void);
@@ -607,9 +610,10 @@ static void fuxiLogIokitBusy(unsigned sec, bool &quietReported) {
     if (!busy) {
         if (!quietReported) {
             quietReported = true;
-            printf("[fuxi-iokit t=%us] quiet (busy=0) aes=%d(reg=%u kat=%u nonce=%u ops=%u)\n",
+            printf("[fuxi-iokit t=%us] quiet (busy=0) aes=%d(reg=%u kat=%u nonce=%u ops=%u) netstack=%d(open=%u prop=%u)\n",
                    sec, sheng_software_aes_state, native_aes_registered,
-                   native_aes_kat_status, native_aes_nonce_key_uses, native_aes_completed);
+                   native_aes_kat_status, native_aes_nonce_key_uses, native_aes_completed,
+                   fuxi_netstack_state, fuxi_netstack_opens, fuxi_netstack_props);
         }
         return;
     }
@@ -719,9 +723,10 @@ static void fuxiDisplayDiagThread(void *, wait_result_t) {
 }
 
 void native_legacy_display_late_probe(void) {
-    // First: AppleImage4 starts on /defaults and waits without timeout for an IOAESAccelerator
-    // while holding its expert lock, blocking IOKitWaitQuiet / configd InterfaceNamer / Settings.
+    // First: register SoftwareAES (IOAESAccelerator) for AppleImage4 /defaults matching
+    // and IONetworkStack so configd's InterfaceNamer opens it and publishes IOKit quiet.
     sheng_software_aes_probe();
+    fuxi_network_stack_probe();
     {
         thread_t thread = nullptr;
         if (kernel_thread_start(fuxiDisplayDiagThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);

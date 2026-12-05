@@ -732,12 +732,19 @@ aes_probe_source = DEVICE / 'package/SoftwareAesProbe.cpp'
 compile_cpp(aes_probe_source, AES_OUT / 'SoftwareAesProbe.o')
 print(f'AES: {len(aes_used)} original bindings, {aes_vt} matches the original {len(aes_slots)} diversities')
 
+netstack_source = DEVICE / 'package/NetworkStackProbe.cpp'
+compile_cpp(netstack_source, OUT / 'NetworkStackProbe.o')
+netstack_late = OUT / 'NetworkStackProbe.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NetworkStackProbe.cpp',
+     OUT / 'NetworkStackProbe.o', netstack_late])
+
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
      OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', OUT / 'ThermalProbe.o', OUT / 'CpuFreqProbe.o',
      OUT / 'GpuPowerProbe.o', gop_late, OUT / 'KeyStoreProbe.o', keyevents_late,
-     aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o'])
+     aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o',
+     netstack_late])
 
 sources = [
     ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',
@@ -756,6 +763,7 @@ sources = [
     source,
     keystore_source,
     aes_probe_source,
+    netstack_source,
     thermal_probe_source,
     cpufreq_probe_source,
     gpu_probe_source,
