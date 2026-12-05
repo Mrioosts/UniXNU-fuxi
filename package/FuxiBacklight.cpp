@@ -18,15 +18,17 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSSymbol.h>
 #include <string.h>
-#include <libkern/c++/OSCollectionIterator.h>
-#include <libkern/c++/OSSymbol.h>
-#include <libkern/c++/OSSerialize.h>
-static uint32_t gLastLit = 0x3da;
-static bool gDarkPending = false;
-static uint32_t gReadsAfterDark;
-#include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
+
+extern "C" uint64_t mach_continuous_time(void);
+static volatile uint32_t gLastLit = 0x3da;
+static volatile bool gDisplayPowered = true;
+static volatile bool gGotNitsSinceWake = true;
+static volatile bool gReqScheduled = false;
+static volatile bool gForceSend = false;
+static uint32_t gLastSentLevel = 0xffffffffu;
 
 // [0] stage (1 mapped, 2 DSI host checked, 3 published, 4 published as AppleARMBacklight, negative: the step that failed),
 // [1] brightness requests, [2] last level written, [3] DSI hardware version, [4] DSI CTRL, [5] TRIG_CTRL, [6] DMA base left by the
@@ -127,15 +129,21 @@ class FuxiBacklight : public IOService {
 
     static uint64_t now() {return mach_absolute_time();}
     void setLevel(uint32_t value) {
-        // DCS level 0 turns the panel dark; any lit request keeps at least the panel's minimum.
-        // Clamped to 8..0x7ff (the fix keeps the panel from going fully dark; 0x800 and up would be HBM).
-        // A level the link did not take (display asleep, DMA busy, TPG in use, quiet period) is sent again every 200 ms for up to
-        // 10 s, unless a newer level replaces it; before, it was dropped and the panel kept the old level.
-        if (sendLevel(value < kMinLevel ? kMinLevel : value > kMaxLevel ? kMaxLevel : value)) {
+        // Allow DCS 0x51 00 00 (true OLED off) when the display is powered down; clamp awake requests to kMinLevel..kMaxLevel.
+        const bool powered = __atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
+        const uint32_t clamped = (!value && !powered) ? 0u : (value < kMinLevel ? kMinLevel : value > kMaxLevel ? kMaxLevel : value);
+        const bool force = __atomic_exchange_n(&gForceSend, false, __ATOMIC_ACQ_REL);
+        if (!force && clamped == gLastSentLevel) {
+            retries = 0;
+            retry->cancelTimeout();
+            return;
+        }
+        if (sendLevel(clamped)) {
             if (retries++ < 50) retry->setTimeoutMS(200);
-            else printf("[fuxi-backlight] level 0x%x given up after %u retries\n", value, retries);
+            else printf("[fuxi-backlight] level 0x%x given up after %u retries\n", clamped, retries);
         } else {
-            if (retries) printf("[fuxi-backlight] level 0x%x sent after %u retries\n", value, retries);
+            gLastSentLevel = clamped;
+            if (retries) printf("[fuxi-backlight] level 0x%x sent after %u retries\n", clamped, retries);
             retries = 0;
             retry->cancelTimeout();
         }
@@ -150,7 +158,7 @@ class FuxiBacklight : public IOService {
         uint32_t next = self->to;
         if (elapsed < self->period)
             next = (uint32_t)((int64_t)self->from + ((int64_t)self->to - (int64_t)self->from) * (int64_t)elapsed / (int64_t)self->period);
-        if (next != self->level) {self->level = next; self->retries = 0; self->setLevel(next);}
+        if (next != self->level || __atomic_load_n(&gForceSend, __ATOMIC_ACQUIRE)) {self->level = next; self->retries = 0; self->setLevel(next);}
         if (next != self->to) sender->setTimeoutMS(kStepMs);
     }
     void beginFade(uint32_t goal, uint32_t milliseconds) {
@@ -162,6 +170,7 @@ class FuxiBacklight : public IOService {
     static void requestFired(OSObject *owner, IOTimerEventSource *) {
         FuxiBacklight *self = static_cast<FuxiBacklight *>(owner);
         if (!self) return;
+        __atomic_store_n(&gReqScheduled, false, __ATOMIC_RELEASE);
         const uint64_t req = __atomic_exchange_n(&gRequest, 0ull, __ATOMIC_ACQUIRE);
         if (req >> 63) self->beginFade((uint32_t)(req >> 16) & 0xffff, (uint32_t)req & 0xffff);
     }
@@ -201,6 +210,7 @@ public:
     // AppleARMBacklight, and backboardd's sandbox allows the brightness keys on that class (plus the NativeSandboxGrantProcess grant).
     static inline const OSMetaClass *gAppleClass = nullptr;
     static inline bool gImpersonating = false;
+    static inline FuxiBacklight *volatile gInstance = nullptr;
     bool impersonate() {
         const OSSymbol *name = OSSymbol::withCString("AppleARMBacklight");
         gAppleClass = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
@@ -223,10 +233,33 @@ public:
         if (impersonated) {setProperty("NativeSandboxGrantProcess", "backboardd"); setProperty("backlight-control", true);}
         publishCalibration();
         publish(level);
+        setProperty("displayOnContinuousTimestamp", (unsigned long long)mach_continuous_time(), 64);
+        __atomic_store_n(&gInstance, this, __ATOMIC_RELEASE);
         registerService();
         native_backlight_stats[0] = impersonated ? 4 : 3;
         printf("[fuxi-backlight] published (stage %d, AppleARMBacklight %s)\n", native_backlight_stats[0], impersonated ? "yes" : "no");
         return true;
+    }
+    void onDisplayPower(bool on) {
+        __atomic_store_n(&gDisplayPowered, on, __ATOMIC_RELEASE);
+        if (on) {
+            __atomic_store_n(&gGotNitsSinceWake, false, __ATOMIC_RELEASE);
+            uint32_t restore = __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE);
+            if (restore < kMinLevel) restore = 0x3da;
+            setProperty("displayOnContinuousTimestamp", (unsigned long long)mach_continuous_time(), 64);
+            publish(restore);
+            __atomic_store_n(&gForceSend, true, __ATOMIC_RELEASE);
+            __atomic_store_n(&gRequest, 1ull << 63 | (uint64_t)restore << 16, __ATOMIC_RELEASE);
+            __atomic_store_n(&gReqScheduled, true, __ATOMIC_RELEASE);
+            request->setTimeoutUS(1);
+            printf("[fuxi-backlight] display power ON: restoring level 0x%x\n", restore);
+        } else {
+            __atomic_store_n(&gForceSend, true, __ATOMIC_RELEASE);
+            __atomic_store_n(&gRequest, 1ull << 63, __ATOMIC_RELEASE);
+            __atomic_store_n(&gReqScheduled, true, __ATOMIC_RELEASE);
+            request->setTimeoutUS(1);
+            printf("[fuxi-backlight] display power OFF (lastLit=0x%x)\n", __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE));
+        }
     }
     static uint32_t levelForNits(int32_t fixed) {
         if (fixed <= 0) return 0;
@@ -234,111 +267,56 @@ public:
         const uint64_t scaled = ((uint64_t)fixed * kMaxLevel + scale / 2) / scale;
         return scaled < 1 ? 1 : scaled > kMaxLevel ? kMaxLevel : (uint32_t)scaled;
     }
-    // Round 13 probe: after display wake CoreBrightness sends only NitsPhysical 0 and slider position 0, even while the slider moves.
-    // Print which properties are read from this service (distinct keys, and every read in the 30 s after a dark goal) and which
-    // interest notifications are registered, to learn what CoreBrightness waits for.
-    static void noteRead(const char *key) {
-        static char seen[96][48]; static uint32_t seenCount;
-        const bool afterDark = gReadsAfterDark != 0;
-        if (afterDark) {--gReadsAfterDark; printf("[fuxi-backlight] read after dark: %s\n", key); return;}
-        for (uint32_t i = 0; i < seenCount; ++i) if (!strncmp(seen[i], key, sizeof seen[i] - 1)) return;
-        if (seenCount < 96) {strlcpy(seen[seenCount++], key, sizeof seen[0]); printf("[fuxi-backlight] read: %s\n", key);}
-    }
-    OSObject *copyProperty(const char *key) const override {
-        if (key) noteRead(key);
-        return IOService::copyProperty(key);
-    }
-    OSObject *copyProperty(const OSSymbol *key) const override {
-        if (key) noteRead(key->getCStringNoCopy());
-        return IOService::copyProperty(key);
-    }
-    IONotifier *registerInterest(const OSSymbol *type, IOServiceInterestHandler handler, void *target, void *ref) override {
-        printf("[fuxi-backlight] registerInterest %s\n", type ? type->getCStringNoCopy() : "?");
-        return IOService::registerInterest(type, handler, target, ref);
-    }
     IOReturn setProperties(OSObject *properties) override {
         OSDictionary *dictionary = OSDynamicCast(OSDictionary, properties);
         if (!dictionary) return kIOReturnBadArgument;
         uint32_t goal;
         uint64_t milliseconds = 0;
-        // Probe: the first 20 requests after each dark goal, whole, to see what CoreBrightness sends after display wake.
-        static uint32_t dumpAfterDark;
-        if (dumpAfterDark) {
-            --dumpAfterDark;
-            if (OSSerialize *text = OSSerialize::withCapacity(512)) {
-                if (dictionary->serialize(text)) printf("[fuxi-backlight] wake dump: %.360s\n", text->text());
-                text->release();
-            }
-        }
+        // Accept authoritative brightness-nits (iOS 27 signed 16.16) or brightness/FadePeriod (iOS 17).
+        // Ignore telemetry-only DisplayBrightness/NitsPhysical to avoid dual-write flicker; only fall back to
+        // non-zero DisplayBrightnessSliderPosition if CoreBrightness stops sending brightness-nits after wake.
         OSNumber *nits = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"));
-        // After display sleep CoreBrightness sends only DisplayBrightness = {NitsPhysical, Brightness, ...}: its numbers are doubles
-        // (serialized as 0x407f400000000000 = 500.0 nits); the kernel keeps them as floating-point OSNumbers.
-        OSDictionary *display = OSDynamicCast(OSDictionary, dictionary->getObject("DisplayBrightness"));
-        OSNumber *physical = display ? OSDynamicCast(OSNumber, display->getObject("NitsPhysical")) : nullptr;
         if (nits) {
             goal = levelForNits((int32_t)nits->unsigned32BitValue());
-        } else if (physical) {
-            // xnu keeps a CFNumber double as an OSNumber of size 63/31 (fpValue); unsigned64BitValue() returns it truncated: whole nits.
-            const uint64_t bits = physical->unsigned64BitValue();
-            const uint64_t fixed = bits > 0x7fff ? 0x7fffffff : bits << 16;
-            goal = levelForNits((int32_t)(fixed > 0x7fffffff ? 0x7fffffff : fixed));
-            static uint32_t physicalPrints;
-            if (physicalPrints < 12) {++physicalPrints; printf("[fuxi-backlight] NitsPhysical %llu nits -> level 0x%x\n", bits, goal);}
-            gDarkPending = false;
+            if (goal) __atomic_store_n(&gGotNitsSinceWake, true, __ATOMIC_RELEASE);
         } else if (OSNumber *brightness = OSDynamicCast(OSNumber, dictionary->getObject("brightness"))) {
             OSNumber *fadePeriod = OSDynamicCast(OSNumber, dictionary->getObject("FadePeriod"));
             const int32_t requested = (int32_t)brightness->unsigned32BitValue();
             goal = requested < 0 ? 0 : (uint32_t)requested > kMaxLevel ? kMaxLevel : (uint32_t)requested;
             milliseconds = fadePeriod ? ((uint64_t)fadePeriod->unsigned32BitValue() * 1000) >> 16 : 0;
             if (milliseconds > 5000) milliseconds = 5000;
+            if (goal) __atomic_store_n(&gGotNitsSinceWake, true, __ATOMIC_RELEASE);
+        } else if (!__atomic_load_n(&gGotNitsSinceWake, __ATOMIC_ACQUIRE) &&
+                   __atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
+            OSNumber *slider = OSDynamicCast(OSNumber, dictionary->getObject("DisplayBrightnessSliderPosition"));
+            const uint32_t pos = slider ? slider->unsigned32BitValue() : 0;
+            if (!pos) return kIOReturnSuccess;
+            goal = (uint32_t)(((uint64_t)(pos > 0xffffu ? 0xffffu : pos) * kMaxLevel + 0x7fffu) / 0xffffu);
+            if (goal < kMinLevel) goal = kMinLevel;
         } else {
-            // Probe: CoreBrightness stopped sending brightness after the screen went dark; print the other keys it sends.
-            // Probe: after display wake CoreBrightness sends DisplayBrightness / DisplayBrightnessSliderPosition and no
-            // brightness-nits; print their values (serialized) to learn the format.
-            static uint32_t valuePrints = 0;
-            if (valuePrints < 16 && (dictionary->getObject("DisplayBrightness") || dictionary->getObject("DisplayBrightnessSliderPosition"))) {
-                ++valuePrints;
-                if (OSSerialize *text = OSSerialize::withCapacity(512)) {
-                    if (dictionary->serialize(text)) printf("[fuxi-backlight] value: %.400s\n", text->text());
-                    text->release();
-                }
-            }
-            // Fallback: the panel lost the level across display sleep; restore the last lit level once after wake.
-            if (gDarkPending && dictionary->getObject("DisplayBrightness")) {
-                gDarkPending = false;
-                printf("[fuxi-backlight] wake: restoring level 0x%x\n", gLastLit);
-                __atomic_store_n(&gRequest, 1ull << 63 | (uint64_t)gLastLit << 16, __ATOMIC_RELEASE);
-                request->setTimeoutUS(1);
-            }
-            static uint32_t otherPrints = 0;
-            if (otherPrints < 40) {
-                ++otherPrints;
-                if (OSCollectionIterator *keys = OSCollectionIterator::withCollection(dictionary)) {
-                    printf("[fuxi-backlight] other setProperties keys:");
-                    while (OSSymbol *key = OSDynamicCast(OSSymbol, keys->getNextObject())) printf(" %s", key->getCStringNoCopy());
-                    printf("\n");
-                    keys->release();
-                }
-            }
+            return kIOReturnSuccess;
+        }
+        // Never allow a stale zero-nit request to blank an awake display; true dark happens via display power OFF.
+        const bool powered = __atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
+        if (goal == 0 && powered) {
+            uint32_t keep = __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE);
+            if (keep < kMinLevel) keep = 0x3da;
+            setProperty("displayOnContinuousTimestamp", (unsigned long long)mach_continuous_time(), 64);
+            publish(keep);
             return kIOReturnSuccess;
         }
         native_backlight_stats[1] = native_backlight_stats[1] + 1;
         const int32_t n = native_backlight_stats[1];
-        // Probe: every request around display sleep (a dark goal, and the first ones after it) is printed, not only every 100th.
-        static uint32_t lastGoal = 1, afterDark = 0;
-        static uint32_t dumpRounds;
-        if (goal == 0) {gReadsAfterDark = 200; afterDark = 20; if (!dumpAfterDark && dumpRounds < 3) {++dumpRounds; dumpAfterDark = 20;}}
-        if (n <= 5 || n % 100 == 0 || goal == 0 || lastGoal == 0 || afterDark)
+        if (n <= 5 || n % 100 == 0 || goal == 0)
             printf("[fuxi-backlight] request #%d level 0x%x fade %llu ms%s\n", n, goal, milliseconds,
                    nits ? " (nits)" : "");
-        if (afterDark && goal) --afterDark;
-        lastGoal = goal;
+        if (goal) __atomic_store_n(&gLastLit, goal, __ATOMIC_RELEASE);
         __atomic_store_n(&gRequest, 1ull << 63 | (uint64_t)goal << 16 | milliseconds, __ATOMIC_RELEASE);
-        request->setTimeoutUS(1);
-        // Publishing value 0 on display sleep left CoreBrightness sending nothing after wake: keep the last lit level published.
-        if (goal) gLastLit = goal;
-        gDarkPending = goal == 0;
-        publish(goal ? goal : gLastLit);
+        // Coalesce rapid slider updates to one DSI DCS 0x51 write per 16 ms frame (60 Hz).
+        if (!__atomic_exchange_n(&gReqScheduled, true, __ATOMIC_ACQ_REL)) {
+            request->setTimeoutMS(goal == 0 ? 1 : kStepMs);
+        }
+        publish(goal ? goal : __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE));
         return kIOReturnSuccess;
     }
 };
@@ -357,6 +335,13 @@ OSDefineDefaultStructors(FuxiBacklight, IOService)
 #else
 OSDefineMetaClassAndStructors(FuxiBacklight, IOService)
 #endif
+
+extern "C" void fuxi_backlight_display_power(bool on) {
+    __atomic_store_n(&gDisplayPowered, on, __ATOMIC_RELEASE);
+    if (FuxiBacklight *instance = __atomic_load_n(&FuxiBacklight::gInstance, __ATOMIC_ACQUIRE)) {
+        instance->onDisplayPower(on);
+    }
+}
 
 extern "C" void fuxi_backlight_start(void) {
     IODeviceMemory *memory = IODeviceMemory::withRange(kDsi0, 0x1000);

@@ -192,10 +192,11 @@ def main():
     shutil.copyfile(macos_sdk / 'usr/include/TargetConditionals.h', include / 'TargetConditionals.h')
     sdk_kernel = macos_sdk / 'System/Library/Frameworks/Kernel.framework/Versions/A/Headers'
 
-    # Stage NativeHidInput.cpp with Xiaomi 13 (1080x2400 portrait) 48-px edge gesture thresholds.
+    # Stage NativeHidInput.cpp with Xiaomi 13 (1080x2400 @3x portrait) edge gesture thresholds:
+    # 72 px (24 pt) horizontal back-swipe edge, 96 px (32 pt, ~5.8 mm) vertical Home/Control-Center edge.
     nhi_src_text = (sheng_hid_refer / 'NativeHidInput.cpp').read_text()
     old_edge = 'static const int32_t kEdgeX=48*65536/3048,kEdgeY=48*65536/2032;'
-    new_edge = 'static const int32_t kEdgeX=48*65536/1080,kEdgeY=48*65536/2400;'
+    new_edge = 'static const int32_t kEdgeX=72*65536/1080,kEdgeY=96*65536/2400;'
     require(old_edge in nhi_src_text, 'NativeHidInput.cpp missing expected kEdgeX/kEdgeY line')
     staged_nhi = OUT / 'NativeHidInput.cpp'
     staged_nhi.write_text(nhi_src_text.replace(old_edge, new_edge, 1))

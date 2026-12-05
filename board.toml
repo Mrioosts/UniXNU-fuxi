@@ -246,6 +246,9 @@ model = "V57AP"
 
 [adt.product.u32]
 "thin-bezel" = 1
+# Match 1080x2400 @3x (360x800 pt) closely with iPhone 375x812 @3x (2436) layout geometry
+# instead of V57AP's 402x874 (2622), keeping 1:1 native pixel scanout without cramped widgets/SpringBoard.
+"artwork-device-subtype" = 2436
 
 [adt.buttons.string]
 compatible = "buttons"

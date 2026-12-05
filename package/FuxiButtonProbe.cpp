@@ -14,6 +14,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <kern/thread.h>
+#include <kern/clock.h>
 #include <pexpert/pexpert.h>
 extern "C" {
 #include "BootResetCore.h"
@@ -181,22 +182,45 @@ bool setup() {
     return true;
 }
 
+uint64_t nowNs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+
 void buttonsThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "fuxi-buttons");
     if (!setup()) return;
     uint32_t seen = gEvents, last = 0;
+    uint64_t lastReleaseNs[4] = {};
+    constexpr uint64_t kBounceGuardNs = 50000000ULL; // 50 ms guard so release contact bounce does not synthesize a phantom second click.
     for (;;) {
+        const uint64_t now = nowNs();
         const uint32_t mask = pressed();
         const uint32_t edges = __atomic_exchange_n(&gEdges, 0u, __ATOMIC_ACQUIRE);
-        // A button released before and after but with an interrupt in between was a whole click the level read missed: report it.
-        const uint32_t missed = edges & ~mask & ~last;
+        // A button released before and after but with an interrupt in between was a whole click the level read missed: report it,
+        // unless that same button was just released within the contact-bounce window.
+        uint32_t missed = edges & ~mask & ~last;
+        for (unsigned bit = 1; bit < 4; ++bit) {
+            if ((missed & (1u << bit)) && lastReleaseNs[bit] && (now - lastReleaseNs[bit] < kBounceGuardNs)) {
+                missed &= ~(1u << bit);
+            }
+        }
         if (missed) {
             gMissed += __builtin_popcount(missed);
             void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
-            if (sink) {sink(gSinkContext, last | missed); IOSleep(20); sink(gSinkContext, last); native_buttons_stats[2] = native_buttons_stats[2] + 2;}
+            if (sink) {sink(gSinkContext, last | missed); IOSleep(30); sink(gSinkContext, last); native_buttons_stats[2] = native_buttons_stats[2] + 2;}
+            const uint64_t done = nowNs();
+            for (unsigned bit = 1; bit < 4; ++bit) {
+                if (missed & (1u << bit)) lastReleaseNs[bit] = done;
+            }
             printf("[fuxi-buttons] missed click 0x%x reported (missed=%u)\n", missed, gMissed);
         }
         if (mask != last) {
+            const uint32_t released = last & ~mask;
+            for (unsigned bit = 1; bit < 4; ++bit) {
+                if (released & (1u << bit)) lastReleaseNs[bit] = now;
+            }
             last = mask;
             native_buttons_stats[3] = (int32_t)mask;
             printf("[fuxi-buttons] mask=0x%x (power=%u up=%u down=%u) irqs=%d spurious=%d other=%d sink=%d missed=%u\n", mask, !!(mask & kReportPower),
