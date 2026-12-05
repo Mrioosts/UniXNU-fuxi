@@ -27,7 +27,7 @@ jobs:
       - name: tools
         run: |
           brew install blacktop/tap/ipsw
-      - name: find all posters of UIKeyboardDictationAvailabilityDidChangeNotification and symbolicate new Spotlight frames
+      - name: disassemble UIDictationController postNotificationName, init, dictationIsAvailableForLanguage, and observers
         working-directory: UniXNU-fuxi
         run: |
           python3 - <<'PY'
@@ -66,7 +66,6 @@ jobs:
                       dsc_dir = next(sysos_mp.rglob('dyld_shared_cache_arm64e')).parent
                   dsc = str(dsc_dir / 'dyld_shared_cache_arm64e')
 
-                  # Map all DSC subcache files
                   maps = []
                   for f in sorted(dsc_dir.glob('dyld_shared_cache_arm64e*')):
                       if not f.is_file():
@@ -83,6 +82,12 @@ jobs:
                                   break
                               addr, sz, foff, _, _ = struct.unpack('<QQQII', m)
                               maps.append((addr, addr + sz, f, foff))
+
+                  def locate_va(va):
+                      for a0, a1, f, fo in maps:
+                          if a0 <= va < a1:
+                              return f.name, fo + (va - a0)
+                      return None, None
 
                   def read_va(va, n):
                       for a0, a1, f, fo in maps:
@@ -104,129 +109,150 @@ jobs:
                           return s.decode('ascii')
                       return None
 
-                  def decode_stub(va):
+                  def decode_ptrs(w):
+                      cands = []
+                      for v in (w & 0x0000ffffffffffff, w & 0x0000000fffffffff, (w & 0x3ffffffff) + 0x180000000):
+                          if v >= 0x180000000 and v not in cands:
+                              cands.append(v)
+                      return cands
+
+                  def describe_va(va, depth=0):
+                      s = read_cstr(va)
+                      if s and len(s) >= 2:
+                          return f'cstr:"{s}"'
                       raw = read_va(va, 32)
-                      if not raw or len(raw) < 32:
+                      if not raw or len(raw) < 24:
                           return None
-                      insns = struct.unpack('<8I', raw)
-                      pages = {}
-                      for i, insn in enumerate(insns):
-                          pc = va + i * 4
-                          if (insn & 0x9f000000) == 0x90000000:
-                              rd = insn & 0x1f
-                              imm = (((insn >> 5) & 0x7ffff) << 2) | ((insn >> 29) & 0x3)
-                              if imm & (1 << 20):
-                                  imm -= (1 << 21)
-                              pages[rd] = (pc & ~0xfff) + (imm << 12)
-                          elif (insn & 0xffc00000) == 0x91000000:
-                              rn = (insn >> 5) & 0x1f
-                              imm12 = (insn >> 10) & 0xfff
-                              if rn in pages:
-                                  s = read_cstr(pages[rn] + imm12)
-                                  if s:
-                                      return f'@selector({s})'
+                      w0, w1, w2, w3 = struct.unpack('<QQQQ', raw)
+                      if 1 <= w3 <= 200:
+                          for p2 in decode_ptrs(w2):
+                              cs = read_cstr(p2)
+                              if cs:
+                                  return f'NSString:@"{cs}"'
+                      if depth < 2:
+                          for p0 in decode_ptrs(w0):
+                              d = describe_va(p0, depth + 1)
+                              if d:
+                                  return f'ptr->{d}'
                       return None
 
-                  def a2s(va):
-                      p = subprocess.run(['ipsw', 'dyld', 'a2s', dsc, hex(va)], text=True, capture_output=True)
-                      return (p.stdout or p.stderr).strip().replace('\n', ' | ')
+                  stub_cache = {}
+                  def decode_stub(va):
+                      if va in stub_cache:
+                          return stub_cache[va]
+                      raw = read_va(va, 32)
+                      res = None
+                      if raw and len(raw) == 32:
+                          insns = struct.unpack('<8I', raw)
+                          pages = {}
+                          for i, insn in enumerate(insns):
+                              pc = va + i * 4
+                              if (insn & 0x9f000000) == 0x90000000:
+                                  rd = insn & 0x1f
+                                  imm = (((insn >> 5) & 0x7ffff) << 2) | ((insn >> 29) & 0x3)
+                                  if imm & (1 << 20):
+                                      imm -= (1 << 21)
+                                  pages[rd] = (pc & ~0xfff) + (imm << 12)
+                              elif (insn & 0xffc00000) == 0x91000000:
+                                  rn = (insn >> 5) & 0x1f
+                                  imm12 = (insn >> 10) & 0xfff
+                                  if rn in pages:
+                                      s = read_cstr(pages[rn] + imm12)
+                                      if s:
+                                          res = f'@selector({s})'
+                                          break
+                      stub_cache[va] = res
+                      return res
 
-                  print('=== 1. NEW SPOTLIGHT[335] BACKTRACE FRAMES ===', flush=True)
-                  for name, va in [
-                      ('Spot145_f0', 0x18f071aec),
-                      ('Spot145_f1', 0x18f0718b8),
-                      ('Spot145_f2', 0x23ec7d4bc),
-                      ('Spot145_f3', 0x1ae7111e0),
-                      ('Spot145_f4', 0x1ae7110cc),
-                      ('Spot145_f5', 0x184f322e8),
-                      ('Spot155_f0', 0x184915820),
-                      ('Spot155_f1', 0x184ab65cc),
-                      ('Spot155_f2', 0x184ef4118),
-                      ('Spot155_f3', 0x184ab5e98),
-                      ('Spot155_f4', 0x18508e04c),
-                      ('Spot155_f5', 0x184de1568),
-                      ('Spot155_f6', 0x18492cd58),
-                      ('Spot165_f0', 0x1e8d44fd8),
+                  print('=== 1. REASON STRINGS & OBSERVER SELECTORS ===', flush=True)
+                  for label, va in [
+                      ('reason_key', 0x1e90a5850),
+                      ('reason_init_block', 0x1e90fefb0),
+                      ('reason_connDidChange', 0x1e90ff8d0),
+                      ('reason_remoteTrait', 0x1e90ba630),
+                      ('reason_siriPrefs', 0x1e90ff030),
+                      ('reason_remoteMic', 0x1e90ff050),
+                      ('reason_setState', 0x1e90ff090),
+                      ('obs_SearchBar_sel', 0x1f61fcab0),
+                      ('obs_Assistant_sel', 0x1f57ae3ce),
+                      ('obs_LayoutStar_sel', 0x1f641ac81),
+                      ('obs_PromptEntry_sel', 0x1f63de0b2),
                   ]:
-                      print(f'{name:14s} {hex(va)} => {a2s(va)}', flush=True)
+                      print(f'{label:24s} {hex(va)} => {describe_va(va)}', flush=True)
 
                   out_dir = td / 'extracted'
                   out_dir.mkdir()
                   subprocess.run(['ipsw', 'dyld', 'extract', dsc, 'UIKitCore', '--output', str(out_dir)], check=True)
                   uikit = next(out_dir.rglob('UIKitCore'))
-                  buf = uikit.read_bytes()
 
-                  # Find __TEXT,__text in extracted UIKitCore
-                  _, _, _, _, ncmds, _, _, _ = struct.unpack_from('<IIIIIIII', buf, 0)
-                  text_vm = text_sz = text_off = 0
-                  off = 32
-                  for _ in range(ncmds):
-                      cmd, sz = struct.unpack_from('<II', buf, off)
-                      if cmd == 0x19:
-                          segname = buf[off+8:off+24].rstrip(b'\0')
-                          if segname == b'__TEXT':
-                              nsects = struct.unpack_from('<I', buf, off + 64)[0]
-                              soff = off + 72
-                              for _ in range(nsects):
-                                  sname = buf[soff:soff+16].rstrip(b'\0')
-                                  if sname == b'__text':
-                                      text_vm, text_sz, text_off = struct.unpack_from('<QQI', buf, soff + 32)
-                                      break
-                                  soff += 80
-                      off += sz
+                  # Look up exact symbol addresses in extracted UIKitCore via nm
+                  nm_out = subprocess.check_output(['xcrun', 'nm', '-n', str(uikit)], text=True)
+                  syms = {}
+                  sym_list = []
+                  for line in nm_out.splitlines():
+                      parts = line.split(None, 2)
+                      if len(parts) == 3 and len(parts[0]) >= 8:
+                          try:
+                              addr = int(parts[0], 16)
+                              syms[parts[2]] = addr
+                              sym_list.append((addr, parts[2]))
+                          except ValueError:
+                              pass
 
-                  # Scan UIKitCore __text for ADRP+ADD/LDR targeting 0x1e05fbd68 or 0x1e90fe910
-                  targets = {0x1e05fbd68, 0x1e90fe910}
-                  target_pages = {t & ~0xfff for t in targets}
-                  print(f'\n=== 2. ALL UIKitCore XREFS TO UIKeyboardDictationAvailabilityDidChangeNotification ({hex(text_vm)}..{hex(text_vm+text_sz)}) ===', flush=True)
-                  xrefs = []
-                  insns = memoryview(buf)[text_off:text_off + text_sz].cast('I')
-                  n = len(insns)
-                  for i in range(n):
-                      w = insns[i]
-                      if (w & 0x9f000000) != 0x90000000:
-                          continue
-                      pc = text_vm + i * 4
-                      imm = (((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 0x3)
-                      if imm & (1 << 20):
-                          imm -= (1 << 21)
-                      page = (pc & ~0xfff) + (imm << 12)
-                      if page not in target_pages:
-                          continue
-                      rd = w & 0x1f
-                      for j in range(1, min(8, n - i)):
-                          w2 = insns[i + j]
-                          if (w2 & 0xffc00000) == 0x91000000:  # ADD imm12
-                              rn = (w2 >> 5) & 0x1f
-                              if rn == rd:
-                                  va = page + ((w2 >> 10) & 0xfff)
-                                  if va in targets:
-                                      xrefs.append((pc, va))
-                                      break
-                          elif (w2 & 0xffc00000) == 0xf9400000:  # LDR imm12*8
-                              rn = (w2 >> 5) & 0x1f
-                              if rn == rd:
-                                  va = page + (((w2 >> 10) & 0xfff) * 8)
-                                  if va in targets:
-                                      xrefs.append((pc, va))
-                                      break
+                  def find_fn(substr):
+                      for i, (a, n) in enumerate(sym_list):
+                          if substr in n:
+                              nxt = sym_list[i+1][0] if i + 1 < len(sym_list) else a + 0x200
+                              return a, min(nxt, a + 0x500), n
+                      return None
 
-                  print(f'Found {len(xrefs)} xrefs:', flush=True)
-                  for pc, va in xrefs:
-                      print(f'  xref at {hex(pc)} -> {hex(va)} | {a2s(pc)}', flush=True)
+                  print('\n=== 2. KEY SYMBOLS & SUBCACHE OFFSETS ===', flush=True)
+                  want = [
+                      '-[UIDictationController postNotificationName:userInfo:]',
+                      '-[UIDictationController init]',
+                      '-[UIDictationConnection dictationIsAvailableForLanguage:]',
+                      '-[UIDictationConnection startAvailabilityMonitoring]',
+                      '-[UIDictationConnection availabilityChanged:]',
+                      '-[UIDictationController dictationConnection]',
+                      '-[UIDictationController dictationConnnectionDidChangeAvailability:]',
+                      '+[UIDictationController siriPreferencesChanged]',
+                  ]
+                  dis_targets = []
+                  for w in want:
+                      r = find_fn(w)
+                      if r:
+                          a, b, n = r
+                          fn, fo = locate_va(a)
+                          print(f'{n} @ {hex(a)}..{hex(b)} ({fn}+{hex(fo) if fo is not None else None})', flush=True)
+                          dis_targets.append((a, b, n))
+                      else:
+                          print(f'NOT FOUND: {w}', flush=True)
 
-                  # Disassemble 64 bytes before & 96 bytes after each xref with stub decode
-                  for pc, va in xrefs:
-                      s0 = max(text_vm, pc - 0x40)
-                      s1 = min(text_vm + text_sz, pc + 0x60)
-                      print(f'\n--- CONTEXT AROUND {hex(pc)} ({a2s(pc)}) ---', flush=True)
+                  # Also check all UIDictationConnection methods mentioning availability
+                  print('\n=== 3. ALL UIDictationConnection / Availability METHODS ===', flush=True)
+                  for a, n in sym_list:
+                      if ('UIDictationConnection' in n or 'Availability' in n or 'availability' in n) and ('Dictation' in n or 'dictation' in n):
+                          print(f'  {hex(a)} {n}', flush=True)
+
+                  for start, stop, name in dis_targets:
+                      print(f'\n=== DISASM {name} ({hex(start)}..{hex(stop)}) ===', flush=True)
                       p = subprocess.run([
                           'xcrun', 'objdump', '--disassemble',
-                          f'--start-address={hex(s0)}', f'--stop-address={hex(s1)}',
+                          f'--start-address={hex(start)}', f'--stop-address={hex(stop)}',
                           str(uikit),
                       ], text=True, capture_output=True)
+                      pages = {}
                       for line in (p.stdout or p.stderr).splitlines():
+                          m_adrp = re.search(r'adrp\s+(x\d+),\s+0x([0-9a-fA-F]+)', line)
+                          if m_adrp:
+                              pages[m_adrp.group(1)] = int(m_adrp.group(2), 16)
                           note = ''
+                          m_ref = re.search(r'(?:add|ldr)\s+(x\d+),\s+\[?(x\d+),\s+#0x([0-9a-fA-F]+)\]?', line)
+                          if m_ref and m_ref.group(2) in pages:
+                              va = pages[m_ref.group(2)] + int(m_ref.group(3), 16)
+                              desc = describe_va(va)
+                              if desc:
+                                  note = f'  ;; {hex(va)} {desc}'
                           m_bl = re.search(r'\bbl\s+0x([0-9a-fA-F]+)', line)
                           if m_bl:
                               st = decode_stub(int(m_bl.group(1), 16))
