@@ -67,6 +67,7 @@ public:
 OSDefineMetaClassAndStructors(IONetworkStack, IOService)
 
 extern "C" void fuxi_network_stack_probe(void) {
+    if (fuxi_netstack_state == 1) return;
     static const char *const kNames[2] = {"IONetworkStack", "IONetworkStackUserClient"};
     for (const char *name : kNames) {
         const OSSymbol *sym = OSSymbol::withCString(name);
