@@ -26,7 +26,7 @@
 // Exact private BSD process ABI (do not mix BSD headers with Mach-private headers).
 struct proc;
 typedef struct proc *proc_t;
-extern char *proc_best_name(proc_t);
+extern const char *proc_best_name(struct proc *);
 extern int proc_pid(proc_t);
 extern task_t proc_task(proc_t);
 extern void proc_name(int pid, char *buf, int size);
@@ -145,10 +145,10 @@ fuxi_user_valid(uint64_t addr, unsigned size)
 }
 
 static unsigned
-fuxi_walk_user_bt(vm_map_t map, uint64_t fp, uint64_t *out, unsigned max)
+fuxi_walk_user_bt(vm_map_t map, uint64_t fp, uint64_t *out, unsigned max_frames)
 {
 	unsigned n = 0;
-	for (; n < max && fp; ++n) {
+	for (; n < max_frames && fp; ++n) {
 		uint64_t pair[2] = {0, 0};
 		if (!fuxi_user_valid(fp, sizeof(pair)) || (fp & 15ULL)) {
 			break;
@@ -219,7 +219,7 @@ insert_top_cpu(struct fuxi_snap_ctx *ctx, const struct fuxi_cpu_row *row)
 }
 
 static void
-insert_top_mem(struct fuxi_snap_ctx *ctx, const char *name, int pid, uint64_t fp_bytes, unsigned threads)
+insert_top_mem(struct fuxi_snap_ctx *ctx, const char *name, int pid, uint64_t fp_bytes, unsigned nthreads)
 {
 	if (!fp_bytes) {
 		return;
@@ -232,7 +232,7 @@ insert_top_mem(struct fuxi_snap_ctx *ctx, const char *name, int pid, uint64_t fp
 			strlcpy(ctx->top_mem[i].name, name ? name : "?", sizeof(ctx->top_mem[i].name));
 			ctx->top_mem[i].pid = pid;
 			ctx->top_mem[i].fp_bytes = fp_bytes;
-			ctx->top_mem[i].threads = threads;
+			ctx->top_mem[i].threads = nthreads;
 			return;
 		}
 	}
