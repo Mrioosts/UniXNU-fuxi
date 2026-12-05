@@ -189,7 +189,6 @@ def adapt_fuxi_legacy_display(source):
         (
             'extern "C" {volatile uint32_t native_legacy_direct[14]; volatile uint64_t native_legacy_last_display_wait;}',
             'extern "C" {volatile uint32_t native_legacy_direct[14]; volatile uint64_t native_legacy_last_display_wait;}\n'
-            'extern "C" void fuxi_backlight_display_power(bool on);\n'
             '// Auto-discovered SM8550 DPU 9.2 direct-scanout hardware state for diagnostics:\n'
             '// [0] status (0=off, 1=active flush-only, 2=active ctl-start, 0xdead000n=refused),\n'
             '// [1] mdpVersion, [2] pipeCount, [3] pipe0Base, [4] pipe1Base, [5] flushMask,\n'
@@ -406,27 +405,6 @@ def adapt_fuxi_legacy_display(source):
             '        flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;',
             '        flip(directBootIova,directBootStride);directBoot=true;shownSlot=-1;',
         ),
-        (
-            '    void announcePoweredByFirmware() {\n'
-            '        OriginalLegacyStateRequest request={1,0,0,1,1,{}};\n'
-            '        applyStateRequest(&request,false);\n'
-            '    }',
-            '    int applyStateRequest(OriginalLegacyStateRequest *req,bool sync) override {\n'
-            '        const int rc=IOMobileFramebufferLegacy::applyStateRequest(req,sync);\n'
-            '        if(req) {\n'
-            '            printf("[fuxi-disp-pm] applyStateRequest skipReq=%u req=%u skipPwr=%u pwr=%u chg=%u sync=%u rc=%d\\n",\n'
-            '                   req->skipRequested,req->requested,req->skipPowered,req->powered,\n'
-            '                   (unsigned)req->changed,(unsigned)sync,rc);\n'
-            '            if(!req->skipPowered)fuxi_backlight_display_power(req->powered!=0);\n'
-            '            else if(!req->skipRequested)fuxi_backlight_display_power(req->requested!=0);\n'
-            '        }\n'
-            '        return rc;\n'
-            '    }\n'
-            '    void announcePoweredByFirmware() {\n'
-            '        OriginalLegacyStateRequest request={1,0,0,1,1,{}};\n'
-            '        applyStateRequest(&request,false);\n'
-            '    }',
-        ),
     ]
     for old, new in replacements:
         require(source.count(old) == 1, f'Cannot locate NativeLegacyDisplay DPU anchor: {old[:80]!r}')
@@ -492,10 +470,6 @@ for i, (name, word) in enumerate(compiled):
             f'Slot {i} ({name}) signed with IA, address diversity and the original diversity {slots[i][1]:#x}')
 family = range(*(int(x, 16) for x in abi['family_text']))
 bindings = {name: int(va, 16) + slide for name, va in abi['bindings'].items()}
-# NativeLegacyDisplay overrides applyStateRequest() to forward display power transitions to FuxiBacklight;
-# explicitly retain the original IOMobileFramebufferLegacy::applyStateRequest binding for super calls.
-_asr_name, _asr_suffix = abi['names']['applyStateRequest']
-bindings[f'__ZN25IOMobileFramebufferLegacy{len(_asr_name)}{_asr_name}{_asr_suffix}'] = slots[abi['methods']['applyStateRequest']][0] + slide
 owned, native = [], []
 for i, (name, _) in enumerate(compiled):
     if name.startswith(('__ZN19NativeLegacyDisplay', '__ZNK19NativeLegacyDisplay')):

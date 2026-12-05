@@ -453,10 +453,74 @@ static void *fuxiStatusBarReport(void *unused) {
     }
     return NULL;
 }
-// Round 15 brightness: V57AP has an always-on display, so CoreBrightness (in backboardd) moves to its AOD state when the screen
-// goes off; this panel has no AOD path and after wake it kept sending NitsPhysical 0 and slider 0. Its AOD support is answered NO
-// (CBAODState isAODSupported, CBAODModule aodEnabled). The probe name gives the original answers and how often each was asked.
+// Round 15+ brightness: V57AP has an always-on display, so CoreBrightness (in backboardd) moves to its AOD/DisplayOff state when
+// the screen locks and stops sending brightness-nits after wake. Besides answering NO for AOD support, hook BrightnessSystemInternal
+// / BLControl property writes in backboardd to forward slider positions (fuxi-slider) and display power transitions
+// (fuxi-display-power) directly to AppleARMBacklight (FuxiBacklight) via IOKit so brightness stays responsive after lock/wake.
 static int fuxiAodHooks, fuxiAodAsked, fuxiAodWas = -1, fuxiAodEnAsked, fuxiAodEnWas = -1;
+static int fuxiBlPropHooks, fuxiBlSliders, fuxiBlOffs, fuxiBlOns;
+static unsigned fuxiBlService;
+static int (*fuxiSetCFProp)(unsigned, void *, void *);
+static void fuxiEnsureBacklightService(void) {
+    if (fuxiBlService && fuxiSetCFProp) return;
+    static void *iokit = NULL;
+    if (!iokit) iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW | RTLD_LOCAL);
+    if (!iokit) return;
+    if (!fuxiSetCFProp) fuxiSetCFProp = (int (*)(unsigned, void *, void *))dlsym(iokit, "IORegistryEntrySetCFProperty");
+    auto matching = (void *(*)(const char *))dlsym(iokit, "IOServiceMatching");
+    auto getService = (unsigned (*)(unsigned, void *))dlsym(iokit, "IOServiceGetMatchingService");
+    if (!fuxiSetCFProp || !matching || !getService) return;
+    unsigned svc = getService(0, matching("AppleARMBacklight"));
+    if (svc) fuxiBlService = svc;
+}
+static void fuxiSendBacklightU32(NSString *key, uint32_t value) {
+    fuxiEnsureBacklightService();
+    if (!fuxiBlService || !fuxiSetCFProp) return;
+    NSNumber *num = [NSNumber numberWithUnsignedInt:value];
+    fuxiSetCFProp(fuxiBlService, (__bridge void *)key, (__bridge void *)num);
+}
+static void fuxiObserveBrightnessProp(id keyObj, id propObj) {
+    if (![keyObj isKindOfClass:[NSString class]]) return;
+    NSString *key = (NSString *)keyObj;
+    if ([key isEqualToString:@"DisplayBrightness"] || [key isEqualToString:@"DisplayBrightness2"] ||
+        [key isEqualToString:@"DisplayBrightnessTarget"]) {
+        double level = -1.0;
+        if ([propObj isKindOfClass:[NSNumber class]]) {
+            level = [(NSNumber *)propObj doubleValue];
+        } else if ([propObj isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *dict = (NSDictionary *)propObj;
+            id b = dict[@"Brightness"] ?: dict[@"DisplayBrightness"];
+            if ([b isKindOfClass:[NSNumber class]]) level = [(NSNumber *)b doubleValue];
+        }
+        if (level >= 0.0 && level <= 1.0) {
+            uint32_t scaled = (uint32_t)(level * 65535.0 + 0.5);
+            if (scaled > 65535u) scaled = 65535u;
+            ++fuxiBlSliders;
+            fuxiSendBacklightU32(@"fuxi-slider", scaled);
+        }
+    } else if ([key isEqualToString:@"DisplayBrightnessFactor"] || [key isEqualToString:@"DisplayBrightnessFactorWithFade"]) {
+        double factor = -1.0;
+        if ([propObj isKindOfClass:[NSNumber class]]) {
+            factor = [(NSNumber *)propObj doubleValue];
+        } else if ([propObj isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *dict = (NSDictionary *)propObj;
+            id f = dict[@"DisplayBrightnessFactor"] ?: dict[@"Factor"];
+            if ([f isKindOfClass:[NSNumber class]]) factor = [(NSNumber *)f doubleValue];
+        }
+        if (factor >= 0.0) {
+            const BOOL on = factor > 0.001;
+            if (on) ++fuxiBlOns; else ++fuxiBlOffs;
+            fuxiSendBacklightU32(@"fuxi-display-power", on ? 1u : 0u);
+        }
+    } else if ([key isEqualToString:@"DisplayMode"] || [key isEqualToString:@"DisplayPower"] || [key isEqualToString:@"DisplayState"]) {
+        if ([propObj isKindOfClass:[NSNumber class]]) {
+            const long long val = [(NSNumber *)propObj longLongValue];
+            const BOOL on = val != 0;
+            if (on) ++fuxiBlOns; else ++fuxiBlOffs;
+            fuxiSendBacklightU32(@"fuxi-display-power", on ? 1u : 0u);
+        }
+    }
+}
 static void fuxiHookBoolGetter(const char *cls, const char *name, int *asked, int *was) {
     Class c = objc_getClass(cls);
     SEL sel = sel_registerName(name);
@@ -470,7 +534,50 @@ static void fuxiHookBoolGetter(const char *cls, const char *name, int *asked, in
     }));
     ++fuxiAodHooks;
 }
+static void fuxiHookBrightnessProps(void) {
+    static BOOL hooked;
+    if (hooked) return;
+    Class bsi = objc_getClass("BrightnessSystemInternal");
+    Class blc = objc_getClass("BLControl");
+    if (!bsi && !blc) return;
+    if (bsi) {
+        SEL s3 = sel_registerName("setProperty:forKey:client:");
+        Method m3 = class_getInstanceMethod(bsi, s3);
+        if (m3 && method_getNumberOfArguments(m3) == 5) {
+            __block BOOL (*orig)(id, SEL, id, id, id) = (BOOL (*)(id, SEL, id, id, id))method_getImplementation(m3);
+            method_setImplementation(m3, imp_implementationWithBlock(^BOOL(id self, id prop, id key, id client) {
+                fuxiObserveBrightnessProp(key, prop);
+                return orig(self, s3, prop, key, client);
+            }));
+            ++fuxiBlPropHooks;
+        }
+        SEL s2 = sel_registerName("setProperty:forKey:");
+        Method m2 = class_getInstanceMethod(bsi, s2);
+        if (m2 && method_getNumberOfArguments(m2) == 4) {
+            __block BOOL (*orig)(id, SEL, id, id) = (BOOL (*)(id, SEL, id, id))method_getImplementation(m2);
+            method_setImplementation(m2, imp_implementationWithBlock(^BOOL(id self, id prop, id key) {
+                fuxiObserveBrightnessProp(key, prop);
+                return orig(self, s2, prop, key);
+            }));
+            ++fuxiBlPropHooks;
+        }
+    }
+    if (blc && !fuxiBlPropHooks) {
+        SEL sb = sel_registerName("setPropertyWithKey:property:client:");
+        Method mb = class_getInstanceMethod(blc, sb);
+        if (mb && method_getNumberOfArguments(mb) == 5) {
+            __block BOOL (*orig)(id, SEL, id, id, id) = (BOOL (*)(id, SEL, id, id, id))method_getImplementation(mb);
+            method_setImplementation(mb, imp_implementationWithBlock(^BOOL(id self, id key, id prop, id client) {
+                fuxiObserveBrightnessProp(key, prop);
+                return orig(self, sb, key, prop, client);
+            }));
+            ++fuxiBlPropHooks;
+        }
+    }
+    if (fuxiBlPropHooks) hooked = YES;
+}
 static void fuxiHookAod(void) {
+    fuxiHookBrightnessProps();
     static BOOL done;
     if (done || !objc_getClass("CBAODState")) return;
     done = YES;
@@ -481,7 +588,7 @@ static void *fuxiAodReport(void *unused) {
     (void)unused;
     for (;;) {
         char name[64];
-        snprintf(name, sizeof name, "fx aod h%d s%d/%d e%d/%d", fuxiAodHooks, fuxiAodWas, fuxiAodAsked, fuxiAodEnWas, fuxiAodEnAsked);
+        snprintf(name, sizeof name, "fx bl h%d/%d sl%d p%d/%d", fuxiAodHooks, fuxiBlPropHooks, fuxiBlSliders, fuxiBlOffs, fuxiBlOns);
         pthread_setname_np(name);
         sleep(5);
     }

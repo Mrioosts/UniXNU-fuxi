@@ -21,12 +21,14 @@
 #include <libkern/c++/OSCollectionIterator.h>
 #include <libkern/c++/OSSymbol.h>
 #include <string.h>
+#include <kern/clock.h>
 #include <pexpert/pexpert.h>
 
 extern "C" uint64_t mach_continuous_time(void);
-static volatile uint32_t gLastLit = 0x3da;
+static volatile uint32_t gLastLit = 0x43e;
 static volatile bool gDisplayPowered = true;
 static volatile bool gGotNitsSinceWake = true;
+static volatile uint64_t gLastNitsNs = 0;
 static volatile uint32_t gWakeKeyLogs = 0;
 static volatile bool gReqScheduled = false;
 static volatile bool gForceSend = false;
@@ -44,9 +46,35 @@ constexpr uint32_t kCtrl = 0x04, kStatus = 0x08, kDmaCtrl = 0x3c, kDmaLen = 0x4c
 constexpr uint32_t kIntError = 1u << 24, kIntDmaDone = 1u << 0;
 // INT_CTRL mixes write-1-to-clear status bits with enables; only these are status.
 constexpr uint32_t kIntStatusBits = 0x55115501u;
-constexpr uint32_t kMinLevel = 8, kMaxLevel = 0x7ff, kStepMs = 16;
+// Xiaomi 13 Samsung E6 OLED (m3-38-0c-0a) DCS 0x51 is 12-bit: 0x001 is minimum lit, 0x7ff normal max, 0xfff HBM peak.
+// Cap normal slider at 0xbff (3071) with a perceptual t^1.5 curve so low brightness is genuinely dim and max is clearly bright.
+constexpr uint32_t kMinLevel = 1, kMaxLevel = 0xbff, kStepMs = 16;
 // The range CoreBrightness works in (sheng's values: the panel's luminance is not measured, these set the slider's scale).
 constexpr uint32_t kMinNits = 2, kMidNits = 140, kMaxNits = 500;
+
+static uint64_t nowNs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+static uint32_t isqrt64(uint64_t n) {
+    uint64_t x = 0, bit = 1ull << 62;
+    while (bit > n) bit >>= 2;
+    while (bit) {
+        if (n >= x + bit) { n -= x + bit; x = (x >> 1) + bit; }
+        else x >>= 1;
+        bit >>= 2;
+    }
+    return (uint32_t)x;
+}
+// Perceptual t^1.5 curve: maps normalized t in [0..65536] smoothly onto [kMinLevel..kMaxLevel].
+static uint32_t curveLevel(uint32_t t) {
+    if (t > 65536u) t = 65536u;
+    const uint32_t s = isqrt64((uint64_t)t << 16);  // 0..65536
+    const uint64_t curved = ((uint64_t)t * s + 32768ull) >> 16;
+    const uint32_t level = kMinLevel + (uint32_t)((curved * (kMaxLevel - kMinLevel) + 32768ull) >> 16);
+    return level < kMinLevel ? kMinLevel : level > kMaxLevel ? kMaxLevel : level;
+}
 
 IOMemoryMap *gDsiMap;
 volatile uint32_t *gDsi;
@@ -115,7 +143,8 @@ int sendLevel(uint32_t level) {
     native_backlight_stats[2] = (int32_t)level;
     const int32_t sent = native_backlight_stats[7];
     static uint32_t lastSent = 1;
-    if (sent <= 5 || sent % 100 == 0 || level <= kMinLevel || lastSent <= kMinLevel) printf("[fuxi-backlight] level 0x%x sent (commands=%d longest=%dus)\n", level, sent, native_backlight_stats[10]);
+    if (sent <= 5 || sent % 100 == 0 || level <= kMinLevel || level >= kMaxLevel - 16 || lastSent <= kMinLevel)
+        printf("[fuxi-backlight] level 0x%x sent (commands=%d longest=%dus)\n", level, sent, native_backlight_stats[10]);
     lastSent = level;
     return 0;
 }
@@ -232,7 +261,15 @@ public:
         uint32_t control = 1;
         PE_parse_boot_argn("backlight-control", &control, sizeof control);
         const bool impersonated = control == 1 && impersonate();
-        if (impersonated) {setProperty("NativeSandboxGrantProcess", "backboardd"); setProperty("backlight-control", true);}
+        if (impersonated) {
+            setProperty("NativeSandboxGrantProcess", "backboardd");
+            setProperty("backlight-control", true);
+            const uint8_t force = 1;
+            if (OSData *data = OSData::withBytes(&force, sizeof force)) {
+                setProperty("force-brightness-control", data);
+                data->release();
+            }
+        }
         publishCalibration();
         publish(level);
         setProperty("displayOnContinuousTimestamp", (unsigned long long)mach_continuous_time(), 64);
@@ -243,36 +280,65 @@ public:
         return true;
     }
     void onDisplayPower(bool on) {
-        __atomic_store_n(&gDisplayPowered, on, __ATOMIC_RELEASE);
+        const bool wasOn = __atomic_exchange_n(&gDisplayPowered, on, __ATOMIC_ACQ_REL);
         if (on) {
             __atomic_store_n(&gGotNitsSinceWake, false, __ATOMIC_RELEASE);
+            __atomic_store_n(&gLastNitsNs, 0ull, __ATOMIC_RELEASE);
             __atomic_store_n(&gWakeKeyLogs, 8u, __ATOMIC_RELEASE);
             uint32_t restore = __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE);
-            if (restore < kMinLevel) restore = 0x3da;
+            if (restore < kMinLevel) restore = 0x43e;
             setProperty("displayOnContinuousTimestamp", (unsigned long long)mach_continuous_time(), 64);
             publish(restore);
             __atomic_store_n(&gForceSend, true, __ATOMIC_RELEASE);
             __atomic_store_n(&gRequest, 1ull << 63 | (uint64_t)restore << 16, __ATOMIC_RELEASE);
             __atomic_store_n(&gReqScheduled, true, __ATOMIC_RELEASE);
             request->setTimeoutUS(1);
-            printf("[fuxi-backlight] display power ON: restoring level 0x%x\n", restore);
+            if (!wasOn) printf("[fuxi-backlight] display power ON: restoring level 0x%x\n", restore);
         } else {
             __atomic_store_n(&gForceSend, true, __ATOMIC_RELEASE);
             __atomic_store_n(&gRequest, 1ull << 63, __ATOMIC_RELEASE);
             __atomic_store_n(&gReqScheduled, true, __ATOMIC_RELEASE);
             request->setTimeoutUS(1);
-            printf("[fuxi-backlight] display power OFF (lastLit=0x%x)\n", __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE));
+            if (wasOn) printf("[fuxi-backlight] display power OFF (lastLit=0x%x)\n", __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE));
         }
+    }
+    using IOService::copyProperty;
+    OSObject *copyDisplayTimestamp() const {
+        if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
+            const_cast<FuxiBacklight *>(this)->onDisplayPower(true);
+        }
+        return OSNumber::withNumber((unsigned long long)mach_continuous_time(), 64);
+    }
+    OSObject *copyProperty(const char *aKey) const override {
+        if (aKey && !strcmp(aKey, "displayOnContinuousTimestamp")) return copyDisplayTimestamp();
+        return IOService::copyProperty(aKey);
+    }
+    OSObject *copyProperty(const OSSymbol *aKey) const override {
+        if (aKey && !strcmp(aKey->getCStringNoCopy(), "displayOnContinuousTimestamp")) return copyDisplayTimestamp();
+        return IOService::copyProperty(aKey);
     }
     static uint32_t levelForNits(int32_t fixed) {
         if (fixed <= 0) return 0;
-        const uint64_t scale = (uint64_t)kMaxNits << 16;
-        const uint64_t scaled = ((uint64_t)fixed * kMaxLevel + scale / 2) / scale;
-        return scaled < 1 ? 1 : scaled > kMaxLevel ? kMaxLevel : (uint32_t)scaled;
+        const int64_t minFixed = (int64_t)kMinNits << 16;
+        const int64_t maxFixed = (int64_t)kMaxNits << 16;
+        if (fixed <= minFixed) return kMinLevel;
+        if (fixed >= maxFixed) return kMaxLevel;
+        const uint32_t t = (uint32_t)(((uint64_t)(fixed - minFixed) << 16) / (uint64_t)(maxFixed - minFixed));
+        return curveLevel(t);
+    }
+    static uint32_t levelForSlider(uint32_t pos) {
+        const uint32_t clamped = pos > 0xffffu ? 0xffffu : pos;
+        const uint32_t t = (uint32_t)(((uint64_t)clamped * 65536ull + 0x7fffu) / 0xffffu);
+        return curveLevel(t);
     }
     IOReturn setProperties(OSObject *properties) override {
         OSDictionary *dictionary = OSDynamicCast(OSDictionary, properties);
         if (!dictionary) return kIOReturnBadArgument;
+        // Direct display-power notification from backboardd's CoreBrightness hook (DisplayMode / DisplayBrightnessFactor).
+        if (OSNumber *pwr = OSDynamicCast(OSNumber, dictionary->getObject("fuxi-display-power"))) {
+            onDisplayPower(pwr->unsigned32BitValue() != 0);
+            return kIOReturnSuccess;
+        }
         uint32_t remLogs = __atomic_load_n(&gWakeKeyLogs, __ATOMIC_ACQUIRE);
         while (remLogs && !__atomic_compare_exchange_n(&gWakeKeyLogs, &remLogs, remLogs - 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
         if (remLogs) {
@@ -290,27 +356,51 @@ public:
         }
         uint32_t goal;
         uint64_t milliseconds = 0;
+        const char *source = "";
         // Accept authoritative brightness-nits (iOS 27 signed 16.16) or brightness/FadePeriod (iOS 17).
-        // Ignore telemetry-only DisplayBrightness/NitsPhysical to avoid dual-write flicker; only fall back to
-        // non-zero DisplayBrightnessSliderPosition if CoreBrightness stops sending brightness-nits after wake.
+        // When CoreBrightness stops sending brightness-nits after lock/wake, backboardd's fuxi-slider hook
+        // takes over seamlessly with the identical perceptual curve (no dual-write fighting while nits is live).
         OSNumber *nits = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"));
         if (nits) {
             goal = levelForNits((int32_t)nits->unsigned32BitValue());
-            if (goal) __atomic_store_n(&gGotNitsSinceWake, true, __ATOMIC_RELEASE);
+            source = " (nits)";
+            if (goal) {
+                __atomic_store_n(&gGotNitsSinceWake, true, __ATOMIC_RELEASE);
+                __atomic_store_n(&gLastNitsNs, nowNs(), __ATOMIC_RELEASE);
+                if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) onDisplayPower(true);
+            }
+        } else if (OSNumber *fuxiSlider = OSDynamicCast(OSNumber, dictionary->getObject("fuxi-slider"))) {
+            const uint64_t tNow = nowNs();
+            const uint64_t lastNits = __atomic_load_n(&gLastNitsNs, __ATOMIC_ACQUIRE);
+            const bool nitsLive = __atomic_load_n(&gGotNitsSinceWake, __ATOMIC_ACQUIRE) &&
+                                  lastNits && tNow >= lastNits && (tNow - lastNits < 100000000ULL);
+            goal = levelForSlider(fuxiSlider->unsigned32BitValue());
+            source = " (fuxi-slider)";
+            if (nitsLive) {
+                __atomic_store_n(&gLastLit, goal, __ATOMIC_RELEASE);
+                return kIOReturnSuccess;
+            }
+            if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&gDisplayPowered, true, __ATOMIC_RELEASE);
+                setProperty("displayOnContinuousTimestamp", (unsigned long long)mach_continuous_time(), 64);
+            }
         } else if (OSNumber *brightness = OSDynamicCast(OSNumber, dictionary->getObject("brightness"))) {
             OSNumber *fadePeriod = OSDynamicCast(OSNumber, dictionary->getObject("FadePeriod"));
             const int32_t requested = (int32_t)brightness->unsigned32BitValue();
             goal = requested < 0 ? 0 : (uint32_t)requested > kMaxLevel ? kMaxLevel : (uint32_t)requested;
             milliseconds = fadePeriod ? ((uint64_t)fadePeriod->unsigned32BitValue() * 1000) >> 16 : 0;
             if (milliseconds > 5000) milliseconds = 5000;
-            if (goal) __atomic_store_n(&gGotNitsSinceWake, true, __ATOMIC_RELEASE);
+            if (goal) {
+                __atomic_store_n(&gGotNitsSinceWake, true, __ATOMIC_RELEASE);
+                __atomic_store_n(&gLastNitsNs, nowNs(), __ATOMIC_RELEASE);
+            }
         } else if (!__atomic_load_n(&gGotNitsSinceWake, __ATOMIC_ACQUIRE) &&
                    __atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
             OSNumber *slider = OSDynamicCast(OSNumber, dictionary->getObject("DisplayBrightnessSliderPosition"));
             const uint32_t pos = slider ? slider->unsigned32BitValue() : 0;
             if (!pos) return kIOReturnSuccess;
-            goal = (uint32_t)(((uint64_t)(pos > 0xffffu ? 0xffffu : pos) * kMaxLevel + 0x7fffu) / 0xffffu);
-            if (goal < kMinLevel) goal = kMinLevel;
+            goal = levelForSlider(pos);
+            source = " (slider-pos)";
         } else {
             return kIOReturnSuccess;
         }
@@ -318,16 +408,15 @@ public:
         const bool powered = __atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
         if (goal == 0 && powered) {
             uint32_t keep = __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE);
-            if (keep < kMinLevel) keep = 0x3da;
+            if (keep < kMinLevel) keep = 0x43e;
             setProperty("displayOnContinuousTimestamp", (unsigned long long)mach_continuous_time(), 64);
             publish(keep);
             return kIOReturnSuccess;
         }
         native_backlight_stats[1] = native_backlight_stats[1] + 1;
         const int32_t n = native_backlight_stats[1];
-        if (n <= 5 || n % 100 == 0 || goal == 0)
-            printf("[fuxi-backlight] request #%d level 0x%x fade %llu ms%s\n", n, goal, milliseconds,
-                   nits ? " (nits)" : "");
+        if (n <= 5 || n % 100 == 0 || goal <= kMinLevel || goal >= kMaxLevel - 16)
+            printf("[fuxi-backlight] request #%d level 0x%x fade %llu ms%s\n", n, goal, milliseconds, source);
         if (goal) __atomic_store_n(&gLastLit, goal, __ATOMIC_RELEASE);
         __atomic_store_n(&gRequest, 1ull << 63 | (uint64_t)goal << 16 | milliseconds, __ATOMIC_RELEASE);
         // Coalesce rapid slider updates to one DSI DCS 0x51 write per 16 ms frame (60 Hz).
