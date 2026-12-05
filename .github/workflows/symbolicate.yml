@@ -27,7 +27,7 @@ jobs:
       - name: tools
         run: |
           brew install blacktop/tap/ipsw
-      - name: disassemble UISystemKeyboardDockController and dictation loop
+      - name: resolve keyboard dock notifications, stubs, and Spotlight/Preferences/kbd frames
         working-directory: UniXNU-fuxi
         run: |
           python3 - <<'PY'
@@ -66,91 +66,179 @@ jobs:
                       dsc_dir = next(sysos_mp.rglob('dyld_shared_cache_arm64e')).parent
                   dsc = str(dsc_dir / 'dyld_shared_cache_arm64e')
 
-                  out_dir = td / 'extracted'
-                  out_dir.mkdir()
-                  subprocess.run(['ipsw', 'dyld', 'extract', dsc, 'UIKitCore', '--output', str(out_dir)], check=True)
-                  uikit = next(out_dir.rglob('UIKitCore'))
-                  buf = uikit.read_bytes()
+                  # Map all DSC subcache files: (vm_start, vm_end, file_path, file_off)
+                  maps = []
+                  for f in sorted(dsc_dir.glob('dyld_shared_cache_arm64e*')):
+                      if not f.is_file():
+                          continue
+                      with f.open('rb') as fp:
+                          hdr = fp.read(64)
+                          if len(hdr) < 24 or not hdr.startswith(b'dyld_v1'):
+                              continue
+                          moff, mcnt = struct.unpack_from('<II', hdr, 16)
+                          fp.seek(moff)
+                          for _ in range(mcnt):
+                              m = fp.read(32)
+                              if len(m) < 32:
+                                  break
+                              addr, sz, foff, _, _ = struct.unpack('<QQQII', m)
+                              maps.append((addr, addr + sz, f, foff))
 
-                  # Build VA -> fileoff map from extracted UIKitCore Mach-O
-                  _, _, _, _, ncmds, _, _, _ = struct.unpack_from('<IIIIIIII', buf, 0)
-                  segs = []
-                  off = 32
-                  for _ in range(ncmds):
-                      cmd, sz = struct.unpack_from('<II', buf, off)
-                      if cmd == 0x19:
-                          vmaddr, vmsize, foff, fsz = struct.unpack_from('<QQQQ', buf, off + 24)
-                          segs.append((vmaddr, vmsize, foff, fsz))
-                      off += sz
-
-                  def va_to_off(va):
-                      for vm, vs, fo, fs in segs:
-                          if vm <= va < vm + min(vs, fs):
-                              return fo + (va - vm)
+                  def read_va(va, n):
+                      for a0, a1, f, fo in maps:
+                          if a0 <= va and va + n <= a1:
+                              with f.open('rb') as fp:
+                                  fp.seek(fo + (va - a0))
+                                  return fp.read(n)
                       return None
 
-                  def read_cstr(va):
-                      o = va_to_off(va)
-                      if o is None:
+                  def read_cstr(va, maxlen=160):
+                      b = read_va(va, maxlen)
+                      if not b:
                           return None
-                      end = buf.find(b'\0', o, o + 128)
-                      if end <= o:
+                      end = b.find(b'\0')
+                      if end <= 0:
                           return None
-                      s = buf[o:end]
-                      if all(32 <= b < 127 for b in s):
+                      s = b[:end]
+                      if all(32 <= c < 127 for c in s):
                           return s.decode('ascii')
                       return None
 
-                  def describe_va(va):
-                      # Direct C string?
+                  def decode_ptrs(w):
+                      cands = []
+                      for v in (w & 0x0000ffffffffffff, w & 0x0000000fffffffff, (w & 0x3ffffffff) + 0x180000000):
+                          if v >= 0x180000000 and v not in cands:
+                              cands.append(v)
+                      return cands
+
+                  def describe_va(va, depth=0):
                       s = read_cstr(va)
-                      if s and len(s) >= 3:
+                      if s and len(s) >= 2:
                           return f'cstr:"{s}"'
-                      o = va_to_off(va)
-                      if o is None or o + 24 > len(buf):
-                          return None
-                      # CFString struct? (isa, flags, cstr_ptr, len)
-                      w0, w1, w2, w3 = struct.unpack_from('<QQQQ', buf, o)
-                      p2 = w2 & 0x0000000fffffffff
-                      if 1 <= w3 <= 128:
-                          cs = read_cstr(p2)
-                          if cs:
-                              return f'NSString:@"{cs}"'
-                      # Pointer to C string (selref / stub)?
-                      p0 = w0 & 0x0000000fffffffff
-                      cs = read_cstr(p0)
-                      if cs and len(cs) >= 3:
-                          return f'ptr->"{cs}"'
-                      return None
+                      raw = read_va(va, 32)
+                      if not raw or len(raw) < 24:
+                          return f'<unmapped {hex(va)}>'
+                      w0, w1, w2, w3 = struct.unpack('<QQQQ', raw)
+                      # CFString?
+                      if 1 <= w3 <= 200:
+                          for p2 in decode_ptrs(w2):
+                              cs = read_cstr(p2)
+                              if cs:
+                                  return f'NSString:@"{cs}" (w1={hex(w1)})'
+                      # Pointer to CFString or C string or ObjC class?
+                      if depth < 2:
+                          for p0 in decode_ptrs(w0):
+                              d = describe_va(p0, depth + 1)
+                              if d and not d.startswith('<'):
+                                  return f'ptr({hex(p0)}) -> {d}'
+                      return f'<raw w0={hex(w0)} w1={hex(w1)} w2={hex(w2)} w3={hex(w3)}>'
 
-                  targets = [
-                      (0x184f5e540, 0x184f5e610, '-[UISystemKeyboardDockController viewDidLoad]'),
-                      (0x18492ccbc, 0x18492cd38, '-[UISystemKeyboardDockController updateDockItemsVisibility]'),
-                      (0x1849862fc, 0x184986a88, '-[UISystemKeyboardDockController updateDockItemsVisibilityWithCustomDictationAction:]'),
-                      (0x1858164c8, 0x185816624, '+[UIDictationController dictationIsFunctional]'),
-                      (0x185720138, 0x1857202ec, '-[UIKeyboardInputModeController activeDictationSupportedInputModeIdentifiers]'),
+                  print('=== 1. DIRECT DSC DATA/STRING/CLASS RESOLUTION ===', flush=True)
+                  data_vas = [
+                      ('viewDidLoad observer1 sel', 0x1f5eb3a30),
+                      ('viewDidLoad observer1 notif', 0x1e90da9d0),
+                      ('viewDidLoad observer2 sel', 0x1f572bf54),
+                      ('viewDidLoad observer2 notif_ptr', 0x1e05fbd68),
+                      ('viewDidLoad guard class_ref', 0x1e06cf528),
+                      ('dock class_ref +0x6d8', 0x1e06cf6d8),
+                      ('dock class_ref +0x6f8', 0x1e06cf6f8),
+                      ('dock class_ref +0x6f0', 0x1e06cf6f0),
+                      ('dock class_ref +0xcc0', 0x1e06cecc0),
+                      ('dock class_ref +0xcb8', 0x1e06cecb8),
+                      ('dock class_ref +0x1a8', 0x1e06cf1a8),
+                      ('dock const +0x6d0', 0x1e05fd6d0),
+                      ('dock const +0x6d8', 0x1e05fd6d8),
+                      ('dock const +0x6e0', 0x1e05fd6e0),
+                      ('dock const +0x6e8', 0x1e05fd6e8),
+                      ('dock const +0x6f0', 0x1e05fd6f0),
+                      ('dock const +0x6f8', 0x1e05fd6f8),
+                      ('dock const +0x208', 0x1e05fb208),
+                      ('dictationIsFunctional sel', 0x1f6368c67),
                   ]
+                  for label, va in data_vas:
+                      print(f'{label:34s} {hex(va)} => {describe_va(va)}', flush=True)
 
-                  for start, stop, name in targets:
-                      print(f'\n=== DISASM {name} ({hex(start)}..{hex(stop)}) ===', flush=True)
-                      p = subprocess.run([
-                          'xcrun', 'objdump', '--disassemble',
-                          f'--start-address={hex(start)}', f'--stop-address={hex(stop)}',
-                          str(uikit),
-                      ], text=True, capture_output=True)
-                      pages = {}
-                      for line in (p.stdout or p.stderr).splitlines():
-                          m_adrp = re.search(r'adrp\s+(x\d+),\s+0x([0-9a-fA-F]+)', line)
-                          if m_adrp:
-                              pages[m_adrp.group(1)] = int(m_adrp.group(2), 16)
-                          note = ''
-                          m_ref = re.search(r'(?:add|ldr)\s+(x\d+),\s+\[?(x\d+),\s+#0x([0-9a-fA-F]+)\]?', line)
-                          if m_ref and m_ref.group(2) in pages:
-                              va = pages[m_ref.group(2)] + int(m_ref.group(3), 16)
-                              desc = describe_va(va)
-                              if desc:
-                                  note = f'  ;; {hex(va)} {desc}'
-                          print(line + note, flush=True)
+                  print('\n=== 2. A2S SYMBOLICATION (NEW BACKTRACES + ALL DOCK/DICTATION STUBS) ===', flush=True)
+                  addrs = [
+                      # Spotlight t=225s & Preferences t=235s & Spotlight t=295s & peer=kbd t=125s/235s & kbd hot
+                      ('Spot225_f0', 0x184b03e2c),
+                      ('Spot225_f1', 0x184bdef54),
+                      ('Spot225_f2', 0x185818868),
+                      ('Spot225_f3', 0x180617f98),
+                      ('Spot225_f4', 0x1805ff47c),
+                      ('Spot225_f6', 0x185720e60),
+                      ('Spot225_f7', 0x18572182c),
+                      ('Spot225_f8', 0x185720cb8),
+                      ('Pref235_f5', 0x180b9254c),
+                      ('Pref235_f6', 0x19909e000),
+                      ('Pref235_f7', 0x19909c410),
+                      ('Pref235_f8', 0x19909cc4c),
+                      ('Pref235_f9', 0x185720490),
+                      ('Pref235_f10', 0x184d1468c),
+                      ('Spot295_f10', 0x18a7085b8),
+                      ('Spot295_f11', 0x185720364),
+                      ('PeerKbd_f0', 0x1aeb1238c),
+                      ('PeerKbd_SB_f1', 0x18040777c),
+                      ('PeerKbd_Spot_f1', 0x180b4cbd4),
+                      ('KbdHot_lr', 0x18053b284),
+                      # viewDidLoad + dock + dictation stubs & class refs
+                      ('ref_guard_cls', 0x1e06cf528),
+                      ('ref_cls_6d8', 0x1e06cf6d8),
+                      ('ref_cls_6f8', 0x1e06cf6f8),
+                      ('ref_cls_6f0', 0x1e06cf6f0),
+                      ('ref_cls_cc0', 0x1e06cecc0),
+                      ('ref_cls_cb8', 0x1e06cecb8),
+                      ('ref_cls_1a8', 0x1e06cf1a8),
+                      ('ref_notif2', 0x1e05fbd68),
+                      ('stub_vdl_1', 0x1880ab5a0),
+                      ('stub_vdl_2', 0x1880af6f0),
+                      ('stub_vdl_addObs', 0x188008c30),
+                      ('stub_dock_94160', 0x188094160),
+                      ('stub_dock_cc060', 0x1880cc060),
+                      ('stub_dock_8cf80', 0x18808cf80),
+                      ('stub_dock_107820', 0x188107820),
+                      ('stub_dock_76df0', 0x188076df0),
+                      ('stub_dock_ae010', 0x1880ae010),
+                      ('stub_dock_9e420', 0x18809e420),
+                      ('stub_dock_f7ff0', 0x1880f7ff0),
+                      ('stub_dock_aec00', 0x1880aec00),
+                      ('stub_dock_f5130', 0x1880f5130),
+                      ('stub_dock_b3ed0', 0x1880b3ed0),
+                      ('stub_dock_88c80', 0x188088c80),
+                      ('stub_dock_efeb0', 0x1880efeb0),
+                      ('stub_dock_b15b0', 0x1880b15b0),
+                      ('stub_dock_f6d80', 0x1880f6d80),
+                      ('stub_dock_b0820', 0x1880b0820),
+                      ('stub_dock_90d60', 0x188090d60),
+                      ('stub_dock_ae000', 0x1880ae000),
+                      ('stub_dock_76e40', 0x188076e40),
+                      ('stub_dock_45cf0', 0x188045cf0),
+                      ('stub_dock_8c4d0', 0x18808c4d0),
+                      ('stub_dock_aea50', 0x1880aea50),
+                      ('stub_dock_99230', 0x188099230),
+                      ('stub_dock_970f0', 0x1880970f0),
+                      ('stub_dock_f6ca0', 0x1880f6ca0),
+                      ('stub_dock_90db0', 0x188090db0),
+                      ('stub_dock_d57f0', 0x1880d57f0),
+                      ('stub_dock_c8950', 0x1880c8950),
+                      ('stub_dict_90a50', 0x188090a50),
+                      ('stub_dict_90da0', 0x188090da0),
+                      ('stub_dict_90ce0', 0x188090ce0),
+                      ('stub_dict_aaf10', 0x1880aaf10),
+                      ('stub_dict_b2490', 0x1880b2490),
+                      ('stub_dict_42950', 0x188042950),
+                      ('stub_dict_8c4e0', 0x18808c4e0),
+                      ('stub_dict_90e30', 0x188090e30),
+                      ('stub_dict_90b30', 0x188090b30),
+                      ('stub_dict_90d90', 0x188090d90),
+                      ('stub_imc_76de0', 0x188076de0),
+                      ('stub_imc_b3b00', 0x1880b3b00),
+                      ('stub_imc_fcc70', 0x1880fcc70),
+                  ]
+                  for name, va in addrs:
+                      p = subprocess.run(['ipsw', 'dyld', 'a2s', dsc, hex(va)], text=True, capture_output=True)
+                      out = (p.stdout or p.stderr).strip().replace('\n', ' | ')
+                      print(f'{name:20s} {hex(va)} => {out}', flush=True)
               finally:
                   subprocess.run(['hdiutil', 'detach', sysos_dev], capture_output=True)
           PY
