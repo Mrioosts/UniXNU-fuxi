@@ -113,12 +113,21 @@ text_fixups = [
   "dyld_shared_cache_arm64e.01,416f058,21020054,11000014",
   # V57AP (iPhone 17) UIKitCore -[UIKeyboardInputModeController isDictationLanguageEnabled:]
   # (VA 0x18508e65c, dyld_shared_cache_arm64e.01+0x4c8e65c): change tbnz w23, #0, +0x20 (17010037)
-  # to unconditional b +0x20 (08000014). Without audio/dictation hardware, AFDictationConnection
-  # reports no supported dictation languages, so updateEnabledDictationLanguages:NO writes an empty
-  # DictationLanguagesEnabled dict to kbd, which re-broadcasts UIKeyboardDictationAvailabilityDidChangeNotification
-  # -> UISystemKeyboardDockController updateDockItemsVisibility -> +[UIDictationController dictationIsFunctional]
-  # -> isDictationLanguageEnabled: in an infinite 100% CPU / 1 GB memory loop whenever the keyboard opens.
+  # to unconditional b +0x20 (08000014) so querying dictation language state never triggers
+  # recursive write-on-read kbd preference broadcasts.
   "dyld_shared_cache_arm64e.01,4c8e65c,17010037,08000014",
+  # V57AP (iPhone 17) UIKitCore -[UIDictationController init]
+  # (VA 0x184b02038, dyld_shared_cache_arm64e.01+0x4702038): change cbz w0, +0x258 (c0120034)
+  # to unconditional b +0x258 (96000014) to take Apple's existing !isDictationAvailable early
+  # return-nil path (avoids spawning _UIDictationTelephonyMonitor against disabled CommCenter,
+  # localspeechrecognition/AFDictationConnection, and the UIKeyboardDictationAvailabilityDidChangeNotification
+  # storm that locks SpringBoard/Spotlight/Preferences/SearchBar main threads when the keyboard opens).
+  "dyld_shared_cache_arm64e.01,4702038,c0120034,96000014",
+  # V57AP (iPhone 17) UIKitCore -[UIDictationController postNotificationName:userInfo:]
+  # (VA 0x1850191dc, dyld_shared_cache_arm64e.01+0x4c191dc): change tbnz w0, #0, +0x68 (40030037)
+  # to tbnz w0, #0, +0x260 (00130037) so UIKeyboardDictationAvailabilityDidChangeNotification
+  # returns cleanly instead of re-entering UISystemKeyboardDockController/_UISearchBarVisualProviderIOS.
+  "dyld_shared_cache_arm64e.01,4c191dc,40030037,00130037",
 ]
 kernel_args = [
   "debug=0x14e",
