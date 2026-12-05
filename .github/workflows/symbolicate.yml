@@ -8,6 +8,10 @@ on:
         type: choice
         options: ["ios-27.0.1-24A446-v57ap"]
         default: "ios-27.0.1-24A446-v57ap"
+      addrs:
+        description: "Optional comma-separated unslid shared-cache hex VAs to symbolicate"
+        type: string
+        default: "0x237ef8cd4,0x237efc308,0x237efc228,0x237efc074,0x1ab152120,0x1ab15203c,0x1ab14065c,0x1aeb0cfb4,0x1aeaf5b60,0x1ab13ee78,0x1c0b5306c,0x1c0a97bcc,0x181c1a3b4,0x237ef8a54,0x1aeb166c4,0x22800088c,0x224b30738"
 
 permissions:
   contents: read
@@ -27,11 +31,13 @@ jobs:
       - name: tools
         run: |
           brew install blacktop/tap/ipsw
-      - name: locate CASecureIndicatorLayer file offset and init block
+      - name: symbolicate captured user backtraces and inspect Preferences/fskitd
         working-directory: UniXNU-fuxi
+        env:
+          INPUT_ADDRS: ${{ inputs.addrs }}
         run: |
           python3 - <<'PY'
-          import plistlib, re, struct, subprocess, sys, tempfile
+          import os, plistlib, re, subprocess, sys, tempfile
           from pathlib import Path
 
           root = Path.cwd()
@@ -44,80 +50,91 @@ jobs:
           cli = cli_parser().parse_args(['build', 'kernel', '--os', 'ios-27.0.1-24A446-v57ap', '-D', str(root)])
           ctx = Context(cli)
           src = Ipsw(ctx)
-          dmg = src.disk_image('Cryptex1,SystemOS')
-          aea = dmg.with_suffix(dmg.suffix + '.aea')
-          if aea.is_file() and aea.with_suffix(aea.suffix + '.json').is_file():
-              aea.unlink()
+          sysos_dmg = src.disk_image('Cryptex1,SystemOS')
+          os_dmg = src.disk_image('OS')
+          for d in (sysos_dmg, os_dmg):
+              aea = d.with_suffix(d.suffix + '.aea')
+              if aea.is_file() and aea.with_suffix(aea.suffix + '.json').is_file():
+                  aea.unlink()
 
-          with tempfile.TemporaryDirectory(prefix='fuxi-off-') as td:
-              td = Path(td)
-              mp = td / 'sysos'
-              mp.mkdir()
+          def mount_ro(dmg, mp):
+              mp.mkdir(parents=True, exist_ok=True)
               att = plistlib.loads(subprocess.check_output([
                   'hdiutil', 'attach', '-readonly', '-nobrowse', '-noverify', '-noautofsck',
                   '-mountpoint', str(mp), '-plist', str(dmg),
               ]))
-              dev = next((e['dev-entry'] for e in att['system-entities'] if re.fullmatch(r'/dev/disk\d+', e.get('dev-entry', ''))), att['system-entities'][0]['dev-entry'])
+              dev = next((e['dev-entry'] for e in att['system-entities']
+                          if re.fullmatch(r'/dev/disk\d+', e.get('dev-entry', ''))),
+                         att['system-entities'][0]['dev-entry'])
+              return dev
+
+          addrs = [a.strip() for a in os.environ.get('INPUT_ADDRS', '').split(',') if a.strip()]
+
+          with tempfile.TemporaryDirectory(prefix='fuxi-sym-') as td:
+              td = Path(td)
+              sysos_mp = td / 'sysos'
+              os_mp = td / 'os'
+              sysos_dev = mount_ro(sysos_dmg, sysos_mp)
+              os_dev = mount_ro(os_dmg, os_mp)
               try:
-                  dsc_dir = mp / 'System/Library/Caches/com.apple.dyld'
+                  dsc_dir = sysos_mp / 'System/Library/Caches/com.apple.dyld'
                   if not (dsc_dir / 'dyld_shared_cache_arm64e').is_file():
-                      dsc_dir = next(mp.rglob('dyld_shared_cache_arm64e')).parent
+                      dsc_dir = next(sysos_mp.rglob('dyld_shared_cache_arm64e')).parent
+                  dsc = str(dsc_dir / 'dyld_shared_cache_arm64e')
 
-                  target_va = 0x18456f058
-                  expected_insn = bytes.fromhex('21020054') # b.ne +0x44 (0x54000221)
+                  a2s_cache = str(td / 'dsc.a2s')
+                  print('=== DYLD SHARED CACHE SYMBOLICATION ===', flush=True)
+                  for idx, va in enumerate(addrs):
+                      p = subprocess.run(['ipsw', 'dyld', 'a2s', dsc, va, '-c', a2s_cache], text=True, capture_output=True)
+                      out = (p.stdout + p.stderr).strip()
+                      print(f'[{idx:02d}] {va} => {out}', flush=True)
 
-                  # Check mapping tables of every subcache file to map target_va -> (filename, file_offset)
-                  for f in sorted(dsc_dir.glob('dyld_shared_cache_arm64e*')):
-                      if f.suffix == '.symbols':
-                          continue
-                      with open(f, 'rb') as fp:
-                          hdr = fp.read(64)
-                          if not hdr.startswith(b'dyld_v1'):
-                              continue
-                          mapping_off, mapping_cnt = struct.unpack_from('<II', hdr, 16)
-                          fp.seek(mapping_off)
-                          for _ in range(mapping_cnt):
-                              addr, size, file_off, max_prot, init_prot = struct.unpack('<QQQII', fp.read(32))
-                              if addr <= target_va < addr + size:
-                                  foff = file_off + (target_va - addr)
-                                  fp.seek(foff - 8)
-                                  around = fp.read(20)
-                                  match = around[8:12] == expected_insn
-                                  print(f'HIT: file={f.name} file_offset={hex(foff)} bytes@+0={around[8:12].hex()} match={match} around={around.hex()}', flush=True)
-                                  print(f'FIXUP_ENTRY: {f.name},{foff:x},21020054,11000014', flush=True)
+                  # Disassemble key Preferences callers in dyld_shared_cache
+                  print('\n=== DISASSEMBLY AROUND KEY PREFERENCES FRAMES ===', flush=True)
+                  for va in addrs[4:12]:
+                      p = subprocess.run(['ipsw', 'dyld', 'disass', dsc, '--vaddr', va, '--count', '30', '-c', a2s_cache], text=True, capture_output=True)
+                      print(f'\n--- disass {va} ---\n{(p.stdout or p.stderr)[:3500]}', flush=True)
 
-                  # Also inspect block at 0x1e9009318 (what initializes [0x1e3fd9278])
-                  block_va = 0x1e9009318
-                  for f in sorted(dsc_dir.glob('dyld_shared_cache_arm64e*')):
-                      if f.suffix == '.symbols':
-                          continue
-                      with open(f, 'rb') as fp:
-                          hdr = fp.read(64)
-                          if not hdr.startswith(b'dyld_v1'):
-                              continue
-                          mapping_off, mapping_cnt = struct.unpack_from('<II', hdr, 16)
-                          fp.seek(mapping_off)
-                          for _ in range(mapping_cnt):
-                              addr, size, file_off, max_prot, init_prot = struct.unpack('<QQQII', fp.read(32))
-                              if addr <= block_va < addr + size:
-                                  foff = file_off + (block_va - addr)
-                                  fp.seek(foff)
-                                  blk = fp.read(32)
-                                  isa, flags, res, invoke = struct.unpack('<QIIQ', blk[:24])
-                                  invoke_va = invoke & 0x0000000fffffffff
-                                  print(f'BLOCK @ {hex(block_va)} in {f.name}: raw_invoke={hex(invoke)} stripped={hex(invoke_va)}', flush=True)
+                  # Inspect Preferences binary (+0x38050)
+                  print('\n=== PREFERENCES BINARY ===', flush=True)
+                  pref_bins = list(os_mp.glob('Applications/Preferences.app/Preferences')) + \
+                              list(os_mp.glob('System/Applications/Preferences.app/Preferences')) + \
+                              list(os_mp.glob('private/var/staged_system_apps/Preferences.app/Preferences'))
+                  for pb in pref_bins:
+                      print('Found Preferences binary:', pb, flush=True)
+                      p = subprocess.run(['xcrun', 'nm', '-n', str(pb)], text=True, capture_output=True)
+                      target = 0x100000000 + 0x38050
+                      best = None
+                      for line in p.stdout.splitlines():
+                          parts = line.split(None, 2)
+                          if len(parts) == 3 and re.fullmatch(r'[0-9a-fA-F]+', parts[0]):
+                              addr = int(parts[0], 16)
+                              if addr <= target:
+                                  best = (addr, parts[2])
+                      if best:
+                          print(f'Preferences + 0x38050 (0x{target:x}) => {best[1]} + 0x{target - best[0]:x}', flush=True)
 
-                  # Extract QuartzCore and disassemble the block invoke + indicator_id_from_name
-                  out_dir = td / 'extracted'
-                  out_dir.mkdir()
-                  subprocess.run(['ipsw', 'dyld', 'extract', str(dsc_dir / 'dyld_shared_cache_arm64e'), 'QuartzCore', '--output', str(out_dir)], check=True)
-                  qc = next(out_dir.rglob('QuartzCore'))
-                  nm = subprocess.run(['xcrun', 'nm', '-n', str(qc)], text=True, capture_output=True).stdout
-                  for line in nm.splitlines():
-                      if any(k in line for k in ('indicator_id_from_name', 'CASecureIndicatorLayer', 'secure_indicator', 'privacy_indicator')):
-                          print('SYM:', line)
-                  p = subprocess.run(['xcrun', 'objdump', '--disassemble', '--start-address=0x18456fe48', '--stop-address=0x184570050', str(qc)], text=True, capture_output=True)
-                  print('\n=== indicator_id_from_name ===\n' + p.stdout[:6000], flush=True)
+                  # Inspect fskitd LaunchDaemons plist labels
+                  print('\n=== FSKITD LAUNCHDAEMONS ===', flush=True)
+                  for pl in sorted(os_mp.glob('System/Library/LaunchDaemons/*fskit*')) + \
+                            sorted(os_mp.glob('System/Library/LaunchAgents/*fskit*')) + \
+                            sorted(os_mp.glob('System/Library/LaunchDaemons/*FSKit*')):
+                      try:
+                          d = plistlib.loads(pl.read_bytes())
+                          print(pl.relative_to(os_mp), 'Label=', d.get('Label'), 'Program=', d.get('ProgramArguments') or d.get('Program'), flush=True)
+                      except Exception as e:
+                          print(pl.relative_to(os_mp), 'err=', e, flush=True)
+
+                  # Also check configd LaunchDaemon and plugins briefly
+                  print('\n=== ICONSERVICES LAUNCHDAEMONS ===', flush=True)
+                  for pl in sorted(os_mp.glob('System/Library/LaunchDaemons/*iconservices*')) + \
+                            sorted(os_mp.glob('System/Library/LaunchAgents/*iconservices*')):
+                      try:
+                          d = plistlib.loads(pl.read_bytes())
+                          print(pl.relative_to(os_mp), 'Label=', d.get('Label'), 'Env=', d.get('EnvironmentVariables'), flush=True)
+                      except Exception as e:
+                          print(pl.relative_to(os_mp), 'err=', e, flush=True)
               finally:
-                  subprocess.run(['hdiutil', 'detach', dev], capture_output=True)
+                  subprocess.run(['hdiutil', 'detach', sysos_dev], capture_output=True)
+                  subprocess.run(['hdiutil', 'detach', os_dev], capture_output=True)
           PY
