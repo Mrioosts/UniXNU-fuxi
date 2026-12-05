@@ -32,10 +32,6 @@ extern task_t proc_task(proc_t);
 extern void proc_name(int pid, char *buf, int size);
 extern void proc_iterate(unsigned, int (*)(proc_t, void *), void *, int (*)(proc_t, void *), void *);
 extern uint64_t recount_thread_time_mach(struct thread *thread);
-extern int fuxi_pref_lookup_reply(int pid, uint64_t tid, uint32_t rport, uint32_t dport,
-    int *peer_pid_out, char *peer_name_out, size_t name_sz,
-    uint32_t *msgid_out, uint64_t *age_ms_out);
-extern void fuxi_pref_dump_recent(int pid, uint64_t tid);
 
 #define PROC_RETURNED 0
 #define PROC_ALLPROCLIST (1U << 0)
@@ -136,7 +132,6 @@ static struct fuxi_prev_thr gPrevThr[FUXI_PREV_SLOTS];
 static struct fuxi_snap_ctx gSnap;
 static uint32_t gSnapGen;
 static unsigned gSnapBusy;
-static int gLastPrefDumpedPid;
 
 static int
 fuxi_user_valid(uint64_t addr, unsigned size)
@@ -501,23 +496,6 @@ fuxi_stall_diag_tick(unsigned sec)
 		    peer_buf, w->main_peer_pid, w->main_hint,
 		    (unsigned long long)w->main_wait_ev,
 		    (unsigned long long)w->main_pc, (unsigned long long)w->main_lr);
-
-		if (i == 5 && w->main_trap == -47 && w->main_opt != 0x507000806ULL) {
-			int ppid = -1;
-			char pname[20] = "?";
-			uint32_t msgid = 0;
-			uint64_t age_ms = 0;
-			const int match = fuxi_pref_lookup_reply(w->pid, w->main_tid,
-			    w->main_rcv_port, w->main_dest_port, &ppid, pname, sizeof(pname),
-			    &msgid, &age_ms);
-			printf("[fuxi-pref-wait] Preferences[%d] match=%d rp=0x%x dp=0x%x -> peer=%s[%d] id=0x%x age=%llums\n",
-			    w->pid, match, w->main_rcv_port, w->main_dest_port,
-			    pname, ppid, msgid, (unsigned long long)age_ms);
-			if (gLastPrefDumpedPid != w->pid) {
-				gLastPrefDumpedPid = w->pid;
-				fuxi_pref_dump_recent(w->pid, w->main_tid);
-			}
-		}
 
 		if (w->bt_count) {
 			printf("[fuxi-bt] %s[%d] img=0x%llx slide=0x%x raw:",

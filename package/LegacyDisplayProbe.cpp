@@ -29,6 +29,9 @@ extern "C" int boot_progress_prepare_scanout(void);
 extern "C" void boot_progress_cancel_scanout(void);
 extern "C" void boot_progress_stage(const char *);
 extern "C" const unsigned native_legacy_request_layout[6];
+extern "C" void sheng_software_aes_probe(void);
+extern "C" volatile int sheng_software_aes_state;
+extern "C" volatile uint32_t native_aes_registered, native_aes_kat_status, native_aes_nonce_key_uses, native_aes_completed;
 extern "C" void native_keystore_probe(void);
 extern "C" void sheng_thermal_probe(void);
 extern "C" void sheng_cpufreq_probe(void);
@@ -598,6 +601,50 @@ static void fuxiDpuDiagLog(unsigned sec) {
           native_staged_apps_mib, native_staged_apps_failed, native_staged_apps_error);
 }
 
+static void fuxiLogIokitBusy(unsigned sec, bool &quietReported) {
+    IOService *root = IOService::getServiceRoot();
+    const UInt32 busy = root ? root->getBusyState() : 0;
+    if (!busy) {
+        if (!quietReported) {
+            quietReported = true;
+            printf("[fuxi-iokit t=%us] quiet (busy=0) aes=%d(reg=%u kat=%u nonce=%u ops=%u)\n",
+                   sec, sheng_software_aes_state, native_aes_registered,
+                   native_aes_kat_status, native_aes_nonce_key_uses, native_aes_completed);
+        }
+        return;
+    }
+    quietReported = false;
+    char line[384];
+    int at = snprintf(line, sizeof(line), "[fuxi-iokit t=%us] busy=%u aes=%d(reg=%u kat=%u):",
+                      sec, (unsigned)busy, sheng_software_aes_state,
+                      native_aes_registered, native_aes_kat_status);
+    unsigned shown = 0;
+    if (IORegistryIterator *it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively)) {
+        while (OSObject *object = it->getNextObject()) {
+            IOService *service = OSDynamicCast(IOService, object);
+            if (!service || !service->getBusyState()) continue;
+            bool busyChild = false;
+            if (OSIterator *children = service->getChildIterator(gIOServicePlane)) {
+                while (OSObject *child = children->getNextObject()) {
+                    IOService *c = OSDynamicCast(IOService, child);
+                    if (c && c->getBusyState()) { busyChild = true; break; }
+                }
+                children->release();
+            }
+            if (busyChild) continue;
+            if (at < (int)sizeof(line) - 2) {
+                at += snprintf(line + at, sizeof(line) - at, " %s(%s,%u,%c)",
+                               service->getName(), service->getMetaClass()->getClassName(),
+                               (unsigned)service->getBusyState(),
+                               (service->getState() & kIOServiceMatchedState) ? 'm' : '-');
+            }
+            if (++shown >= 8) break;
+        }
+        it->release();
+    }
+    printf("%s\n", line);
+}
+
 static void fuxiStallDiagThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "fuxi-stall-diag");
     unsigned interval = 10;
@@ -607,7 +654,9 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
     if (interval > 60) interval = 60;
     IOSleep(35000);
     unsigned sec = 35;
+    bool quietReported = false;
     for (unsigned round = 0; round < 30; ++round) {
+        fuxiLogIokitBusy(sec, quietReported);
         fuxi_stall_diag_tick(sec);
         const volatile uint32_t *d = native_legacy_direct;
         printf("[fuxi-snap-io t=%us] touch n=%u raw=(%d,%d) hid=%u irq=%u/%u | dpu flips=%u fence=%u(max=%uus to=%u slow=%u)\n",
@@ -670,6 +719,9 @@ static void fuxiDisplayDiagThread(void *, wait_result_t) {
 }
 
 void native_legacy_display_late_probe(void) {
+    // First: AppleImage4 starts on /defaults and waits without timeout for an IOAESAccelerator
+    // while holding its expert lock, blocking IOKitWaitQuiet / configd InterfaceNamer / Settings.
+    sheng_software_aes_probe();
     {
         thread_t thread = nullptr;
         if (kernel_thread_start(fuxiDisplayDiagThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
