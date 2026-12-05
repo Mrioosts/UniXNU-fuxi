@@ -8,10 +8,6 @@ on:
         type: choice
         options: ["ios-27.0.1-24A446-v57ap"]
         default: "ios-27.0.1-24A446-v57ap"
-      addrs:
-        description: "Optional comma-separated unslid shared-cache hex VAs to symbolicate"
-        type: string
-        default: "0x180548390,0x18054a060,0x18060f230,0x18060ae14,0x237efe46c,0x184c62250,0x184c61f1c,0x184cf7290,0x1848f19d4,0x184f5d5a4,0x1849867d8,0x18492cd08,0x180697668,0x1806500ec,0x185720198,0x18508e66c,0x184d149f4,0x1858165d4,0x184986944,0x180b31b84,0x1806391ec,0x18f503e40"
 
 permissions:
   contents: read
@@ -31,13 +27,11 @@ jobs:
       - name: tools
         run: |
           brew install blacktop/tap/ipsw
-      - name: symbolicate captured user backtraces
+      - name: inspect UISystemKeyboardDockController and dictation loop in UIKitCore
         working-directory: UniXNU-fuxi
-        env:
-          INPUT_ADDRS: ${{ inputs.addrs }}
         run: |
           python3 - <<'PY'
-          import os, plistlib, re, subprocess, sys, tempfile
+          import plistlib, re, subprocess, sys, tempfile
           from pathlib import Path
 
           root = Path.cwd()
@@ -55,9 +49,7 @@ jobs:
           if aea.is_file() and aea.with_suffix(aea.suffix + '.json').is_file():
               aea.unlink()
 
-          addrs = [a.strip() for a in os.environ.get('INPUT_ADDRS', '').split(',') if a.strip()]
-
-          with tempfile.TemporaryDirectory(prefix='fuxi-sym-') as td:
+          with tempfile.TemporaryDirectory(prefix='fuxi-kbd-') as td:
               td = Path(td)
               sysos_mp = td / 'sysos'
               sysos_mp.mkdir()
@@ -74,11 +66,51 @@ jobs:
                       dsc_dir = next(sysos_mp.rglob('dyld_shared_cache_arm64e')).parent
                   dsc = str(dsc_dir / 'dyld_shared_cache_arm64e')
 
-                  print('=== DYLD SHARED CACHE SYMBOLICATION ===', flush=True)
-                  for idx, va in enumerate(addrs):
-                      p = subprocess.run(['ipsw', 'dyld', 'a2s', dsc, va], text=True, capture_output=True)
-                      out = (p.stdout + p.stderr).strip()
-                      print(f'[{idx:02d}] {va} => {out}', flush=True)
+                  out_dir = td / 'extracted'
+                  out_dir.mkdir()
+                  subprocess.run(['ipsw', 'dyld', 'extract', dsc, 'UIKitCore', '--output', str(out_dir)], check=True)
+                  uikit = next(out_dir.rglob('UIKitCore'))
+                  nm = subprocess.run(['xcrun', 'nm', '-n', str(uikit)], text=True, capture_output=True).stdout
+                  syms = []
+                  for line in nm.splitlines():
+                      parts = line.split(None, 2)
+                      if len(parts) == 3 and re.fullmatch(r'[0-9a-fA-F]+', parts[0]):
+                          syms.append((int(parts[0], 16), parts[2]))
+
+                  print('=== MATCHING SYMBOLS IN UIKitCore ===', flush=True)
+                  wanted = (
+                      'UISystemKeyboardDockController',
+                      'dictationIsFunctional',
+                      'activeDictationSupportedInputModeIdentifiers',
+                      'isDictationLanguageEnabled:',
+                      'UIKeyboardInputMode dictationLanguage]',
+                  )
+                  targets = []
+                  for idx, (addr, name) in enumerate(syms):
+                      if any(w in name for w in wanted):
+                          nxt = syms[idx + 1][0] if idx + 1 < len(syms) else addr + 0x200
+                          size = min(nxt - addr, 0x900)
+                          print(f'  {hex(addr)} (size={hex(size)}) {name}', flush=True)
+                          if any(k in name for k in (
+                              'UISystemKeyboardDockController init',
+                              'UISystemKeyboardDockController loadView',
+                              'UISystemKeyboardDockController viewDidLoad',
+                              'UISystemKeyboardDockController updateDockItemsVisibility]',
+                              'UISystemKeyboardDockController updateDockItemsVisibilityWithCustomDictationAction:]',
+                              'dictationIsFunctional]',
+                              'activeDictationSupportedInputModeIdentifiers]',
+                          )):
+                              targets.append((addr, addr + size, name))
+
+                  # Disassemble the target methods with xcrun objdump (fast, offline!)
+                  for start, stop, name in targets:
+                      print(f'\n=== DISASM {name} ({hex(start)}..{hex(stop)}) ===', flush=True)
+                      p = subprocess.run([
+                          'xcrun', 'objdump', '--disassemble', '--macho',
+                          f'--start-address={hex(start)}', f'--stop-address={hex(stop)}',
+                          str(uikit),
+                      ], text=True, capture_output=True)
+                      print((p.stdout or p.stderr)[:5500], flush=True)
               finally:
                   subprocess.run(['hdiutil', 'detach', sysos_dev], capture_output=True)
           PY
