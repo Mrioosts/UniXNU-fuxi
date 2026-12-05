@@ -31,7 +31,7 @@ jobs:
       - name: tools
         run: |
           brew install blacktop/tap/ipsw
-      - name: symbolicate captured user backtraces and inspect Preferences/fskitd
+      - name: symbolicate captured user backtraces
         working-directory: UniXNU-fuxi
         env:
           INPUT_ADDRS: ${{ inputs.addrs }}
@@ -51,90 +51,39 @@ jobs:
           ctx = Context(cli)
           src = Ipsw(ctx)
           sysos_dmg = src.disk_image('Cryptex1,SystemOS')
-          os_dmg = src.disk_image('OS')
-          for d in (sysos_dmg, os_dmg):
-              aea = d.with_suffix(d.suffix + '.aea')
-              if aea.is_file() and aea.with_suffix(aea.suffix + '.json').is_file():
-                  aea.unlink()
-
-          def mount_ro(dmg, mp):
-              mp.mkdir(parents=True, exist_ok=True)
-              att = plistlib.loads(subprocess.check_output([
-                  'hdiutil', 'attach', '-readonly', '-nobrowse', '-noverify', '-noautofsck',
-                  '-mountpoint', str(mp), '-plist', str(dmg),
-              ]))
-              dev = next((e['dev-entry'] for e in att['system-entities']
-                          if re.fullmatch(r'/dev/disk\d+', e.get('dev-entry', ''))),
-                         att['system-entities'][0]['dev-entry'])
-              return dev
+          aea = sysos_dmg.with_suffix(sysos_dmg.suffix + '.aea')
+          if aea.is_file() and aea.with_suffix(aea.suffix + '.json').is_file():
+              aea.unlink()
 
           addrs = [a.strip() for a in os.environ.get('INPUT_ADDRS', '').split(',') if a.strip()]
 
           with tempfile.TemporaryDirectory(prefix='fuxi-sym-') as td:
               td = Path(td)
               sysos_mp = td / 'sysos'
-              os_mp = td / 'os'
-              sysos_dev = mount_ro(sysos_dmg, sysos_mp)
-              os_dev = mount_ro(os_dmg, os_mp)
+              sysos_mp.mkdir()
+              att = plistlib.loads(subprocess.check_output([
+                  'hdiutil', 'attach', '-readonly', '-nobrowse', '-noverify', '-noautofsck',
+                  '-mountpoint', str(sysos_mp), '-plist', str(sysos_dmg),
+              ]))
+              sysos_dev = next((e['dev-entry'] for e in att['system-entities']
+                                if re.fullmatch(r'/dev/disk\d+', e.get('dev-entry', ''))),
+                               att['system-entities'][0]['dev-entry'])
               try:
                   dsc_dir = sysos_mp / 'System/Library/Caches/com.apple.dyld'
                   if not (dsc_dir / 'dyld_shared_cache_arm64e').is_file():
                       dsc_dir = next(sysos_mp.rglob('dyld_shared_cache_arm64e')).parent
                   dsc = str(dsc_dir / 'dyld_shared_cache_arm64e')
 
-                  a2s_cache = str(td / 'dsc.a2s')
                   print('=== DYLD SHARED CACHE SYMBOLICATION ===', flush=True)
                   for idx, va in enumerate(addrs):
-                      p = subprocess.run(['ipsw', 'dyld', 'a2s', dsc, va, '-c', a2s_cache], text=True, capture_output=True)
+                      p = subprocess.run(['ipsw', 'dyld', 'a2s', dsc, va], text=True, capture_output=True)
                       out = (p.stdout + p.stderr).strip()
                       print(f'[{idx:02d}] {va} => {out}', flush=True)
 
-                  # Disassemble key Preferences callers in dyld_shared_cache
-                  print('\n=== DISASSEMBLY AROUND KEY PREFERENCES FRAMES ===', flush=True)
-                  for va in addrs[4:12]:
-                      p = subprocess.run(['ipsw', 'dyld', 'disass', dsc, '--vaddr', va, '--count', '30', '-c', a2s_cache], text=True, capture_output=True)
-                      print(f'\n--- disass {va} ---\n{(p.stdout or p.stderr)[:3500]}', flush=True)
-
-                  # Inspect Preferences binary (+0x38050)
-                  print('\n=== PREFERENCES BINARY ===', flush=True)
-                  pref_bins = list(os_mp.glob('Applications/Preferences.app/Preferences')) + \
-                              list(os_mp.glob('System/Applications/Preferences.app/Preferences')) + \
-                              list(os_mp.glob('private/var/staged_system_apps/Preferences.app/Preferences'))
-                  for pb in pref_bins:
-                      print('Found Preferences binary:', pb, flush=True)
-                      p = subprocess.run(['xcrun', 'nm', '-n', str(pb)], text=True, capture_output=True)
-                      target = 0x100000000 + 0x38050
-                      best = None
-                      for line in p.stdout.splitlines():
-                          parts = line.split(None, 2)
-                          if len(parts) == 3 and re.fullmatch(r'[0-9a-fA-F]+', parts[0]):
-                              addr = int(parts[0], 16)
-                              if addr <= target:
-                                  best = (addr, parts[2])
-                      if best:
-                          print(f'Preferences + 0x38050 (0x{target:x}) => {best[1]} + 0x{target - best[0]:x}', flush=True)
-
-                  # Inspect fskitd LaunchDaemons plist labels
-                  print('\n=== FSKITD LAUNCHDAEMONS ===', flush=True)
-                  for pl in sorted(os_mp.glob('System/Library/LaunchDaemons/*fskit*')) + \
-                            sorted(os_mp.glob('System/Library/LaunchAgents/*fskit*')) + \
-                            sorted(os_mp.glob('System/Library/LaunchDaemons/*FSKit*')):
-                      try:
-                          d = plistlib.loads(pl.read_bytes())
-                          print(pl.relative_to(os_mp), 'Label=', d.get('Label'), 'Program=', d.get('ProgramArguments') or d.get('Program'), flush=True)
-                      except Exception as e:
-                          print(pl.relative_to(os_mp), 'err=', e, flush=True)
-
-                  # Also check configd LaunchDaemon and plugins briefly
-                  print('\n=== ICONSERVICES LAUNCHDAEMONS ===', flush=True)
-                  for pl in sorted(os_mp.glob('System/Library/LaunchDaemons/*iconservices*')) + \
-                            sorted(os_mp.glob('System/Library/LaunchAgents/*iconservices*')):
-                      try:
-                          d = plistlib.loads(pl.read_bytes())
-                          print(pl.relative_to(os_mp), 'Label=', d.get('Label'), 'Env=', d.get('EnvironmentVariables'), flush=True)
-                      except Exception as e:
-                          print(pl.relative_to(os_mp), 'err=', e, flush=True)
+                  print('\n=== DISASSEMBLY AROUND KEY PREFERENCES & SPOTLIGHT FRAMES ===', flush=True)
+                  for va in addrs[4:12] + addrs[14:15]:
+                      p = subprocess.run(['ipsw', 'dyld', 'disass', dsc, '--vaddr', va, '--count', '25'], text=True, capture_output=True)
+                      print(f'\n--- disass {va} ---\n{(p.stdout or p.stderr)[:3000]}', flush=True)
               finally:
                   subprocess.run(['hdiutil', 'detach', sysos_dev], capture_output=True)
-                  subprocess.run(['hdiutil', 'detach', os_dev], capture_output=True)
           PY
