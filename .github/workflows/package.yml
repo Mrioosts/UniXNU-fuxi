@@ -213,6 +213,10 @@ jobs:
           git -C "$deps" remote add origin https://github.com/freebsd/freebsd-src.git
           git -C "$deps" fetch --depth 1 --filter=blob:none origin "$FREEBSD_LOCKED"
           git -C "$deps" checkout -q FETCH_HEAD
+          # fetch-sources.py runs "git sparse-checkout add" afterwards, which needs a sparse
+          # checkout already configured. A plain "git init" has none ("no sparse-checkout to
+          # add to"), and "git clone --sparse" is what normally provides it.
+          git -C "$deps" sparse-checkout init --no-cone
           test "$(git -C "$deps" rev-parse HEAD)" = "$FREEBSD_LOCKED"
           echo "freebsd pinned at $FREEBSD_LOCKED"
       - name: package
