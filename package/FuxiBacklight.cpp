@@ -18,6 +18,7 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSString.h>
 #include <libkern/c++/OSCollectionIterator.h>
 #include <libkern/c++/OSSymbol.h>
 #include <string.h>
@@ -318,6 +319,14 @@ public:
         // Direct display-power notification from backboardd's CoreBrightness hook (DisplayMode / DisplayBrightnessFactor).
         if (OSNumber *pwr = OSDynamicCast(OSNumber, dictionary->getObject("fuxi-display-power"))) {
             onDisplayPower(pwr->unsigned32BitValue() != 0);
+            return kIOReturnSuccess;
+        }
+        // Bounded CoreBrightness runtime diagnostics from backboardd (capped so serial never floods).
+        if (OSString *diag = OSDynamicCast(OSString, dictionary->getObject("fuxi-bl-diag"))) {
+            static uint32_t diagCount = 0;
+            if (__atomic_fetch_add(&diagCount, 1u, __ATOMIC_RELAXED) < 80u) {
+                printf("[fuxi-backlight] diag: %s\n", diag->getCStringNoCopy());
+            }
             return kIOReturnSuccess;
         }
         uint32_t goal;

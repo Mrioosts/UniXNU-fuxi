@@ -205,6 +205,7 @@ def adapt_fuxi_plugin(source):
     source += r'''
 #include <objc/runtime.h>
 #include <dlfcn.h>
+#include <stdlib.h>
 static BOOL (*fuxiOriginalInitBLControl)(id, SEL, long long);
 static BOOL fuxiInitBLControl(id self, SEL command, long long mode) {
     return fuxiOriginalInitBLControl(self, command, mode == 3 ? 1 : mode);
@@ -482,31 +483,80 @@ static void fuxiSendBacklightU32(NSString *key, uint32_t value) {
     NSNumber *num = [NSNumber numberWithUnsignedInt:value];
     fuxiSetCFProp(fuxiBlService, (__bridge void *)key, (__bridge void *)num);
 }
+static void fuxiSendBacklightDiag(NSString *msg) {
+    static int sent = 0;
+    if (!msg || __atomic_fetch_add(&sent, 1, __ATOMIC_RELAXED) >= 72) return;
+    fuxiEnsureBacklightService();
+    if (!fuxiBlService || !fuxiSetCFProp) return;
+    fuxiSetCFProp(fuxiBlService, (__bridge void *)@"fuxi-bl-diag", (__bridge void *)msg);
+}
 static BOOL fuxiIsBrightnessKey(id keyObj) {
     if (![keyObj isKindOfClass:[NSString class]]) return NO;
     NSString *key = (NSString *)keyObj;
     return [key isEqualToString:@"DisplayBrightness"] || [key isEqualToString:@"DisplayBrightness2"] ||
-           [key isEqualToString:@"DisplayBrightnessTarget"] || [key isEqualToString:@"DisplayBrightnessSliderPosition"];
+           [key isEqualToString:@"DisplayBrightnessTarget"] || [key isEqualToString:@"DisplayBrightnessSliderPosition"] ||
+           [key isEqualToString:@"Brightness"] || [key isEqualToString:@"DisplayBrightnessAuto"] ||
+           [key isEqualToString:@"DisplayNitsKey"] || [key isEqualToString:@"DisplayBrightnessNits"];
 }
-static id fuxiPatchBrightnessResult(id keyObj, id result) {
-    if (!fuxiDisplayOn || !fuxiHasBrightness || fuxiLastBrightness <= 0.005 || !fuxiIsBrightnessKey(keyObj) || !result)
+static NSString *fuxiDescribeVal(id val) {
+    if (!val) return @"nil";
+    if ([val isKindOfClass:[NSNumber class]]) return [NSString stringWithFormat:@"num(%.3f)", [(NSNumber *)val doubleValue]];
+    if ([val isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *d = (NSDictionary *)val;
+        NSMutableString *s = [NSMutableString stringWithString:@"dict{"];
+        int n = 0;
+        for (id k in d) {
+            if (n++ >= 5) { [s appendString:@".."]; break; }
+            if (n > 1) [s appendString:@","];
+            id v = d[k];
+            if ([v isKindOfClass:[NSNumber class]]) [s appendFormat:@"%@=%.3f", k, [(NSNumber *)v doubleValue]];
+            else [s appendFormat:@"%@=%s", k, object_getClassName(v)];
+        }
+        [s appendString:@"}"];
+        return s;
+    }
+    return [NSString stringWithFormat:@"%s", object_getClassName(val)];
+}
+static id fuxiPatchBrightnessResult(id keyObj, id result, const char *tag) {
+    if (!fuxiIsBrightnessKey(keyObj)) return result;
+    if (fuxiBlOffs > 0) {
+        static int postLogs = 0;
+        if (__atomic_fetch_add(&postLogs, 1, __ATOMIC_RELAXED) < 16)
+            fuxiSendBacklightDiag([NSString stringWithFormat:@"%s %@=%@ on=%d last=%.3f", tag, keyObj, fuxiDescribeVal(result), (int)fuxiDisplayOn, fuxiLastBrightness]);
+    }
+    if (!fuxiDisplayOn || !fuxiHasBrightness || fuxiLastBrightness <= 0.005 || !result)
         return result;
+    const double nits = 2.0 + 498.0 * fuxiLastBrightness * fuxiLastBrightness * fuxiLastBrightness;
     if ([result isKindOfClass:[NSNumber class]]) {
         if ([(NSNumber *)result doubleValue] < 0.001) {
             ++fuxiBlCopyFixes;
+            NSString *k = (NSString *)keyObj;
+            if ([k containsString:@"Nits"]) return [NSNumber numberWithDouble:nits];
             return [NSNumber numberWithDouble:fuxiLastBrightness];
         }
     } else if ([result isKindOfClass:[NSDictionary class]]) {
         NSDictionary *dict = (NSDictionary *)result;
-        id b = dict[@"Brightness"];
-        id db = dict[@"DisplayBrightness"];
-        const BOOL bZero = [b isKindOfClass:[NSNumber class]] && [(NSNumber *)b doubleValue] < 0.001;
-        const BOOL dbZero = [db isKindOfClass:[NSNumber class]] && [(NSNumber *)db doubleValue] < 0.001;
-        if (bZero || dbZero) {
-            NSMutableDictionary *patched = [dict mutableCopy];
-            NSNumber *val = [NSNumber numberWithDouble:fuxiLastBrightness];
-            if (bZero) patched[@"Brightness"] = val;
-            if (dbZero) patched[@"DisplayBrightness"] = val;
+        NSArray *fracKeys = @[@"Brightness", @"DisplayBrightness", @"DisplayBrightnessSliderPosition", @"BrightnessLevel"];
+        NSArray *nitsKeys = @[@"NitsPhysical", @"Nits", @"DisplayBrightnessNits"];
+        BOOL changed = NO;
+        NSMutableDictionary *patched = nil;
+        for (NSString *fk in fracKeys) {
+            id v = dict[fk];
+            if ([v isKindOfClass:[NSNumber class]] && [(NSNumber *)v doubleValue] < 0.001) {
+                if (!patched) patched = [dict mutableCopy];
+                patched[fk] = [NSNumber numberWithDouble:fuxiLastBrightness];
+                changed = YES;
+            }
+        }
+        for (NSString *nk in nitsKeys) {
+            id v = dict[nk];
+            if ([v isKindOfClass:[NSNumber class]] && [(NSNumber *)v doubleValue] < 0.001) {
+                if (!patched) patched = [dict mutableCopy];
+                patched[nk] = [NSNumber numberWithDouble:nits];
+                changed = YES;
+            }
+        }
+        if (changed) {
             ++fuxiBlCopyFixes;
             return patched;
         }
@@ -547,6 +597,7 @@ static void fuxiObserveBrightnessProp(id keyObj, id propObj) {
             const BOOL on = factor > 0.001;
             fuxiDisplayOn = on;
             if (on) ++fuxiBlOns; else ++fuxiBlOffs;
+            fuxiSendBacklightDiag([NSString stringWithFormat:@"set %@=%@", key, fuxiDescribeVal(propObj)]);
             fuxiSendBacklightU32(@"fuxi-display-power", on ? 1u : 0u);
         }
     } else if ([key isEqualToString:@"DisplayMode"] || [key isEqualToString:@"DisplayPower"] || [key isEqualToString:@"DisplayState"]) {
@@ -555,8 +606,13 @@ static void fuxiObserveBrightnessProp(id keyObj, id propObj) {
             const BOOL on = val != 0;
             fuxiDisplayOn = on;
             if (on) ++fuxiBlOns; else ++fuxiBlOffs;
+            fuxiSendBacklightDiag([NSString stringWithFormat:@"set %@=%lld", key, val]);
             fuxiSendBacklightU32(@"fuxi-display-power", on ? 1u : 0u);
         }
+    } else if ([key hasPrefix:@"Display"] || [key hasPrefix:@"Brightness"] || [key hasPrefix:@"AOD"]) {
+        static int miscLogs = 0;
+        if (__atomic_fetch_add(&miscLogs, 1, __ATOMIC_RELAXED) < 12)
+            fuxiSendBacklightDiag([NSString stringWithFormat:@"set %@=%@", key, fuxiDescribeVal(propObj)]);
     }
 }
 static void fuxiHookBoolGetter(const char *cls, const char *name, int *asked, int *was) {
@@ -572,11 +628,53 @@ static void fuxiHookBoolGetter(const char *cls, const char *name, int *asked, in
     }));
     ++fuxiAodHooks;
 }
+static void fuxiHookNotifyMethods(Class cls, const char *clsName) {
+    if (!cls) return;
+    unsigned int count = 0;
+    Method *list = class_copyMethodList(cls, &count);
+    if (!list) return;
+    NSMutableString *found = [NSMutableString stringWithFormat:@"%s:", clsName];
+    int shown = 0;
+    for (unsigned int i = 0; i < count; ++i) {
+        Method m = list[i];
+        SEL sel = method_getName(m);
+        const char *name = sel_getName(sel);
+        if (!name) continue;
+        const BOOL interesting = strstr(name, "notify") || strstr(name, "Notify") || strstr(name, "Notification") ||
+                                 strstr(name, "copyProp") || strstr(name, "Factor") || strstr(name, "DisplayMode");
+        if (interesting && shown++ < 10) [found appendFormat:@" %s", name];
+        const BOOL isNotif = !strncmp(name, "notifyClientsForProperty", 24) ||
+                             !strncmp(name, "sendNotification", 16) ||
+                             !strncmp(name, "notifyPropertyChanged", 21);
+        if (!isNotif) continue;
+        if (method_getNumberOfArguments(m) != 4) continue;
+        char rtype[16] = "", a2[16] = "", a3[16] = "";
+        method_getReturnType(m, rtype, sizeof rtype);
+        method_getArgumentType(m, 2, a2, sizeof a2);
+        method_getArgumentType(m, 3, a3, sizeof a3);
+        if (rtype[0] != 'v' || a2[0] != '@' || a3[0] != '@') continue;
+        __block void (*orig)(id, SEL, id, id) = (void (*)(id, SEL, id, id))method_getImplementation(m);
+        method_setImplementation(m, imp_implementationWithBlock(^void(id self, id arg0, id arg1) {
+            if (fuxiIsBrightnessKey(arg0)) {
+                orig(self, sel, arg0, fuxiPatchBrightnessResult(arg0, arg1, "notif"));
+            } else if (fuxiIsBrightnessKey(arg1)) {
+                orig(self, sel, fuxiPatchBrightnessResult(arg1, arg0, "notif"), arg1);
+            } else {
+                orig(self, sel, arg0, arg1);
+            }
+        }));
+        ++fuxiBlCopyHooks;
+        fuxiSendBacklightDiag([NSString stringWithFormat:@"hooked %s.%s", clsName, name]);
+    }
+    if (shown) fuxiSendBacklightDiag(found);
+    free(list);
+}
 static void fuxiHookBrightnessProps(void) {
     static BOOL hooked;
     if (hooked) return;
     Class bsi = objc_getClass("BrightnessSystemInternal");
     Class blc = objc_getClass("BLControl");
+    Class cbd = objc_getClass("CBDisplayModuleiOS");
     if (!bsi && !blc) return;
     if (bsi) {
         SEL s3 = sel_registerName("setProperty:forKey:client:");
@@ -605,7 +703,7 @@ static void fuxiHookBrightnessProps(void) {
             __block void *(*orig)(id, SEL, id, id) = (void *(*)(id, SEL, id, id))method_getImplementation(mc3);
             method_setImplementation(mc3, imp_implementationWithBlock(^void *(id self, id key, id client) {
                 id obj = (__bridge_transfer id)orig(self, c3, key, client);
-                id patched = fuxiPatchBrightnessResult(key, obj);
+                id patched = fuxiPatchBrightnessResult(key, obj, "copy");
                 return (__bridge_retained void *)patched;
             }));
             ++fuxiBlCopyHooks;
@@ -616,29 +714,12 @@ static void fuxiHookBrightnessProps(void) {
             __block void *(*orig)(id, SEL, id) = (void *(*)(id, SEL, id))method_getImplementation(mc2);
             method_setImplementation(mc2, imp_implementationWithBlock(^void *(id self, id key) {
                 id obj = (__bridge_transfer id)orig(self, c2, key);
-                id patched = fuxiPatchBrightnessResult(key, obj);
+                id patched = fuxiPatchBrightnessResult(key, obj, "copy");
                 return (__bridge_retained void *)patched;
             }));
             ++fuxiBlCopyHooks;
         }
-        SEL n1 = sel_registerName("notifyClientsForProperty:withKey:");
-        Method mn1 = class_getInstanceMethod(bsi, n1);
-        if (mn1 && method_getNumberOfArguments(mn1) == 4) {
-            __block void (*orig)(id, SEL, id, id) = (void (*)(id, SEL, id, id))method_getImplementation(mn1);
-            method_setImplementation(mn1, imp_implementationWithBlock(^void(id self, id prop, id key) {
-                orig(self, n1, fuxiPatchBrightnessResult(key, prop), key);
-            }));
-            ++fuxiBlCopyHooks;
-        }
-        SEL n2 = sel_registerName("sendNotificationForKey:withValue:");
-        Method mn2 = class_getInstanceMethod(bsi, n2);
-        if (mn2 && method_getNumberOfArguments(mn2) == 4) {
-            __block void (*orig)(id, SEL, id, id) = (void (*)(id, SEL, id, id))method_getImplementation(mn2);
-            method_setImplementation(mn2, imp_implementationWithBlock(^void(id self, id key, id val) {
-                orig(self, n2, key, fuxiPatchBrightnessResult(key, val));
-            }));
-            ++fuxiBlCopyHooks;
-        }
+        fuxiHookNotifyMethods(bsi, "BSI");
     }
     if (blc) {
         if (!fuxiBlPropHooks) {
@@ -653,16 +734,24 @@ static void fuxiHookBrightnessProps(void) {
                 ++fuxiBlPropHooks;
             }
         }
-        SEL nb = sel_registerName("sendNotificationFor:withValue:");
-        Method mnb = class_getInstanceMethod(blc, nb);
-        if (mnb && method_getNumberOfArguments(mnb) == 4) {
-            __block void (*orig)(id, SEL, id, id) = (void (*)(id, SEL, id, id))method_getImplementation(mnb);
-            method_setImplementation(mnb, imp_implementationWithBlock(^void(id self, id key, id val) {
-                orig(self, nb, key, fuxiPatchBrightnessResult(key, val));
+        SEL cb = sel_registerName("copyPropertyWithKey:client:");
+        Method mcb = class_getInstanceMethod(blc, cb);
+        if (mcb && method_getNumberOfArguments(mcb) == 4) {
+            __block void *(*orig)(id, SEL, id, id) = (void *(*)(id, SEL, id, id))method_getImplementation(mcb);
+            method_setImplementation(mcb, imp_implementationWithBlock(^void *(id self, id key, id client) {
+                id obj = (__bridge_transfer id)orig(self, cb, key, client);
+                id patched = fuxiPatchBrightnessResult(key, obj, "blc-copy");
+                return (__bridge_retained void *)patched;
             }));
             ++fuxiBlCopyHooks;
         }
+        fuxiHookNotifyMethods(blc, "BLC");
     }
+    if (cbd) fuxiHookNotifyMethods(cbd, "CBD");
+    Class cbdisp = objc_getClass("CBDisplayModule");
+    if (cbdisp) fuxiHookNotifyMethods(cbdisp, "CBDisp");
+    Class cbm = objc_getClass("CBModule");
+    if (cbm) fuxiHookNotifyMethods(cbm, "CBM");
     if (fuxiBlPropHooks) hooked = YES;
 }
 static void fuxiHookAod(void) {

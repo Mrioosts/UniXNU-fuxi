@@ -158,6 +158,8 @@ int gAssocResult = kAssocPending;
 bool gAssocModern;
 bool gJoinPending;
 unsigned gScanCursor, gScanning;
+bool gCachedPending;
+uint64_t gCacheClearedMs;
 // When the channels were last scanned on the air and since when the link is up (WifiScanPolicy.h), in ms of the clock that counts sleep.
 sheng_wifi_air gAir;
 uint64_t gLinkUpMs;
@@ -246,8 +248,31 @@ void visible_status(nw_wifi_status &st) {
   }
 }
 
+bool is_bss_stale(uint32_t age_ms, uint64_t now_ms) {
+  if (sheng_wifi_held_stale(age_ms)) return true;
+  const uint64_t cleared = __atomic_load_n(&gCacheClearedMs, __ATOMIC_ACQUIRE);
+  if (cleared && now_ms >= cleared && age_ms > (now_ms - cleared) + 50u) return true;
+  return false;
+}
+int fresh_bss_count() {
+  int fresh = 0; nw_bss_info b; const uint64_t now = continuous_ms();
+  for (int i = 0, n = nw_wifi_bss_count(); i < n; ++i)
+    if (!nw_wifi_bss_get(i, &b) && !is_bss_stale(b.age_ms, now)) ++fresh;
+  return fresh;
+}
 // ---- what the module tells us ----
-void on_scan_done() { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanCursor = 0; post_event(kEvScanDone, nullptr, 0); }
+void on_scan_done() {
+  __atomic_store_n(&gCachedPending, false, __ATOMIC_RELEASE);
+  const bool was = __atomic_exchange_n(&gScanning, 0u, __ATOMIC_ACQ_REL) != 0;
+  gScanCursor = 0;
+  if (!gPower) {
+    log(6, "wifi-net: scan done ignored while power off (was=%u)", was ? 1u : 0u);
+    return;
+  }
+  post_event(kEvScanDone, nullptr, 0);
+  static unsigned doneShown;
+  if (doneShown++ < 200) log(6, "wifi-net: scan done posted (was=%u fresh=%d held=%d)", was ? 1u : 0u, fresh_bss_count(), nw_wifi_bss_count());
+}
 // A scan answered from the cache finishes after the time a short scan takes: answered at once, the daemon asks again straight away.
 thread_call_t gCachedScan;
 void cached_scan_done(thread_call_param_t, thread_call_param_t) { on_scan_done(); }
@@ -623,12 +648,6 @@ void country(char cc[3]) {
   }
 }
 int map_state(unsigned s) { switch (s) { case NW_STA_SCANNING: return 1; case NW_STA_AUTH: return 2; case NW_STA_ASSOC: case NW_STA_KEYS: return 3; case NW_STA_UP: return 4; default: return 0; } }
-int fresh_bss_count() {
-  int fresh = 0; nw_bss_info b;
-  for (int i = 0, n = nw_wifi_bss_count(); i < n; ++i)
-    if (!nw_wifi_bss_get(i, &b) && !sheng_wifi_held_stale(b.age_ms)) ++fresh;
-  return fresh;
-}
 
 int apple80211(bool set, apple80211req &rq) {
   nw_wifi_status st; visible_status(st);
@@ -655,9 +674,11 @@ int apple80211(bool set, apple80211req &rq) {
       gUserJoin = true;
       log(6, "wifi-net: power set %u (len=%u val=%d in=%u/%u/%u)", wantPower ? 1u : 0u, rq.req_len, rq.req_val, in[0], in[1], in[2]);
       if (gCachedScan) thread_call_cancel(gCachedScan);
+      __atomic_store_n(&gCachedPending, false, __ATOMIC_RELEASE);
       const bool wasScanning = __atomic_exchange_n(&gScanning, 0u, __ATOMIC_ACQ_REL) != 0;
       gScanCursor = 0;
       memset(&gAir, 0, sizeof gAir);
+      __atomic_store_n(&gCacheClearedMs, continuous_ms(), __ATOMIC_RELEASE);
       gPower = wantPower;
       if (!wantPower) {
         if (wasScanning) post_event(kEvScanDone, nullptr, 0);
@@ -670,7 +691,9 @@ int apple80211(bool set, apple80211req &rq) {
         }
         nw_wifi_power(false);
         sheng_wifi_wake();
-        for (unsigned waited = 0; waited < 500; waited += 10) {
+        // Allow the Wi-Fi worker thread to finish applying radio-off before returning so a rapid OFF->ON toggle does not race it.
+        IOSleep(100);
+        for (unsigned waited = 100; waited < 500; waited += 10) {
           nw_wifi_status cur; nw_wifi_status_get(&cur);
           if (cur.state == NW_STA_OFF) break;
           IOSleep(10);
@@ -723,12 +746,19 @@ int apple80211(bool set, apple80211req &rq) {
       }
       const int totalHeld = nw_wifi_bss_count();
       const int freshHeld = fresh_bss_count();
-      { static unsigned said; if (said++ < 32) log(6, "wifi-net: scan request: scan type %u, ssid length %u, %d fresh/%d held", scanType, ssidLength, freshHeld, totalHeld); }
-      // The held results are asked for: only answer from cache when non-stale results exist, and always post
+      { static unsigned said; if (said++ < 200) log(6, "wifi-net: scan request: op %d type %u, ssid %u, ch %u, %d fresh/%d held", type, scanType, ssidLength, frequencies, freshHeld, totalHeld); }
+      // The held results are asked for: only answer from cache when non-stale post-power-on results exist, and always post
       // kEvScanDone (because SHENG_WIFI_CAP_SCAN_DONE_EVENT is advertised, iOS 27 wifid waits for kEvScanDone
       // even on scanType == 3; returning 0 without posting kEvScanDone wedges wifid's scan queue).
       if (scanType == kScanTypeCached && freshHeld > 0) {
+        const bool onAir = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0 && !__atomic_load_n(&gCachedPending, __ATOMIC_ACQUIRE);
+        if (onAir) {
+          gScanCursor = 0;
+          log(6, "wifi-net: scan type 3 while on-air scan running (%d fresh)", freshHeld);
+          return 0;
+        }
         if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
+        __atomic_store_n(&gCachedPending, true, __ATOMIC_RELEASE);
         __atomic_store_n(&gScanning, 1u, __ATOMIC_RELEASE);
         gScanCursor = 0; gResultsShown = 24;
         uint64_t at; clock_interval_to_deadline(20, kMillisecondScale, &at);
@@ -745,7 +775,11 @@ int apple80211(bool set, apple80211req &rq) {
       if (!sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, freshHeld > 0, mhz, frequencies, now)) {
         if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
         static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);
+        __atomic_store_n(&gCachedPending, true, __ATOMIC_RELEASE);
         gScanning = 1; gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
+      // Cancel any pending cached-scan timer before starting a real on-air scan so it never fires a premature kEvScanDone mid-scan.
+      if (gCachedScan) thread_call_cancel(gCachedScan);
+      __atomic_store_n(&gCachedPending, false, __ATOMIC_RELEASE);
       // (a request that meets a scan under way is merged into it by the module, and its own channels may not be visited)
       const bool merged = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0;
       gScanning = 1; gScanCursor = 0; gResultsShown = link == ShengWifiLinkNone ? 0 : 24;
@@ -794,8 +828,21 @@ int apple80211(bool set, apple80211req &rq) {
       memset(pass, 0, sizeof pass); memset(&a, 0, sizeof a);
       return r ? EINVAL : 0; }
     case kDisassociate: case kDeauth: log(6, "wifi-net: leave"); disconnect_user(); return 0;
-    case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: return 0;
-    case kAbortScan: return 0;   // accepted; a running scan still runs to its end (seconds) and reports it
+    case kScanCacheClear:
+      __atomic_store_n(&gCacheClearedMs, continuous_ms(), __ATOMIC_RELEASE);
+      gScanCursor = 0;
+      log(6, "wifi-net: scan cache cleared");
+      return 0;
+    case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: return 0;
+    case kAbortScan: {
+      const bool cached = __atomic_exchange_n(&gCachedPending, false, __ATOMIC_ACQ_REL);
+      if (cached) {
+        if (gCachedScan) thread_call_cancel(gCachedScan);
+        if (__atomic_exchange_n(&gScanning, 0u, __ATOMIC_ACQ_REL)) post_event(kEvScanDone, nullptr, 0);
+      }
+      log(6, "wifi-net: abort scan (cached=%u scanning=%u)", cached ? 1u : 0u, __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE));
+      return 0;
+    }
     default: return EOPNOTSUPP;
     }
   }
@@ -829,16 +876,16 @@ int apple80211(bool set, apple80211req &rq) {
     for (uint16_t f : known) { fill_channel(*reinterpret_cast<channel *>(&out.chans.list[n]), f); out.chans.list[n].flags |= 0x80; n++; }
     out.chans.count = n; return copy_out(rq, &out.chans, sizeof out.chans); }
   case kScanResult: {
-    // A held network that has not been heard for a minute is passed over (WifiScanPolicy.h).
-    nw_bss_info b; const int count = nw_wifi_bss_count();
+    // A held network that has not been heard for a minute (or before the last power-off/cache-clear) is passed over.
+    nw_bss_info b; const int count = nw_wifi_bss_count(); const uint64_t now = continuous_ms();
     do {
       if (gScanCursor >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(gScanCursor), &b)) {
         static unsigned drained;
-        if (gScanCursor > 0 && drained++ < 32) log(6, "wifi-net: scan results drained (%u cursor/%d held)", gScanCursor, count);
+        if (gScanCursor > 0 && drained++ < 200) log(6, "wifi-net: scan results drained (%u cursor/%d held)", gScanCursor, count);
         gScanCursor = 0; return EIO;
       }   // after the last record
       gScanCursor++;
-    } while (sheng_wifi_held_stale(b.age_ms));
+    } while (is_bss_stale(b.age_ms, now));
     fill_result(out.res, b, rq.req_len);
     if (gResultsShown < 24) { ++gResultsShown; log(6, "wifi-net: scan result %u: %u MHz, %d dBm, %.*s", gScanCursor, b.freq_mhz, b.signal_dbm, b.ssid_len, reinterpret_cast<const char *>(b.ssid)); }
     return copy_out(rq, &out.res, sizeof out.res); }

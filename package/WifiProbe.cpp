@@ -745,10 +745,14 @@ void pLog(int level, const char *line) {
     const uint32_t i = __atomic_fetch_add(const_cast<uint32_t *>(&native_wifi_text_n), 1u, __ATOMIC_RELAXED) % 512;
     snprintf(native_wifi_text[i], sizeof native_wifi_text[i], "%u %d %.100s", static_cast<uint32_t>(now - first), level, line);
     // fuxi probe: this board has no sheng log reader; the notes (level <= 6, first 400) also go to the serial console.
-    // Round 13: Apple80211 request lines (the bulk) have their own cap so ath12k scan and WMI lines (level <= 7) still reach serial.
-    static uint32_t fuxiPrinted, fuxiRequests;
+    // Keep level <= 6 operational logs on serial without letting level 7 regd/beacon chatter exhaust the cap.
+    static uint32_t fuxiPrinted, fuxiRequests, fuxiScanRows;
     const bool request = has(line, "wifi-net: request");
-    if (request ? (level <= 6 && fuxiRequests++ < 60) : (level <= 7 && fuxiPrinted++ < 1500)) printf("[fuxi-wifi] %s\n", native_wifi_text[i]);
+    const bool scanRow = has(line, "wifi-net: scan result ");
+    if (request ? (level <= 6 && fuxiRequests++ < 60)
+                : scanRow ? (level <= 6 && fuxiScanRows++ < 40)
+                          : (level <= 6 && fuxiPrinted++ < 4000))
+        printf("[fuxi-wifi] %s\n", native_wifi_text[i]);
     if (level <= 6) {
         const uint32_t j = __atomic_fetch_add(const_cast<uint32_t *>(&native_wifi_note_n), 1u, __ATOMIC_RELAXED) % 128;
         memcpy(native_wifi_note[j], native_wifi_text[i], sizeof native_wifi_note[j]);
