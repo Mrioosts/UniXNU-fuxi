@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+"""Fast local pre-push gate for UniXNU-fuxi to catch avoidable CI failures before pushing.
+
+Checks:
+  1. board.toml / profile.toml / manifests sanity (kernel_args < 1000 B, text_fixups, unixnu partition guard)
+  2. Real sequential XNU patch application (all patches from `unixnu release --check --no-deps` against local xnu feed)
+  3. Python scripts syntax (`py_compile`) + AST undefined-name / missing-import & known-CI-pitfall scanner
+  4. Device tree compilation (`dtc` on dts/fuxi.dts)
+  5. Host C/C++ ASan/UBSan unit tests (Audio HAL math + Wi-Fi state machine + Wi-Fi protocol)
+  6. Cross-archive symbol hygiene & build script file references
+  7. Porting record check (`porting-record.py check`)
+"""
+import argparse
+import ast
+import builtins
+import json
+import os
+from pathlib import Path
+import py_compile
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+
+DEVICE = Path(__file__).resolve().parents[1]
+DEFAULT_UNIXNU = DEVICE.parent / 'UniXNU'
+
+
+class CheckFailure(RuntimeError):
+    pass
+
+
+def step(title):
+    print(f'\n==> {title}')
+
+
+def run_cmd(cmd, cwd=None, capture=True):
+    res = subprocess.run(cmd, cwd=cwd, text=True, capture_output=capture)
+    if res.returncode != 0:
+        out = ''
+        if capture:
+            out = (res.stdout or '') + (res.stderr or '')
+        raise CheckFailure(f'Command failed ({res.returncode}): {" ".join(map(str, cmd))}\n{out[-3000:]}')
+    return res.stdout if capture else ''
+
+
+def check_configs():
+    step('1. Configs, boot-args budget & firmware manifests')
+    board = tomllib.loads((DEVICE / 'board.toml').read_text())
+    profile = tomllib.loads((DEVICE / 'os-profiles/ios-27.0.1-24A446-v57ap/profile.toml').read_text())
+    tomllib.loads((DEVICE / 'feeds.toml').read_text())
+
+    kernel_args = board['payload']['kernel_args']
+    cmdline = ' '.join(kernel_args)
+    if len(cmdline) >= 1000:
+        raise CheckFailure(f'board.toml kernel_args too long: {len(cmdline)} bytes (limit < 1000)')
+    if 'vermeer-root-partition=unixnu' not in kernel_args:
+        raise CheckFailure('board.toml missing vermeer-root-partition=unixnu (safety guard against Android userdata)')
+    if board.get('userdata', {}).get('first_lba', 0) < 87630592:
+        raise CheckFailure('board.toml [userdata].first_lba overlaps Android userdata (< 87630592)')
+
+    fixup_re = re.compile(r'^[A-Za-z0-9._-]+,[0-9a-fA-F]+,[0-9a-fA-F]{8},[0-9a-fA-F]{8}$')
+    for fx in board['payload'].get('text_fixups', []):
+        if not fixup_re.fullmatch(fx):
+            raise CheckFailure(f'Malformed text_fixup in board.toml: {fx!r}')
+
+    for item in board['kernel'].get('archives', []):
+        if item.startswith('device:'):
+            rel = item.split(':', 1)[1].split()[0]
+            if not (DEVICE / rel).is_file():
+                raise CheckFailure(f'Missing device archive script in board.toml: {rel}')
+
+    for mf in sorted((DEVICE / 'firmware').glob('*/manifest.json')):
+        data = json.loads(mf.read_text())
+        if not data.get('files'):
+            raise CheckFailure(f'Empty firmware manifest: {mf}')
+        for name, entry in data['files'].items():
+            if not re.fullmatch(r'[0-9a-f]{64}', entry.get('sha256', '')) or entry.get('bytes', 0) <= 0:
+                raise CheckFailure(f'Invalid manifest entry {name} in {mf}')
+
+    if profile.get('adt', {}).get('product', {}).get('audio', {}).get('u32', {}).get('acoustic-id') != 8023:
+        raise CheckFailure('profile.toml missing [adt.product.audio.u32] acoustic-id = 8023')
+
+    print(f'  OK: kernel_args={len(cmdline)}/1000 B, {len(board["payload"].get("text_fixups", []))} text_fixups, manifests valid')
+
+
+def check_patches(unixnu):
+    step('2. Full XNU patch stack validation (release --check + git apply --stat + optional live apply)')
+    out = run_cmd([str(unixnu / 'unixnu'), 'release', '--device', str(DEVICE), '--check', '--no-deps'], cwd=unixnu)
+    patches = []
+    for line in out.splitlines():
+        m = re.match(r'^== patch \d+\s+(.+\.patch)\s*$', line)
+        if m:
+            patches.append(Path(m.group(1)))
+    if not patches:
+        raise CheckFailure('Could not parse patch list from unixnu release --check')
+
+    # Validate every patch in the full stack (arch + soc + os + device) with `git apply --stat`
+    # to catch corrupt patches and mismatched hunk line counts (commits b24f385, dae7bcc).
+    for idx, p in enumerate(patches, 1):
+        res = subprocess.run(['git', 'apply', '--stat', str(p)], cwd=DEVICE, text=True, capture_output=True)
+        if res.returncode != 0:
+            raise CheckFailure(f'Patch {idx:02d} failed git apply --stat: {p}\n{res.stdout}{res.stderr}')
+
+    # If a populated local xnu checkout exists, also verify sequential `git apply` on touched files.
+    xnu_repo = None
+    for cand in sorted((unixnu / 'out/feeds').glob('xnu-*')):
+        if subprocess.run(['git', '-C', str(cand), 'rev-parse', '--verify', 'HEAD'],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            xnu_repo = cand
+            break
+
+    if xnu_repo is None:
+        print(f'  OK: all {len(patches)} XNU patches passed release --check and git apply --stat (no local xnu HEAD for live apply)')
+        return
+
+    touched = set()
+    for p in patches:
+        for line in p.read_text(errors='replace').splitlines():
+            if line.startswith('--- a/'):
+                rel = line[6:].split('\t', 1)[0].strip()
+                if rel and rel != '/dev/null':
+                    touched.add(rel)
+
+    with tempfile.TemporaryDirectory(prefix='fuxi-patch-check-') as td:
+        root = Path(td)
+        for rel in sorted(touched):
+            res = subprocess.run(['git', '-C', str(xnu_repo), 'show', f'HEAD:{rel}'], capture_output=True)
+            if res.returncode == 0:
+                dst = root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(res.stdout)
+        for idx, p in enumerate(patches, 1):
+            res = subprocess.run(['git', 'apply', str(p)], cwd=root, text=True, capture_output=True)
+            if res.returncode != 0:
+                raise CheckFailure(
+                    f'Patch {idx:02d} failed real git apply: {p}\n{res.stdout}{res.stderr}'
+                )
+    print(f'  OK: all {len(patches)} XNU patches applied cleanly against {xnu_repo.name} ({len(touched)} files)')
+
+
+class ScopeAnalyzer(ast.NodeVisitor):
+    """Minimal zero-dependency undefined-name detector for build scripts."""
+
+    BUILTINS = set(dir(builtins)) | {'__file__', '__name__', '__doc__', '__package__', '__spec__'}
+
+    def __init__(self, path):
+        self.path = path
+        self.scopes = [set(self.BUILTINS)]
+        self.pending_reads = []
+        self.errors = []
+
+    def define(self, name):
+        self.scopes[-1].add(name)
+
+    def define_target(self, node):
+        if isinstance(node, ast.Name):
+            self.define(node.id)
+        elif isinstance(node, (ast.Tuple, ast.List)):
+            for elt in node.elts:
+                self.define_target(elt)
+        elif isinstance(node, ast.Starred):
+            self.define_target(node.value)
+
+    def _collect_locals(self, body):
+        """Collect all names bound in a function/module body before analyzing inner reads."""
+        names = set()
+
+        def walk_block(stmts):
+            for s in stmts:
+                if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    names.add(s.name)
+                elif isinstance(s, ast.Import):
+                    for a in s.names:
+                        names.add(a.asname or a.name.split('.')[0])
+                elif isinstance(s, ast.ImportFrom):
+                    for a in s.names:
+                        if a.name != '*':
+                            names.add(a.asname or a.name)
+                elif isinstance(s, ast.Assign):
+                    for t in s.targets:
+                        self._gather_target(t, names)
+                elif isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name):
+                    names.add(s.target.id)
+                elif isinstance(s, (ast.For, ast.AsyncFor)):
+                    self._gather_target(s.target, names)
+                    walk_block(s.body)
+                    walk_block(s.orelse)
+                elif isinstance(s, (ast.With, ast.AsyncWith)):
+                    for item in s.items:
+                        if item.optional_vars is not None:
+                            self._gather_target(item.optional_vars, names)
+                    walk_block(s.body)
+                elif isinstance(s, ast.If):
+                    walk_block(s.body)
+                    walk_block(s.orelse)
+                elif isinstance(s, ast.While):
+                    walk_block(s.body)
+                    walk_block(s.orelse)
+                elif isinstance(s, ast.Try):
+                    walk_block(s.body)
+                    for h in s.handlers:
+                        if h.name:
+                            names.add(h.name)
+                        walk_block(h.body)
+                    walk_block(s.orelse)
+                    walk_block(s.finalbody)
+                elif isinstance(s, (ast.Global, ast.Nonlocal)):
+                    names.update(s.names)
+
+        walk_block(body)
+        return names
+
+    def _gather_target(self, node, names):
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+        elif isinstance(node, (ast.Tuple, ast.List)):
+            for e in node.elts:
+                self._gather_target(e, names)
+        elif isinstance(node, ast.Starred):
+            self._gather_target(node.value, names)
+
+    def visit_Module(self, node):
+        # First pre-register top-level defs/imports/assignments (since functions call later functions).
+        self.scopes[-1].update(self._collect_locals(node.body))
+        for stmt in node.body:
+            self.visit(stmt)
+
+    def visit_FunctionDef(self, node):
+        for d in node.decorator_list:
+            self.visit(d)
+        for default in node.args.defaults + [d for d in node.args.kw_defaults if d is not None]:
+            self.visit(default)
+        params = set()
+        for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+            params.add(a.arg)
+        if node.args.vararg:
+            params.add(node.args.vararg.arg)
+        if node.args.kwarg:
+            params.add(node.args.kwarg.arg)
+        local_scope = params | self._collect_locals(node.body)
+        self.scopes.append(local_scope)
+        for stmt in node.body:
+            self.visit(stmt)
+        self.scopes.pop()
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_ClassDef(self, node):
+        for d in node.decorator_list:
+            self.visit(d)
+        for b in node.bases:
+            self.visit(b)
+        self.scopes.append(self._collect_locals(node.body))
+        for stmt in node.body:
+            self.visit(stmt)
+        self.scopes.pop()
+
+    def visit_Lambda(self, node):
+        params = {a.arg for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs}
+        if node.args.vararg:
+            params.add(node.args.vararg.arg)
+        if node.args.kwarg:
+            params.add(node.args.kwarg.arg)
+        self.scopes.append(params)
+        self.visit(node.body)
+        self.scopes.pop()
+
+    def _visit_comp(self, generators, exprs):
+        self.scopes.append(set())
+        for gen in generators:
+            self.visit(gen.iter)
+            self.define_target(gen.target)
+            for cond in gen.ifs:
+                self.visit(cond)
+        for e in exprs:
+            self.visit(e)
+        self.scopes.pop()
+
+    def visit_ListComp(self, node):
+        self._visit_comp(node.generators, [node.elt])
+
+    def visit_SetComp(self, node):
+        self._visit_comp(node.generators, [node.elt])
+
+    def visit_GeneratorExp(self, node):
+        self._visit_comp(node.generators, [node.elt])
+
+    def visit_DictComp(self, node):
+        self._visit_comp(node.generators, [node.key, node.value])
+
+    def visit_NamedExpr(self, node):
+        self.visit(node.value)
+        self.define(node.target.id)
+
+    def visit_ImportFrom(self, node):
+        if any(a.name == '*' for a in node.names):
+            # Star import suppresses undefined checks in this scope.
+            self.scopes[-1].add('*')
+
+    def visit_Name(self, node):
+        if isinstance(node.ctx, ast.Load):
+            if any('*' in sc or node.id in sc for sc in self.scopes):
+                return
+            self.errors.append(f'{self.path}:{node.lineno}: undefined name {node.id!r}')
+
+
+def check_python_scripts():
+    step('3. Python scripts compile + AST undefined-name & CI-pitfall audit')
+    scripts = sorted((DEVICE / 'scripts').glob('*.py'))
+    errors = []
+    for path in scripts:
+        py_compile.compile(str(path), doraise=True)
+        src = path.read_text()
+        tree = ast.parse(src, filename=str(path))
+        analyzer = ScopeAnalyzer(path.relative_to(DEVICE))
+        analyzer.visit(tree)
+        errors.extend(analyzer.errors)
+        # Guard against uncaptured run(..., text=True) returning None (commit 1f6393c).
+        if re.search(r"def run\([^)]*\btext\s*=\s*False\b[^)]*\):", src):
+            if 'capture_output' not in src:
+                errors.append(f'{path.relative_to(DEVICE)}: run(..., text=...) helper missing capture_output')
+        # Guard against clang -g emitting .dSYM inside codesigned userland bundles (commit ea84505).
+        if path.name == 'build-audio-hal.py' and "'-g'" in src:
+            errors.append(f'{path.relative_to(DEVICE)}: forbidden -g flag in codesigned HAL bundle build')
+    if errors:
+        raise CheckFailure('\n'.join(errors))
+    print(f'  OK: {len(scripts)} Python scripts compiled and passed AST audit')
+
+
+def check_dts(unixnu):
+    step('4. Device tree compilation (dts/fuxi.dts)')
+    dtc = shutil.which('dtc')
+    if not dtc:
+        print('  WARN: dtc not installed; skipping DTB compile check')
+        return
+    soc_feeds = sorted((unixnu / 'out/feeds').glob('UniXNU-sm8550-common-*'))
+    if not soc_feeds:
+        raise CheckFailure('Missing UniXNU-sm8550-common feed for DTS include directory')
+    with tempfile.TemporaryDirectory(prefix='fuxi-dtc-') as td:
+        dtb = Path(td) / 'fuxi.dtb'
+        run_cmd([dtc, '-I', 'dts', '-O', 'dtb', '-i', str(soc_feeds[-1] / 'dts'),
+                 str(DEVICE / 'dts/fuxi.dts'), '-o', str(dtb)])
+        print(f'  OK: dts/fuxi.dts compiled cleanly ({dtb.stat().st_size} bytes)')
+
+
+def check_host_tests():
+    step('5. Host C/C++ ASan/UBSan unit tests')
+    clang = shutil.which('clang')
+    clangxx = shutil.which('clang++')
+    if not clang or not clangxx:
+        raise CheckFailure('clang / clang++ required for host unit tests')
+    with tempfile.TemporaryDirectory(prefix='fuxi-host-tests-') as td:
+        out = Path(td)
+        tests = [
+            ([clang, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+              '-I', str(DEVICE / 'hal'), str(DEVICE / 'hal/tests/sheng_hal_math_host.c'), '-lm', '-o', str(out / 't_hal')],
+             out / 't_hal'),
+            ([clangxx, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+              '-I', str(DEVICE / 'package'), str(DEVICE / 'package/tests/wifi_state_machine_host.cpp'), '-o', str(out / 't_wsm')],
+             out / 't_wsm'),
+            ([clangxx, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+              '-I', str(DEVICE / 'package'), str(DEVICE / 'package/tests/wifi_protocol_host.cpp'), '-o', str(out / 't_wp')],
+             out / 't_wp'),
+        ]
+        for cc, exe in tests:
+            run_cmd(cc)
+            msg = run_cmd([str(exe)]).strip()
+            print(f'  {msg}')
+
+
+def check_symbol_hygiene():
+    step('6. Cross-archive symbol & source reference hygiene')
+    # Verify Sm8550Gcc.c vs build-fuxi-legacy-display-27.py do not both define strong sm8550_gcc_update32.
+    legacy = (DEVICE / 'scripts/build-fuxi-legacy-display-27.py').read_text()
+    qbt = (DEVICE / 'scripts/build-qca-bluetooth.py').read_text()
+    if 'bool sm8550_gcc_update32(' in legacy and 'Sm8550Gcc.c' in qbt:
+        raise CheckFailure('Duplicate strong sm8550_gcc_update32 in build-fuxi-legacy-display-27.py and Sm8550Gcc.c')
+    if 'Sm8550Gcc.c' in qbt and '--weaken-symbol=_sm8550_apps_smmu_lock' not in qbt:
+        raise CheckFailure('build-qca-bluetooth.py must weaken _sm8550_apps_smmu_lock/unlock on Sm8550Gcc.o')
+
+    # Check every pkg / '<file>' reference in build-fuxi-*.py exists in package/.
+    missing = []
+    for script in sorted((DEVICE / 'scripts').glob('build-fuxi-*.py')):
+        text = script.read_text()
+        for m in re.finditer(r"pkg\s*/\s*'([^']+)'", text):
+            if not (DEVICE / 'package' / m.group(1)).is_file():
+                missing.append(f'{script.name}: missing package/{m.group(1)}')
+    if missing:
+        raise CheckFailure('\n'.join(missing))
+    print('  OK: no duplicate GCC/SMMU locks and all referenced package/ sources exist')
+
+
+def check_porting_record(unixnu, base):
+    step(f'7. Porting record check (base={base})')
+    out = run_cmd([sys.executable, str(unixnu / 'scripts/porting-record.py'), 'check',
+                   '--device', str(DEVICE), '--base', base]).strip()
+    print(f'  {out}')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--unixnu', type=Path, default=DEFAULT_UNIXNU)
+    parser.add_argument('--base', default='HEAD~1', help='Git base ref for porting-record.py check')
+    parser.add_argument('--skip-porting-record', action='store_true')
+    args = parser.parse_args()
+
+    t0 = time.monotonic()
+    unixnu = args.unixnu.expanduser().resolve()
+    try:
+        check_configs()
+        check_patches(unixnu)
+        check_python_scripts()
+        check_dts(unixnu)
+        check_host_tests()
+        check_symbol_hygiene()
+        if not args.skip_porting_record:
+            check_porting_record(unixnu, args.base)
+    except CheckFailure as exc:
+        print(f'\nFAIL: {exc}', file=sys.stderr)
+        raise SystemExit(1)
+
+    print(f'\nALL PRE-PUSH CHECKS PASSED in {time.monotonic() - t0:.2f}s')
+
+
+if __name__ == '__main__':
+    main()
