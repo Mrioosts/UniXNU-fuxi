@@ -26,6 +26,7 @@ extern "C" void fuxi_backlight_probe(void);
 extern "C" void sheng_wifi_probe(void);   // WifiProbe.cpp, boot-arg wifi=N (own thread)
 extern "C" void sheng_adsp_probe(void);   // AdspProbe.cpp, boot-arg adsp=1 (survey) / adsp=2 (DSP + GLINK)
 extern "C" void sheng_battery_probe(void); // BatteryProbe.cpp, boot-arg battery=1 or adsp=2
+extern "C" void sheng_audio_probe(void);  // AudioProbe.cpp, default audio=3 (serve + 750 Hz test tone; audio=0 disables)
 
 extern "C" {
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
@@ -180,6 +181,7 @@ void native_hid_input_probe(void) {
     sheng_wifi_probe();
     sheng_adsp_probe();      // SM8550 ADSP survey (default adsp=1) or DSP+GLINK (adsp=2), see AdspProbe.cpp
     sheng_battery_probe();   // IOPMPowerSource over PMIC GLINK (adsp=2 or battery=1), see BatteryProbe.cpp
+    sheng_audio_probe();     // Dual CS35L41 + AudioReach + ShengAudio service (default audio=3; audio=0 disables), see AudioProbe.cpp
     native_hid_load_status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
     if (!native_hid_load_status)
         native_hid_matching_load_status = OSKext::loadKextWithIdentifier("com.apple.iokit.IOHIDEventDriver",

@@ -334,19 +334,25 @@ def main():
     wifi_objects += [Path(line.split(' ', 1)[1]) for line in subprocess.check_output(['python3', str(ROOT / 'scripts/build-ath12k-wifi.py'), str(wifi_dir), str(OUT / 'ath12k-wifi')], timeout=3600,
                                                                  text=True).splitlines() if line.startswith('OBJ ')]
 
-    # ADSP + PMIC GLINK Battery (AdspProbe.cpp default adsp=1 read-only survey; adsp=2 brings up DSP + GLINK + ShengBattery).
-    # ShengBattery registers its IOPMPowerSource subclass late from BatteryProbe.cpp between preModLoad and postModLoad.
+    # ADSP + PMIC GLINK Battery + Audio (AdspProbe.cpp default adsp=2; BatteryProbe.cpp; AudioProbe.cpp default audio=3).
+    # ShengBattery and ShengAudioService register their IOKit subclasses late between preModLoad and postModLoad.
     adsp_inc = ['-I', pkg, '-Wno-error', '-w']
     compile_from_record(cxx_rec, pkg / 'AdspProbe.cpp', OUT / 'AdspProbe.o', extra=adsp_inc, is_cpp=True)
     compile_from_record(cxx_rec, pkg / 'BatteryProbe.cpp', OUT / 'BatteryProbe.o', extra=adsp_inc, is_cpp=True)
     compile_from_record(cxx_rec, pkg / 'ShengBattery.cpp', OUT / 'ShengBattery.o', extra=adsp_inc, is_cpp=True)
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
          '--globalize-symbol=__GLOBAL__sub_I_ShengBattery.cpp', OUT / 'ShengBattery.o', OUT / 'ShengBattery.late.o'])
+    compile_from_record(cxx_rec, pkg / 'AudioProbe.cpp', OUT / 'AudioProbe.o', extra=adsp_inc, is_cpp=True)
+    compile_from_record(cxx_rec, pkg / 'ShengAudioService.cpp', OUT / 'ShengAudioService.o', extra=adsp_inc, is_cpp=True)
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_ShengAudioService.cpp', OUT / 'ShengAudioService.o', OUT / 'ShengAudioService.late.o'])
     compile_from_record(bsd_rec, pkg / 'AdspFirmware.c', OUT / 'AdspFirmware.o', extra=adsp_inc, is_cpp=False)
     adsp_battery_objects = [
         OUT / 'AdspProbe.o',
         OUT / 'BatteryProbe.o',
         OUT / 'ShengBattery.late.o',
+        OUT / 'AudioProbe.o',
+        OUT / 'ShengAudioService.late.o',
         OUT / 'AdspFirmware.o',
     ]
     for src in (
@@ -361,6 +367,11 @@ def main():
         pkg / 'ShengBattmgr.c',
         pkg / 'ShengChargeAuth.c',
         pkg / 'FuxiUcsiStubs.c',
+        pkg / 'GeniI2c.c',
+        pkg / 'FuxiCs35l41.c',
+        pkg / 'ShengGpr.c',
+        pkg / 'ShengAudioReach.c',
+        pkg / 'FuxiAudioRt.c',
     ):
         dst = OUT / (src.stem + '.o')
         compile_from_record(c_rec, src, dst, extra=adsp_inc, is_cpp=False)

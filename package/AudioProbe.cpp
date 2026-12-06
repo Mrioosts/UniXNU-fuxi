@@ -37,6 +37,7 @@ extern "C" {
 #include "QcomRpmh.h"
 #include "ShengAudioAbi.h"
 }
+#include "AppsSmmuLock.h"
 #include <IOKit/IOService.h>
 #include <libkern/OSKextLib.h>
 #include <mach/kmod.h>
@@ -45,8 +46,8 @@ extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_audio_service_static_init(void) __asm__("__GLOBAL__sub_I_ShengAudioService.cpp");
 extern "C" void sheng_audio_service_start(void);
 
-extern "C" ShengAdspChannel *sheng_adsp_channel(const char *, uint32_t, uint32_t, int, const ShengAdspClient *, void *) __attribute__((weak_import));
-extern "C" int sheng_adsp_send(ShengAdspChannel *, const void *, uint32_t) __attribute__((weak_import));
+extern "C" ShengAdspChannel *sheng_adsp_channel(const char *, uint32_t, uint32_t, int, const ShengAdspClient *, void *);
+extern "C" int sheng_adsp_send(ShengAdspChannel *, const void *, uint32_t);
 // [0] stage (see the list above, x10 for sub-steps, 60 serving; negative: the step that failed), [1] last DSP status, [2] DSP
 // answers, [3] buffer map handle, [4] periods sent, [5] periods returned, [6] amplifiers identified (bit per amplifier),
 // [7] amplifiers with the PLL locked, [8] amplifiers reporting errors, [9] SMMU result (bit per stream, or an error code << 8),
@@ -117,6 +118,25 @@ void cacheClean(const void *p, size_t len) {
     for (uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~(line - 1), end = reinterpret_cast<uintptr_t>(p) + len; a < end; a += line)
         __asm__ volatile("dc cvac, %0" :: "r"(a) : "memory");
     __asm__ volatile("dsb sy" ::: "memory");
+}
+// On fuxi, gDramBase = 0x8c0000000 so low-DRAM period buffer 0xd0000000 is outside is_dram_addr()/pa_valid(),
+// and XNU maps kIOMapWriteCombineCache as Device-GRE. Neither memset (DC ZVA) nor memcpy (unaligned STP/STR)
+// is legal on ARMv8 Device memory (round 24 panicked here); use strictly aligned volatile stores.
+void zeroDevice(volatile uint8_t *dst, size_t len) {
+    for (; len && ((uintptr_t)dst & 7); --len) *dst++ = 0;
+    for (; len >= 8; len -= 8, dst += 8) *reinterpret_cast<volatile uint64_t *>(dst) = 0;
+    for (; len; --len) *dst++ = 0;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+void copyToDevice(volatile uint8_t *dst, const void *srcPtr, size_t len) {
+    const uint8_t *src = static_cast<const uint8_t *>(srcPtr);
+    for (; len && ((uintptr_t)dst & 7); --len) *dst++ = *src++;
+    for (; len >= 8; len -= 8, dst += 8, src += 8) {
+        uint64_t word;
+        memcpy(&word, src, sizeof word);
+        *reinterpret_cast<volatile uint64_t *>(dst) = word;
+    }
+    for (; len; --len) *dst++ = *src++;
 }
 uint32_t ioRd(void *ctx, uint32_t reg) {return rd32(reinterpret_cast<uintptr_t>(ctx), reg);}
 void ioWr(void *ctx, uint32_t reg, uint32_t value) {wr32(reinterpret_cast<uintptr_t>(ctx), reg, value);}
@@ -314,6 +334,7 @@ bool runProgram(unsigned amp, const Cs35Step *steps, unsigned count, Cs35Run &ru
 // them reset the board every time (i496 to i502, whatever bank or table): the hypervisor does not let the kernel translate them.
 bool setupSmmu() {
     if (!mapRegion(kSmmu, TB_APPS_SMMU_SIZE, gAudio.smmu)) return false;
+    AppsSmmuLock smmuLock;
     struct smmu_io io = {reinterpret_cast<void *>(gAudio.smmu.va), smmuRd, smmuWr};
     int32_t result = 0;
     for (unsigned i = 0; i < sizeof kStreams / sizeof *kStreams; ++i) {
@@ -335,12 +356,12 @@ constexpr uint64_t kLowBuffer = 0xd0000000ULL;
 }  // namespace
 extern "C" unsigned long gPhysBase, gPhysSize;                         // osfmk/arm64: the kernel's physical window
 extern "C" uint64_t kvtophys(uint64_t va);
-extern "C" int native_ram_block_gpu_addon(const uint8_t **, uint64_t *) __attribute__((weak_import));
+extern "C" int native_ram_block_gpu_addon(const uint8_t **, uint64_t *);
 namespace {
 uint64_t gAddonBytes;
 uint64_t fuxiAddonPa() {
     const uint8_t *addon = nullptr;
-    if (!native_ram_block_gpu_addon || !native_ram_block_gpu_addon(&addon, &gAddonBytes) || !addon) {gAddonBytes = 0; return 0;}
+    if (!native_ram_block_gpu_addon(&addon, &gAddonBytes) || !addon) {gAddonBytes = 0; return 0;}
     return kvtophys(reinterpret_cast<uint64_t>(addon));
 }
 uint64_t fuxiAddonBytes() {return gAddonBytes;}
@@ -363,7 +384,7 @@ bool setupBuffer() {
     gAudio.dspAddr = pa | 1ull << 32;
     gAudio.bufferVa = reinterpret_cast<uint8_t *>(gAudio.low.va);
     native_audio_pa = gAudio.bufferPa;
-    memset(gAudio.bufferVa, 0, kBufferBytes);
+    zeroDevice(gAudio.bufferVa, kBufferBytes);
     return true;
 }
 
@@ -614,10 +635,11 @@ void syncCapture() {
 bool submit(uint64_t n) {
     uint8_t b[GPR_MAX_PACKET];
     const uint32_t slot = (uint32_t)(n % kSlots);
-    int16_t *dst = reinterpret_cast<int16_t *>(gAudio.bufferVa + slot * kPeriodBytes);
+    volatile uint8_t *dst = gAudio.bufferVa + slot * kPeriodBytes;
+    int16_t period[kPeriodFrames * kChannels];
     const uint32_t at = (uint32_t)((n * kPeriodFrames) % kRingFrames), head = kRingFrames - at < kPeriodFrames ? kRingFrames - at : kPeriodFrames;
-    memcpy(dst, gAudio.out + at * kChannels, head * kChannels * 2);
-    if (head < kPeriodFrames) memcpy(dst + head * kChannels, gAudio.out, (kPeriodFrames - head) * kChannels * 2);
+    memcpy(period, gAudio.out + at * kChannels, head * kChannels * 2);
+    if (head < kPeriodFrames) memcpy(period + head * kChannels, gAudio.out, (kPeriodFrames - head) * kChannels * 2);
     if (!gAudio.tone) {
         memset(gAudio.out + at * kChannels, 0, head * kChannels * 2);
         if (head < kPeriodFrames) memset(gAudio.out, 0, (kPeriodFrames - head) * kChannels * 2);
@@ -632,16 +654,17 @@ bool submit(uint64_t n) {
         else if ((gAudio.want & ShengAudioOutputRunning) && gAudio.ctl->out_written >= (n + 1) * kPeriodFrames) {
             uint32_t run = 0, longest = 0, loud = 0;
             for (uint32_t i = 0; i < kPeriodFrames; ++i) {
-                const bool quiet = dst[2 * i] == 0 && dst[2 * i + 1] == 0;
+                const bool quiet = period[2 * i] == 0 && period[2 * i + 1] == 0;
                 run = quiet ? run + 1 : 0;
                 if (run > longest) longest = run;
                 if (!quiet) loud++;
             }
             if (longest >= 64 && loud) gAudio.ctl->out_holes = gAudio.ctl->out_holes + 1;
         }
-        notePeak(dst, kPeriodFrames * kChannels, 0);
+        notePeak(period, kPeriodFrames * kChannels, 0);
     }
-    cacheClean(dst, kPeriodBytes);
+    copyToDevice(dst, period, kPeriodBytes);
+    cacheClean(const_cast<const uint8_t *>(gAudio.bufferVa + slot * kPeriodBytes), kPeriodBytes);
     if (!send(b, ar_write(b, sizeof b, kPort, (uint32_t)n, gAudio.dspAddr + slot * kPeriodBytes, gAudio.handle, kPeriodBytes))) return false;
     native_audio_stats[4] = native_audio_stats[4] + 1;
     gAudio.inFlight++;
@@ -736,13 +759,19 @@ void captured(const ArAnswer &a) {
     if (gAudio.capInFlight) gAudio.capInFlight--;
     const uint32_t slot = (uint32_t)((a.address - (gAudio.dspAddr + kCapOffset)) / kCapBytes) % kCapSlots;
     const uint32_t offset = a.offset < kCapBytes ? a.offset & ~1u : 0, bytes = a.data_bytes < kCapBytes - offset ? a.data_bytes : kCapBytes - offset;
-    const int16_t *src = reinterpret_cast<const int16_t *>(gAudio.bufferVa + kCapOffset + slot * kCapBytes + offset);
+    const volatile int16_t *src = reinterpret_cast<const volatile int16_t *>(gAudio.bufferVa + kCapOffset + slot * kCapBytes + offset);
     const uint32_t count = bytes / 2;
     syncCapture();
     const uint64_t t = gAudio.capPos;
-    for (uint32_t i = 0; i < count; ++i) gAudio.in[(t + i) % kRingFrames] = src[i];
-    if (count) notePeak(src, count, 16);
-    gAudio.capPos = t + count;
+    int16_t capTmp[kPeriodFrames];
+    const uint32_t take = count < kPeriodFrames ? count : kPeriodFrames;
+    for (uint32_t i = 0; i < take; ++i) {
+        const int16_t s = src[i];
+        capTmp[i] = s;
+        gAudio.in[(t + i) % kRingFrames] = s;
+    }
+    if (take) notePeak(capTmp, take, 16);
+    gAudio.capPos = t + take;
     gAudio.ctl->in_written = gAudio.capPos;
     if (count < kPeriodFrames) native_audio_sync[3] = native_audio_sync[3] + (1 << 16);
     gAudio.capDone++;
@@ -807,13 +836,13 @@ void playTone() {
 
 // sheng-audio bit 8: an unattended check of the iOS output path. At 150 s of uptime one synthetic power button press locks the screen,
 // and SpringBoard plays its lock sound through the audio server, the plug-in and this service; [audio-service] then counts the requests.
-extern "C" bool sheng_buttons_press(uint32_t mask, uint32_t ms) __attribute__((weak_import));
+extern "C" bool sheng_buttons_press(uint32_t mask, uint32_t ms);
 void lockSoundThread(void *, wait_result_t) {
     uint64_t up = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &up);
     const uint64_t at = 150ull * 1000000000ull;
     if (up < at) IOSleep((uint32_t)((at - up) / 1000000ull));
-    native_audio_service[6] = sheng_buttons_press && sheng_buttons_press(1u << 1, 150) ? 1 : -1;
+    native_audio_service[6] = sheng_buttons_press(1u << 1, 150) ? 1 : -1;
 }
 
 bool openGraphs() {
@@ -1009,7 +1038,7 @@ bool micStream(uint8_t dev, uintptr_t tx, uintptr_t m) {
         if (a.opcode == AR_OP_READ_DONE) {
             native_mic_capture[1] = (int32_t)a.status;
             const uint32_t slot = (uint32_t)((a.address - (gAudio.dspAddr + kCapOffset)) / kCapBytes) % kCapSlots;
-            const int16_t *p = reinterpret_cast<const int16_t *>(gAudio.bufferVa + kCapOffset + slot * kCapBytes);
+            const volatile int16_t *p = reinterpret_cast<const volatile int16_t *>(gAudio.bufferVa + kCapOffset + slot * kCapBytes);
             const uint32_t count = (a.data_bytes ? a.data_bytes : kCapBytes) / 2;
             for (uint32_t i = 0; i < count && i < kPeriodFrames; ++i) {
                 const int32_t v = p[i] < 0 ? -p[i] : p[i];
@@ -1144,6 +1173,8 @@ bool publishService() {
 
 void audioThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "sheng-audio");
+    // Let UFS, touch, and Wi-Fi bring-up settle while still registering adsp_apps before AdspProbe boots ADSP at 20 s.
+    IOSleep(5000);
     const uint64_t start = nowMs();
     stage(10);
     if (!setupBuffer() || !setupShared()) {fail(10); return;}
@@ -1284,9 +1315,9 @@ void audioLogThread(void *, wait_result_t) {
 
 extern "C" void sheng_audio_probe(void) {
     unsigned mode = 0;
-    // fuxi iOS 27: on by default (serve, mode 1; the command line is full); audio=0 turns it off
-    // round 25: off by default (round 24 panicked after its period buffer at 0xd0000000, unreserved on fuxi); audio=1 turns it on
-    if (!PE_parse_boot_argn("audio", &mode, sizeof mode)) mode = 0;
+    // fuxi Audio Step 1: default mode=3 (serve + 1500 ms 750 Hz -30 dB speaker test tone) after Device-GRE fix
+    // on low-DRAM period buffer 0xd0000000 (zeroDevice/copyToDevice); audio=0 disables, audio=1 skips tone.
+    if (!PE_parse_boot_argn("audio", &mode, sizeof mode)) mode = 3;
     if (!mode || mode > 15 || native_audio_stats[0]) return;
     gAudio.mode = mode;
     gAudio.toneMs = (mode & 2) ? 1500 : 0;
@@ -1294,7 +1325,6 @@ extern "C" void sheng_audio_probe(void) {
     PE_parse_boot_argn("audio-tone-ms", &gAudio.toneMs, sizeof gAudio.toneMs);
     PE_parse_boot_argn("audio-atten", &gAudio.atten, sizeof gAudio.atten);
     native_audio_stats[0] = 1;
-    if (!sheng_adsp_channel || !sheng_adsp_send) {fail(1); return;}
     gAudio.lock = IOLockAlloc();
     gAudio.ringLock = IOSimpleLockAlloc();
     if (!gAudio.lock || !gAudio.ringLock) {fail(2); return;}
