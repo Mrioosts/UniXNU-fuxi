@@ -281,7 +281,6 @@ static void fuxiResetIfNeeded(id self) {
 }
 // Round 16+: on this rounded-corner punch-hole panel, nudge leading/trailing regions inward and slightly down so time and
 // battery/Wi-Fi clear the corner radius without crowding the center punch-hole (gentler on 375pt Split1125 canvas).
-struct FuxiAffine { double a, b, c, d, tx, ty; };
 static int fuxiNudged;
 static void fuxiNudgeRegions(id bar) {
     SEL regionsSel = sel_registerName("regions");
@@ -309,7 +308,7 @@ static void fuxiNudgeRegions(id bar) {
         Class viewClass = objc_getClass("UIView");
         SEL setTransform = sel_registerName("setTransform:");
         if (!view || !viewClass || ![view isKindOfClass:viewClass] || ![view respondsToSelector:setTransform]) continue;
-        FuxiAffine move = {1, 0, 0, 1, dx, magY};
+        struct FuxiAffine { double a, b, c, d, tx, ty; } move = {1, 0, 0, 1, dx, magY};
         ((void (*)(id, SEL, struct FuxiAffine))objc_msgSend)(view, setTransform, move);
         ++fuxiNudged;
     }
@@ -464,168 +463,6 @@ static void *fuxiStatusBarReport(void *unused) {
     for (;;) {
         char name[64];
         snprintf(name, sizeof name, "fx A%d %s g%d h%.0f l%.0f", fuxiAllocSwaps, fuxiLiveProvider, fuxiNudged, fuxiBarH, fuxiLead);
-        pthread_setname_np(name);
-        sleep(5);
-    }
-    return NULL;
-}
-// Keyboard bottom dock (UIKeyboardDockView / UIKeyboardDockItemButton): on V57AP with artwork-device-subtype=2436,
-// UIKit places the globe button (leftDockItem) ~25-30 pt too far left so its left half clips at x=0 on portrait screens.
-// Measure its window-space bounds after layoutSubviews and nudge it cleanly under the "123" key (left edge ~26 pt).
-static int fuxiKbdHooks, fuxiKbdAdjCount;
-static double fuxiKbdDockW, fuxiKbdDockX, fuxiKbdBtnX, fuxiKbdBtnW, fuxiKbdImgX, fuxiKbdDx;
-static void (*fuxiOriginalDockLayout)(id, SEL);
-static void (*fuxiOriginalDockBtnLayout)(id, SEL);
-static id fuxiFindDockImageView(id root, Class imgCls, int depth) {
-    if (!root || !imgCls || depth > 2) return nil;
-    SEL hiddenSel = sel_registerName("isHidden");
-    SEL boundsSel = @selector(bounds);
-    if ([root isKindOfClass:imgCls]) {
-        BOOL hidden = [root respondsToSelector:hiddenSel] ? ((BOOL (*)(id, SEL))objc_msgSend)(root, hiddenSel) : NO;
-        if (!hidden && [root respondsToSelector:boundsSel]) {
-            CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(root, boundsSel);
-            if (b.size.width > 1.0 && b.size.height > 1.0) return root;
-        }
-    }
-    SEL subsSel = sel_registerName("subviews");
-    if (![root respondsToSelector:subsSel]) return nil;
-    NSArray *subs = ((id (*)(id, SEL))objc_msgSend)(root, subsSel);
-    if (![subs isKindOfClass:[NSArray class]]) return nil;
-    for (id sub in subs) {
-        id found = fuxiFindDockImageView(sub, imgCls, depth + 1);
-        if (found) return found;
-    }
-    return nil;
-}
-static void fuxiAdjustKeyboardDock(id dock) {
-    static BOOL inAdjust;
-    if (inAdjust || !dock) return;
-    SEL boundsSel = @selector(bounds);
-    SEL frameSel = sel_registerName("frame");
-    SEL leftSel = sel_registerName("leftDockItem");
-    SEL btnSel = sel_registerName("button");
-    SEL viewSel = sel_registerName("view");
-    SEL winSel = sel_registerName("window");
-    SEL convSel = sel_registerName("convertRect:toView:");
-    SEL setTxSel = sel_registerName("setTransform:");
-    SEL setClipSel = sel_registerName("setClipsToBounds:");
-    SEL hiddenSel = sel_registerName("isHidden");
-    if (![dock respondsToSelector:boundsSel] || ![dock respondsToSelector:leftSel]) return;
-    CGRect dockBounds = ((CGRect (*)(id, SEL))objc_msgSend)(dock, boundsSel);
-    if (dockBounds.size.width < 300.0 || dockBounds.size.width > 440.0) return;
-    id leftItem = ((id (*)(id, SEL))objc_msgSend)(dock, leftSel);
-    if (!leftItem) return;
-    id btn = [leftItem respondsToSelector:btnSel] ? ((id (*)(id, SEL))objc_msgSend)(leftItem, btnSel) : nil;
-    if (!btn && [leftItem respondsToSelector:viewSel]) btn = ((id (*)(id, SEL))objc_msgSend)(leftItem, viewSel);
-    Class viewCls = objc_getClass("UIView");
-    if (!btn || !viewCls || ![btn isKindOfClass:viewCls] || ![btn respondsToSelector:setTxSel]) return;
-    if ([btn respondsToSelector:hiddenSel] && ((BOOL (*)(id, SEL))objc_msgSend)(btn, hiddenSel)) return;
-    inAdjust = YES;
-    struct FuxiAffine ident = {1, 0, 0, 1, 0, 0};
-    ((void (*)(id, SEL, struct FuxiAffine))objc_msgSend)(btn, setTxSel, ident);
-    id imgView = nil;
-    SEL imgViewSel = sel_registerName("imageView");
-    Class imgCls = objc_getClass("UIImageView");
-    if ([btn respondsToSelector:imgViewSel]) {
-        id iv = ((id (*)(id, SEL))objc_msgSend)(btn, imgViewSel);
-        if (iv && [iv respondsToSelector:boundsSel]) {
-            CGRect ib = ((CGRect (*)(id, SEL))objc_msgSend)(iv, boundsSel);
-            if (ib.size.width > 1.0 && ib.size.height > 1.0) imgView = iv;
-        }
-    }
-    if (!imgView && imgCls) imgView = fuxiFindDockImageView(btn, imgCls, 0);
-    if (imgView && [imgView respondsToSelector:setTxSel])
-        ((void (*)(id, SEL, struct FuxiAffine))objc_msgSend)(imgView, setTxSel, ident);
-
-    id win = [dock respondsToSelector:winSel] ? ((id (*)(id, SEL))objc_msgSend)(dock, winSel) : nil;
-    CGRect btnBounds = ((CGRect (*)(id, SEL))objc_msgSend)(btn, boundsSel);
-    CGRect btnFrame = ((CGRect (*)(id, SEL))objc_msgSend)(btn, frameSel);
-    CGRect winDock = (win && [dock respondsToSelector:convSel])
-        ? ((CGRect (*)(id, SEL, CGRect, id))objc_msgSend)(dock, convSel, dockBounds, win) : dockBounds;
-    CGRect winBtn = (win && [btn respondsToSelector:convSel])
-        ? ((CGRect (*)(id, SEL, CGRect, id))objc_msgSend)(btn, convSel, btnBounds, win) : btnFrame;
-    CGRect iconLocal = btnBounds;
-    if (imgView && [imgView respondsToSelector:convSel]) {
-        CGRect ib = ((CGRect (*)(id, SEL))objc_msgSend)(imgView, boundsSel);
-        iconLocal = ((CGRect (*)(id, SEL, CGRect, id))objc_msgSend)(imgView, convSel, ib, btn);
-    }
-    CGRect winIcon;
-    if (win && [btn respondsToSelector:convSel]) {
-        winIcon = ((CGRect (*)(id, SEL, CGRect, id))objc_msgSend)(btn, convSel, iconLocal, win);
-    } else {
-        winIcon.origin.x = btnFrame.origin.x + iconLocal.origin.x;
-        winIcon.origin.y = btnFrame.origin.y + iconLocal.origin.y;
-        winIcon.size = iconLocal.size;
-    }
-
-    fuxiKbdDockW = dockBounds.size.width;
-    fuxiKbdDockX = winDock.origin.x;
-    fuxiKbdBtnX = winBtn.origin.x;
-    fuxiKbdBtnW = btnBounds.size.width;
-    fuxiKbdImgX = winIcon.origin.x;
-    double dx = 0.0;
-    if (btnBounds.size.width > 1.0 && winIcon.origin.x < 22.0) {
-        dx = 26.0 - winIcon.origin.x;
-        if (dx < 0.0) dx = 0.0;
-        if (dx > 48.0) dx = 48.0;
-        struct FuxiAffine move = {1, 0, 0, 1, dx, 0};
-        if (imgView && [imgView respondsToSelector:setTxSel] &&
-            btnBounds.size.width >= 48.0 && winBtn.origin.x >= 0.0 &&
-            (iconLocal.origin.x + dx + iconLocal.size.width) <= btnBounds.size.width + 8.0) {
-            if ([btn respondsToSelector:setClipSel]) ((void (*)(id, SEL, BOOL))objc_msgSend)(btn, setClipSel, NO);
-            ((void (*)(id, SEL, struct FuxiAffine))objc_msgSend)(imgView, setTxSel, move);
-        } else {
-            if ([dock respondsToSelector:setClipSel]) ((void (*)(id, SEL, BOOL))objc_msgSend)(dock, setClipSel, NO);
-            if ([btn respondsToSelector:setClipSel]) ((void (*)(id, SEL, BOOL))objc_msgSend)(btn, setClipSel, NO);
-            ((void (*)(id, SEL, struct FuxiAffine))objc_msgSend)(btn, setTxSel, move);
-        }
-    }
-    fuxiKbdDx = dx;
-    ++fuxiKbdAdjCount;
-    inAdjust = NO;
-}
-static void fuxiDockLayout(id self, SEL command) {
-    if (fuxiOriginalDockLayout) fuxiOriginalDockLayout(self, command);
-    fuxiAdjustKeyboardDock(self);
-}
-static void fuxiDockBtnLayout(id self, SEL command) {
-    if (fuxiOriginalDockBtnLayout) fuxiOriginalDockBtnLayout(self, command);
-    SEL supSel = sel_registerName("superview");
-    id sup = [self respondsToSelector:supSel] ? ((id (*)(id, SEL))objc_msgSend)(self, supSel) : nil;
-    Class dockCls = objc_getClass("UIKeyboardDockView");
-    if (sup && dockCls && [sup isKindOfClass:dockCls]) fuxiAdjustKeyboardDock(sup);
-}
-static void fuxiHookKeyboardDock(void) {
-    SEL layout = sel_registerName("layoutSubviews");
-    if (!fuxiOriginalDockLayout && objc_getClass("UIKeyboardDockView")) {
-        Class c = objc_getClass("UIKeyboardDockView");
-        Method m = class_getInstanceMethod(c, layout);
-        if (m) {
-            if (class_addMethod(c, layout, (IMP)fuxiDockLayout, method_getTypeEncoding(m)))
-                fuxiOriginalDockLayout = (void (*)(id, SEL))method_getImplementation(m);
-            else
-                fuxiOriginalDockLayout = (void (*)(id, SEL))method_setImplementation(m, (IMP)fuxiDockLayout);
-            ++fuxiKbdHooks;
-        }
-    }
-    if (!fuxiOriginalDockBtnLayout && objc_getClass("UIKeyboardDockItemButton")) {
-        Class c = objc_getClass("UIKeyboardDockItemButton");
-        Method m = class_getInstanceMethod(c, layout);
-        if (m) {
-            if (class_addMethod(c, layout, (IMP)fuxiDockBtnLayout, method_getTypeEncoding(m)))
-                fuxiOriginalDockBtnLayout = (void (*)(id, SEL))method_getImplementation(m);
-            else
-                fuxiOriginalDockBtnLayout = (void (*)(id, SEL))method_setImplementation(m, (IMP)fuxiDockBtnLayout);
-            ++fuxiKbdHooks;
-        }
-    }
-}
-static void *fuxiKbdReport(void *unused) {
-    (void)unused;
-    for (;;) {
-        char name[64];
-        snprintf(name, sizeof name, "fx kbd h%d n%d d%.0f@%.0f b%.0fx%.0f i%.0f dx%.0f",
-                 fuxiKbdHooks, fuxiKbdAdjCount, fuxiKbdDockW, fuxiKbdDockX, fuxiKbdBtnX, fuxiKbdBtnW, fuxiKbdImgX, fuxiKbdDx);
         pthread_setname_np(name);
         sleep(5);
     }
@@ -981,18 +818,10 @@ __attribute__((constructor)) static void fuxiStatusBarLayout(void) {
         pthread_t thread;
         if (!pthread_create(&thread, NULL, fuxiStatusBarReport, NULL)) pthread_detach(thread);
     }
-    if (!strcmp(getprogname(), "InputUI") || !strcmp(getprogname(), "Spotlight")) {
-        pthread_t thread;
-        if (!pthread_create(&thread, NULL, fuxiKbdReport, NULL)) pthread_detach(thread);
-    }
     fuxiHookStatusBars();
-    fuxiHookKeyboardDock();
-    // StatusKitUI/UIKitCore may load after this plugin: retry a few times on the main queue (no work inside dyld callbacks).
+    // StatusKitUI may load after this plugin: retry a few times on the main queue (no work inside dyld callbacks).
     for (int i = 1; i <= 5; ++i)
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)i * 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-            fuxiHookStatusBars();
-            fuxiHookKeyboardDock();
-        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)i * 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ fuxiHookStatusBars(); });
 }
 '''
     return source

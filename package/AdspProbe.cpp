@@ -360,9 +360,11 @@ int loadSegments(Image &image, uint64_t base, uint64_t size) {
                 native_adsp_stats[9] = (int32_t)(base + at + done + k - kAdspBase);
                 memcpy(to + done + k, bounce + k, n - k < 4096 ? n - k : 4096);
             }
-            {uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - gLoadBegan, &ns);
-             printf("[fuxi-adsp] load seg %u +%#llx at %#llx %llu ms\n", i, (unsigned long long)done, (unsigned long long)(base + at + done),
-                    (unsigned long long)(ns / 1000000));}
+            if (done == 0 || (done & 0x3fffffull) == 0) {
+                uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - gLoadBegan, &ns);
+                printf("[fuxi-adsp] load seg %u +%#llx at %#llx %llu ms\n", i, (unsigned long long)done, (unsigned long long)(base + at + done),
+                       (unsigned long long)(ns / 1000000));
+            }
             if (first) {char t[64]; snprintf(t, sizeof t, "seg %u/%u copied +%#llx", i, image.mdt.count, (unsigned long long)(done + n)); note("probe: ", t);}
             done += n;
         }
@@ -700,9 +702,9 @@ bool startGlink() {
 void adspThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "adsp");
     unsigned mode = 0;
-    if (!PE_parse_boot_argn("adsp", &mode, sizeof mode)) mode = 1;   // fuxi Step 1: safe read-only survey by default; adsp=2 starts DSP, adsp=0 disables
-    // Wait for UFS/touch bring-up to settle before reading modem_a or starting ADSP.
-    IOSleep(mode >= 2 ? 45000 : 10000);
+    if (!PE_parse_boot_argn("adsp", &mode, sizeof mode)) mode = 2;   // fuxi Step 2: full ADSP + GLINK + battery by default; adsp=1 surveys only, adsp=0 disables
+    // Wait for UFS/touch/Wi-Fi bring-up to settle before reading modem_a and starting ADSP.
+    IOSleep(mode >= 2 ? 20000 : 10000);
     if (!mapWindow(gSmemW, kSmem, kSmemSize) || !mapWindow(gMutex, kMutex, 0x1000) || !mapWindow(gIpcc, kIpcc, 0x1000) ||
         !mapWindow(gAoss, kAoss, 0x1000) || !mapWindow(gRsc, kRscDrv, 0x10000)) {
         fail(StMapped, -12);
@@ -797,7 +799,7 @@ static void fuxiAdspLog(void *, wait_result_t) {
 
 extern "C" void sheng_adsp_probe(void) {
     unsigned mode = 0;
-    if (!PE_parse_boot_argn("adsp", &mode, sizeof mode)) mode = 1;   // fuxi Step 1: safe read-only survey by default
+    if (!PE_parse_boot_argn("adsp", &mode, sizeof mode)) mode = 2;   // fuxi Step 2: full ADSP + GLINK by default; adsp=1 surveys, adsp=0 disables
     if (!mode || native_adsp_stats[0]) return;
     gClientLock = IOLockAlloc();
     if (gClientLock && mode >= 2) sheng_qrtr_start();  // the router link registers before the DSP can open it

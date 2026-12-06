@@ -15,8 +15,11 @@ extern "C" void sheng_battery_start(void);
 extern "C" {volatile int32_t native_battery_stats[16];}
 
 extern "C" void sheng_battery_probe(void) {
-    unsigned enabled = 0, adsp = 0;
-    if (!PE_parse_boot_argn("battery", &enabled, sizeof enabled)) enabled = PE_parse_boot_argn("adsp", &adsp, sizeof adsp) && adsp == 2;   // fuxi: only active with adsp=2 or battery=1
+    unsigned enabled = 0, adsp = 2;  // matches AdspProbe.cpp default (adsp=2)
+    if (!PE_parse_boot_argn("battery", &enabled, sizeof enabled)) {
+        PE_parse_boot_argn("adsp", &adsp, sizeof adsp);
+        enabled = (adsp == 2);
+    }
     if (enabled != 1 || native_battery_stats[0]) return;
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) {native_battery_stats[0] = -10; return;}
