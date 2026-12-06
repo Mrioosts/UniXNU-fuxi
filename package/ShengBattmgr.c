@@ -83,9 +83,18 @@ uint32_t sheng_battmgr_enable_request(uint8_t out[SHENG_BATTMGR_ENABLE_BYTES])
     return SHENG_BATTMGR_ENABLE_BYTES;
 }
 
+static int skip_field(unsigned cursor)
+{
+    /* Xiaomi 13 (fuxi) is single-cell (no dual fuel gauges or tablet keyboard cover); skip sheng-tablet-only board fields
+     * so unsupported properties do not stall refresh cycles with 2 s timeouts. */
+    return cursor == BmGauge1Remaining || cursor == BmGauge1Full ||
+           cursor == BmGauge2Remaining || cursor == BmGauge2Full ||
+           cursor == BmSlaveAuthentic;
+}
+
 static void skip_to_wanted(ShengBattmgr *b)
 {
-    while (b->cursor < BmFields && kFields[b->cursor].slow && !b->slow_due) b->cursor++;
+    while (b->cursor < BmFields && (skip_field(b->cursor) || (kFields[b->cursor].slow && !b->slow_due))) b->cursor++;
 }
 
 static void advance(ShengBattmgr *b)

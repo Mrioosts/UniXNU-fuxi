@@ -218,6 +218,7 @@ def bind_hid_abi(obj_path, abi, expected_vtable, base_token, data_syms, stem_pre
 def main():
     cxx_rec = json.loads((OBJ / 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
     c_rec = json.loads((OBJ / 'osfmk/DEVELOPMENT/startup.o.json').read_text().strip().rstrip(','))
+    bsd_rec = json.loads((OBJ / 'bsd/DEVELOPMENT/kern_exec.o.json').read_text().strip().rstrip(','))
 
     hid_refer = (ROOT / 'refer/IOHIDFamily').resolve()
     fts_refer = (ROOT / 'refer/FuxiFtsTouch').resolve()
@@ -333,6 +334,38 @@ def main():
     wifi_objects += [Path(line.split(' ', 1)[1]) for line in subprocess.check_output(['python3', str(ROOT / 'scripts/build-ath12k-wifi.py'), str(wifi_dir), str(OUT / 'ath12k-wifi')], timeout=3600,
                                                                  text=True).splitlines() if line.startswith('OBJ ')]
 
+    # ADSP + PMIC GLINK Battery (AdspProbe.cpp default adsp=1 read-only survey; adsp=2 brings up DSP + GLINK + ShengBattery).
+    # ShengBattery registers its IOPMPowerSource subclass late from BatteryProbe.cpp between preModLoad and postModLoad.
+    adsp_inc = ['-I', pkg, '-Wno-error', '-w']
+    compile_from_record(cxx_rec, pkg / 'AdspProbe.cpp', OUT / 'AdspProbe.o', extra=adsp_inc, is_cpp=True)
+    compile_from_record(cxx_rec, pkg / 'BatteryProbe.cpp', OUT / 'BatteryProbe.o', extra=adsp_inc, is_cpp=True)
+    compile_from_record(cxx_rec, pkg / 'ShengBattery.cpp', OUT / 'ShengBattery.o', extra=adsp_inc, is_cpp=True)
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_ShengBattery.cpp', OUT / 'ShengBattery.o', OUT / 'ShengBattery.late.o'])
+    compile_from_record(bsd_rec, pkg / 'AdspFirmware.c', OUT / 'AdspFirmware.o', extra=adsp_inc, is_cpp=False)
+    adsp_battery_objects = [
+        OUT / 'AdspProbe.o',
+        OUT / 'BatteryProbe.o',
+        OUT / 'ShengBattery.late.o',
+        OUT / 'AdspFirmware.o',
+    ]
+    for src in (
+        pkg / 'FatVolume.c',
+        pkg / 'QcomGlink.c',
+        pkg / 'QcomMdt.c',
+        pkg / 'QcomQmp.c',
+        pkg / 'QcomQrtr.c',
+        pkg / 'QcomSmem.c',
+        pkg / 'QcomSmp2p.c',
+        pkg / 'ShengQrtr.c',
+        pkg / 'ShengBattmgr.c',
+        pkg / 'ShengChargeAuth.c',
+        pkg / 'FuxiUcsiStubs.c',
+    ):
+        dst = OUT / (src.stem + '.o')
+        compile_from_record(c_rec, src, dst, extra=adsp_inc, is_cpp=False)
+        adsp_battery_objects.append(dst)
+
     c_objects = []
     for src in (
         fts_refer / 'FtsProtocol.c',
@@ -358,6 +391,7 @@ def main():
         OUT / 'FuxiBacklightProbe.o',
         *c_objects,
         *wifi_objects,
+        *adsp_battery_objects,
     ]
     run(['xcrun', 'ar', 'rcs', archive, *objects])
     (OUT / 'build-report.json').write_text(json.dumps({

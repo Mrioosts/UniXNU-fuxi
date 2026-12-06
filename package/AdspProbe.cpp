@@ -52,7 +52,8 @@ enum Stage {
 };
 constexpr uint64_t kSmem = 0x81d00000, kSmemSize = 0x200000, kMutex = 0x1f40000 + 3 * 0x1000, kIpcc = 0x408000, kAoss = 0xc300000;
 constexpr uint64_t kRscDrv = 0x17a20000, kRscTcs = 0xd00, kCmdDb = 0x81c60000, kCmdDbSize = 0x20000;
-constexpr uint64_t kAdspBase = 0x9ea00000, kAdspSize = 0x6080000, kDtbBase = 0x9e980000, kDtbSize = 0x80000;
+// Xiaomi 13 (fuxi) fuxi.dts: q6_adsp_dtb_region@9e980000 (0x80000), adspslpi_region@9ea00000 (0x4680000 -> 0xa3080000).
+constexpr uint64_t kAdspBase = 0x9ea00000, kAdspSize = 0x4680000, kDtbBase = 0x9e980000, kDtbSize = 0x80000;
 constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kItemOut = 429, kItemCrash = 423;
 constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480, kGlinkFifo = 0x4000;
 constexpr uint32_t kSpiIpcc = 229, kSpiRsc = 5;
@@ -527,11 +528,12 @@ int openPair(Image &dtb, Image &adsp, const char *source, char *path, size_t siz
     if ((rc = openImage(adsp, path))) release(dtb);
     return rc;
 }
-int openFirmware(Image &dtb, Image &adsp, char *path, size_t size, const char *chosen) {
+int openFirmware(Image &dtb, Image &adsp, char *path, size_t size, const char *chosen, unsigned maxTries = 8) {
     static const uint32_t pauses[] = {1, 2, 4, 8, 16, 30, 30, 30};
-    const char *sources[3] = {"modem:", "/private/var/firmware/qcom/sm8550/sheng", "/private/var/ngpu/fw"};
+    const char *sources[3] = {"modem:", "/private/var/firmware/qcom/sm8550/fuxi", "/private/var/ngpu/fw"};
     const unsigned count = chosen ? 1 : 3;
     if (chosen) sources[0] = chosen;
+    const unsigned limit = maxTries < (sizeof pauses / sizeof pauses[0]) ? maxTries : (unsigned)(sizeof pauses / sizeof pauses[0]);
     int rc = 0;
     for (unsigned i = 0;; ++i) {
         int first = 0;
@@ -542,9 +544,61 @@ int openFirmware(Image &dtb, Image &adsp, char *path, size_t size, const char *c
             if (rc != ENOENT && rc != ENXIO && rc != EIO) return rc;  // found but unusable: no other source is tried
         }
         rc = first;  // the reason the first source failed is the one worth reporting
-        if (i == sizeof pauses / sizeof pauses[0]) return rc;
+        if (i == limit) return rc;
         IOSleep(pauses[i] * 1000);
     }
+}
+
+void logImageLayout(const char *tag, const Image &img, uint64_t base, uint64_t regionSize) {
+    const uint64_t span = qcom_mdt_span(&img.mdt);
+    const uint64_t meta = qcom_mdt_metadata_size(&img.mdt);
+    const unsigned fits408 = (base == kAdspBase && span <= 0x4080000ull) ? 1u : 0u;
+    const unsigned fitsReg = span <= regionSize ? 1u : 0u;
+    printf("[fuxi-adsp-survey] %s: size=%lluKiB reloc=%u min=0x%llx max=0x%llx span=0x%llx meta=%llu hash=%d segs=%u fitsReg=%u fits408=%u\n",
+           tag, (unsigned long long)(img.size >> 10), (unsigned)img.mdt.relocatable,
+           (unsigned long long)img.mdt.min_address, (unsigned long long)img.mdt.max_address,
+           (unsigned long long)span, (unsigned long long)meta, img.mdt.hash, img.mdt.count, fitsReg, fits408);
+    for (unsigned i = 0; i < img.mdt.count; ++i) {
+        const QcomMdtSegment &s = img.mdt.segment[i];
+        if (!s.load) continue;
+        const uint64_t relOff = img.mdt.relocatable ? (s.address - img.mdt.min_address) :
+                                (s.address >= base ? (s.address - base) : 0xffffffffffffffffull);
+        const uint64_t targetEnd = relOff != 0xffffffffffffffffull ? (base + relOff + s.memory_size) : 0ull;
+        printf("[fuxi-adsp-survey]   %s seg[%u]: paddr=0x%llx fsz=0x%llx msz=0x%llx -> dst=0x%llx..0x%llx\n",
+               tag, i, (unsigned long long)s.address, (unsigned long long)s.file_size,
+               (unsigned long long)s.memory_size,
+               relOff != 0xffffffffffffffffull ? (unsigned long long)(base + relOff) : 0ull,
+               (unsigned long long)targetEnd);
+    }
+}
+
+void surveyReadOnly() {
+    // Pure read-only hardware & firmware inspection (adsp=1): never writes PIL RAM or invokes PAS SMC.
+    struct CmdDbCopy {uint8_t *bytes = static_cast<uint8_t *>(IOMallocData(kCmdDbSize)); ~CmdDbCopy() {if (bytes) IOFreeData(bytes, kCmdDbSize);}} copy;
+    QcomRpmhResource lcxRes = {}, lmxRes = {};
+    uint32_t lcxMax = 0, lmxMax = 0;
+    const bool dbOk = copy.bytes && readCmdDb(copy.bytes) &&
+                      !qcom_cmd_db_find(copy.bytes, kCmdDbSize, "lcx.lvl", &lcxRes) &&
+                      !qcom_cmd_db_find(copy.bytes, kCmdDbSize, "lmx.lvl", &lmxRes) &&
+                      !qcom_rpmh_level_index(&lcxRes, 0xffffffffu, &lcxMax) &&
+                      !qcom_rpmh_level_index(&lmxRes, 0xffffffffu, &lmxMax);
+    printf("[fuxi-adsp-survey] hw: items=0x%x slave=0x%x qmp=0x%x drv=0x%x cmdDb=%u lcx=0x%x(%u) lmx=0x%x(%u) text=\"%.64s\"\n",
+           native_adsp_stats[4], native_adsp_stats[3], native_adsp_stats[5], native_adsp_stats[6],
+           dbOk ? 1u : 0u, lcxRes.address, lcxMax, lmxRes.address, lmxMax, native_adsp_text);
+    char dir[80] = "";
+    const bool chosen = PE_parse_boot_argn("adsp-fw", dir, sizeof dir) && dir[0];
+    char path[112] = "";
+    const int rc = openFirmware(gDtbImage, gAdspImage, path, sizeof path, chosen ? dir : nullptr, 4);
+    if (rc) {
+        printf("[fuxi-adsp-survey] fw open failed rc=%d path=\"%.80s\"\n", rc, path);
+        return;
+    }
+    native_adsp_stats[7] = (int32_t)(gAdspImage.size >> 10);
+    printf("[fuxi-adsp-survey] fw opened ok: path=\"%.80s\"\n", path);
+    logImageLayout("dtb", gDtbImage, kDtbBase, kDtbSize);
+    logImageLayout("adsp", gAdspImage, kAdspBase, kAdspSize);
+    release(gDtbImage);
+    release(gAdspImage);
 }
 
 void shutdownDsp(bool dtb, bool adsp) {
@@ -646,9 +700,9 @@ bool startGlink() {
 void adspThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "adsp");
     unsigned mode = 0;
-    if (!PE_parse_boot_argn("adsp", &mode, sizeof mode)) mode = 2;   // fuxi: on by default (the command line is full); adsp=0 turns it off
-    // fuxi round 22: the load waits until touch is up (~45 s); in round 21 a stalled load left the touch controller unstarted
-    if (mode == 2) {note("probe: ", "waiting 60 s"); IOSleep(60000);}
+    if (!PE_parse_boot_argn("adsp", &mode, sizeof mode)) mode = 1;   // fuxi Step 1: safe read-only survey by default; adsp=2 starts DSP, adsp=0 disables
+    // Wait for UFS/touch bring-up to settle before reading modem_a or starting ADSP.
+    IOSleep(mode >= 2 ? 45000 : 10000);
     if (!mapWindow(gSmemW, kSmem, kSmemSize) || !mapWindow(gMutex, kMutex, 0x1000) || !mapWindow(gIpcc, kIpcc, 0x1000) ||
         !mapWindow(gAoss, kAoss, 0x1000) || !mapWindow(gRsc, kRscDrv, 0x10000)) {
         fail(StMapped, -12);
@@ -659,7 +713,11 @@ void adspThread(void *, wait_result_t) {
     stage(StMapped);
     survey();
     stage(StSurveyed);
-    if (mode < 2 || !start() || !startGlink()) return;
+    if (mode < 2) {
+        surveyReadOnly();
+        return;
+    }
+    if (!start() || !startGlink()) return;
     // From here on the thread only answers doorbells and client sends; with nothing pending it sleeps without a deadline, except while
     // a send waits for an intent or FIFO room (then it looks again every second).
     for (;;) {
@@ -717,14 +775,14 @@ static void fuxiAdspLog(void *, wait_result_t) {
     int32_t last[16] = {}, lastQ[16] = {}, lastB[16] = {}, lastR[10] = {};
     char lastText[96] = "";
     for (unsigned tick = 0;; ++tick) {
-        IOSleep(tick < 360 ? 500 : 10000);
+        IOSleep(tick < 30 ? 2000 : 30000);
         int32_t a[16], q[16], b[16], r[10];
         for (unsigned i = 0; i < 16; ++i) {a[i] = native_adsp_stats[i]; q[i] = native_qrtr_stats[i]; b[i] = native_battery_stats[i];}
         for (unsigned i = 0; i < 10; ++i) r[i] = native_battery_raw[i];
         bool changed = strncmp(lastText, native_adsp_text, sizeof lastText) != 0 || memcmp(lastR, r, sizeof r) != 0;
         for (unsigned i = 0; i < 16; ++i) if ((i != 2 && i != 9 && i != 10 && a[i] != last[i]) || (i > 4 && q[i] != lastQ[i]) ||
                                               (i < 14 && b[i] != lastB[i])) changed = true;
-        if (!changed && tick % (tick < 360 ? 240 : 12)) continue;
+        if (!changed && tick % (tick < 30 ? 15 : 4)) continue;
         memcpy(last, a, sizeof a); memcpy(lastQ, q, sizeof q); memcpy(lastB, b, sizeof b); memcpy(lastR, r, sizeof r);
         strlcpy(lastText, native_adsp_text, sizeof lastText);
         printf("[fuxi-adsp] st %d err %d irq %d slave %#x items %#x qmp %#x drv %#x fw %dKiB ready %dms in %d out %d ch %#x unk %d scm %d/%d votes %#x \"%.80s\"\n",
@@ -739,13 +797,15 @@ static void fuxiAdspLog(void *, wait_result_t) {
 
 extern "C" void sheng_adsp_probe(void) {
     unsigned mode = 0;
-    if (!PE_parse_boot_argn("adsp", &mode, sizeof mode)) mode = 2;   // fuxi: default on
+    if (!PE_parse_boot_argn("adsp", &mode, sizeof mode)) mode = 1;   // fuxi Step 1: safe read-only survey by default
     if (!mode || native_adsp_stats[0]) return;
     gClientLock = IOLockAlloc();
     if (gClientLock && mode >= 2) sheng_qrtr_start();  // the router link registers before the DSP can open it
     thread_t thread = nullptr;
     if (!gClientLock || kernel_thread_start(adspThread, nullptr, &thread) != KERN_SUCCESS) {fail(StMapped, -7); return;}
     thread_deallocate(thread);
-    thread_t logThread = nullptr;
-    if (kernel_thread_start(fuxiAdspLog, nullptr, &logThread) == KERN_SUCCESS) thread_deallocate(logThread);
+    if (mode >= 2) {
+        thread_t logThread = nullptr;
+        if (kernel_thread_start(fuxiAdspLog, nullptr, &logThread) == KERN_SUCCESS) thread_deallocate(logThread);
+    }
 }
