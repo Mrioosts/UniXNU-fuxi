@@ -24,6 +24,7 @@ extern "C" IOService *fuxi_hid_buttons_allocate(void);
 extern "C" void fuxi_buttons_probe(void);
 extern "C" void fuxi_backlight_probe(void);
 extern "C" void sheng_wifi_probe(void);   // WifiProbe.cpp, boot-arg wifi=N (own thread)
+extern "C" void sheng_bluetooth_probe(void); // BluetoothProbe.cpp, boot-arg bluetooth=1 (own thread)
 extern "C" void sheng_adsp_probe(void);   // AdspProbe.cpp, boot-arg adsp=1 (survey) / adsp=2 (DSP + GLINK)
 extern "C" void sheng_battery_probe(void); // BatteryProbe.cpp, boot-arg battery=1 or adsp=2
 extern "C" void sheng_audio_probe(void);  // AudioProbe.cpp, default audio=1 (silent serve; audio=0 disables)
@@ -180,6 +181,7 @@ void native_hid_input_probe(void) {
     fuxi_buttons_probe();  // PMIC power/volume keys -> report 2 (buttons=1), see FuxiButtonProbe.cpp
     fuxi_backlight_probe();  // DSI DCS panel brightness service (backlight=1), see FuxiBacklight.cpp
     sheng_wifi_probe();
+    sheng_bluetooth_probe(); // WCN7850 GENI UART14 + QcaBluetooth + UART.SK (boot-arg bluetooth=1), see BluetoothProbe.cpp
     sheng_adsp_probe();      // SM8550 ADSP survey (default adsp=1) or DSP+GLINK (adsp=2), see AdspProbe.cpp
     sheng_battery_probe();   // IOPMPowerSource over PMIC GLINK (adsp=2 or battery=1), see BatteryProbe.cpp
     sheng_audio_probe();     // Dual CS35L41 + AudioReach + ShengAudio service (default audio=1; audio=0 disables), see AudioProbe.cpp

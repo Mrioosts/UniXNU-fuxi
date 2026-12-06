@@ -8,6 +8,7 @@ import argparse
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -827,9 +828,12 @@ __attribute__((constructor)) static void fuxiStatusBarLayout(void) {
     return source
 
 
-def ensure_os_launchd_plist(unixnu, device, os_profile, dest, keep_dmg, mod, work):
-    if dest.is_file():
-        return dest
+def ensure_os_assets(unixnu, device, os_profile, launchd_dest, bluetoothd_dest, bt_audio_dest, keep_dmg, mod, work):
+    need_launchd = launchd_dest is not None and not launchd_dest.is_file()
+    need_bt = bluetoothd_dest is not None and not bluetoothd_dest.is_file()
+    need_bt_audio = bt_audio_dest is not None and not (bt_audio_dest / 'Info.plist').is_file()
+    if not (need_launchd or need_bt or need_bt_audio):
+        return
     sys.path.insert(0, str(unixnu / 'scripts'))
     from unixnu.cli import parser as cli_parser
     from unixnu.config import Context
@@ -842,18 +846,32 @@ def ensure_os_launchd_plist(unixnu, device, os_profile, dest, keep_dmg, mod, wor
     if aea.is_file() and aea.with_suffix(aea.suffix + '.json').is_file():
         aea.unlink()
     try:
-        mount_work = work / 'os-launchd-mount'
+        mount_work = work / 'os-assets-mount'
         mount_work.mkdir(parents=True, exist_ok=True)
         with mod.os_mount(os_dmg, mount_work) as mount:
-            src = mount / 'System/Library/xpc/launchd.plist'
-            if not src.is_file():
-                raise SystemExit(f'Missing System/Library/xpc/launchd.plist in mounted OS image {mount}')
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(src.read_bytes())
+            if need_launchd:
+                src = mount / 'System/Library/xpc/launchd.plist'
+                if not src.is_file():
+                    raise SystemExit(f'Missing System/Library/xpc/launchd.plist in mounted OS image {mount}')
+                launchd_dest.parent.mkdir(parents=True, exist_ok=True)
+                launchd_dest.write_bytes(src.read_bytes())
+            if need_bt:
+                src = mount / 'usr/sbin/bluetoothd'
+                if not src.is_file():
+                    raise SystemExit(f'Missing usr/sbin/bluetoothd in mounted OS image {mount}')
+                bluetoothd_dest.parent.mkdir(parents=True, exist_ok=True)
+                bluetoothd_dest.write_bytes(src.read_bytes())
+            if need_bt_audio:
+                src = mount / 'System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver'
+                if not src.is_dir():
+                    raise SystemExit(f'Missing System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver in {mount}')
+                if bt_audio_dest.exists():
+                    shutil.rmtree(bt_audio_dest)
+                bt_audio_dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(src, bt_audio_dest, symlinks=True)
     finally:
         if not keep_dmg and os_dmg.is_file():
             os_dmg.unlink()
-    return dest
 
 
 def main():
@@ -864,10 +882,13 @@ def main():
     parser.add_argument('--output-trust', type=Path, required=True, help='Output owner trust bundle path')
     parser.add_argument('--target', choices=('ios27', 'ios', 'macos27'), default='ios27')
     parser.add_argument('--wifi', action='store_true', help='Bundle signed unixnu-wpa_supplicant, WCN7850 firmware, and merged launchd cache')
-    parser.add_argument('--audio', action='store_true', help='Bundle signed ShengAudio.driver CoreAudio HAL plug-in under audio/')
-    parser.add_argument('--os', default='ios-27.0.1-24A446-v57ap', help='OS profile name for launchd.plist extraction when --wifi is set')
+    parser.add_argument('--audio', action='store_true', help='Bundle signed ShengAudio.driver (+ system BTAudioHALPlugin.driver) under audio/')
+    parser.add_argument('--bluetooth', action='store_true', help='Bundle signed BlueTool, patched bluetoothd, QcaBTType0.dylib, and WCN7850 BT firmware')
+    parser.add_argument('--os', default='ios-27.0.1-24A446-v57ap', help='OS profile name for OS asset extraction')
     parser.add_argument('--os-launchd-plist', type=Path, default=None, help='Cached original System/Library/xpc/launchd.plist path')
-    parser.add_argument('--keep-dmg', action='store_true', help='Keep downloaded OS DMG after extracting launchd.plist')
+    parser.add_argument('--os-bluetoothd', type=Path, default=None, help='Cached original usr/sbin/bluetoothd path')
+    parser.add_argument('--os-bt-audio-plugin', type=Path, default=None, help='Cached original BTAudioHALPlugin.driver directory path')
+    parser.add_argument('--keep-dmg', action='store_true', help='Keep downloaded OS DMG after extracting OS assets')
     args = parser.parse_args()
 
     device = Path(__file__).resolve().parents[1]
@@ -933,8 +954,21 @@ def main():
     wifi_report = None
     wifi_cache_report = None
     audio_report = None
+    bluetooth_report = None
+    system_bundles = ()
     with tempfile.TemporaryDirectory(prefix='fuxi-gpu-addon-', dir=out_addon.parent) as td:
         work = Path(td)
+        need_launchd = args.target != 'macos27' and (args.wifi or args.bluetooth)
+        need_bt_audio = args.target != 'macos27' and args.audio
+        plist_path = ((args.os_launchd_plist.expanduser().resolve() if args.os_launchd_plist else (work / 'os-launchd.plist'))
+                      if need_launchd else None)
+        bluetoothd_path = ((args.os_bluetoothd.expanduser().resolve() if args.os_bluetoothd else (work / 'os-bluetoothd'))
+                           if args.bluetooth else None)
+        bt_audio_path = ((args.os_bt_audio_plugin.expanduser().resolve() if args.os_bt_audio_plugin else (work / 'BTAudioHALPlugin.driver'))
+                         if need_bt_audio else None)
+        if need_launchd or args.bluetooth or need_bt_audio:
+            ensure_os_assets(unixnu, device, args.os, plist_path, bluetoothd_path, bt_audio_path, args.keep_dmg, mod, work)
+
         candidate_addon = work / 'gpuaddon.bin'
         subprocess.run(
             [sys.executable, str(unixnu / 'scripts/make-gpu-addon.py'), '--publish', '--no-daemon', str(candidate_addon)],
@@ -951,15 +985,39 @@ def main():
             )
             audio_report = json.loads((audio_dir / 'report.json').read_text())
             audio_prefix = 'Library/Audio/Plug-Ins/HAL/ShengAudio.driver' if args.target == 'macos27' else 'audio/ShengAudio.driver'
+            audio_bundles = [audio_prefix, str(audio_dir / 'ShengAudio.driver')]
+            if bt_audio_path is not None:
+                audio_bundles += ['audio/BTAudioHALPlugin.driver', str(bt_audio_path)]
+                system_bundles = ('BTAudioHALPlugin.driver',)
             audio_addon = work / 'gpuaddon-audio.bin'
             subprocess.run(
                 [sys.executable, str(unixnu / 'scripts/addon-add-dir.py'),
-                 str(candidate_addon), str(audio_addon),
-                 audio_prefix, str(audio_dir / 'ShengAudio.driver')],
+                 str(candidate_addon), str(audio_addon), *audio_bundles],
                 cwd=unixnu,
                 check=True,
             )
             candidate_addon = audio_addon
+        if args.bluetooth:
+            bt_dir = work / 'bluetooth'
+            subprocess.run(
+                [sys.executable, str(device / 'scripts/build-bluetooth-userspace.py'),
+                 str(bt_dir), args.target, '--unixnu', str(unixnu), '--bluetoothd', str(bluetoothd_path)],
+                cwd=device,
+                check=True,
+            )
+            bluetooth_report = json.loads((bt_dir / 'report.json').read_text())
+            bt_dirs = []
+            for prefix, relative in bluetooth_report['directories'].items():
+                bt_dirs += [prefix, str(bt_dir / relative)]
+            bt_addon = work / 'gpuaddon-bluetooth.bin'
+            subprocess.run(
+                [sys.executable, str(unixnu / 'scripts/addon-add-dir.py'),
+                 str(candidate_addon), str(bt_addon), *bt_dirs],
+                cwd=unixnu,
+                check=True,
+            )
+            candidate_addon = bt_addon
+        bt_job_overrides = bluetooth_report.get('launchd_job_overrides') if bluetooth_report else None
         if args.wifi:
             wifi_dir = work / 'wifi'
             subprocess.run(
@@ -973,11 +1031,9 @@ def main():
             if wifi_report.get('firmware_prefix'):
                 extra += [wifi_report['firmware_prefix'], str(wifi_dir / 'firmware')]
             if args.target != 'macos27':
-                plist_path = (args.os_launchd_plist.expanduser().resolve()
-                              if args.os_launchd_plist else (work / 'os-launchd.plist'))
-                ensure_os_launchd_plist(unixnu, device, args.os, plist_path, args.keep_dmg, mod, work)
                 wifi_cache_report = mod.merge_launchd_cache(
                     plist_path, wifi_dir / 'daemons', wifi_dir / 'xpc/launchd.plist',
+                    None, bt_job_overrides,
                 )
                 wifi_cache_report.update(mod.sign_launchd_cache(wifi_dir / 'xpc/launchd.plist'))
                 extra += ['xpc', str(wifi_dir / 'xpc')]
@@ -994,7 +1050,21 @@ def main():
                 check=True,
             )
             candidate_addon = combined_addon
-        hashes = mod.addon_hashes(candidate_addon, work / 'addon')
+        elif args.target != 'macos27' and bt_job_overrides:
+            empty_daemons = work / 'empty-daemons'
+            empty_daemons.mkdir(exist_ok=True)
+            bt_xpc = work / 'bt-xpc/launchd.plist'
+            wifi_cache_report = mod.merge_launchd_cache(plist_path, empty_daemons, bt_xpc, None, bt_job_overrides)
+            wifi_cache_report.update(mod.sign_launchd_cache(bt_xpc))
+            bt_cache_addon = work / 'gpuaddon-bt-cache.bin'
+            subprocess.run(
+                [sys.executable, str(unixnu / 'scripts/addon-add-dir.py'),
+                 str(candidate_addon), str(bt_cache_addon), 'xpc', str(bt_xpc.parent)],
+                cwd=unixnu,
+                check=True,
+            )
+            candidate_addon = bt_cache_addon
+        hashes = mod.addon_hashes(candidate_addon, work / 'addon', system_bundles=system_bundles)
         if not hashes:
             raise SystemExit('No verified executable CDHashes extracted from GPU addon')
         candidate_trust = work / 'owner-trust.bundle'
@@ -1020,8 +1090,10 @@ def main():
         report['wifi_launchd_cache'] = wifi_cache_report
     if audio_report is not None:
         report['audio_hal'] = audio_report
+    if bluetooth_report is not None:
+        report['bluetooth'] = bluetooth_report
     out_addon.with_suffix('.json').write_text(json.dumps(report, indent=2) + '\n')
-    print(f'PASS: fuxi GPU+WiFi+Audio addon ({out_addon.stat().st_size} bytes) + owner trust ({len(hashes)} CDHashes)')
+    print(f'PASS: fuxi GPU+WiFi+Audio+BT addon ({out_addon.stat().st_size} bytes) + owner trust ({len(hashes)} CDHashes)')
 
 
 if __name__ == '__main__':

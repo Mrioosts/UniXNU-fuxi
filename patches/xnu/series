@@ -20,3 +20,4 @@ fuxi-dataprotect-create.patch
 fuxi-wifi-launchd-cache.patch
 fuxi-wifi-association-event.patch
 fuxi-audio-hal-mount.patch
+fuxi-bluetooth-runtime.patch

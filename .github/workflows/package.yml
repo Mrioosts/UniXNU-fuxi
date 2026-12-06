@@ -152,12 +152,18 @@ jobs:
         with:
           path: UniXNU-fuxi/.cache/firmware/wcn7850
           key: fuxi-wcn7850-fw-${{ hashFiles('UniXNU-fuxi/firmware/wcn7850/manifest.json') }}
-      - name: restore os launchd.plist cache
+      - name: restore bluetooth firmware cache
         if: ${{ !inputs.root_image_only }}
         uses: actions/cache@v4
         with:
-          path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/xpc/os-launchd.plist
-          key: fuxi-os-launchd-plist-${{ inputs.os }}-v1
+          path: UniXNU-fuxi/.cache/firmware/qca
+          key: fuxi-qca-bt-fw-${{ hashFiles('UniXNU-fuxi/firmware/bluetooth/manifest.json') }}
+      - name: restore os assets cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-assets
+          key: fuxi-os-assets-${{ inputs.os }}-v1
       - name: gpu addon and owner trust
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
@@ -166,6 +172,7 @@ jobs:
           if [ "${{ inputs.root_image }}" = "true" ]; then
             extra+=(--keep-dmg)
           fi
+          assets="../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-assets"
           python3 scripts/build-fuxi-gpu-addon.py \
             --unixnu ../UniXNU \
             --apple-trust "$RUNNER_TEMP/apple-trust.bundle" \
@@ -174,8 +181,11 @@ jobs:
             --target ios27 \
             --wifi \
             --audio \
+            --bluetooth \
             --os "${{ inputs.os }}" \
-            --os-launchd-plist "../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/xpc/os-launchd.plist" \
+            --os-launchd-plist "$assets/os-launchd.plist" \
+            --os-bluetoothd "$assets/bluetoothd" \
+            --os-bt-audio-plugin "$assets/BTAudioHALPlugin.driver" \
             "${extra[@]}"
       - name: check rust metal bridge output
         id: bridge-output

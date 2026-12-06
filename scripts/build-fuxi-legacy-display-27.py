@@ -942,25 +942,6 @@ extern "C" bool sm8550_apps_smmu_lock(void) {{
     return true;
 }}
 extern "C" void sm8550_apps_smmu_unlock(void) {{IOLockUnlock(fuxi_apps_smmu_lock);}}
-static IOLock *fuxi_gcc_lock;
-extern "C" bool sm8550_gcc_update32(volatile uint32_t *reg, uint32_t clear, uint32_t set) {{
-    if (!reg) return false;
-    IOLock *lock = __atomic_load_n(&fuxi_gcc_lock, __ATOMIC_ACQUIRE);
-    if (!lock) {{
-        IOLock *candidate = IOLockAlloc();
-        if (!candidate) return false;
-        if (__atomic_compare_exchange_n(&fuxi_gcc_lock, &lock, candidate, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            lock = candidate;
-        else
-            IOLockFree(candidate);
-    }}
-    IOLockLock(lock);
-    *reg = (*reg & ~clear) | set;
-    __asm__ volatile("dsb sy" ::: "memory");
-    const bool ok = (*reg & set) == set && (*reg & (clear & ~set)) == 0;
-    IOLockUnlock(lock);
-    return ok;
-}}
 extern "C" int boot_progress_prepare_scanout(void) {{return 1;}}
 extern "C" void boot_progress_cancel_scanout(void) {{}}
 extern "C" void boot_progress_stage(const char *) {{}}

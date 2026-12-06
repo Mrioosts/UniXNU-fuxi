@@ -573,7 +573,7 @@ bool setupShared() {
 
 // [audio-service] peak=: the largest sample magnitude the plug-in's playback (low half) and capture (high half) carried; the boot's test
 // tone is not counted.
-extern "C" volatile int32_t native_audio_service[8];
+extern "C" volatile int32_t native_audio_service[10];
 void notePeak(const int16_t *p, uint32_t count, unsigned shift) {
     int32_t peak = 0;
     for (uint32_t i = 0; i < count; ++i) {const int32_t v = p[i] < 0 ? -p[i] : p[i]; if (v > peak) peak = v;}
@@ -1171,6 +1171,78 @@ bool publishService() {
     return true;
 }
 
+// fuxi: audiopd is a static PD that HLOS starts (Android: audioadsprpcd audiopd ->
+// FastRPC INIT_CREATE_STATIC, method 8, in 3: {pid, namelen, pageslen}, name, pages).
+// Until it runs, ADSP never opens adsp_apps. Arguments live in one 4 KiB low-DRAM page
+// past the period buffer, mapped through the compute SMMU bypass streams (SID 5).
+struct __attribute__((packed)) RpcMsg {uint32_t pid, tid; uint64_t ctx; uint32_t handle, sc; uint64_t addr, size;};
+struct __attribute__((packed)) RpcRsp {uint64_t ctx; int32_t ret; uint32_t flags, version;};
+constexpr uint64_t kRpcPa = 0xd0010000ULL, kRpcSid = 5;
+constexpr uint16_t kRpcStreams[] = {0x1005, 0x1085, 0x1065};
+volatile int32_t gRpcUp, gRpcRx, gRpcRet = 0x7fffffff;
+void rpcState(void *, int up) {__atomic_store_n(&gRpcUp, up, __ATOMIC_RELEASE);}
+void rpcReceive(void *, const uint8_t *data, uint32_t length) {
+    __atomic_fetch_add(&gRpcRx, 1, __ATOMIC_RELAXED);
+    if (length >= sizeof(RpcRsp)) {
+        RpcRsp r;
+        memcpy(&r, data, sizeof r);
+        if (r.ctx == 0x3a3) __atomic_store_n(&gRpcRet, r.ret, __ATOMIC_RELEASE);
+        IOLog("fuxi audio rpc: rx len %u ctx %#llx ret %#x flags %#x\n",
+              length, (unsigned long long)r.ctx, (unsigned)r.ret, r.flags);
+    } else {
+        IOLog("fuxi audio rpc: rx len %u\n", length);
+    }
+}
+void startAudioPd() {
+    static const ShengAdspClient client = {rpcState, rpcReceive};
+    ShengAdspChannel *ch = nullptr;
+    for (int i = 0; i < 900 && !ch; ++i) {
+        ch = sheng_adsp_channel("fastrpcglink-apps-dsp", 2048, 4, 0, &client, nullptr);
+        if (!ch) IOSleep(100);
+    }
+    if (!ch) {IOLog("fuxi audio rpc: no fastrpc channel\n"); return;}
+    for (int i = 0; i < 900 && !__atomic_load_n(&gRpcUp, __ATOMIC_ACQUIRE); ++i) IOSleep(100);
+    const int32_t up = __atomic_load_n(&gRpcUp, __ATOMIC_ACQUIRE);
+    IOLog("fuxi audio rpc: channel up %d\n", (int)up);
+    if (!up) return;
+    unsigned mask = 0;
+    {
+        AppsSmmuLock smmuLock;
+        struct smmu_io io = {reinterpret_cast<void *>(gAudio.smmu.va), smmuRd, smmuWr};
+        for (unsigned i = 0; i < sizeof kRpcStreams / sizeof *kRpcStreams; ++i) {
+            struct smmu_plan plan = smmu_plan_bypass(&io, kRpcStreams[i], kRpcPa, 4096);
+            if (!(plan.error ? plan.error : smmu_configure_bypass(&io, &plan, kRpcStreams[i]))) mask |= 1u << i;
+        }
+    }
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(kRpcPa, 4096, kIODirectionInOut);
+    IOMemoryMap *map = md ? md->map(kIOMapWriteCombineCache) : nullptr;
+    if (!map) {
+        if (md) md->release();
+        IOLog("fuxi audio rpc: no map\n");
+        return;
+    }
+    volatile uint64_t *w = reinterpret_cast<volatile uint64_t *>(map->getVirtualAddress());
+    for (unsigned i = 0; i < 512; ++i) w[i] = 0;
+    const uint64_t base = kRpcPa | (kRpcSid << 32);
+    const uint32_t pid = 1002;
+    // remote_arg[3] at 0 | invoke_buf[3] at 48 | phy_page at 72 | in0 at 128 | name at 160 | pages at 192
+    w[0] = base + 128; w[1] = 12; w[2] = base + 160; w[3] = 8; w[4] = base + 192; w[5] = 16;
+    w[6] = 1ull; w[7] = 1ull; w[8] = 1ull;
+    w[9] = base; w[10] = 4096;
+    w[16] = (uint64_t)pid | ((uint64_t)8 << 32);
+    w[17] = 0;
+    w[20] = 0x0064706f69647561ull;   // "audiopd\0"
+    __asm__ volatile("dsb sy" ::: "memory");
+    RpcMsg msg = {pid, pid, 0x3a3, 1, (8u << 24) | (3u << 16), base, 4096};
+    const int rc = sheng_adsp_send(ch, &msg, sizeof msg);
+    for (int i = 0; i < 30 && __atomic_load_n(&gRpcRet, __ATOMIC_ACQUIRE) == 0x7fffffff; ++i) IOSleep(100);
+    IOLog("fuxi audio rpc: create audiopd smmu %#x send %d rx %d ret %#x\n",
+          mask, rc, (int)__atomic_load_n(&gRpcRx, __ATOMIC_ACQUIRE),
+          (unsigned)__atomic_load_n(&gRpcRet, __ATOMIC_ACQUIRE));
+    map->release();
+    md->release();
+}
+
 void audioThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "sheng-audio");
     // Let UFS, touch, and Wi-Fi bring-up settle while still registering adsp_apps before AdspProbe boots ADSP at 20 s.
@@ -1202,6 +1274,10 @@ void audioThread(void *, wait_result_t) {
     static const ShengAdspClient client = {dspState, dspReceive};
     gAudio.channel = sheng_adsp_channel("adsp_apps", kIntentSize, kIntentCount, 0, &client, nullptr);
     if (!gAudio.channel) {fail(50); return;}
+    // Publish ShengAudio early (shared pages are ready from stage 10) so audiomxd can open and map
+    // the control/ring buffers during early boot instead of permanently giving up before ADSP settles.
+    const bool published = publishService();
+    startAudioPd();
     if (!waitUp(60000)) {fail(51); return;}
     stage(51);
     if (!dspReady()) return;
@@ -1210,7 +1286,7 @@ void audioThread(void *, wait_result_t) {
     stage(56);
     if (gAudio.toneMs) playTone();
     if (gAudio.mode & 4) micBringUp();
-    if (!publishService()) {fail(58); return;}
+    if (!published) {fail(58); return;}
     __atomic_store_n(&gAudio.ctl->state, gAudio.ctl->state | ShengAudioOutputReady, __ATOMIC_RELEASE);
     __atomic_store_n(&gAudio.serving, 1u, __ATOMIC_RELEASE);
     native_audio_stats[15] = (int32_t)(nowMs() - start);
@@ -1229,7 +1305,9 @@ extern "C" const ShengAudioDiag *sheng_audio_diag(void) {
 }
 
 extern "C" IOBufferMemoryDescriptor *sheng_audio_memory(uint32_t type) {
-    if (!__atomic_load_n(&gAudio.serving, __ATOMIC_ACQUIRE)) return nullptr;
+    // Shared pages exist from stage 10; hand them out before DSP bring-up finishes so audiomxd's
+    // initial plug-in open/map succeeds and subsequent StartIO takes effect as soon as serving begins.
+    if (!gAudio.ctl) return nullptr;
     IOBufferMemoryDescriptor *m = type == ShengAudioMemoryControl ? gAudio.control.get() : type == ShengAudioMemoryOutput ? gAudio.outRing.get() :
                                   type == ShengAudioMemoryInput ? gAudio.inRing.get() : nullptr;
     if (m) m->retain();
@@ -1239,7 +1317,8 @@ extern "C" IOBufferMemoryDescriptor *sheng_audio_memory(uint32_t type) {
 // [audio-requests]: the plug-in's last 16 requests, each ms since boot << 4 | selector, oldest first from [16] (the next slot).
 extern "C" {volatile uint64_t native_audio_requests[17];}
 extern "C" int sheng_audio_request(uint32_t selector) {
-    if (!__atomic_load_n(&gAudio.serving, __ATOMIC_ACQUIRE)) return -1;
+    // Accept Start/Stop into gAudio.want once gAudio.ctl exists so early StartIO is picked up by serve().
+    if (!gAudio.ctl) return -1;
     const uint64_t slot = __atomic_fetch_add(&native_audio_requests[16], 1, __ATOMIC_RELAXED) % 16;
     native_audio_requests[slot] = nowMs() << 4 | (selector & 15);
     switch (selector) {
@@ -1305,6 +1384,13 @@ void audioLogThread(void *, wait_result_t) {
         memcpy(last, s, sizeof last); memcpy(lastMic, m, sizeof lastMic); memcpy(lastAmps, a, sizeof lastAmps);
         IOLog("fuxi audio: stage %d dsp %d answers %d map %#x sent %d back %d amps %#x pll %#x err %#x smmu %#x bus %#x/%#x op %#x i2cfail %d io %#x ms %d pa %#llx\n",
               s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15], (unsigned long long)native_audio_pa);
+        {
+            const ShengAudioDiag *dg = sheng_audio_diag();
+            IOLog("fuxi audio svc: state %d open %d close %d calls %d refused %d maps %d mapfail %d | hal loads %u writes %u frames %u\n",
+                  (int)native_audio_service[0], (int)native_audio_service[1], (int)native_audio_service[2], (int)native_audio_service[3],
+                  (int)native_audio_service[4], (int)native_audio_service[5], (int)native_audio_service[8],
+                  dg ? dg->loads : 0u, dg ? dg->writes : 0u, dg ? dg->frames_total : 0u);
+        }
         for (unsigned i = 0; i < CS35_AMPS; ++i)
             IOLog("fuxi audio: amp %u @%#x devid %#x rev %#x st1 %#x st3 %#x\n", i, cs35_address(i), a[i][0], a[i][1], a[i][2], a[i][3]);
         if (m[0]) IOLog("fuxi mic: stage %d prm %d rail %#x swr %#x link %#x devs %#x id %#x/%#x efuse %#x chip %#x tx %#x va %#x int %#x ms %d\n",

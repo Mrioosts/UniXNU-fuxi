@@ -150,7 +150,7 @@ def compile_from_record(rec, src, dst, extra=(), is_cpp=True):
         elif not value.startswith('-W'):
             cmd.append(value)
         i += 1
-    cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-mgeneral-regs-only']
+    cmd += ['-Os', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-mgeneral-regs-only']
     if is_cpp:
         cmd += ['-Wno-c99-designator', '-Wno-reorder-init-list',
                 '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier']
@@ -376,6 +376,24 @@ def main():
         compile_from_record(c_rec, src, dst, extra=adsp_inc, is_cpp=False)
         adsp_battery_objects.append(dst)
 
+    # Bluetooth (UniXNU/QcaBluetooth over QUP2 SE6 GENI UART14 + SM8550 Sm8550Gcc/GeniUart/QupDma):
+    # resolved from the assembled tree (board.toml component "QcaBluetooth"), matching Ath12kWifi.
+    qbt_dir = Path(os.environ.get('QCA_BLUETOOTH_DIR') or ROOT / 'drivers/QcaBluetooth')
+    require((qbt_dir / 'include/qbt.h').is_file(), f'missing {qbt_dir}/include/qbt.h (QcaBluetooth)')
+    plat_dir = ROOT / 'kits/Sm8550Platform'
+    bt_objects = [
+        Path(line.split(' ', 1)[1])
+        for line in subprocess.check_output(
+            [sys.executable, str(DEVICE / 'scripts/build-qca-bluetooth.py'),
+             str(qbt_dir), str(OUT / 'qca-bluetooth'), '--tree', str(ROOT)],
+            timeout=3600, text=True,
+        ).splitlines()
+        if line.startswith('OBJ ')
+    ]
+    bt_inc = ['-I', pkg, '-I', qbt_dir / 'include', '-I', plat_dir, '-I', ROOT / 'kits/ArmSmmu4K', '-Wno-error', '-w']
+    compile_from_record(cxx_rec, pkg / 'BluetoothProbe.cpp', OUT / 'BluetoothProbe.o', extra=bt_inc, is_cpp=True)
+    bt_objects.append(OUT / 'BluetoothProbe.o')  # BluetoothFirmware.c is built by build-sheng-source-storage.py
+
     c_objects = []
     for src in (
         fts_refer / 'FtsProtocol.c',
@@ -402,6 +420,7 @@ def main():
         *c_objects,
         *wifi_objects,
         *adsp_battery_objects,
+        *bt_objects,
     ]
     run(['xcrun', 'ar', 'rcs', archive, *objects])
     (OUT / 'build-report.json').write_text(json.dumps({

@@ -1324,6 +1324,14 @@ int apple80211(bool set, apple80211req &rq) {
     return copy_out(rq, &out.res, sizeof out.res); }
   case kCurrentNetwork: {
     if (st.state < NW_STA_ASSOC) return ENOENT;
+    state_lock();
+    const int32_t savedRssi = gSm.last_rssi_dbm;
+    state_unlock();
+    auto resolveRssi = [&](int32_t bssRssi) -> int16_t {
+      if (st.signal_dbm < 0) return static_cast<int16_t>(st.signal_dbm);
+      if (bssRssi < 0) return static_cast<int16_t>(bssRssi);
+      return static_cast<int16_t>(savedRssi < 0 ? savedRssi : -60);
+    };
     nw_bss_info b; const int count = nw_wifi_bss_count();
     for (int i = 0; i < count; i++) if (!nw_wifi_bss_get(i, &b) && !memcmp(b.bssid, st.bssid, 6)) {
       const uint32_t detectedCaps = wifi_proto_detect_ie_phy_caps(b.ie, b.ie_len);
@@ -1333,8 +1341,9 @@ int apple80211(bool set, apple80211req &rq) {
       gConnectedApPhyCaps = detectedCaps;
       state_unlock();
       fill_result(out.res, b, rq.req_len);
-      out.res.rssi = st.signal_dbm;
-      out.res.snr = static_cast<int16_t>(wifi_proto_snr_from_rssi(st.signal_dbm, -95));
+      const int16_t curRssi = resolveRssi(b.signal_dbm);
+      out.res.rssi = curRssi;
+      out.res.snr = static_cast<int16_t>(wifi_proto_snr_from_rssi(curRssi, -95));
       return copy_out(rq, &out.res, sizeof out.res);
     }
     bool haveCached = false;
@@ -1347,15 +1356,17 @@ int apple80211(bool set, apple80211req &rq) {
     if (haveCached) {
       b.age_ms = 0;
       fill_result(out.res, b, rq.req_len);
-      out.res.rssi = st.signal_dbm;
-      out.res.snr = static_cast<int16_t>(wifi_proto_snr_from_rssi(st.signal_dbm, -95));
+      const int16_t curRssi = resolveRssi(b.signal_dbm);
+      out.res.rssi = curRssi;
+      out.res.snr = static_cast<int16_t>(wifi_proto_snr_from_rssi(curRssi, -95));
       return copy_out(rq, &out.res, sizeof out.res);
     }
     uint64_t nowNs = 0; absolutetime_to_nanoseconds(mach_continuous_time(), &nowNs);
+    const int16_t curRssi = resolveRssi(0);
     wifi_proto_synthesize_current_network(&out.res, reinterpret_cast<const uint8_t *>(st.ssid),
                                           static_cast<uint8_t>(st.ssid_len <= 32 ? st.ssid_len : 32),
                                           reinterpret_cast<const uint8_t *>(st.bssid), st.freq_mhz,
-                                          st.signal_dbm, keyed, nowNs, rq.req_len);
+                                          curRssi, keyed, nowNs, rq.req_len);
     return copy_out(rq, &out.res, sizeof out.res); }
   default: return EOPNOTSUPP;
   }

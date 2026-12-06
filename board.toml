@@ -10,7 +10,7 @@ description = "Xiaomi 13 (fuxi) SM8550 bring-up"
 kit = "fuxi"
 
 [components]
-include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "Adreno740", "AdrenoMetal", "AirNir", "QcomGeniSpi", "Ath12kWifi"]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "Adreno740", "AdrenoMetal", "AirNir", "QcomGeniSpi", "Ath12kWifi", "QcaBluetooth"]
 
 [kernel]
 defconfig = "fuxi_defconfig"
@@ -102,11 +102,18 @@ SHIP_MODE = "FALSE"
 
 [payload]
 volume = "FUXIESP"
-size_mib = 132
+size_mib = 148
 loader = "firmware"
 title = "UniXNU"
 panic_screen = true
 text_fixups = [
+  # V57AP (iPhone 17) VirtualAudio (24A446): bypass closed-loop HAL Speaker Protection checks
+  # (fuxi has no Apple AOP / Thiele-Small data) in Playback (0x1460b4), PlaybackAndRecord
+  # (0x10e6e4), Broadcast (0x35ae74), and the Device_Speaker_Aspen std::terminate audit (0x173350).
+  "VirtualAudio,1460b4,73170036,1f2003d5",
+  "VirtualAudio,10e6e4,000600b7,30000014",
+  "VirtualAudio,35ae74,c0010036,1f2003d5",
+  "VirtualAudio,173350,801d0035,1f2003d5",
   # V57AP (iPhone 17) QuartzCore -[CASecureIndicatorLayer _copyRenderLayer:layerFlags:commitFlags:]
   # (VA 0x18456f058, dyld_shared_cache_arm64e.01+0x416f058): change b.ne +0x44 (21020054) to
   # unconditional b +0x44 (11000014) so SpringBoard skips Apple Exclave/SIL indicator-name
@@ -189,6 +196,7 @@ kernel_args = [
   "cpufreq=4",
   "cpufreq-boost=1",
   "cpufreq-boost-max-c=75",
+  "bluetooth=1",
 ]
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 
