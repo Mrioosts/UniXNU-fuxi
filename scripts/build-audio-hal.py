@@ -53,7 +53,7 @@ def main():
         '-target', triple,
         '-isysroot', sdk,
         '-std=c11',
-        '-O2', '-g',
+        '-O2',
         '-Wall', '-Wextra', '-Werror',
         '-fstack-protector-strong',
         '-bundle',
@@ -64,6 +64,9 @@ def main():
         '-lm',
         '-o', str(exe),
     ], check=True)
+    for dsym in bundle.rglob('*.dSYM'):
+        if dsym.is_dir():
+            shutil.rmtree(dsym)
     subprocess.run(['strip', '-x', str(exe)], check=True)
 
     exports = subprocess.check_output(['nm', '-gU', str(exe)], text=True)
@@ -97,7 +100,14 @@ def main():
         'codesign', '--force', '--sign', '-', '--pagesize', '4096',
         '--identifier', BUNDLE_ID, str(bundle),
     ], check=True)
+    machos = [
+        p for p in bundle.rglob('*')
+        if p.is_file() and p.read_bytes()[:4] in (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe')
+    ]
+    if machos != [exe]:
+        raise SystemExit(f'Unexpected Mach-O files in {bundle}: {[str(p) for p in machos]}')
     subprocess.run(['codesign', '--verify', '--strict', str(bundle)], check=True)
+    subprocess.run(['codesign', '--verify', '--strict', str(exe)], check=True)
     detail = subprocess.run(
         ['codesign', '--display', '--verbose=4', str(bundle)],
         check=True, capture_output=True, text=True,
