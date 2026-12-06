@@ -3,6 +3,7 @@
 // the Built-In / DisplayIntegrated / PrimaryUsagePage(0x0d) / PrimaryUsage(4) digitizer properties
 // expected by iOS 27 backboardd.
 #include <IOKit/IOService.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSSymbol.h>
@@ -16,8 +17,10 @@
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
+extern "C" void fuxi_hid_buttons_static_init(void) __asm__("__GLOBAL__sub_I_FuxiHidButtons.cpp");
 extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
+extern "C" IOService *fuxi_hid_buttons_allocate(void);
 extern "C" void fuxi_buttons_probe(void);
 extern "C" void fuxi_backlight_probe(void);
 extern "C" void sheng_wifi_probe(void);   // WifiProbe.cpp, boot-arg wifi=N (own thread)
@@ -186,7 +189,26 @@ void native_hid_input_probe(void) {
         OSSafeReleaseNULL(name);
     }
     bool started = false;
+    bool btnStarted = false;
+    int btnMetaStatus = -1;
     if (native_hid_load_status == 0) {
+        if (native_hid_class_sizes[2] == 0xc8) {
+            if (void *btnHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name)) {
+                fuxi_hid_buttons_static_init();
+                btnMetaStatus = OSMetaClass::postModLoad(btnHandle);
+                if (!btnMetaStatus) {
+                    IOService *platform = IOService::getPlatform();
+                    IOService *buttons = fuxi_hid_buttons_allocate();
+                    bool btnValid = buttons && buttons->metaCast("IOHIDEventService") && buttons->init();
+                    bool btnAttached = btnValid && platform && buttons->attach(platform);
+                    btnStarted = btnAttached && buttons->start(platform);
+                    if (!btnStarted && buttons) {
+                        if (btnAttached) buttons->detach(platform);
+                        OSSafeReleaseNULL(buttons);
+                    }
+                }
+            }
+        }
         OSDictionary *match = IOService::serviceMatching("IOHIDResource");
         IOService *resource = match ? IOService::waitForMatchingService(match, 5000000000ULL) : nullptr;
         native_hid_resource_found = resource != nullptr;
@@ -230,9 +252,10 @@ void native_hid_input_probe(void) {
         OSSafeReleaseNULL(match);
     }
     native_hid_stage = 3;
-    printf("[fuxi-hid] load=%d evt=%d res=%u devSize=%u meta=%d started=%u\n",
+    printf("[fuxi-hid] load=%d evt=%d res=%u devSize=%u evtSvcSize=%u meta=%d started=%u btnMeta=%d btnStarted=%u\n",
            native_hid_load_status, native_hid_matching_load_status, native_hid_resource_found,
-           native_hid_class_sizes[4], native_hid_input_meta_status, started ? 1u : 0u);
+           native_hid_class_sizes[4], native_hid_class_sizes[2], native_hid_input_meta_status,
+           started ? 1u : 0u, btnMetaStatus, btnStarted ? 1u : 0u);
     native_hid_checkpoint();
 }
 }

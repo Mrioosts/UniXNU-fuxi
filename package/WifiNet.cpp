@@ -655,12 +655,19 @@ int apple80211(bool set, apple80211req &rq) {
       gUserJoin = true;
       log(6, "wifi-net: power set %u (len=%u val=%d in=%u/%u/%u)", wantPower ? 1u : 0u, rq.req_len, rq.req_val, in[0], in[1], in[2]);
       if (gCachedScan) thread_call_cancel(gCachedScan);
-      __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+      const bool wasScanning = __atomic_exchange_n(&gScanning, 0u, __ATOMIC_ACQ_REL) != 0;
       gScanCursor = 0;
       memset(&gAir, 0, sizeof gAir);
       gPower = wantPower;
       if (!wantPower) {
-        disconnect_user();
+        if (wasScanning) post_event(kEvScanDone, nullptr, 0);
+        nw_wifi_status rawNow; nw_wifi_status_get(&rawNow);
+        if (rawNow.state >= NW_STA_AUTH || __atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE)) {
+          disconnect_user();
+        } else {
+          gLinkSuppressed = true;
+          post_link(false);
+        }
         nw_wifi_power(false);
         sheng_wifi_wake();
         for (unsigned waited = 0; waited < 500; waited += 10) {
@@ -672,10 +679,10 @@ int apple80211(bool set, apple80211req &rq) {
         gLinkSuppressed = false;
         nw_wifi_power(true);
         sheng_wifi_wake();
-        // Give the Wi-Fi worker thread time to apply nw_cfg80211_set_power(1) / dev_open() before wifid
-        // immediately follows kEvPowerChanged with a fresh kScanReq.
-        IOSleep(50);
-        for (unsigned waited = 50; waited < 1500; waited += 20) {
+        // Give the Wi-Fi worker thread and WCN7850 vdev time to finish radio-on before wifid
+        // immediately follows kEvPowerChanged with a fresh kScanReq (avoids scan-start failure).
+        IOSleep(150);
+        for (unsigned waited = 150; waited < 1500; waited += 20) {
           nw_wifi_status cur; nw_wifi_status_get(&cur);
           if (cur.state != NW_STA_OFF) break;
           IOSleep(20);
@@ -717,9 +724,18 @@ int apple80211(bool set, apple80211req &rq) {
       const int totalHeld = nw_wifi_bss_count();
       const int freshHeld = fresh_bss_count();
       { static unsigned said; if (said++ < 32) log(6, "wifi-net: scan request: scan type %u, ssid length %u, %d fresh/%d held", scanType, ssidLength, freshHeld, totalHeld); }
-      // The held results are asked for: only answer from cache when non-stale results exist (stale pre-power-off BSSes would
-      // otherwise short-circuit scanning and yield an empty list).
-      if (scanType == kScanTypeCached && freshHeld > 0) { gScanCursor = 0; gResultsShown = 24; return 0; }
+      // The held results are asked for: only answer from cache when non-stale results exist, and always post
+      // kEvScanDone (because SHENG_WIFI_CAP_SCAN_DONE_EVENT is advertised, iOS 27 wifid waits for kEvScanDone
+      // even on scanType == 3; returning 0 without posting kEvScanDone wedges wifid's scan queue).
+      if (scanType == kScanTypeCached && freshHeld > 0) {
+        if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
+        __atomic_store_n(&gScanning, 1u, __ATOMIC_RELEASE);
+        gScanCursor = 0; gResultsShown = 24;
+        uint64_t at; clock_interval_to_deadline(20, kMillisecondScale, &at);
+        thread_call_enter_delayed(gCachedScan, at);
+        log(6, "wifi-net: scan type 3 cached (%d fresh): scheduling scan-done", freshHeld);
+        return 0;
+      }
       // A join under way or a new link keeps the channel: off it the access point's handshake frames and the DHCP answers are missed. On
       // a settled link the scan goes on the air unless its channels were just there (WifiScanPolicy.h). Otherwise the daemon gets the
       // held results.
@@ -816,7 +832,11 @@ int apple80211(bool set, apple80211req &rq) {
     // A held network that has not been heard for a minute is passed over (WifiScanPolicy.h).
     nw_bss_info b; const int count = nw_wifi_bss_count();
     do {
-      if (gScanCursor >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(gScanCursor), &b)) { gScanCursor = 0; return EIO; }   // after the last record
+      if (gScanCursor >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(gScanCursor), &b)) {
+        static unsigned drained;
+        if (gScanCursor > 0 && drained++ < 32) log(6, "wifi-net: scan results drained (%u cursor/%d held)", gScanCursor, count);
+        gScanCursor = 0; return EIO;
+      }   // after the last record
       gScanCursor++;
     } while (sheng_wifi_held_stale(b.age_ms));
     fill_result(out.res, b, rq.req_len);
@@ -850,8 +870,8 @@ errno_t if_ioctl(ifnet_t ifp, unsigned long cmd, void *data) {
     const bool joinState = type == kAssociate || type == kAssociateResult || type == kAuthType || type == kState || type == kDisassociate || type == kPower;
     if (joinState) {
       nw_wifi_status current; visible_status(current);
-      log(6, "wifi-net: state op %d %c ret %d sta %u pending %u res %d rssi %d", type,
-          cmd == SIOCSA80211 ? 'S' : 'G', e, current.state,
+      log(6, "wifi-net: state op %d %c ret %d sta %u pwr %u pending %u res %d rssi %d", type,
+          cmd == SIOCSA80211 ? 'S' : 'G', e, current.state, gPower ? 1u : 0u,
           __atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE), gAssocResult, current.signal_dbm);
     }
     // (uc: through the interface's user client, which hands the caller this result; ioctl: the caller sees -1 and errno)

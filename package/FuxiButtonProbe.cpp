@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // fuxi (Xiaomi 13, SM8550) port of UniXNU-sheng 516a780 package/ButtonProbe.cpp: same PMK8550 PON / PM8550 GPIO 6 layout, boot argument
 // buttons=1 (docs/zh/porting/input.md section 4); [fuxi-buttons] log lines are the probes.
-// Power and volume buttons of the sheng board (boot argument sheng-buttons=1), sent as the Consumer Power, Volume Increment and Volume
-// Decrement bits of the HID input device's report 2 (drivers/ShengHidInput).
+// Power and volume buttons of Xiaomi 13 (boot argument buttons=1), delivered directly to our native in-kernel
+// IOHIDEventService subclass (FuxiHidButtons.cpp) as Consumer Power (0x30), Volume Increment (0xe9), and Volume Decrement (0xea).
 // The devicetree facts: power is the PMK8550 PON (SPMI SID 0, peripheral 0x13, interrupt 7 "pwrkey"), volume down its RESIN (interrupt 6),
 // volume up the PM8550 GPIO 6 (SID 1, peripheral 0x8d, active low with a pull-up, gpio-keys). All three are PMIC peripheral interrupts the
 // SPMI arbiter (spmi@c400000, EE 0) gathers into its "periph_irq", PDC pin 1, which the PDC forwards as SPI 481 (qcom,pdc-ranges 0 -> 480).
@@ -194,13 +194,10 @@ void buttonsThread(void *, wait_result_t) {
     uint32_t seen = gEvents, last = 0;
     uint64_t lastPressNs[4] = {};
     uint64_t lastReleaseNs[4] = {};
-    constexpr uint64_t kBounceGuardNs = 50000000ULL;    // 50 ms guard so release contact bounce does not synthesize a phantom second click.
-    constexpr uint64_t kPowerMinHoldNs = 150000000ULL;  // 150 ms minimum Power hold so iOS 27 SpringBoard never drops brief taps (Siri long-press >= 500 ms).
-    constexpr uint64_t kVolMinHoldNs = 45000000ULL;     // 45 ms minimum Volume hold so rapid taps stay crisp without HID workloop coalescing.
-    constexpr uint32_t kReleaseDebounceMs = 15;         // Re-verify release after contact bounce settles so a mid-press bounce never splits one hold into two clicks.
+    constexpr uint64_t kBounceGuardNs = 40000000ULL;    // 40 ms guard so release contact bounce does not synthesize a phantom missed click.
     for (;;) {
         const uint64_t now = nowNs();
-        uint32_t mask = pressed();
+        const uint32_t mask = pressed();
         const uint32_t edges = __atomic_exchange_n(&gEdges, 0u, __ATOMIC_ACQUIRE);
         // A button released before and after but with an interrupt in between was a whole click the level read missed: report it,
         // unless that same button was just released within the contact-bounce window.
@@ -212,55 +209,41 @@ void buttonsThread(void *, wait_result_t) {
         }
         if (missed) {
             gMissed += __builtin_popcount(missed);
-            const uint32_t holdMs = (missed & kReportPower) ? 150u : 45u;
             void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
-            if (sink) {sink(gSinkContext, last | missed); IOSleep(holdMs); sink(gSinkContext, last); native_buttons_stats[2] = native_buttons_stats[2] + 2;}
+            if (sink) {
+                sink(gSinkContext, last | missed);
+                IOSleep(10);
+                sink(gSinkContext, last);
+                native_buttons_stats[2] = native_buttons_stats[2] + 2;
+            }
             const uint64_t done = nowNs();
             for (unsigned bit = 1; bit < 4; ++bit) {
                 if (missed & (1u << bit)) lastReleaseNs[bit] = done;
             }
-            printf("[fuxi-buttons] missed click 0x%x reported (hold=%ums missed=%u)\n", missed, holdMs, gMissed);
+            printf("[fuxi-buttons] missed click 0x%x reported (missed=%u)\n", missed, gMissed);
         }
         if (mask != last) {
             const uint32_t newlyPressed = mask & ~last;
             const uint32_t released = last & ~mask;
-            uint64_t waitMs = 0;
             uint64_t heldMs = 0;
             for (unsigned bit = 1; bit < 4; ++bit) {
                 if (newlyPressed & (1u << bit)) lastPressNs[bit] = now;
-                if ((released & (1u << bit)) && lastPressNs[bit] && now > lastPressNs[bit]) {
-                    const uint64_t held = now - lastPressNs[bit];
-                    if (held / 1000000ULL > heldMs) heldMs = held / 1000000ULL;
-                    const uint64_t minHold = ((1u << bit) == kReportPower) ? kPowerMinHoldNs : kVolMinHoldNs;
-                    if (held < minHold) {
-                        const uint64_t rem = (minHold - held + 999999ULL) / 1000000ULL;
-                        if (rem > waitMs) waitMs = rem;
+                if (released & (1u << bit)) {
+                    if (lastPressNs[bit] && now > lastPressNs[bit]) {
+                        const uint64_t held = (now - lastPressNs[bit]) / 1000000ULL;
+                        if (held > heldMs) heldMs = held;
                     }
+                    lastReleaseNs[bit] = now;
                 }
             }
-            if (released && waitMs < kReleaseDebounceMs) waitMs = kReleaseDebounceMs;
-            if (waitMs) {
-                IOSleep((uint32_t)waitMs);
-                // Re-read hardware levels after padding/debounce: if a mechanical bounce dropped RT_STS briefly while the
-                // button is still held, keep it pressed instead of emitting a bogus release + second click.
-                const uint32_t after = pressed();
-                mask = (mask & ~released) | (after & released);
-            }
-            if (mask != last) {
-                const uint32_t finalReleased = last & ~mask;
-                const uint64_t ts = waitMs ? nowNs() : now;
-                for (unsigned bit = 1; bit < 4; ++bit) {
-                    if (finalReleased & (1u << bit)) lastReleaseNs[bit] = ts;
-                }
-                last = mask;
-                native_buttons_stats[3] = (int32_t)mask;
-                printf("[fuxi-buttons] mask=0x%x (power=%u up=%u down=%u) irqs=%d spurious=%d other=%d sink=%d missed=%u held=%llums holdPad=%llums\n",
-                       mask, !!(mask & kReportPower), !!(mask & kReportVolumeUp), !!(mask & kReportVolumeDown),
-                       native_buttons_stats[1], native_buttons_stats[9], native_buttons_stats[6],
-                       gSink != nullptr, gMissed, (unsigned long long)heldMs, (unsigned long long)waitMs);
-                void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
-                if (sink) {sink(gSinkContext, mask); native_buttons_stats[2] = native_buttons_stats[2] + 1;}
-            }
+            last = mask;
+            native_buttons_stats[3] = (int32_t)mask;
+            printf("[fuxi-buttons] mask=0x%x (power=%u up=%u down=%u) irqs=%d spurious=%d other=%d sink=%d missed=%u held=%llums\n",
+                   mask, !!(mask & kReportPower), !!(mask & kReportVolumeUp), !!(mask & kReportVolumeDown),
+                   native_buttons_stats[1], native_buttons_stats[9], native_buttons_stats[6],
+                   gSink != nullptr, gMissed, (unsigned long long)heldMs);
+            void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
+            if (sink) {sink(gSinkContext, mask); native_buttons_stats[2] = native_buttons_stats[2] + 1;}
         }
         assert_wait((event_t)&gEvents, THREAD_UNINT);
         if (gEvents != seen) clear_wait(current_thread(), THREAD_AWAKENED);
@@ -270,10 +253,13 @@ void buttonsThread(void *, wait_result_t) {
 }
 }  // namespace
 
-extern "C" void native_buttons_set_sink(void (*sink)(void *, uint32_t), void *context) {
+extern "C" void fuxi_buttons_set_sink(void (*sink)(void *, uint32_t), void *context) {
     gSinkContext = context;
     __atomic_store_n(&gSink, sink, __ATOMIC_RELEASE);
 }
+
+// Hardware buttons are delivered natively via FuxiHidButtons (IOHIDEventService), not NativeHidInput report 2.
+extern "C" void native_buttons_set_sink(void (*)(void *, uint32_t), void *) {}
 
 extern "C" void fuxi_buttons_probe(void) {
     unsigned enabled = 0;

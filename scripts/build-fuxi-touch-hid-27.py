@@ -35,14 +35,13 @@ OUT.mkdir(parents=True, exist_ok=True)
 OBJ = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
 
 HID_ABI_PATH = Path(__file__).resolve().with_name('hid-device-24A446-v57ap.json')
+HID_EVENT_ABI_PATH = Path(__file__).resolve().with_name('hid-event-service-24A446-v57ap.json')
 LD_ABI_PATH = Path(__file__).resolve().with_name('legacy-display-24A446-v57ap.json')
 hid_abi = json.loads(HID_ABI_PATH.read_text())
+hid_event_abi = json.loads(HID_EVENT_ABI_PATH.read_text())
 ld_abi = json.loads(LD_ABI_PATH.read_text())
 
-slide = int(hid_abi['collection_slide'], 16)
-hid_slots = [(int(t, 16), int(d, 16)) for t, d in hid_abi['slots']]
 PURE_TARGET = int(ld_abi['pure_target'], 16)
-hid_pure = {i for i, (t, _) in enumerate(hid_slots) if t == PURE_TARGET}
 
 
 def run(cmd, **kw):
@@ -159,6 +158,63 @@ def compile_from_record(rec, src, dst, extra=(), is_cpp=True):
     run(cmd, cwd=rec['directory'])
 
 
+def bind_hid_abi(obj_path, abi, expected_vtable, base_token, data_syms, stem_prefix, ios_sdk):
+    slide = int(abi['collection_slide'], 16)
+    slots = [(int(t, 16), int(d, 16)) for t, d in abi['slots']]
+    pure = {i for i, (t, _) in enumerate(slots) if t == PURE_TARGET}
+    bindings = {n: int(v, 16) + slide for n, v in abi['bindings'].items()}
+    by_diversity = {}
+    for i, (_, d) in enumerate(slots):
+        by_diversity.setdefault(d, []).append(i)
+
+    raw = obj_path.read_bytes()
+    found = object_symbols(raw)
+    vtables = [n for n, _, k in found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
+    require(vtables == [expected_vtable], f'unexpected HID vtables in {obj_path.name}: {vtables}')
+
+    slot_of = {}
+    for vt_name in vtables:
+        for i, entry in enumerate(object_vtable(raw, found, vt_name, len(slots))):
+            if entry and base_token in entry[0]:
+                require(slot_of.setdefault(entry[0], i) == i, f'{entry[0]}: one slot in vtable')
+    for name in sorted({n for n, _, k in found if k == 1 and base_token in n} - set(bindings)):
+        if name in slot_of:
+            slot = slot_of[name]
+        else:
+            matches = by_diversity.get(discriminator(name[1:]), [])
+            require(len(matches) == 1, f'{name}: one original {base_token} slot with its discriminator')
+            slot = matches[0]
+        require(slot not in pure, f'{name}: not an abstract original slot')
+        bindings[name] = slots[slot][0] + slide
+
+    for vt_name in vtables:
+        entries = object_vtable(raw, found, vt_name, len(slots))
+        require(all(entries), f'{vt_name}: at least {len(slots)} {base_token} entries')
+        for i, (name, word) in enumerate(entries):
+            require(
+                word >> 63 and (word >> 48) & 1 and ((word >> 49) & 3) == 0 and ((word >> 32) & 0xffff) == slots[i][1],
+                f'{vt_name} slot {i} ({name}) signed with original diversity {slots[i][1]:#x}',
+            )
+            if base_token in name:
+                require(bindings.get(name) == slots[i][0] + slide, f'{vt_name} slot {i} ({name}) matches original entry')
+
+    asm_text, asm_addresses = '.text\n.p2align 2\n', ''
+    for name, va in sorted(bindings.items()):
+        if name in data_syms:
+            asm_addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+        else:
+            asm_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+            asm_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+    (OUT / f'{stem_prefix}-bindings.S').write_text(asm_text)
+    (OUT / f'{stem_prefix}-addresses.S').write_text(asm_addresses)
+    objs = []
+    for suffix in ('bindings', 'addresses'):
+        stem = f'{stem_prefix}-{suffix}'
+        run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', ios_sdk, '-c', OUT / (stem + '.S'), '-o', OUT / (stem + '.o')])
+        objs.append(OUT / (stem + '.o'))
+    return bindings, slots, objs
+
+
 def main():
     cxx_rec = json.loads((OBJ / 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
     c_rec = json.loads((OBJ / 'osfmk/DEVELOPMENT/startup.o.json').read_text().strip().rstrip(','))
@@ -210,63 +266,46 @@ def main():
         extra=['-DNATIVE_HID_SOURCE_API=1', '-I', include, '-idirafter', sdk_kernel],
         is_cpp=True,
     )
-
-    hid_bindings = {n: int(v, 16) + slide for n, v in hid_abi['bindings'].items()}
-    by_diversity = {}
-    for i, (_, d) in enumerate(hid_slots):
-        by_diversity.setdefault(d, []).append(i)
-
-    hid_raw = nhi_obj.read_bytes()
-    hid_found = object_symbols(hid_raw)
-    vtables = [n for n, _, k in hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
-    require(vtables == ['__ZTV14NativeHidInput'], f'unexpected HID vtables: {vtables}')
-
-    slot_of = {}
-    for vt_name in vtables:
-        for i, entry in enumerate(object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))):
-            if entry and '11IOHIDDevice' in entry[0]:
-                require(slot_of.setdefault(entry[0], i) == i, f'{entry[0]}: one slot in vtable')
-    for name in sorted({n for n, _, k in hid_found if k == 1 and '11IOHIDDevice' in n} - set(hid_bindings)):
-        if name in slot_of:
-            slot = slot_of[name]
-        else:
-            matches = by_diversity.get(discriminator(name[1:]), [])
-            require(len(matches) == 1, f'{name}: one original IOHIDDevice slot with its discriminator')
-            slot = matches[0]
-        require(slot not in hid_pure, f'{name}: not an abstract original slot')
-        hid_bindings[name] = hid_slots[slot][0] + slide
-
-    for vt_name in vtables:
-        entries = object_vtable(hid_raw, hid_found, vt_name, len(hid_slots))
-        require(all(entries), f'{vt_name}: at least {len(hid_slots)} IOHIDDevice entries')
-        for i, (name, word) in enumerate(entries):
-            require(
-                word >> 63 and (word >> 48) & 1 and ((word >> 49) & 3) == 0 and ((word >> 32) & 0xffff) == hid_slots[i][1],
-                f'{vt_name} slot {i} ({name}) signed with original diversity {hid_slots[i][1]:#x}',
-            )
-            if '11IOHIDDevice' in name:
-                require(hid_bindings.get(name) == hid_slots[i][0] + slide, f'{vt_name} slot {i} ({name}) matches original entry')
-
-    HID_DATA = {'__ZN11IOHIDDevice10gMetaClassE', '__ZTV11IOHIDDevice'}
-    hid_text, hid_addresses = '.text\n.p2align 2\n', ''
-    for name, va in sorted(hid_bindings.items()):
-        if name in HID_DATA:
-            hid_addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
-        else:
-            hid_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
-            hid_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
-    (OUT / 'hid-bindings.S').write_text(hid_text)
-    (OUT / 'hid-addresses.S').write_text(hid_addresses)
-    for stem in ('hid-bindings', 'hid-addresses'):
-        run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', ios_sdk, '-c', OUT / (stem + '.S'), '-o', OUT / (stem + '.o')])
+    hid_bindings, hid_slots, hid_bind_objs = bind_hid_abi(
+        nhi_obj,
+        hid_abi,
+        '__ZTV14NativeHidInput',
+        '11IOHIDDevice',
+        {'__ZN11IOHIDDevice10gMetaClassE', '__ZTV11IOHIDDevice'},
+        'hid',
+        ios_sdk,
+    )
 
     llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
     hid_late = OUT / 'NativeHidInput.late.o'
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
          '--globalize-symbol=__GLOBAL__sub_I_NativeHidInput.cpp', nhi_obj, hid_late])
 
-    # Compile HidInputProbe, FuxiTouchProbe, FuxiFtsTouch, QcomGeniSpi, and QcomRpmh.
+    # Compile FuxiHidButtons.cpp (native in-kernel IOHIDEventService subclass for hardware buttons)
+    # against public IOHIDFamily headers and verify exact V57AP 24A446 IOHIDEventService PAC vtable.
     pkg = DEVICE / 'package'
+    btn_obj = OUT / 'FuxiHidButtons.o'
+    compile_from_record(
+        cxx_rec,
+        pkg / 'FuxiHidButtons.cpp',
+        btn_obj,
+        extra=['-DNATIVE_HID_SOURCE_API=1', '-Wno-deprecated-declarations', '-I', include, '-idirafter', sdk_kernel],
+        is_cpp=True,
+    )
+    hid_event_bindings, hid_event_slots, hid_event_bind_objs = bind_hid_abi(
+        btn_obj,
+        hid_event_abi,
+        '__ZTV14FuxiHidButtons',
+        '17IOHIDEventService',
+        {'__ZN17IOHIDEventService10gMetaClassE', '__ZTV17IOHIDEventService'},
+        'hid-event',
+        ios_sdk,
+    )
+    btn_late = OUT / 'FuxiHidButtons.late.o'
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_FuxiHidButtons.cpp', btn_obj, btn_late])
+
+    # Compile HidInputProbe, FuxiTouchProbe, FuxiFtsTouch, QcomGeniSpi, and QcomRpmh.
     touch_inc = ['-I', pkg, '-I', fts_refer, '-I', geni_spi_dir]
     compile_from_record(cxx_rec, pkg / 'HidInputProbe.cpp', OUT / 'HidInputProbe.o', extra=['-I', pkg], is_cpp=True)
     compile_from_record(cxx_rec, pkg / 'FuxiTouchProbe.cpp', OUT / 'FuxiTouchProbe.o', extra=touch_inc, is_cpp=True)
@@ -309,8 +348,9 @@ def main():
     archive.unlink(missing_ok=True)
     objects = [
         hid_late,
-        OUT / 'hid-bindings.o',
-        OUT / 'hid-addresses.o',
+        *hid_bind_objs,
+        btn_late,
+        *hid_event_bind_objs,
         OUT / 'HidInputProbe.o',
         OUT / 'FuxiTouchProbe.o',
         OUT / 'FuxiButtonProbe.o',
@@ -325,9 +365,12 @@ def main():
         'vtable': hid_abi['vtable'],
         'slots': len(hid_slots),
         'bindings': {n: hex(v) for n, v in sorted(hid_bindings.items())},
+        'event_service_vtable': hid_event_abi['vtable'],
+        'event_service_slots': len(hid_event_slots),
+        'event_service_bindings': {n: hex(v) for n, v in sorted(hid_event_bindings.items())},
         'archive_sha256': sha(archive),
     }, indent=2) + '\n')
-    print(f'Built fuxi FTM5 touch + V57AP {BUILD} HID archive: {len(hid_bindings)} IOHIDDevice bindings, {len(objects)} objects')
+    print(f'Built fuxi FTM5 touch + V57AP {BUILD} HID archive: {len(hid_bindings)} IOHIDDevice + {len(hid_event_bindings)} IOHIDEventService bindings, {len(objects)} objects')
 
 
 if __name__ == '__main__':
