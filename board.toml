@@ -188,7 +188,7 @@ kernel_args = [
   # thermal-ms=200 dropped: same as ThermalProbe.cpp default, keeps the command line under 1000 bytes
   "cpufreq=4",
   "cpufreq-boost=1",
-  "cpufreq-boost-max-c=85",
+  "cpufreq-boost-max-c=75",
 ]
 root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 

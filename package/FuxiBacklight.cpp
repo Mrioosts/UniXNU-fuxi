@@ -26,6 +26,7 @@
 #include <pexpert/pexpert.h>
 
 extern "C" uint64_t mach_continuous_time(void);
+extern "C" void fuxi_cpufreq_display_power(bool on);
 static volatile uint32_t gLastLit = 0x43e;
 static volatile bool gDisplayPowered = true;
 static volatile bool gSliderAuthoritative = false;
@@ -266,6 +267,7 @@ public:
     }
     void onDisplayPower(bool on) {
         const bool wasOn = __atomic_exchange_n(&gDisplayPowered, on, __ATOMIC_ACQ_REL);
+        fuxi_cpufreq_display_power(on);
         if (on) {
             uint32_t restore = __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE);
             if (restore < kMinLevel) restore = 0x43e;

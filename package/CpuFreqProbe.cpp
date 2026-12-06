@@ -163,6 +163,40 @@ void voteDomain(unsigned d) {
     w.votedKHz = khz;
 }
 
+struct Levels;
+static volatile bool gDisplayPowered = true;
+static uint8_t gL3Index[kLutEntries];
+static uint32_t gL3KHz[kLutEntries];
+static unsigned gL3Count;
+static bool gL3Ready;
+
+void buildL3Levels() {
+    if (gL3Ready || !gL3.va || !(rd32(gL3.va, kRegEnable) & 1)) return;
+    gL3Count = 0;
+    uint32_t prev = 0;
+    for (unsigned i = 0; i < kLutEntries; ++i) {
+        const uint32_t row = rd32(gL3.va, kRegFreqLut + i * 4), khz = lutKHz(row);
+        if (i > 0 && khz == prev) break;
+        prev = khz;
+        if (gCapKHz && khz > gCapKHz) continue;
+        unsigned at = gL3Count;
+        while (at > 0 && gL3KHz[at - 1] > khz) {gL3KHz[at] = gL3KHz[at - 1]; gL3Index[at] = gL3Index[at - 1]; --at;}
+        gL3KHz[at] = khz; gL3Index[at] = (uint8_t)i; ++gL3Count;
+    }
+    if (gL3Count) gL3Ready = true;
+}
+
+void voteL3Tier(unsigned tier) {
+    buildL3Levels();
+    if (!gL3Ready || !gL3Count) return;
+    const unsigned slot = tier == 0 ? 0u : (tier == 1 ? gL3Count / 2u : gL3Count - 1u);
+    const int level = (int)gL3Index[slot];
+    if (gL3.voted == level) return;
+    wr32(gL3.va, kRegL3Vote, (uint32_t)level);
+    gL3.voted = level;
+    gL3.votedKHz = gL3KHz[slot];
+}
+
 void voteL3() {
     uint32_t khz = 0;
     int level = pickLevel(gL3.va, false, &khz, nullptr);
@@ -600,12 +634,12 @@ bool boostAdmitted(unsigned d, uint64_t nowNs, uint32_t stateKHz, uint32_t voted
     return true;
 }
 
-// Monotonic active thermal cap (% of non-turbo max): 100% below 90 C (unless over_any -> 75%),
-// linearly ramping 75% -> 50% across 90..95 C and clamped to 50% at >= 95 C.
+// Monotonic active thermal cap (% of non-turbo max) tuned for compact handheld thermal comfort (fuxi):
+// 100% below 70 C (unless over_any -> 75%), linearly ramping 100% -> 55% across 70..85 C and clamped to 50% at >= 85 C.
 uint32_t thermalCapPercent(int32_t mc, bool overAny) {
     if (mc == kThermalNone) return 100u;
-    if (mc >= 95000) return 50u;
-    if (mc >= 90000) return 75u - (uint32_t)(((uint64_t)(mc - 90000) * 25ull) / 5000ull);
+    if (mc >= 85000) return 50u;
+    if (mc >= 70000) return 100u - (uint32_t)(((uint64_t)(mc - 70000) * 45ull) / 15000ull);
     return overAny ? 75u : 100u;
 }
 
@@ -714,9 +748,10 @@ void governorThread(void *, wait_result_t) {
                 haveSubmit = true;
             }
         }
-        const bool framing = t < frameEnd;
+        const bool displayOn = __atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
+        const bool framing = displayOn && t < frameEnd;
         if (framing) native_cpufreq_frame[1] = native_cpufreq_frame[1] + 1;
-        const bool boost = t < boostEnd;
+        const bool boost = displayOn && t < boostEnd;
         uint64_t busy[3] = {};   // per mille of the busiest CPU
         uint32_t cpuBusy[kCpus] = {};
         for (unsigned c = 0; c < kCpus; ++c) {
@@ -754,8 +789,8 @@ void governorThread(void *, wait_result_t) {
             const uint32_t curKHz = levelKHz(l, cur[d]);
             const uint32_t stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
             unsigned want = nonTurboMax;
-            if (busy[d] < 750) {
-                const uint64_t need = (uint64_t)curKHz * busy[d] * 150 / 100000;
+            if (busy[d] < 850) {
+                const uint64_t need = (uint64_t)curKHz * busy[d] * 125 / 100000;
                 want = 0;
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
             }
@@ -778,13 +813,19 @@ void governorThread(void *, wait_result_t) {
             if (d > 0) {
                 quietNs[d] = busy[d] < 100 ? quietNs[d] + ns : 0;
                 if (boost) want = nonTurboMax;
-                else if (quietNs[d] < 192000000ull)
+                else if (displayOn && quietNs[d] < 192000000ull)
                     while (want + 1 < l.count && l.khz[want] * 2 < l.khz[nonTurboMax]) ++want;
             } else if (gEFloorKHz && l.khz[nonTurboMax] >= 1500000) {
                 // Keep CPU0-2 (A510/E, which services default GIC SPIs) above 307 MHz to avoid 125 ms spinlock timeouts.
                 while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;
             }
-            const bool boostAllowed = gBoostEnabled && l.hasBoost && boostAdmitted(d, gSnapshot.sampleNs, stateKHz, w.voted >= 0 ? w.votedKHz : 0);
+            if (!displayOn) {
+                // While the display is off, cap clusters to <= 50% of non-turbo max so background daemons do not heat the handset.
+                const uint64_t offCap = (uint64_t)l.khz[nonTurboMax] / 2ull;
+                if (want > nonTurboMax) want = nonTurboMax;
+                while (want > 0 && l.khz[want] > offCap) --want;
+            }
+            const bool boostAllowed = displayOn && gBoostEnabled && l.hasBoost && boostAdmitted(d, gSnapshot.sampleNs, stateKHz, w.voted >= 0 ? w.votedKHz : 0);
             if (boostAllowed && busy[d] >= 900)
                 want = l.count;
             // Monotonic active thermal ceiling applied AFTER boostAllowed (verified via fresh snapshot).
@@ -817,19 +858,21 @@ void governorThread(void *, wait_result_t) {
             rec.state_mhz[d] = (uint16_t)(gSnapshot.domain[d].stateKHz / 1000);
             rec.busy_pm[d] = (uint16_t)busy[d];
         }
-        if (gL3.va && gMode >= 3 && gL3.voted < 0 && (rd32(gL3.va, kRegEnable) & 1)) voteL3();
+        uint32_t sumBusy = 0;
+        for (unsigned c = 0; c < kCpus; ++c) sumBusy += cpuBusy[c];
+        uint32_t wantTier = 0;
+        if (!displayOn) wantTier = 0;
+        else if (framing || boost || busy[2] >= 500 || busy[1] >= 500 || sumBusy >= 3000) wantTier = 2;
+        else if (busy[2] >= 200 || busy[1] >= 200 || busy[0] >= 500 || sumBusy >= 1500) wantTier = 1;
+        if (gL3.va && gMode >= 4) voteL3Tier(wantTier);
+        else if (gL3.va && gMode >= 3 && gL3.voted < 0 && (rd32(gL3.va, kRegEnable) & 1)) voteL3();
         snapshotL3();
         snapshotMemBcm();
         IOLockUnlock(gLock);
-        fastPoll = framing || boost || busy[1] >= 350 || busy[2] >= 350;
+        fastPoll = displayOn && (framing || boost || busy[1] >= 350 || busy[2] >= 350);
         if (gMemBcm.ready) {
             reclaimMemBcmInFlight();
             memTier = gMemBcm.tier;
-            uint32_t sumBusy = 0;
-            for (unsigned c = 0; c < kCpus; ++c) sumBusy += cpuBusy[c];
-            uint32_t wantTier = 0;
-            if (framing || boost || busy[2] >= 500 || busy[1] >= 500 || sumBusy >= 3000) wantTier = 2;
-            else if (busy[2] >= 200 || busy[1] >= 200 || busy[0] >= 500 || sumBusy >= 1500) wantTier = 1;
             if (wantTier > memTier) {
                 memDownNs = 0;
                 if (applyMemBcmTier(wantTier)) memTier = wantTier;
@@ -859,14 +902,15 @@ void governorThread(void *, wait_result_t) {
                 native_cpufreq_ramp[d * 3 + 2] = fullVote[d] ? (uint32_t)(fullState[d] * 100 / fullVote[d]) : 0;
                 full[d] = late[d] = 0; fullVote[d] = fullState[d] = 0;
             }
-            if (loggedWindows < 12) {
-                ++loggedWindows;
-                printf("[fuxi-cpufreq] w%u d0=%uMHz(%u%%) d1=%uMHz(%u%%) d2=%uMHz(%u%%) L3=%uMHz memT=%u(s%u) boosts=%u temp=%d/%d/%dC\n",
+            ++loggedWindows;
+            if (loggedWindows <= 12 || (loggedWindows <= 120 && loggedWindows % 6 == 0)) {
+                printf("[fuxi-cpufreq] w%u d0=%uMHz(%u%%) d1=%uMHz(%u%%) d2=%uMHz(%u%%) L3=%uMHz memT=%u(s%u) boosts=%u disp=%u temp=%d/%d/%dC\n",
                        loggedWindows,
                        native_cpufreq_gov[1], native_cpufreq_gov[2],
                        native_cpufreq_gov[4], native_cpufreq_gov[5],
                        native_cpufreq_gov[7], native_cpufreq_gov[8],
                        gL3.votedKHz / 1000, gMemBcm.tier, gMemBcm.sends, native_cpufreq_boosts,
+                       displayOn ? 1u : 0u,
                        native_thermal_now[0] == kThermalNone ? -1 : native_thermal_now[0] / 1000,
                        native_thermal_now[1] == kThermalNone ? -1 : native_thermal_now[1] / 1000,
                        native_thermal_now[2] == kThermalNone ? -1 : native_thermal_now[2] / 1000);
@@ -954,9 +998,13 @@ extern "C" void sheng_cpufreq_poll(void) {
     IOLockUnlock(gLock);
 }
 
+extern "C" void fuxi_cpufreq_display_power(bool on) {
+    __atomic_store_n(&gDisplayPowered, on, __ATOMIC_RELEASE);
+}
+
 extern "C" void sheng_cpufreq_probe(void) {
-    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 1000, frameMs = 300, framePct = 60, hidBoost = 1;
-    unsigned boostEn = 0, boostMaxC = 85, boostResumeC = 0, memBcmEn = 1;
+    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 350, frameMs = 180, framePct = 50, hidBoost = 1;
+    unsigned boostEn = 0, boostMaxC = 72, boostResumeC = 0, memBcmEn = 1;
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));
     PE_parse_boot_argn("cpufreq-min", &minMHz, sizeof(minMHz));

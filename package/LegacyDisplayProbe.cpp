@@ -40,6 +40,7 @@ extern "C" void sheng_thermal_probe(void);
 extern "C" void sheng_cpufreq_probe(void);
 extern "C" void sheng_gpu_power_probe(void);
 extern "C" void fuxi_backlight_display_power(bool on);
+extern "C" void fuxi_cpufreq_display_power(bool on);
 extern "C" void native_touch_probe(void);
 extern "C" void native_hid_input_probe(void);
 extern "C" volatile uint32_t native_gpu_power_stage, native_gpu_metal_stage, native_gpu_probe_done;
@@ -223,7 +224,10 @@ void native_legacy_pm_observed(unsigned stage, IOReturn status, unsigned long or
     native_legacy_pm_calls = native_legacy_pm_calls + 1;
     if (stage == 3) {
         native_legacy_pm_callbacks = native_legacy_pm_callbacks + 1;
-        if (status == kIOReturnSuccess) fuxi_backlight_display_power(ordinal != 0);
+        if (status == kIOReturnSuccess) {
+            fuxi_backlight_display_power(ordinal != 0);
+            fuxi_cpufreq_display_power(ordinal != 0);
+        }
     }
 }
 

@@ -521,10 +521,13 @@ static id fuxiPatchBrightnessResult(id keyObj, id result, const char *tag) {
     if (!fuxiIsBrightnessKey(keyObj)) return result;
     if (fuxiBlOffs > 0) {
         static int postLogs = 0;
-        if (__atomic_fetch_add(&postLogs, 1, __ATOMIC_RELAXED) < 16)
+        if (__atomic_fetch_add(&postLogs, 1, __ATOMIC_RELAXED) < 8)
             fuxiSendBacklightDiag([NSString stringWithFormat:@"%s %@=%@ on=%d last=%.3f", tag, keyObj, fuxiDescribeVal(result), (int)fuxiDisplayOn, fuxiLastBrightness]);
     }
-    if (!fuxiDisplayOn || !fuxiHasBrightness || fuxiLastBrightness <= 0.005 || !result)
+    // Always preserve the user's slider position even when DisplayBrightnessFactor drops to 0 during display sleep:
+    // hardware OLED blanking goes directly through fuxi-display-power, while letting CBDisplayModuleiOS broadcast
+    // Brightness=0.000 at lock leaves Control Center's slider stuck at minimum upon every wake.
+    if (!fuxiHasBrightness || fuxiLastBrightness <= 0.005 || !result)
         return result;
     const double nits = 2.0 + 498.0 * fuxiLastBrightness * fuxiLastBrightness * fuxiLastBrightness;
     if ([result isKindOfClass:[NSNumber class]]) {
@@ -647,22 +650,38 @@ static void fuxiHookNotifyMethods(Class cls, const char *clsName) {
                              !strncmp(name, "sendNotification", 16) ||
                              !strncmp(name, "notifyPropertyChanged", 21);
         if (!isNotif) continue;
-        if (method_getNumberOfArguments(m) != 4) continue;
-        char rtype[16] = "", a2[16] = "", a3[16] = "";
+        const unsigned int nargs = method_getNumberOfArguments(m);
+        if (nargs != 4 && nargs != 5) continue;
+        char rtype[16] = "", a2[16] = "", a3[16] = "", a4[16] = "";
         method_getReturnType(m, rtype, sizeof rtype);
         method_getArgumentType(m, 2, a2, sizeof a2);
         method_getArgumentType(m, 3, a3, sizeof a3);
+        if (nargs == 5) method_getArgumentType(m, 4, a4, sizeof a4);
         if (rtype[0] != 'v' || a2[0] != '@' || a3[0] != '@') continue;
-        __block void (*orig)(id, SEL, id, id) = (void (*)(id, SEL, id, id))method_getImplementation(m);
-        method_setImplementation(m, imp_implementationWithBlock(^void(id self, id arg0, id arg1) {
-            if (fuxiIsBrightnessKey(arg0)) {
-                orig(self, sel, arg0, fuxiPatchBrightnessResult(arg0, arg1, "notif"));
-            } else if (fuxiIsBrightnessKey(arg1)) {
-                orig(self, sel, fuxiPatchBrightnessResult(arg1, arg0, "notif"), arg1);
-            } else {
-                orig(self, sel, arg0, arg1);
-            }
-        }));
+        if (nargs == 4) {
+            __block void (*orig)(id, SEL, id, id) = (void (*)(id, SEL, id, id))method_getImplementation(m);
+            method_setImplementation(m, imp_implementationWithBlock(^void(id self, id arg0, id arg1) {
+                if (fuxiIsBrightnessKey(arg0)) {
+                    orig(self, sel, arg0, fuxiPatchBrightnessResult(arg0, arg1, "notif"));
+                } else if (fuxiIsBrightnessKey(arg1)) {
+                    orig(self, sel, fuxiPatchBrightnessResult(arg1, arg0, "notif"), arg1);
+                } else {
+                    orig(self, sel, arg0, arg1);
+                }
+            }));
+        } else {
+            if (a4[0] != '@') continue;
+            __block void (*orig)(id, SEL, id, id, id) = (void (*)(id, SEL, id, id, id))method_getImplementation(m);
+            method_setImplementation(m, imp_implementationWithBlock(^void(id self, id arg0, id arg1, id arg2) {
+                if (fuxiIsBrightnessKey(arg0)) {
+                    orig(self, sel, arg0, fuxiPatchBrightnessResult(arg0, arg1, "notif3"), arg2);
+                } else if (fuxiIsBrightnessKey(arg1)) {
+                    orig(self, sel, fuxiPatchBrightnessResult(arg1, arg0, "notif3"), arg1, arg2);
+                } else {
+                    orig(self, sel, arg0, arg1, arg2);
+                }
+            }));
+        }
         ++fuxiBlCopyHooks;
         fuxiSendBacklightDiag([NSString stringWithFormat:@"hooked %s.%s", clsName, name]);
     }

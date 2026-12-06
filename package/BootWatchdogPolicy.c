@@ -25,7 +25,8 @@ static const char lite_jobs[] =
  "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
  "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd,"
  "com.apple.coresymbolicationd,com.apple.cameracaptured,com.apple.fairplayd.H2,com.apple.aonsensed,"
- "com.apple.filesystems.fskitd,com.apple.pfd,com.apple.nearbyd,com.apple.mobile.backupd";
+ "com.apple.filesystems.fskitd,com.apple.pfd,com.apple.nearbyd,com.apple.mobile.backupd,"
+ "com.apple.lskdd";
 
 static char policy[4096], jobs[200], enable_jobs[200];
 volatile int sheng_watchdog_policy_status = -1;

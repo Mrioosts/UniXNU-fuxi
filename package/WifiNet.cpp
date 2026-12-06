@@ -704,8 +704,8 @@ int apple80211(bool set, apple80211req &rq) {
         sheng_wifi_wake();
         // Give the Wi-Fi worker thread and WCN7850 vdev time to finish radio-on before wifid
         // immediately follows kEvPowerChanged with a fresh kScanReq (avoids scan-start failure).
-        IOSleep(150);
-        for (unsigned waited = 150; waited < 1500; waited += 20) {
+        IOSleep(250);
+        for (unsigned waited = 250; waited < 1500; waited += 20) {
           nw_wifi_status cur; nw_wifi_status_get(&cur);
           if (cur.state != NW_STA_OFF) break;
           IOSleep(20);
@@ -747,10 +747,10 @@ int apple80211(bool set, apple80211req &rq) {
       const int totalHeld = nw_wifi_bss_count();
       const int freshHeld = fresh_bss_count();
       { static unsigned said; if (said++ < 200) log(6, "wifi-net: scan request: op %d type %u, ssid %u, ch %u, %d fresh/%d held", type, scanType, ssidLength, frequencies, freshHeld, totalHeld); }
-      // The held results are asked for: only answer from cache when non-stale post-power-on results exist, and always post
-      // kEvScanDone (because SHENG_WIFI_CAP_SCAN_DONE_EVENT is advertised, iOS 27 wifid waits for kEvScanDone
-      // even on scanType == 3; returning 0 without posting kEvScanDone wedges wifid's scan queue).
-      if (scanType == kScanTypeCached && freshHeld > 0) {
+      // APPLE80211_SCAN_TYPE_CACHED (3) asks only for cached results and must complete promptly via kEvScanDone
+      // even when the cache is empty (e.g. right after kPower 1). Falling through to an on-air 5 GHz scan here
+      // blocked wifid for 8.5s (or failed with scan-start failure), causing Settings' initial scan to time out empty.
+      if (scanType == kScanTypeCached) {
         const bool onAir = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0 && !__atomic_load_n(&gCachedPending, __ATOMIC_ACQUIRE);
         if (onAir) {
           gScanCursor = 0;
