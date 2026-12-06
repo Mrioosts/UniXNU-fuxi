@@ -16,7 +16,7 @@ extern "C" {
 #endif
 
 #define SHENG_HAL_APPLE_CLOCK_BITS  0x4176e36000000000ULL /* 24000000.0 */
-#define SHENG_HAL_MIN_DB            (-96.0f)
+#define SHENG_HAL_MIN_DB            (-36.0f)
 #define SHENG_HAL_MAX_DB            0.0f
 
 /* Convert host timestamp to timeline frame count using 128-bit fixed-point arithmetic. */
@@ -30,7 +30,9 @@ static inline uint64_t sheng_hal_host_for_frame(uint64_t anchor_host, uint64_t f
     return anchor_host + (uint64_t)((((__uint128_t)frame) * ticks_per_frame_q32) >> 32);
 }
 
-/* Compute CoreAudio GetZeroTimeStamp values relative to io_start_frame, stepped every ring_frames. */
+/* Compute CoreAudio GetZeroTimeStamp values anchored at io_start_frame on the shared timeline,
+ * stepped every ring_frames (matching UniXNU-sheng: sample time is on the shared timeline so
+ * DoIOOperation writes directly at mOutputTime.mSampleTime). */
 static inline void sheng_hal_zero_timestamp(uint64_t anchor_host, uint64_t ticks_per_frame_q32,
                                             uint64_t io_start_frame, uint32_t ring_frames,
                                             uint64_t now_host, double *out_sample_time,
@@ -38,12 +40,13 @@ static inline void sheng_hal_zero_timestamp(uint64_t anchor_host, uint64_t ticks
     const uint64_t now_frame = sheng_hal_frames_now(anchor_host, now_host, ticks_per_frame_q32);
     const uint64_t elapsed = now_frame >= io_start_frame ? (now_frame - io_start_frame) : 0u;
     const uint64_t period = ring_frames ? (uint64_t)ring_frames : 65536u;
-    const uint64_t zts_rel = (elapsed / period) * period;
-    if (out_sample_time) *out_sample_time = (double)zts_rel;
-    if (out_host_time) *out_host_time = sheng_hal_host_for_frame(anchor_host, io_start_frame + zts_rel, ticks_per_frame_q32);
+    const uint64_t zts_frame = io_start_frame + (elapsed / period) * period;
+    if (out_sample_time) *out_sample_time = (double)zts_frame;
+    if (out_host_time) *out_host_time = sheng_hal_host_for_frame(anchor_host, zts_frame, ticks_per_frame_q32);
 }
 
-/* Standard CoreAudio scalar [0..1] <-> dB [-96..0] mapping (squared taper for natural iOS volume steps). */
+/* Standard CoreAudio scalar [0..1] <-> dB [-36..0] mapping matching UniXNU-sheng:
+ * squared taper over (1 - scalar) so 1/3 slider is -16 dB (loud in the middle, fine near bottom). */
 static inline float sheng_hal_clamp_f(float v, float lo, float hi) {
     if (v < lo) return lo;
     if (v > hi) return hi;
@@ -51,24 +54,19 @@ static inline float sheng_hal_clamp_f(float v, float lo, float hi) {
 }
 
 static inline float sheng_hal_scalar_to_db(float scalar) {
-    const float s = sheng_hal_clamp_f(scalar, 0.0f, 1.0f);
-    if (s <= 0.0f) return SHENG_HAL_MIN_DB;
-    const float curved = s * s;
-    return SHENG_HAL_MIN_DB + curved * (SHENG_HAL_MAX_DB - SHENG_HAL_MIN_DB);
+    const float r = 1.0f - sheng_hal_clamp_f(scalar, 0.0f, 1.0f);
+    return SHENG_HAL_MIN_DB * r * r;
 }
 
 static inline float sheng_hal_db_to_scalar(float db) {
-    const float d = sheng_hal_clamp_f(db, SHENG_HAL_MIN_DB, SHENG_HAL_MAX_DB);
-    if (d <= SHENG_HAL_MIN_DB) return 0.0f;
-    const float norm = (d - SHENG_HAL_MIN_DB) / (SHENG_HAL_MAX_DB - SHENG_HAL_MIN_DB);
-    return sqrtf(sheng_hal_clamp_f(norm, 0.0f, 1.0f));
+    if (db <= SHENG_HAL_MIN_DB) return 0.0f;
+    if (db >= SHENG_HAL_MAX_DB) return 1.0f;
+    return 1.0f - sqrtf(sheng_hal_clamp_f(db / SHENG_HAL_MIN_DB, 0.0f, 1.0f));
 }
 
 static inline float sheng_hal_gain_from_scalar(float scalar, bool muted) {
     if (muted || scalar <= 0.0f) return 0.0f;
-    const float db = sheng_hal_scalar_to_db(scalar);
-    if (db <= SHENG_HAL_MIN_DB) return 0.0f;
-    return powf(10.0f, db * 0.05f);
+    return powf(10.0f, sheng_hal_scalar_to_db(scalar) * 0.05f);
 }
 
 /* Saturating additive mix of interleaved stereo float32 samples into 16-bit signed playback ring.

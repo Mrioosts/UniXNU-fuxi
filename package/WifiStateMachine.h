@@ -76,6 +76,7 @@ struct WifiActions {
   bool assoc_modern;
   bool link_down_involuntary;
   int32_t link_down_reason;
+  int32_t link_down_rssi_dbm;
   int32_t link_rssi_dbm;
 };
 
@@ -104,6 +105,7 @@ struct WifiControlState {
   struct sheng_wifi_air air;
 
   int32_t assoc_result;
+  int32_t last_rssi_dbm;
   uint32_t auth_lower;
   uint32_t auth_upper;
   uint32_t last_auth_lower;
@@ -144,6 +146,7 @@ static inline void wifi_sm_init(struct WifiControlState *s, bool keep_join) {
   s->link = WIFI_LINK_IDLE;
   s->power_gen = 1u;
   s->assoc_result = WIFI_ASSOC_PENDING;
+  s->last_rssi_dbm = -95;
   s->keep_join = keep_join;
 }
 
@@ -251,6 +254,8 @@ static inline void wifi_sm_power_begin(struct WifiControlState *s, bool want_on,
       act->bits |= WIFI_ACT_POST_LINK_DOWN;
       act->link_down_involuntary = false;
       act->link_down_reason = 0;
+      act->link_down_rssi_dbm = s->last_rssi_dbm < 0 ? s->last_rssi_dbm : -95;
+      s->last_rssi_dbm = -95;
       if (was_pending) {
         act->bits |= WIFI_ACT_POST_ASSOC_DONE;
         act->assoc_result = WIFI_ASSOC_FAILED;
@@ -260,6 +265,7 @@ static inline void wifi_sm_power_begin(struct WifiControlState *s, bool want_on,
     } else {
       s->link = WIFI_LINK_IDLE;
       s->link_up_ms = 0;
+      s->last_rssi_dbm = -95;
       act->bits |= WIFI_ACT_POST_IF_LINK_DOWN;
     }
   } else {
@@ -471,6 +477,8 @@ static inline uint32_t wifi_sm_disconnect_begin(struct WifiControlState *s, stru
   act->bits |= WIFI_ACT_POST_LINK_DOWN;
   act->link_down_involuntary = false;
   act->link_down_reason = 0;
+  act->link_down_rssi_dbm = s->last_rssi_dbm < 0 ? s->last_rssi_dbm : -95;
+  s->last_rssi_dbm = -95;
   if (was_pending) {
     act->bits |= WIFI_ACT_POST_ASSOC_DONE;
     act->assoc_result = WIFI_ASSOC_FAILED;
@@ -507,6 +515,7 @@ static inline int wifi_sm_join_begin(struct WifiControlState *s, bool modern, bo
   s->assoc_gen++;
   s->active_assoc_power_gen = s->power_gen;
   s->assoc_result = WIFI_ASSOC_PENDING;
+  s->last_rssi_dbm = -95;
   s->auth_lower = auth_lower ? auth_lower : 1u;
   s->auth_upper = auth_upper ? auth_upper : (keyed ? 0x10u : 0u);
   s->last_auth_lower = 0;
@@ -568,8 +577,10 @@ static inline void wifi_sm_on_connect_done(struct WifiControlState *s, enum Wifi
     s->link = WIFI_LINK_CONNECTED;
     s->link_up_ms = now_ms;
     s->transitions_link++;
+    const int32_t valid_rssi = rssi_dbm < 0 ? rssi_dbm : (s->last_rssi_dbm < 0 ? s->last_rssi_dbm : -60);
+    s->last_rssi_dbm = valid_rssi;
     act->bits |= WIFI_ACT_POST_LINK_UP | WIFI_ACT_POST_LINK_METRICS;
-    act->link_rssi_dbm = rssi_dbm;
+    act->link_rssi_dbm = valid_rssi;
   } else {
     s->allow_auto_reconnect = false;
     s->last_auth_lower = 0;
@@ -622,6 +633,8 @@ static inline void wifi_sm_on_link_lost(struct WifiControlState *s, int32_t reas
   act->bits |= WIFI_ACT_POST_LINK_DOWN;
   act->link_down_involuntary = true;
   act->link_down_reason = reason;
+  act->link_down_rssi_dbm = s->last_rssi_dbm < 0 ? s->last_rssi_dbm : -95;
+  s->last_rssi_dbm = -95;
   if (was_pending) {
     act->bits |= WIFI_ACT_POST_ASSOC_DONE;
     act->assoc_result = WIFI_ASSOC_FAILED;
@@ -686,6 +699,7 @@ static inline void wifi_sm_on_link_update(struct WifiControlState *s, bool raw_s
   if (s->radio != WIFI_RADIO_ON || s->link != WIFI_LINK_CONNECTED || !raw_sta_up || rssi_dbm >= 0) {
     return;
   }
+  s->last_rssi_dbm = rssi_dbm;
   act->bits |= WIFI_ACT_POST_LINK_METRICS;
   act->link_rssi_dbm = rssi_dbm;
 }

@@ -54,6 +54,8 @@ def main():
         '-isysroot', sdk,
         '-std=c11',
         '-O2',
+        '-g0',
+        '-fvisibility=hidden',
         '-Wall', '-Wextra', '-Werror',
         '-fstack-protector-strong',
         '-bundle',
@@ -89,10 +91,11 @@ def main():
         'CFBundleName': 'ShengAudio',
         'CFBundlePackageType': 'BNDL',
         'CFBundleShortVersionString': '1.0',
+        'CFBundleSupportedPlatforms': ['MacOSX'] if macos else ['iPhoneOS'],
         'CFBundleVersion': '1',
         'CFPlugInFactories': {FACTORY_UUID: 'ShengAudioPlugIn_Create'},
         'CFPlugInTypes': {PLUGIN_TYPE_UUID: [FACTORY_UUID]},
-        **({'LSMinimumSystemVersion': '27.0'} if macos else {'MinimumOSVersion': '27.0' if ios27 else '17.0'}),
+        **({'LSMinimumSystemVersion': '27.0'} if macos else {'MinimumOSVersion': '17.0'}),
     }
     (contents / 'Info.plist').write_bytes(plistlib.dumps(info_plist, fmt=plistlib.FMT_XML))
 

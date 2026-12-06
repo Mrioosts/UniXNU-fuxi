@@ -34,18 +34,18 @@ static void test_timeline_19_2mhz(void) {
     const uint64_t seven_days_host = sheng_hal_host_for_frame(anchor, seven_days_frames, q32);
     CHECK(sheng_hal_frames_now(anchor, seven_days_host, q32) == seven_days_frames);
 
-    /* Zero timestamp steps cleanly every 65536 frames from io_start_frame. */
+    /* Zero timestamp steps cleanly every 65536 frames on the shared timeline from io_start_frame. */
     double st = -1.0;
     uint64_t ht = 0;
     const uint64_t start_f = 123456ULL;
     sheng_hal_zero_timestamp(anchor, q32, start_f, 65536u,
                              sheng_hal_host_for_frame(anchor, start_f + 10000ULL, q32), &st, &ht);
-    CHECK(st == 0.0);
+    CHECK(st == (double)start_f);
     CHECK(ht == sheng_hal_host_for_frame(anchor, start_f, q32));
 
     sheng_hal_zero_timestamp(anchor, q32, start_f, 65536u,
                              sheng_hal_host_for_frame(anchor, start_f + 65536ULL * 3ULL + 42ULL, q32), &st, &ht);
-    CHECK(st == 196608.0);
+    CHECK(st == (double)(start_f + 196608ULL));
     CHECK(ht == sheng_hal_host_for_frame(anchor, start_f + 196608ULL, q32));
 }
 
@@ -56,6 +56,8 @@ static void test_volume_and_mix(void) {
     CHECK(fabsf(sheng_hal_db_to_scalar(0.0f) - 1.0f) < 1e-5f);
     const float s = 0.75f;
     CHECK(fabsf(sheng_hal_db_to_scalar(sheng_hal_scalar_to_db(s)) - s) < 1e-5f);
+    /* UniXNU-sheng curve check: scalar 1/3 -> -16 dB (loud mid-range, fine low end). */
+    CHECK(fabsf(sheng_hal_scalar_to_db(1.0f / 3.0f) - (-16.0f)) < 1e-4f);
     CHECK(sheng_hal_gain_from_scalar(0.75f, true) == 0.0f);
     CHECK(sheng_hal_gain_from_scalar(0.0f, false) == 0.0f);
     CHECK(fabsf(sheng_hal_gain_from_scalar(1.0f, false) - 1.0f) < 1e-5f);

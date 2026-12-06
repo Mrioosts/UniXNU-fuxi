@@ -260,19 +260,25 @@ static void test_involuntary_disconnect_auto_reconnect() {
   wifi_sm_auth_type(&s, &al, &au);
   CHECK(al == 1 && au == 0x20);
 
-  // Explicit disconnect MUST NOT allow auto-reconnect.
+  // Explicit disconnect MUST NOT allow auto-reconnect, and must preserve last negative RSSI (never 0 dBm).
   bool proceed = false;
   const uint32_t discGen = wifi_sm_disconnect_begin(&s, &a, &proceed);
   CHECK(proceed && !s.allow_auto_reconnect);
+  CHECK((a.bits & WIFI_ACT_POST_LINK_DOWN) != 0 && a.link_down_rssi_dbm == -45);
   wifi_sm_disconnect_finish(&s, discGen);
   wifi_sm_on_connect_done(&s, WIFI_ASSOC_OK, true, -44, 15000, &a);
   CHECK(a.bits == WIFI_ACT_NONE && s.link == WIFI_LINK_IDLE);
 
   // Involuntary drop followed by power cycle MUST NOT allow auto-reconnect from previous power_gen.
   CHECK(wifi_sm_join_begin(&s, true, true, 1, 0x10, true, 16000, &a, &assocGen) == 0);
-  wifi_sm_on_connect_done(&s, WIFI_ASSOC_OK, true, -42, 16500, &a);
+  // Zero RSSI at connect must fall back to negative dBm (never emit 0 dBm to CoreWiFi).
+  wifi_sm_on_connect_done(&s, WIFI_ASSOC_OK, true, 0, 16500, &a);
+  CHECK(a.link_rssi_dbm < 0);
+  wifi_sm_on_link_update(&s, true, -42, &a);
+  CHECK(a.link_rssi_dbm == -42);
   wifi_sm_on_link_lost(&s, 8, &a);
   CHECK(s.allow_auto_reconnect);
+  CHECK((a.bits & WIFI_ACT_POST_LINK_DOWN) != 0 && a.link_down_rssi_dbm == -42);
   bool needDisc = false;
   wifi_sm_power_begin(&s, false, false, 17000, &a, &needDisc);
   wifi_sm_power_finish(&s, false, &a);
@@ -297,7 +303,7 @@ static void test_link_lost_during_join_and_keep_join() {
   wifi_sm_on_link_lost(&s, 7, &a);
   CHECK(s.link == WIFI_LINK_IDLE);
   CHECK(!s.join_pending);
-  CHECK((a.bits & WIFI_ACT_POST_LINK_DOWN) != 0 && a.link_down_involuntary && a.link_down_reason == 7);
+  CHECK((a.bits & WIFI_ACT_POST_LINK_DOWN) != 0 && a.link_down_involuntary && a.link_down_reason == 7 && a.link_down_rssi_dbm == -95);
   CHECK((a.bits & WIFI_ACT_POST_ASSOC_DONE) != 0 && a.assoc_result == WIFI_ASSOC_FAILED && !a.assoc_modern);
   wifi_sm_auth_type(&s, &al, &au);
   CHECK(al == 0 && au == 0);
