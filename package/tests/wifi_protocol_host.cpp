@@ -61,11 +61,38 @@ static void test_snr_and_phy_mode() {
   CHECK(wifi_proto_snr_from_rssi(5, -95) == 0u);
   CHECK(wifi_proto_snr_from_rssi(-10, -120) == 95u);  // clamped
 
-  CHECK(wifi_proto_active_phy_mode(false, 5180u, 8660u) == WIFI_PHY_NONE);
-  CHECK(wifi_proto_active_phy_mode(true, 2437u, 1440u) == WIFI_PHY_11N);
-  CHECK(wifi_proto_active_phy_mode(true, 5180u, 720u) == WIFI_PHY_11N);
-  CHECK(wifi_proto_active_phy_mode(true, 5180u, 1500u) == WIFI_PHY_11AC);
-  CHECK(wifi_proto_active_phy_mode(true, 5745u, 8667u) == WIFI_PHY_11AC);
+  // Beacon IE parsing: HT (45, len 26), VHT (191, len 12), HE (255, len >= 2, ext 35).
+  uint8_t ieBuf[64] = {};
+  size_t off = 0;
+  ieBuf[off++] = 45u; ieBuf[off++] = 26u; off += 26u;  // HT
+  CHECK(wifi_proto_detect_ie_phy_caps(ieBuf, off) == WIFI_PHY_11N);
+  ieBuf[off++] = 191u; ieBuf[off++] = 12u; off += 12u;  // VHT
+  CHECK(wifi_proto_detect_ie_phy_caps(ieBuf, off) == (WIFI_PHY_11N | WIFI_PHY_11AC));
+  ieBuf[off++] = 255u; ieBuf[off++] = 4u; ieBuf[off++] = 35u; off += 3u;  // HE
+  CHECK(wifi_proto_detect_ie_phy_caps(ieBuf, off) == (WIFI_PHY_11N | WIFI_PHY_11AC | WIFI_PHY_11AX));
+  // Truncated HE IE must not match or over-read.
+  const uint8_t truncHe[] = { 255u, 10u, 35u, 1u };
+  CHECK(wifi_proto_detect_ie_phy_caps(truncHe, sizeof(truncHe)) == WIFI_PHY_NONE);
+
+  CHECK(wifi_proto_active_phy_mode(false, 5745u, 12009u, WIFI_PHY_11AX) == WIFI_PHY_NONE);
+  CHECK(wifi_proto_active_phy_mode(true, 5745u, 12009u, WIFI_PHY_NONE) == WIFI_PHY_11AX);  // rate > 866.7 Mbps
+  CHECK(wifi_proto_active_phy_mode(true, 5745u, 8648u, WIFI_PHY_11AX) == WIFI_PHY_11AX);   // HE IE advertised
+  CHECK(wifi_proto_active_phy_mode(true, 5745u, 8660u, WIFI_PHY_11AC) == WIFI_PHY_11AC);
+  CHECK(wifi_proto_active_phy_mode(true, 5180u, 720u, WIFI_PHY_11N) == WIFI_PHY_11N);
+  CHECK(wifi_proto_active_phy_mode(true, 2462u, 1620u, WIFI_PHY_11N) == WIFI_PHY_11N);
+  CHECK(wifi_proto_active_phy_mode(true, 2462u, 540u, WIFI_PHY_11G) == WIFI_PHY_11G);
+  CHECK(wifi_proto_active_phy_mode(true, 5180u, 540u, WIFI_PHY_11A) == WIFI_PHY_11A);
+
+  // Link baudrate & human-readable PHY names.
+  CHECK(wifi_proto_link_baudrate_bps(false, 12009u, WIFI_PHY_11AX) == 54000000ull);
+  CHECK(wifi_proto_link_baudrate_bps(true, 12009u, WIFI_PHY_11AX) == 1200900000ull);
+  CHECK(wifi_proto_link_baudrate_bps(true, 0u, WIFI_PHY_11AX) == 1200000000ull);
+  CHECK(wifi_proto_link_baudrate_bps(true, 0u, WIFI_PHY_11AC) == 866700000ull);
+  CHECK(wifi_proto_link_baudrate_bps(true, 0u, WIFI_PHY_11N) == 150000000ull);
+  CHECK(std::strcmp(wifi_proto_phy_name(WIFI_PHY_11AX), "11ax") == 0);
+  CHECK(std::strcmp(wifi_proto_phy_name(WIFI_PHY_11AC), "11ac") == 0);
+  CHECK(std::strcmp(wifi_proto_phy_name(WIFI_PHY_11N), "11n") == 0);
+  CHECK(std::strcmp(wifi_proto_phy_name(WIFI_PHY_NONE), "none") == 0);
 }
 
 static void test_country_ie_and_locale() {

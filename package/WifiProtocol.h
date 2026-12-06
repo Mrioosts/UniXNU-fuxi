@@ -85,14 +85,60 @@ static inline uint16_t wifi_proto_snr_from_rssi(int32_t rssi_dbm, int32_t noise_
   return (uint16_t)(diff > 95 ? 95 : diff);
 }
 
-static inline uint32_t wifi_proto_active_phy_mode(bool connected, uint32_t freq_mhz, uint32_t tx_rate_100kbps) {
-  if (!connected) return WIFI_PHY_NONE;
-  if (freq_mhz >= 4900u) {
-    // 5 GHz: report 11ac when rate exceeds 11n single/dual-stream ceiling, else 11n/11a.
-    if (tx_rate_100kbps >= 1500u) return WIFI_PHY_11AC;
-    return WIFI_PHY_11N;
+// Parse standard 802.11 HT (45), VHT (191), and HE (255/35) capability IEs from a beacon/probe-response.
+static inline uint32_t wifi_proto_detect_ie_phy_caps(const uint8_t *ie, size_t ie_len) {
+  if (!ie) return WIFI_PHY_NONE;
+  uint32_t caps = WIFI_PHY_NONE;
+  for (size_t o = 0; o + 2u <= ie_len; ) {
+    const uint8_t id = ie[o];
+    const uint8_t len = ie[o + 1u];
+    if (o + 2u + len > ie_len) break;
+    if (id == 45u && len >= 26u) {
+      caps |= WIFI_PHY_11N;
+    } else if (id == 191u && len >= 12u) {
+      caps |= WIFI_PHY_11AC;
+    } else if (id == 255u && len >= 2u && ie[o + 2u] == 35u) {
+      caps |= WIFI_PHY_11AX;
+    }
+    o += 2u + len;
   }
-  return WIFI_PHY_11N;
+  return caps;
+}
+
+static inline uint32_t wifi_proto_active_phy_mode(bool connected, uint32_t freq_mhz, uint32_t tx_rate_100kbps,
+                                                  uint32_t ap_phy_caps) {
+  if (!connected) return WIFI_PHY_NONE;
+  // 802.11ax (Wi-Fi 6): HE capability advertised by AP, or live PHY rate above 2x2 80 MHz 11ac (866.7 Mbps).
+  if ((ap_phy_caps & WIFI_PHY_11AX) || tx_rate_100kbps >= 8670u) return WIFI_PHY_11AX;
+  if (freq_mhz >= 4900u) {
+    if ((ap_phy_caps & WIFI_PHY_11AC) || tx_rate_100kbps >= 1500u) return WIFI_PHY_11AC;
+    if ((ap_phy_caps & WIFI_PHY_11N) || tx_rate_100kbps > 540u || ap_phy_caps == WIFI_PHY_NONE) return WIFI_PHY_11N;
+    return WIFI_PHY_11A;
+  }
+  if ((ap_phy_caps & WIFI_PHY_11N) || tx_rate_100kbps > 540u || ap_phy_caps == WIFI_PHY_NONE) return WIFI_PHY_11N;
+  return WIFI_PHY_11G;
+}
+
+static inline uint64_t wifi_proto_link_baudrate_bps(bool connected, uint32_t tx_rate_100kbps, uint32_t active_phy_mode) {
+  if (!connected) return 54000000ull;
+  if (tx_rate_100kbps > 0u) return (uint64_t)tx_rate_100kbps * 100000ull;
+  switch (active_phy_mode) {
+    case WIFI_PHY_11AX: return 1200000000ull;
+    case WIFI_PHY_11AC: return 866700000ull;
+    case WIFI_PHY_11N:  return 150000000ull;
+    default:            return 54000000ull;
+  }
+}
+
+static inline const char *wifi_proto_phy_name(uint32_t active_phy_mode) {
+  switch (active_phy_mode) {
+    case WIFI_PHY_11AX: return "11ax";
+    case WIFI_PHY_11AC: return "11ac";
+    case WIFI_PHY_11N:  return "11n";
+    case WIFI_PHY_11G:  return "11g";
+    case WIFI_PHY_11A:  return "11a";
+    default:            return "none";
+  }
 }
 
 static inline uint32_t wifi_proto_locale_from_country(const char cc[2]) {

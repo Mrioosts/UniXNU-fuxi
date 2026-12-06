@@ -28,6 +28,7 @@
 extern "C" uint64_t mach_continuous_time(void);
 extern "C" void fuxi_cpufreq_display_power(bool on);
 extern "C" void fuxi_gpu_display_power(bool on);
+extern "C" void fuxi_wifi_display_power(bool on);
 static volatile uint32_t gLastLit = 0x43e;
 static volatile bool gDisplayPowered = true;
 static volatile bool gSliderAuthoritative = false;
@@ -196,6 +197,7 @@ class FuxiBacklight : public IOService {
         if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
             fuxi_cpufreq_display_power(false);
             fuxi_gpu_display_power(false);
+            fuxi_wifi_display_power(false);
         }
     }
     void publish(uint32_t value) {
@@ -280,6 +282,7 @@ public:
             if (sleepPower) sleepPower->cancelTimeout();
             fuxi_cpufreq_display_power(true);
             fuxi_gpu_display_power(true);
+            fuxi_wifi_display_power(true);
             uint32_t restore = __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE);
             if (restore < kMinLevel) restore = 0x43e;
             setProperty("displayOnContinuousTimestamp", (unsigned long long)mach_continuous_time(), 64);
@@ -361,6 +364,7 @@ public:
                 if (sleepPower) sleepPower->cancelTimeout();
                 fuxi_cpufreq_display_power(true);
                 fuxi_gpu_display_power(true);
+                fuxi_wifi_display_power(true);
                 setProperty("displayOnContinuousTimestamp", (unsigned long long)mach_continuous_time(), 64);
             }
         } else if (__atomic_load_n(&gSliderAuthoritative, __ATOMIC_ACQUIRE)) {
