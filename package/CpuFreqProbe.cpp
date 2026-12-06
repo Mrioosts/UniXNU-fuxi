@@ -724,7 +724,8 @@ void governorThread(void *, wait_result_t) {
     uint64_t memDownNs = 0;
     bool fastPoll = false;
     for (;;) {
-        IOSleep(fastPoll ? 8 : 16);
+        const bool dispSleep = !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
+        IOSleep(dispSleep ? 100 : (fastPoll ? 8 : 16));
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
         lastT = t;
         if (!dt) continue;

@@ -27,6 +27,7 @@
 
 extern "C" uint64_t mach_continuous_time(void);
 extern "C" void fuxi_cpufreq_display_power(bool on);
+extern "C" void fuxi_gpu_display_power(bool on);
 static volatile uint32_t gLastLit = 0x43e;
 static volatile bool gDisplayPowered = true;
 static volatile bool gSliderAuthoritative = false;
@@ -139,7 +140,7 @@ int sendLevel(uint32_t level) {
 class FuxiBacklight : public IOService {
     OSDeclareDefaultStructors(FuxiBacklight)
     IOWorkLoop *loop = nullptr;
-    IOTimerEventSource *fade = nullptr, *request = nullptr, *retry = nullptr;
+    IOTimerEventSource *fade = nullptr, *request = nullptr, *retry = nullptr, *sleepPower = nullptr;
     unsigned retries = 0;
     uint32_t level = 0, from = 0, to = 0;
     uint64_t start = 0, period = 0;
@@ -191,6 +192,12 @@ class FuxiBacklight : public IOService {
         const uint64_t req = __atomic_exchange_n(&gRequest, 0ull, __ATOMIC_ACQUIRE);
         if (req >> 63) self->beginFade((uint32_t)(req >> 16) & 0xffff, (uint32_t)req & 0xffff);
     }
+    static void sleepPowerFired(OSObject *, IOTimerEventSource *) {
+        if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
+            fuxi_cpufreq_display_power(false);
+            fuxi_gpu_display_power(false);
+        }
+    }
     void publish(uint32_t value) {
         OSDictionary *brightness = OSDictionary::withCapacity(3), *milliNits = OSDictionary::withCapacity(3), *parameters = OSDictionary::withCapacity(2);
         OSNumber *min = OSNumber::withNumber(0ULL, 32), *max = OSNumber::withNumber(kMaxLevel, 32), *current = OSNumber::withNumber(value, 32);
@@ -241,7 +248,9 @@ public:
         fade = IOTimerEventSource::timerEventSource(this, &FuxiBacklight::fadeStep);
         request = IOTimerEventSource::timerEventSource(this, &FuxiBacklight::requestFired);
         retry = IOTimerEventSource::timerEventSource(this, &FuxiBacklight::retryFired);
-        if (!loop || !fade || !request || !retry || loop->addEventSource(fade) || loop->addEventSource(request) || loop->addEventSource(retry)) return false;
+        sleepPower = IOTimerEventSource::timerEventSource(this, &FuxiBacklight::sleepPowerFired);
+        if (!loop || !fade || !request || !retry || !sleepPower || loop->addEventSource(fade) ||
+            loop->addEventSource(request) || loop->addEventSource(retry) || loop->addEventSource(sleepPower)) return false;
         // The panel's level cannot be read back here: start from the middle of the normal range (the first request moves it).
         level = to = kMaxLevel / 2;
         uint32_t control = 1;
@@ -267,8 +276,10 @@ public:
     }
     void onDisplayPower(bool on) {
         const bool wasOn = __atomic_exchange_n(&gDisplayPowered, on, __ATOMIC_ACQ_REL);
-        fuxi_cpufreq_display_power(on);
         if (on) {
+            if (sleepPower) sleepPower->cancelTimeout();
+            fuxi_cpufreq_display_power(true);
+            fuxi_gpu_display_power(true);
             uint32_t restore = __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE);
             if (restore < kMinLevel) restore = 0x43e;
             setProperty("displayOnContinuousTimestamp", (unsigned long long)mach_continuous_time(), 64);
@@ -279,11 +290,16 @@ public:
             request->setTimeoutUS(1);
             if (!wasOn) printf("[fuxi-backlight] display power ON: restoring level 0x%x\n", restore);
         } else {
+            // Do not downclock CPU/L3/GPU immediately on DisplayBrightnessFactor=0: keep full clocks until
+            // SpringBoard finishes entering powerstate 0 (native_legacy_pm_observed), with a 1500 ms fallback
+            // timer so an early wake press never lands in a starved mid-lock window.
+            if (sleepPower) sleepPower->setTimeoutMS(1500);
+            const uint32_t fadeMs = wasOn ? 185u : 0u;
             __atomic_store_n(&gForceSend, true, __ATOMIC_RELEASE);
-            __atomic_store_n(&gRequest, 1ull << 63, __ATOMIC_RELEASE);
+            __atomic_store_n(&gRequest, 1ull << 63 | (uint64_t)fadeMs, __ATOMIC_RELEASE);
             __atomic_store_n(&gReqScheduled, true, __ATOMIC_RELEASE);
             request->setTimeoutUS(1);
-            if (wasOn) printf("[fuxi-backlight] display power OFF (lastLit=0x%x)\n", __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE));
+            if (wasOn) printf("[fuxi-backlight] display power OFF (fade=%ums lastLit=0x%x)\n", fadeMs, __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE));
         }
     }
     using IOService::copyProperty;
@@ -342,6 +358,9 @@ public:
             source = " (fuxi-slider)";
             if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
                 __atomic_store_n(&gDisplayPowered, true, __ATOMIC_RELEASE);
+                if (sleepPower) sleepPower->cancelTimeout();
+                fuxi_cpufreq_display_power(true);
+                fuxi_gpu_display_power(true);
                 setProperty("displayOnContinuousTimestamp", (unsigned long long)mach_continuous_time(), 64);
             }
         } else if (__atomic_load_n(&gSliderAuthoritative, __ATOMIC_ACQUIRE)) {

@@ -21,6 +21,8 @@ extern "C" {
 }
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+extern "C" void fuxi_cpufreq_display_power(bool on);
+extern "C" void fuxi_gpu_display_power(bool on);
 // [0] stage (1 mapped, 2 configured, 3 armed, -9 masked after an interrupt storm, other negatives: the step that failed), [1] interrupts, [2] reports, [3] pressed mask,
 // [4] power APID, [5] GPIO APID, [6] interrupts of other APIDs cleared, [7] PDC version, [8] last error, [9] spurious interrupts
 extern "C" {volatile int32_t native_buttons_stats[10];}
@@ -208,6 +210,10 @@ void buttonsThread(void *, wait_result_t) {
             }
         }
         if (missed) {
+            if (missed & kReportPower) {
+                fuxi_cpufreq_display_power(true);
+                fuxi_gpu_display_power(true);
+            }
             gMissed += __builtin_popcount(missed);
             void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
             if (sink) {
@@ -235,6 +241,10 @@ void buttonsThread(void *, wait_result_t) {
                     }
                     lastReleaseNs[bit] = now;
                 }
+            }
+            if (newlyPressed & kReportPower) {
+                fuxi_cpufreq_display_power(true);
+                fuxi_gpu_display_power(true);
             }
             last = mask;
             native_buttons_stats[3] = (int32_t)mask;

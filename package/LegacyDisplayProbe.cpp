@@ -41,6 +41,7 @@ extern "C" void sheng_cpufreq_probe(void);
 extern "C" void sheng_gpu_power_probe(void);
 extern "C" void fuxi_backlight_display_power(bool on);
 extern "C" void fuxi_cpufreq_display_power(bool on);
+extern "C" void fuxi_gpu_display_power(bool on);
 extern "C" void native_touch_probe(void);
 extern "C" void native_hid_input_probe(void);
 extern "C" volatile uint32_t native_gpu_power_stage, native_gpu_metal_stage, native_gpu_probe_done;
@@ -227,6 +228,7 @@ void native_legacy_pm_observed(unsigned stage, IOReturn status, unsigned long or
         if (status == kIOReturnSuccess) {
             fuxi_backlight_display_power(ordinal != 0);
             fuxi_cpufreq_display_power(ordinal != 0);
+            fuxi_gpu_display_power(ordinal != 0);
         }
     }
 }
@@ -661,16 +663,16 @@ static void fuxiLogIokitBusy(unsigned sec, bool &quietReported) {
 static void fuxiStallDiagThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "fuxi-stall-diag");
     unsigned interval = 10;
-    PE_parse_boot_argn("stall-diag", &interval, sizeof(interval));
+    const bool customInterval = PE_parse_boot_argn("stall-diag", &interval, sizeof(interval));
     if (!interval) thread_terminate(current_thread());
     if (interval < 5) interval = 5;
     if (interval > 60) interval = 60;
     IOSleep(35000);
     unsigned sec = 35;
     bool quietReported = false;
-    // Keep sampling for the whole run (every 5 s after the first 30 rounds).
+    // Sample every 10 s during initial boot bring-up (first 6 rounds), then relax to 30 s in steady state.
     for (unsigned round = 0; ; ++round) {
-        if (round == 30) interval = 5;
+        if (!customInterval && round == 6) interval = 30;
         fuxiLogIokitBusy(sec, quietReported);
         fuxi_stall_diag_tick(sec);
         // fuxi probe: WiFi bring-up state (WifiProbe.cpp stats/endpoint/MHI words, layouts documented there).

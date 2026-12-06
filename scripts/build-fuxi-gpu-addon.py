@@ -234,21 +234,29 @@ static char fuxiChosenProvider[48] = "none";
 static char fuxiLiveProvider[40] = "none";
 static Class (*fuxiOriginalSTUIProvider)(id, SEL);
 static Class (*fuxiOriginalUIKitProvider)(id, SEL);
-static Class fuxiPickProvider(Class chosen, const char *split1080) {
+static Class fuxiPreferredSplitClass(const char *primary, const char *fallback) {
+    Class c = objc_getClass(primary);
+    return c ? c : objc_getClass(fallback);
+}
+static Class fuxiPickProvider(Class chosen, const char *split1125, const char *split1080) {
     const char *name = chosen ? class_getName(chosen) : "";
     const char *tail = strstr(name, "Provider_");
     strlcpy(fuxiChosenProvider, tail ? tail + 9 : name, sizeof fuxiChosenProvider);
     if (strstr(name, "DynamicSplit") || strstr(name, "Fallback")) {
-        Class replacement = objc_getClass(split1080);
+        Class replacement = fuxiPreferredSplitClass(split1125, split1080);
         if (replacement) return replacement;
     }
     return chosen;
 }
 static Class fuxiSTUIProvider(id self, SEL command) {
-    return fuxiPickProvider(fuxiOriginalSTUIProvider(self, command), "STUIStatusBarVisualProvider_Split1080");
+    return fuxiPickProvider(fuxiOriginalSTUIProvider(self, command),
+                            "STUIStatusBarVisualProvider_Split1125",
+                            "STUIStatusBarVisualProvider_Split1080");
 }
 static Class fuxiUIKitProvider(id self, SEL command) {
-    return fuxiPickProvider(fuxiOriginalUIKitProvider(self, command), "_UIStatusBarVisualProvider_Split1080");
+    return fuxiPickProvider(fuxiOriginalUIKitProvider(self, command),
+                            "_UIStatusBarVisualProvider_Split1125",
+                            "_UIStatusBarVisualProvider_Split1080");
 }
 // Status bars made before this plugin loaded keep the provider they picked: on their next layout, one whose provider is a DynamicSplit
 // or the Fallback is reset once (resetVisualProvider asks _visualProviderClass again, now hooked).
@@ -271,12 +279,19 @@ static void fuxiResetIfNeeded(id self) {
     if ((strstr(name, "DynamicSplit") || strstr(name, "Fallback")) && [self respondsToSelector:sel_registerName("resetVisualProvider")])
         ((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("resetVisualProvider"));
 }
-// Round 16: on this panel the Split1080 regions sit in the rounded corners at the top edge (photo): after each layout the leading
-// region moves right, the trailing one left, both down (points). Only contentView transforms change; frames stay the provider's.
+// Round 16+: on this rounded-corner punch-hole panel, nudge leading/trailing regions inward and slightly down so time and
+// battery/Wi-Fi clear the corner radius without crowding the center punch-hole (gentler on 375pt Split1125 canvas).
 static int fuxiNudged;
 static void fuxiNudgeRegions(id bar) {
     SEL regionsSel = sel_registerName("regions");
     if (![bar respondsToSelector:regionsSel]) return;
+    double barW = 0;
+    if ([bar respondsToSelector:@selector(bounds)]) {
+        CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(bar, @selector(bounds));
+        barW = b.size.width;
+    }
+    const double magX = (barW >= 370.0) ? 12.0 : 18.0;
+    const double magY = (barW >= 370.0) ? 6.0 : 7.0;
     id regions = ((id (*)(id, SEL))objc_msgSend)(bar, regionsSel);
     NSArray *list = [regions isKindOfClass:[NSDictionary class]] ? [(NSDictionary *)regions allValues] :
                     [regions isKindOfClass:[NSArray class]] ? (NSArray *)regions : nil;
@@ -286,14 +301,14 @@ static void fuxiNudgeRegions(id bar) {
         if (![ident isKindOfClass:[NSString class]]) continue;
         NSString *name = [(NSString *)ident lowercaseString];
         double dx = 0;
-        if ([name containsString:@"leading"]) dx = 18;
-        else if ([name containsString:@"trailing"]) dx = -18;
+        if ([name containsString:@"leading"]) dx = magX;
+        else if ([name containsString:@"trailing"]) dx = -magX;
         else continue;
         id view = ((id (*)(id, SEL))objc_msgSend)(region, sel_registerName("contentView"));
         Class viewClass = objc_getClass("UIView");
         SEL setTransform = sel_registerName("setTransform:");
         if (!view || !viewClass || ![view isKindOfClass:viewClass] || ![view respondsToSelector:setTransform]) continue;
-        struct FuxiAffine { double a, b, c, d, tx, ty; } move = {1, 0, 0, 1, dx, 7};
+        struct FuxiAffine { double a, b, c, d, tx, ty; } move = {1, 0, 0, 1, dx, magY};
         ((void (*)(id, SEL, struct FuxiAffine))objc_msgSend)(view, setTransform, move);
         ++fuxiNudged;
     }
@@ -309,10 +324,10 @@ static void fuxiUIKitLayout(id self, SEL command) {
     fuxiNudgeRegions(self);
 }
 // The provider class is picked in two steps: the status bar's _visualProviderClass gives a family (iOS, Phone, Split, DynamicSplit),
-// then the family's +visualProviderSubclassForScreen:visualProviderInfo: picks one for the screen; for this 1080x2400 screen that is
-// the Fallback (only the battery). Each family's class method is wrapped: a Fallback answer becomes the family's Split1080.
+// then the family's +visualProviderSubclassForScreen:visualProviderInfo: picks one for the screen. Each family's class method is
+// wrapped: a Fallback or DynamicSplit answer becomes Split1125 (preferred for 375pt canvas) or Split1080.
 static int fuxiSubclassHooks;
-static void fuxiHookSubclassPicker(const char *family, const char *split1080) {
+static void fuxiHookSubclassPicker(const char *family, const char *split1125, const char *split1080) {
     Class meta = objc_getMetaClass(family);
     SEL picker = sel_registerName("visualProviderSubclassForScreen:visualProviderInfo:");
     Method m = meta ? class_getInstanceMethod(meta, picker) : NULL;
@@ -325,27 +340,26 @@ static void fuxiHookSubclassPicker(const char *family, const char *split1080) {
     if (!own) return;
     typedef Class (*Picker)(id, SEL, id, id);
     __block Picker original = (Picker)method_getImplementation(m);
-    const char *target = split1080;
+    const char *primary = split1125;
+    const char *fallback = split1080;
     IMP wrapped = imp_implementationWithBlock(^Class(id cls, id screen, id info) {
         Class chosen = original(cls, picker, screen, info);
         const char *name = chosen ? class_getName(chosen) : "";
         const char *tail = strstr(name, "Provider_");
         strlcpy(fuxiChosenProvider, tail ? tail + 9 : name, sizeof fuxiChosenProvider);
         if (strstr(name, "Fallback") || strstr(name, "DynamicSplit")) {
-            Class replacement = objc_getClass(target);
+            Class replacement = fuxiPreferredSplitClass(primary, fallback);
             if (replacement) return replacement;
         }
         return chosen;
     });
     if (method_setImplementation(m, wrapped)) ++fuxiSubclassHooks;
 }
-// Round 13: the picker hooks did not change what shows (the probe kept the name before replacement, so it could not tell).
-// Whatever path picks the Fallback, its instances are made by +allocWithZone:; that answer becomes a Split1080 instance (both are
-// initialized by -initWithStatusBar:). fuxiAllocSwaps counts the swaps; fuxiLiveProvider is the class a laid-out status bar holds.
+// Whatever path picks the Fallback, its instances are made by +allocWithZone:; that answer becomes a Split1125/Split1080 instance.
 static int fuxiAllocSwaps;
-static void fuxiHookFallbackAlloc(const char *fallback, const char *split1080) {
+static void fuxiHookFallbackAlloc(const char *fallback, const char *split1125, const char *split1080) {
     Class meta = objc_getMetaClass(fallback);
-    Class target = objc_getClass(split1080);
+    Class target = fuxiPreferredSplitClass(split1125, split1080);
     if (!meta || !target) return;
     SEL sel = sel_registerName("allocWithZone:");
     IMP swap = imp_implementationWithBlock(^id(id cls, void *zone) {
@@ -362,9 +376,7 @@ static void fuxiHookFallbackAlloc(const char *fallback, const char *split1080) {
         if (own) method_setImplementation(m, swap);
     }
 }
-// Round 14: Split1080 lays the 1080-wide notch screen out; on this punch-hole panel with large corner radii the time sits in the
-// rounded corner. Its class geometry is adjusted: the notch narrower (each ear's centre moves inward) and the bar taller (content
-// moves down). The original values go to the probe name.
+// Round 14+: inspect the active Split provider's notch/bar geometry for diagnostics.
 static double fuxiNotchW = -1, fuxiNotchH = -1, fuxiBarH = -1, fuxiLead = -1;
 static void fuxiHookSplitGeometry(const char *name) {
     Class meta = objc_getMetaClass(name);
@@ -393,15 +405,17 @@ static void fuxiHookSplitGeometry(const char *name) {
 static void fuxiHookStatusBars(void) {
     static BOOL allocHooked;
     static BOOL geometryHooked;
-    if (!geometryHooked && objc_getClass("STUIStatusBarVisualProvider_Split1080")) {
+    if (!geometryHooked && (objc_getClass("STUIStatusBarVisualProvider_Split1125") || objc_getClass("STUIStatusBarVisualProvider_Split1080"))) {
         geometryHooked = YES;
+        fuxiHookSplitGeometry("STUIStatusBarVisualProvider_Split1125");
+        fuxiHookSplitGeometry("_UIStatusBarVisualProvider_Split1125");
         fuxiHookSplitGeometry("STUIStatusBarVisualProvider_Split1080");
         fuxiHookSplitGeometry("_UIStatusBarVisualProvider_Split1080");
     }
     if (!allocHooked && objc_getClass("STUIStatusBarVisualProvider_Fallback")) {
         allocHooked = YES;
-        fuxiHookFallbackAlloc("STUIStatusBarVisualProvider_Fallback", "STUIStatusBarVisualProvider_Split1080");
-        fuxiHookFallbackAlloc("_UIStatusBarVisualProvider_Fallback", "_UIStatusBarVisualProvider_Split1080");
+        fuxiHookFallbackAlloc("STUIStatusBarVisualProvider_Fallback", "STUIStatusBarVisualProvider_Split1125", "STUIStatusBarVisualProvider_Split1080");
+        fuxiHookFallbackAlloc("_UIStatusBarVisualProvider_Fallback", "_UIStatusBarVisualProvider_Split1125", "_UIStatusBarVisualProvider_Split1080");
     }
     if (!fuxiSubclassHooks) {
         static const char *const stui[] = {"STUIStatusBarVisualProvider_iOS", "STUIStatusBarVisualProvider_Phone",
@@ -409,8 +423,8 @@ static void fuxiHookStatusBars(void) {
         static const char *const uikit[] = {"_UIStatusBarVisualProvider_iOS", "_UIStatusBarVisualProvider_Phone",
                                             "_UIStatusBarVisualProvider_Split", "_UIStatusBarVisualProvider_DynamicSplit"};
         for (unsigned i = 0; i < 4; ++i) {
-            fuxiHookSubclassPicker(stui[i], "STUIStatusBarVisualProvider_Split1080");
-            fuxiHookSubclassPicker(uikit[i], "_UIStatusBarVisualProvider_Split1080");
+            fuxiHookSubclassPicker(stui[i], "STUIStatusBarVisualProvider_Split1125", "STUIStatusBarVisualProvider_Split1080");
+            fuxiHookSubclassPicker(uikit[i], "_UIStatusBarVisualProvider_Split1125", "_UIStatusBarVisualProvider_Split1080");
         }
     }
     SEL layout = sel_registerName("layoutSubviews");

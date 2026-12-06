@@ -1900,6 +1900,7 @@ void gpuPerfTick(uint64_t busyTicks) {
  boot_latency_record(19,id,values.mismatch,values.unstable,values.reset,(uint64_t)before[0]<<32|before[1],(uint64_t)after[0]<<32|after[1]);
  lastBusy=busyTicks;
 }
+volatile bool gGpuDisplayPowered = true;
 void gpuDcvsThread(void *, wait_result_t) {
     ShengGmuIo &io = gColdDevice.io;
     unsigned floor = bootArg("gpu-dcvs-min", 3);
@@ -1926,13 +1927,14 @@ void gpuDcvsThread(void *, wait_result_t) {
     unsigned spanAt = 0, keptAt = 0, spanActive = 0;
     uint32_t seen = 0, seenBusy = 0, seenFaint = 0, seenRing = 0, longestUs = 0, longestMHz = 0;
     uint64_t boostAbs = 0, touchEnd = 0, wakeEnd = 0, wakeAbs = 0;
-    nanoseconds_to_absolutetime((uint64_t)bootArg("gpu-dcvs-boost-ms", 1000) * 1000000, &boostAbs);
+    nanoseconds_to_absolutetime((uint64_t)bootArg("gpu-dcvs-boost-ms", 300) * 1000000, &boostAbs);
     nanoseconds_to_absolutetime(50000000ull, &wakeAbs);
     uint32_t touches = &native_hid_input_events ? native_hid_input_events[6] : 0;
     bool idle = false;
     const bool tracePerf=bootArg("gpu-perf",0)==1;unsigned perfTick=0;
     for (;;) {
-        IOSleep(16);
+        const bool dispOn = __atomic_load_n(&gGpuDisplayPowered, __ATOMIC_ACQUIRE);
+        IOSleep(dispOn ? 16 : 200);
         const uint64_t busy = gpuBusyTicks(), t = mach_absolute_time();
         if(tracePerf && !(++perfTick&1))gpuPerfTick(busy);
         uint64_t ns = 0;
@@ -1993,10 +1995,15 @@ void gpuDcvsThread(void *, wait_result_t) {
         }
         if (boostAbs && &native_hid_input_events && native_hid_input_events[6] != touches) {
             touches = native_hid_input_events[6];
-            if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
-            touchEnd = t + boostAbs;
+            if (dispOn) {
+                if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
+                touchEnd = t + boostAbs;
+            }
         }
-        if (t < touchEnd) {want = kGpuTop;reason = 5;}
+        if (!dispOn) {
+            touchEnd = 0; wakeEnd = 0;
+            if (sumBusy * 100 <= sumNs * 20) {want = floor; reason = 4;}
+        } else if (t < touchEnd) {want = kGpuTop;reason = 5;}
         else if (t < wakeEnd) {
             const unsigned wake = gpuLevelFor(kGpuMHz[cur] * 2 > 578 ? kGpuMHz[cur] * 2 : 578);
             if (want < wake) {want = wake;reason = 6;}
@@ -2368,6 +2375,10 @@ void probeThread(void *, wait_result_t) {
         gmuPrerequisites(native_gpu_power_result);
     native_gpu_probe_done = 1;
 }
+}
+
+extern "C" void fuxi_gpu_display_power(bool on) {
+    __atomic_store_n(&gGpuDisplayPowered, on, __ATOMIC_RELEASE);
 }
 
 extern "C" void sheng_gpu_power_probe(void) {
