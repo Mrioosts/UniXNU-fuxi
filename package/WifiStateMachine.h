@@ -95,9 +95,13 @@ struct WifiControlState {
   uint32_t results_shown;
   uint64_t cache_cleared_ms;
   uint64_t link_up_ms;
+  uint64_t scan_started_ms;
+  uint64_t join_started_ms;
   struct sheng_wifi_air air;
 
   int32_t assoc_result;
+  uint32_t auth_lower;
+  uint32_t auth_upper;
   bool assoc_modern;
   bool join_pending;
   bool keyed;
@@ -111,6 +115,8 @@ struct WifiControlState {
   uint32_t stale_scan_dropped;
   uint32_t stale_assoc_dropped;
   uint32_t stale_link_dropped;
+  uint32_t scan_timeouts;
+  uint32_t join_timeouts;
 };
 
 static inline void wifi_actions_clear(struct WifiActions *act) {
@@ -139,6 +145,28 @@ static inline bool wifi_sm_link_visible(const struct WifiControlState *s) {
   return s->radio == WIFI_RADIO_ON && s->link != WIFI_LINK_DISCONNECTING;
 }
 
+// Effective Apple80211 kState value (0=INIT, 1=SCAN, 2=AUTH, 3=ASSOC, 4=RUN).
+static inline uint32_t wifi_sm_effective_apple_state(const struct WifiControlState *s, uint32_t raw_apple_state) {
+  if (s->radio != WIFI_RADIO_ON || s->link == WIFI_LINK_DISCONNECTING) return 0u;
+  if (s->link == WIFI_LINK_CONNECTED) return 4u;
+  if (s->link == WIFI_LINK_JOINING) {
+    return (raw_apple_state >= 2u && raw_apple_state <= 4u) ? raw_apple_state : 2u;
+  }
+  if (s->scan == WIFI_SCAN_ON_AIR || s->scan == WIFI_SCAN_CACHED) return 1u;
+  return raw_apple_state <= 4u ? raw_apple_state : 0u;
+}
+
+// Negotiated Apple80211 kAuthType (lower, upper); returns 0/0 when radio is off or disconnected.
+static inline void wifi_sm_auth_type(const struct WifiControlState *s, uint32_t *lower, uint32_t *upper) {
+  if (s->radio != WIFI_RADIO_ON || (s->link != WIFI_LINK_JOINING && s->link != WIFI_LINK_CONNECTED)) {
+    if (lower) *lower = 0u;
+    if (upper) *upper = 0u;
+    return;
+  }
+  if (lower) *lower = s->auth_lower ? s->auth_lower : 1u;
+  if (upper) *upper = s->auth_upper;
+}
+
 static inline bool wifi_sm_is_bss_stale(const struct WifiControlState *s, uint32_t age_ms, uint64_t now_ms) {
   if (sheng_wifi_held_stale(age_ms)) return true;
   if (s->cache_cleared_ms && now_ms >= s->cache_cleared_ms && age_ms > (now_ms - s->cache_cleared_ms) + 50u) {
@@ -157,6 +185,10 @@ static inline void wifi_sm_power_begin(struct WifiControlState *s, bool want_on,
   s->power_gen++;
   s->transitions_power++;
   s->scan_cursor = 0;
+  s->scan_started_ms = 0;
+  s->join_started_ms = 0;
+  s->auth_lower = 0;
+  s->auth_upper = 0;
   memset(&s->air, 0, sizeof(s->air));
   s->cache_cleared_ms = now_ms;
 
@@ -247,6 +279,7 @@ static inline int wifi_sm_scan_begin(struct WifiControlState *s, bool cached_onl
     s->active_scan_power_gen = s->power_gen;
     s->cached_token = wifi_sm_make_token(s->power_gen, s->scan_gen);
     s->scan_cursor = 0;
+    s->scan_started_ms = 0;
     s->results_shown = 24u;
     s->transitions_scan++;
     act->bits |= WIFI_ACT_CANCEL_CACHED_TIMER | WIFI_ACT_SCHED_CACHED_TIMER;
@@ -272,6 +305,7 @@ static inline int wifi_sm_scan_begin(struct WifiControlState *s, bool cached_onl
     s->active_scan_power_gen = s->power_gen;
     s->cached_token = wifi_sm_make_token(s->power_gen, s->scan_gen);
     s->scan_cursor = 0;
+    s->scan_started_ms = 0;
     s->results_shown = 24u;
     s->transitions_scan++;
     act->bits |= WIFI_ACT_CANCEL_CACHED_TIMER | WIFI_ACT_SCHED_CACHED_TIMER;
@@ -289,6 +323,7 @@ static inline int wifi_sm_scan_begin(struct WifiControlState *s, bool cached_onl
   s->scan_gen++;
   s->active_scan_power_gen = s->power_gen;
   s->scan_cursor = 0;
+  if (!merged || !s->scan_started_ms) s->scan_started_ms = now_ms;
   s->results_shown = (link_kind == ShengWifiLinkNone) ? 0u : 24u;
   s->transitions_scan++;
   if (go_on_air) *go_on_air = true;
@@ -303,6 +338,7 @@ static inline void wifi_sm_scan_on_air_result(struct WifiControlState *s, int mo
     if (!merged && s->scan == WIFI_SCAN_ON_AIR) {
       s->scan = WIFI_SCAN_IDLE;
       s->scan_gen++;
+      s->scan_started_ms = 0;
     }
     return;
   }
@@ -341,6 +377,7 @@ static inline void wifi_sm_on_hw_scan_done(struct WifiControlState *s, struct Wi
   }
   s->scan = WIFI_SCAN_IDLE;
   s->scan_cursor = 0;
+  s->scan_started_ms = 0;
   s->transitions_scan++;
   act->bits |= WIFI_ACT_POST_SCAN_DONE;
 }
@@ -377,6 +414,9 @@ static inline uint32_t wifi_sm_disconnect_begin(struct WifiControlState *s, stru
   s->user_controlled = true;
   s->link = WIFI_LINK_DISCONNECTING;
   s->link_up_ms = 0;
+  s->join_started_ms = 0;
+  s->auth_lower = 0;
+  s->auth_upper = 0;
   s->assoc_gen++;
   s->assoc_result = WIFI_ASSOC_FAILED;
   s->transitions_link++;
@@ -400,7 +440,9 @@ static inline void wifi_sm_disconnect_finish(struct WifiControlState *s, uint32_
 
 // Begin a serialized association request (after any active link has drained).
 // Returns 0 on success, -1 if radio is not ON.
-static inline int wifi_sm_join_begin(struct WifiControlState *s, bool modern, bool keyed, bool user_initiated,
+static inline int wifi_sm_join_begin(struct WifiControlState *s, bool modern, bool keyed,
+                                     uint32_t auth_lower, uint32_t auth_upper,
+                                     bool user_initiated, uint64_t now_ms,
                                      struct WifiActions *act, uint32_t *out_assoc_gen) {
   wifi_actions_clear(act);
   if (s->radio != WIFI_RADIO_ON) return -1;
@@ -417,11 +459,14 @@ static inline int wifi_sm_join_begin(struct WifiControlState *s, bool modern, bo
   s->assoc_gen++;
   s->active_assoc_power_gen = s->power_gen;
   s->assoc_result = WIFI_ASSOC_PENDING;
+  s->auth_lower = auth_lower ? auth_lower : 1u;
+  s->auth_upper = auth_upper ? auth_upper : (keyed ? 0x10u : 0u);
   s->assoc_modern = modern;
   s->join_pending = user_initiated;
   s->keyed = keyed;
   if (user_initiated) s->user_controlled = true;
   s->link_up_ms = 0;
+  s->join_started_ms = now_ms;
   s->transitions_link++;
   if (out_assoc_gen) *out_assoc_gen = s->assoc_gen;
   return 0;
@@ -433,6 +478,9 @@ static inline void wifi_sm_join_submit_failed(struct WifiControlState *s, uint32
     s->link = WIFI_LINK_IDLE;
     s->assoc_result = WIFI_ASSOC_FAILED;
     s->join_pending = false;
+    s->join_started_ms = 0;
+    s->auth_lower = 0;
+    s->auth_upper = 0;
   }
 }
 
@@ -457,6 +505,7 @@ static inline void wifi_sm_on_connect_done(struct WifiControlState *s, enum Wifi
   s->assoc_result = code;
   const bool was_pending = s->join_pending;
   s->join_pending = false;
+  s->join_started_ms = 0;
   if (code == WIFI_ASSOC_OK) {
     s->link = WIFI_LINK_CONNECTED;
     s->link_up_ms = now_ms;
@@ -466,6 +515,8 @@ static inline void wifi_sm_on_connect_done(struct WifiControlState *s, enum Wifi
   } else {
     s->link = WIFI_LINK_IDLE;
     s->link_up_ms = 0;
+    s->auth_lower = 0;
+    s->auth_upper = 0;
     s->transitions_link++;
     act->bits |= WIFI_ACT_POST_IF_LINK_DOWN;
   }
@@ -489,6 +540,9 @@ static inline void wifi_sm_on_link_lost(struct WifiControlState *s, int32_t reas
   s->join_pending = false;
   s->link = WIFI_LINK_IDLE;
   s->link_up_ms = 0;
+  s->join_started_ms = 0;
+  s->auth_lower = 0;
+  s->auth_upper = 0;
   s->assoc_gen++;
   s->assoc_result = WIFI_ASSOC_FAILED;
   s->transitions_link++;
@@ -500,6 +554,52 @@ static inline void wifi_sm_on_link_lost(struct WifiControlState *s, int32_t reas
     act->assoc_result = WIFI_ASSOC_FAILED;
     act->assoc_modern = s->assoc_modern;
   }
+}
+
+// Watchdog for a stuck on-air scan (firmware dropped scan-done).
+static inline bool wifi_sm_on_scan_watchdog(struct WifiControlState *s, uint64_t now_ms, uint64_t timeout_ms,
+                                            struct WifiActions *act) {
+  wifi_actions_clear(act);
+  if (s->radio != WIFI_RADIO_ON || s->scan != WIFI_SCAN_ON_AIR || !s->scan_started_ms ||
+      now_ms < s->scan_started_ms || (now_ms - s->scan_started_ms) < timeout_ms) {
+    return false;
+  }
+  s->scan = WIFI_SCAN_IDLE;
+  s->scan_gen++;
+  s->scan_cursor = 0;
+  s->scan_started_ms = 0;
+  s->scan_timeouts++;
+  s->transitions_scan++;
+  act->bits |= WIFI_ACT_POST_SCAN_DONE;
+  return true;
+}
+
+// Watchdog for a stuck association (firmware dropped connect-done).
+static inline bool wifi_sm_on_join_watchdog(struct WifiControlState *s, uint64_t now_ms, uint64_t timeout_ms,
+                                            struct WifiActions *act) {
+  wifi_actions_clear(act);
+  if (s->radio != WIFI_RADIO_ON || s->link != WIFI_LINK_JOINING || !s->join_started_ms ||
+      now_ms < s->join_started_ms || (now_ms - s->join_started_ms) < timeout_ms) {
+    return false;
+  }
+  const bool was_pending = s->join_pending;
+  s->join_pending = false;
+  s->link = WIFI_LINK_IDLE;
+  s->link_up_ms = 0;
+  s->join_started_ms = 0;
+  s->auth_lower = 0;
+  s->auth_upper = 0;
+  s->assoc_gen++;
+  s->assoc_result = WIFI_ASSOC_TIMEOUT;
+  s->join_timeouts++;
+  s->transitions_link++;
+  act->bits |= WIFI_ACT_POST_IF_LINK_DOWN;
+  if (was_pending) {
+    act->bits |= WIFI_ACT_POST_ASSOC_DONE;
+    act->assoc_result = WIFI_ASSOC_TIMEOUT;
+    act->assoc_modern = s->assoc_modern;
+  }
+  return true;
 }
 
 // Asynchronous RSSI / link metric update callback.

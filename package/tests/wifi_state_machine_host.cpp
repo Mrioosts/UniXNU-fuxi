@@ -133,13 +133,18 @@ static void test_join_connected_disconnect_and_stale_callbacks() {
   const uint64_t oldCachedTok = a.cached_token;
 
   uint32_t assocGen = 0;
-  CHECK(wifi_sm_join_begin(&s, true, true, true, &a, &assocGen) == 0);
+  CHECK(wifi_sm_join_begin(&s, true, true, 1, 0x20, true, 10100, &a, &assocGen) == 0);
   CHECK(s.link == WIFI_LINK_JOINING);
   CHECK(s.scan == WIFI_SCAN_IDLE);
   CHECK((a.bits & (WIFI_ACT_CANCEL_CACHED_TIMER | WIFI_ACT_POST_SCAN_DONE)) ==
         (WIFI_ACT_CANCEL_CACHED_TIMER | WIFI_ACT_POST_SCAN_DONE));
   CHECK(s.join_pending);
   CHECK(s.keyed);
+  CHECK(wifi_sm_effective_apple_state(&s, 0) == 2);  // AUTH while lower is still IDLE
+  CHECK(wifi_sm_effective_apple_state(&s, 3) == 3);  // ASSOC once lower reaches ASSOC
+  uint32_t al = 0, au = 0;
+  wifi_sm_auth_type(&s, &al, &au);
+  CHECK(al == 1 && au == 0x20);
 
   // Stale cached timer from before join is dropped.
   wifi_sm_on_cached_scan_timer(&s, oldCachedTok, &a);
@@ -158,6 +163,9 @@ static void test_join_connected_disconnect_and_stale_callbacks() {
   CHECK(!s.join_pending);
   CHECK(s.assoc_result == WIFI_ASSOC_OK);
   CHECK(s.link_up_ms == 10600);
+  CHECK(wifi_sm_effective_apple_state(&s, 4) == 4);
+  wifi_sm_auth_type(&s, &al, &au);
+  CHECK(al == 1 && au == 0x20);
   CHECK((a.bits & WIFI_ACT_POST_LINK_UP) != 0);
   CHECK((a.bits & WIFI_ACT_POST_ASSOC_DONE) != 0);
   CHECK((a.bits & WIFI_ACT_POST_LINK_METRICS) != 0);
@@ -205,6 +213,9 @@ static void test_join_connected_disconnect_and_stale_callbacks() {
   wifi_sm_disconnect_finish(&s, discGen);
   CHECK(s.link == WIFI_LINK_IDLE);
   CHECK(wifi_sm_link_visible(&s));
+  CHECK(wifi_sm_effective_apple_state(&s, 0) == 0);
+  wifi_sm_auth_type(&s, &al, &au);
+  CHECK(al == 0 && au == 0);
 }
 
 static void test_link_lost_during_join_and_keep_join() {
@@ -213,12 +224,17 @@ static void test_link_lost_during_join_and_keep_join() {
   wifi_sm_init(&s, false);
 
   uint32_t assocGen = 0;
-  CHECK(wifi_sm_join_begin(&s, false, false, true, &a, &assocGen) == 0);
+  CHECK(wifi_sm_join_begin(&s, false, false, 0, 0, true, 5000, &a, &assocGen) == 0);
+  uint32_t al = 99, au = 99;
+  wifi_sm_auth_type(&s, &al, &au);
+  CHECK(al == 1 && au == 0);  // default open network
   wifi_sm_on_link_lost(&s, 7, &a);
   CHECK(s.link == WIFI_LINK_IDLE);
   CHECK(!s.join_pending);
   CHECK((a.bits & WIFI_ACT_POST_LINK_DOWN) != 0 && a.link_down_involuntary && a.link_down_reason == 7);
   CHECK((a.bits & WIFI_ACT_POST_ASSOC_DONE) != 0 && a.assoc_result == WIFI_ASSOC_FAILED && !a.assoc_modern);
+  wifi_sm_auth_type(&s, &al, &au);
+  CHECK(al == 0 && au == 0);
 
   // wifi-aj=2 keep_join ignores explicit disconnect.
   wifi_sm_init(&s, true);
@@ -228,11 +244,65 @@ static void test_link_lost_during_join_and_keep_join() {
   CHECK(a.bits == WIFI_ACT_NONE);
 }
 
+static void test_watchdogs_and_effective_state() {
+  WifiControlState s;
+  WifiActions a;
+  wifi_sm_init(&s, false);
+
+  // Cached scan reports Apple80211 SCAN (1) and never triggers on-air scan watchdog.
+  bool goOnAir = false, merged = false;
+  CHECK(wifi_sm_scan_begin(&s, true, false, false, false, nullptr, 0, 1000, &a, &goOnAir, &merged) == 0);
+  CHECK(wifi_sm_effective_apple_state(&s, 0) == 1);
+  CHECK(!wifi_sm_on_scan_watchdog(&s, 50000, 22000, &a));
+  wifi_sm_abort_scan(&s, &a);
+  CHECK(wifi_sm_effective_apple_state(&s, 0) == 0);
+
+  // On-air scan watchdog: does not fire early, merges keep original start timestamp, fires at timeout.
+  const uint32_t ch = 5180;
+  CHECK(wifi_sm_scan_begin(&s, false, false, false, false, &ch, 1, 10000, &a, &goOnAir, &merged) == 0);
+  CHECK(goOnAir && !merged);
+  wifi_sm_scan_on_air_result(&s, 0, merged, &ch, 1, 10000);
+  CHECK(wifi_sm_effective_apple_state(&s, 0) == 1);
+  CHECK(!wifi_sm_on_scan_watchdog(&s, 31999, 22000, &a));
+  // Merging a second on-air scan keeps scan_started_ms = 10000.
+  CHECK(wifi_sm_scan_begin(&s, false, false, false, false, &ch, 1, 20000, &a, &goOnAir, &merged) == 0);
+  CHECK(goOnAir && merged);
+  CHECK(s.scan_started_ms == 10000);
+  CHECK(wifi_sm_on_scan_watchdog(&s, 32000, 22000, &a));
+  CHECK(s.scan == WIFI_SCAN_IDLE);
+  CHECK(s.scan_timeouts == 1);
+  CHECK(a.bits == WIFI_ACT_POST_SCAN_DONE);
+  // Late hw scan-done after watchdog is dropped as stale.
+  wifi_sm_on_hw_scan_done(&s, &a);
+  CHECK(a.bits == WIFI_ACT_NONE && s.stale_scan_dropped == 1);
+
+  // Join watchdog: default keyed auth (1 / 0x10), does not fire early, fires at 35000 ms.
+  uint32_t assocGen = 0;
+  CHECK(wifi_sm_join_begin(&s, true, true, 0, 0, true, 40000, &a, &assocGen) == 0);
+  uint32_t al = 0, au = 0;
+  wifi_sm_auth_type(&s, &al, &au);
+  CHECK(al == 1 && au == 0x10);
+  CHECK(!wifi_sm_on_join_watchdog(&s, 74999, 35000, &a));
+  CHECK(wifi_sm_on_join_watchdog(&s, 75000, 35000, &a));
+  CHECK(s.link == WIFI_LINK_IDLE);
+  CHECK(s.join_timeouts == 1);
+  CHECK(s.assoc_result == WIFI_ASSOC_TIMEOUT);
+  CHECK((a.bits & WIFI_ACT_POST_IF_LINK_DOWN) != 0);
+  CHECK((a.bits & WIFI_ACT_POST_ASSOC_DONE) != 0);
+  CHECK(a.assoc_result == WIFI_ASSOC_TIMEOUT && a.assoc_modern);
+  wifi_sm_auth_type(&s, &al, &au);
+  CHECK(al == 0 && au == 0);
+  // Late connect-done after join watchdog is dropped as stale.
+  wifi_sm_on_connect_done(&s, WIFI_ASSOC_OK, true, -50, 76000, &a);
+  CHECK(a.bits == WIFI_ACT_NONE && s.stale_assoc_dropped == 1);
+}
+
 int main() {
   test_initial_and_cached_scan();
   test_on_air_scan_and_power_generation_isolation();
   test_join_connected_disconnect_and_stale_callbacks();
   test_link_lost_during_join_and_keep_join();
+  test_watchdogs_and_effective_state();
   std::printf("wifi_state_machine_host: PASS (%d checks)\n", gChecks);
   return 0;
 }

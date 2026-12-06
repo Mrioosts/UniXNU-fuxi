@@ -365,30 +365,8 @@ int loadSegments(Image &image, uint64_t base, uint64_t size) {
         volatile uint8_t *to = region.va + at;
         for (uint64_t done = 0; !rc && done < s.file_size;) {
             const size_t n = s.file_size - done < kChunk ? (size_t)(s.file_size - done) : kChunk;
-            const bool traceSeg2 = (base == kAdspBase && i == 2 && done >= 0x400000ull);
-            {char t[64]; snprintf(t, sizeof t, "seg %u/%u read @%#llx+%#llx", i, image.mdt.count, (unsigned long long)s.file_offset, (unsigned long long)done); note("probe: ", t);}
-            if (traceSeg2) {
-                uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - gLoadBegan, &ns);
-                printf("[fuxi-adsp] seg 2 rd +%#llx at %#llx n=%#zx %llu ms\n", (unsigned long long)done,
-                       (unsigned long long)(base + at + done), n, (unsigned long long)(ns / 1000000));
-            }
             if (sheng_fw_read(image.file, s.file_offset + done, bounce, n)) {rc = -5; break;}
-            {char t[64]; snprintf(t, sizeof t, "seg %u/%u write %#llx", i, image.mdt.count, (unsigned long long)(base + at + done)); note("probe: ", t);}
-            if (traceSeg2) {
-                uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - gLoadBegan, &ns);
-                printf("[fuxi-adsp] seg 2 wr +%#llx at %#llx n=%#zx %llu ms\n", (unsigned long long)done,
-                       (unsigned long long)(base + at + done), n, (unsigned long long)(ns / 1000000));
-            }
-            for (size_t k = 0; k < n; k += 4096) {
-                native_adsp_stats[9] = (int32_t)(base + at + done + k - kAdspBase);
-                copyToDevice(to + done + k, bounce + k, n - k < 4096 ? n - k : 4096);
-            }
-            if (done == 0 || (done & 0x3fffffull) == 0) {
-                uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - gLoadBegan, &ns);
-                printf("[fuxi-adsp] load seg %u +%#llx at %#llx %llu ms\n", i, (unsigned long long)done, (unsigned long long)(base + at + done),
-                       (unsigned long long)(ns / 1000000));
-            }
-            {char t[64]; snprintf(t, sizeof t, "seg %u/%u copied +%#llx", i, image.mdt.count, (unsigned long long)(done + n)); note("probe: ", t);}
+            copyToDevice(to + done, bounce, n);
             done += n;
         }
         if (!rc && s.memory_size > s.file_size) {
