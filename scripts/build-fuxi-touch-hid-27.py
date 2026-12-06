@@ -366,7 +366,6 @@ def main():
         pkg / 'ShengQrtr.c',
         pkg / 'ShengBattmgr.c',
         pkg / 'ShengChargeAuth.c',
-        pkg / 'FuxiUcsiStubs.c',
         pkg / 'GeniI2c.c',
         pkg / 'FuxiCs35l41.c',
         pkg / 'ShengGpr.c',

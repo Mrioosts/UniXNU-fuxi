@@ -34,6 +34,7 @@ archives = [
   "device:scripts/build-fuxi-adreno740-accelerator.py",
   "device:scripts/build-fuxi-usb-debug.py",
   "device:scripts/build-fuxi-touch-hid-27.py",
+  "device:scripts/build-fuxi-usb-27.py",
   "device:scripts/build-fuxi-legacy-display-27.py",
 ]
 
@@ -175,8 +176,7 @@ kernel_args = [
   "dpu-scanout=2",
   "gpu-dcvs=1",
   "gpu-addon=1",
-  "qcom-usb-debug=1",
-  "qcom-usb-ctl=1",
+  "usb=1",
   "fuxi-touch=4",
   "offline-hid-input=1",
   "offline-hid-home=1",
