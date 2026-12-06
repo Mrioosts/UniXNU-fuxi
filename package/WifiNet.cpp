@@ -857,12 +857,21 @@ int exec_cmd(WifiCmd &c) {
     const uint64_t now = continuous_ms();
     WifiActions act{};
     bool needDisconnect = false;
+    bool powerNoop = false;
     state_lock();
-    wifi_sm_power_begin(&gSm, c.want_power, rawNow.state >= NW_STA_AUTH, now, &act, &needDisconnect);
-    gConnectedBssValid = false;
-    gConnectedApPhyCaps = WIFI_PHY_NONE;
+    powerNoop = wifi_sm_power_is_noop(&gSm, c.want_power, rawNow.state == NW_STA_OFF);
+    if (!powerNoop) {
+      wifi_sm_power_begin(&gSm, c.want_power, rawNow.state >= NW_STA_AUTH, now, &act, &needDisconnect);
+      gConnectedBssValid = false;
+      gConnectedApPhyCaps = WIFI_PHY_NONE;
+    }
     const uint32_t pgen = gSm.power_gen;
     state_unlock();
+    if (powerNoop) {
+      log(6, "wifi-net: power set %u noop (sta %u gen %u)", c.want_power ? 1u : 0u, rawNow.state, pgen);
+      post_event(kEvPowerChanged, nullptr, 0);
+      return 0;
+    }
     if (!c.want_power) {
       update_if_baudrate(false, 0u, WIFI_PHY_NONE);
       if (needDisconnect) {
@@ -1177,7 +1186,18 @@ int apple80211(bool set, apple80211req &rq) {
       cmd.kind = kCmdClearCache;
       return submit_cmd(cmd);
     }
-    case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: return 0;
+    case kCountryCode: {
+      char cc[4] = {};
+      if (rq.req_len >= 2 && rq.req_data && !copy_in(rq, cc, sizeof cc)) {
+        if (cc[0] >= 'A' && cc[0] <= 'Z' && cc[1] >= 'A' && cc[1] <= 'Z' && !(cc[0] == 'X' && cc[1] == 'X')) {
+          state_lock();
+          gLastCountry[0] = cc[0]; gLastCountry[1] = cc[1]; gLastCountry[2] = 0;
+          state_unlock();
+        }
+      }
+      return 0;
+    }
+    case kLocale: case kPowerSave: case kAuthType: case kCipherKey: return 0;
     case kAbortScan: {
       WifiCmd cmd{};
       cmd.kind = kCmdAbortScan;
@@ -1364,7 +1384,7 @@ errno_t if_ioctl(ifnet_t ifp, unsigned long cmd, void *data) {
     m->ifm_active = IFM_IEEE80211 | IFM_AUTO; m->ifm_count = 1;
     return 0;
   }
-  case SIOCSIFFLAGS: case SIOCSIFMTU: case SIOCADDMULTI: case SIOCDELMULTI: case SIOCSIFADDR: case SIOCSIFMEDIA: return 0;
+  case SIOCSIFFLAGS: case SIOCSIFMTU: case SIOCADDMULTI: case SIOCDELMULTI: case SIOCSIFADDR: case SIOCDIFADDR: case SIOCSIFMEDIA: return 0;
   default: { static unsigned said; if (said++ < 16) log(6, "wifi-net: interface request %lx not handled", cmd); return EOPNOTSUPP; }
   }
 }

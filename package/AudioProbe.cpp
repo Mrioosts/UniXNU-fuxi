@@ -1315,9 +1315,9 @@ void audioLogThread(void *, wait_result_t) {
 
 extern "C" void sheng_audio_probe(void) {
     unsigned mode = 0;
-    // fuxi Audio Step 1: default mode=3 (serve + 1500 ms 750 Hz -30 dB speaker test tone) after Device-GRE fix
-    // on low-DRAM period buffer 0xd0000000 (zeroDevice/copyToDevice); audio=0 disables, audio=1 skips tone.
-    if (!PE_parse_boot_argn("audio", &mode, sizeof mode)) mode = 3;
+    // fuxi Audio Step 2: default mode=1 (silent serve to ShengAudio.driver CoreAudio HAL plug-in;
+    // audio=3 plays the 1500 ms 750 Hz -30 dB speaker test tone at boot, audio=0 disables).
+    if (!PE_parse_boot_argn("audio", &mode, sizeof mode)) mode = 1;
     if (!mode || mode > 15 || native_audio_stats[0]) return;
     gAudio.mode = mode;
     gAudio.toneMs = (mode & 2) ? 1500 : 0;

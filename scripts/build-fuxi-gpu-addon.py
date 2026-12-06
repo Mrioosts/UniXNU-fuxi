@@ -864,6 +864,7 @@ def main():
     parser.add_argument('--output-trust', type=Path, required=True, help='Output owner trust bundle path')
     parser.add_argument('--target', choices=('ios27', 'ios', 'macos27'), default='ios27')
     parser.add_argument('--wifi', action='store_true', help='Bundle signed unixnu-wpa_supplicant, WCN7850 firmware, and merged launchd cache')
+    parser.add_argument('--audio', action='store_true', help='Bundle signed ShengAudio.driver CoreAudio HAL plug-in under audio/')
     parser.add_argument('--os', default='ios-27.0.1-24A446-v57ap', help='OS profile name for launchd.plist extraction when --wifi is set')
     parser.add_argument('--os-launchd-plist', type=Path, default=None, help='Cached original System/Library/xpc/launchd.plist path')
     parser.add_argument('--keep-dmg', action='store_true', help='Keep downloaded OS DMG after extracting launchd.plist')
@@ -931,6 +932,7 @@ def main():
             path.write_text(original)
     wifi_report = None
     wifi_cache_report = None
+    audio_report = None
     with tempfile.TemporaryDirectory(prefix='fuxi-gpu-addon-', dir=out_addon.parent) as td:
         work = Path(td)
         candidate_addon = work / 'gpuaddon.bin'
@@ -940,6 +942,24 @@ def main():
             env=dict(os.environ, ADRENO_PLUGIN_DIR=str(plugin)),
             check=True,
         )
+        if args.audio:
+            audio_dir = work / 'audio'
+            subprocess.run(
+                [sys.executable, str(device / 'scripts/build-audio-hal.py'), str(audio_dir), args.target],
+                cwd=device,
+                check=True,
+            )
+            audio_report = json.loads((audio_dir / 'report.json').read_text())
+            audio_prefix = 'Library/Audio/Plug-Ins/HAL/ShengAudio.driver' if args.target == 'macos27' else 'audio/ShengAudio.driver'
+            audio_addon = work / 'gpuaddon-audio.bin'
+            subprocess.run(
+                [sys.executable, str(unixnu / 'scripts/addon-add-dir.py'),
+                 str(candidate_addon), str(audio_addon),
+                 audio_prefix, str(audio_dir / 'ShengAudio.driver')],
+                cwd=unixnu,
+                check=True,
+            )
+            candidate_addon = audio_addon
         if args.wifi:
             wifi_dir = work / 'wifi'
             subprocess.run(
@@ -998,8 +1018,10 @@ def main():
         report['wifi'] = wifi_report
     if wifi_cache_report is not None:
         report['wifi_launchd_cache'] = wifi_cache_report
+    if audio_report is not None:
+        report['audio_hal'] = audio_report
     out_addon.with_suffix('.json').write_text(json.dumps(report, indent=2) + '\n')
-    print(f'PASS: fuxi GPU+WiFi addon ({out_addon.stat().st_size} bytes) + owner trust ({len(hashes)} CDHashes)')
+    print(f'PASS: fuxi GPU+WiFi+Audio addon ({out_addon.stat().st_size} bytes) + owner trust ({len(hashes)} CDHashes)')
 
 
 if __name__ == '__main__':

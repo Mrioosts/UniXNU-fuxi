@@ -26,7 +26,10 @@ static void test_initial_and_cached_scan() {
   CHECK(s.power_gen == 1);
   CHECK(wifi_sm_radio_reported_on(&s, false));
   CHECK(!wifi_sm_radio_reported_on(&s, true));
-  CHECK(wifi_sm_link_visible(&s));
+  CHECK(!wifi_sm_link_visible(&s));
+  CHECK(wifi_sm_power_is_noop(&s, true, false));
+  CHECK(!wifi_sm_power_is_noop(&s, true, true));
+  CHECK(!wifi_sm_power_is_noop(&s, false, false));
 
   // Type 3 cached scan with 0 fresh BSS must still schedule 20 ms completion.
   bool goOnAir = true, merged = true;
@@ -136,6 +139,7 @@ static void test_join_connected_disconnect_and_stale_callbacks() {
   uint32_t assocGen = 0;
   CHECK(wifi_sm_join_begin(&s, true, true, 1, 0x20, true, 10100, &a, &assocGen) == 0);
   CHECK(s.link == WIFI_LINK_JOINING);
+  CHECK(wifi_sm_link_visible(&s));
   CHECK(s.scan == WIFI_SCAN_IDLE);
   CHECK((a.bits & (WIFI_ACT_CANCEL_CACHED_TIMER | WIFI_ACT_POST_SCAN_DONE)) ==
         (WIFI_ACT_CANCEL_CACHED_TIMER | WIFI_ACT_POST_SCAN_DONE));
@@ -213,10 +217,71 @@ static void test_join_connected_disconnect_and_stale_callbacks() {
 
   wifi_sm_disconnect_finish(&s, discGen);
   CHECK(s.link == WIFI_LINK_IDLE);
-  CHECK(wifi_sm_link_visible(&s));
+  CHECK(!wifi_sm_link_visible(&s));
   CHECK(wifi_sm_effective_apple_state(&s, 0) == 0);
   wifi_sm_auth_type(&s, &al, &au);
   CHECK(al == 0 && au == 0);
+}
+
+static void test_involuntary_disconnect_auto_reconnect() {
+  WifiControlState s;
+  WifiActions a;
+  wifi_sm_init(&s, false);
+
+  uint32_t assocGen = 0;
+  CHECK(wifi_sm_join_begin(&s, true, true, 1, 0x20, true, 1000, &a, &assocGen) == 0);
+  wifi_sm_on_connect_done(&s, WIFI_ASSOC_OK, true, -48, 1500, &a);
+  CHECK(s.link == WIFI_LINK_CONNECTED && wifi_sm_link_visible(&s));
+
+  // AP deauths station (e.g. reason 8): transitions to IDLE and enables wpa_supplicant auto-reconnect.
+  wifi_sm_on_link_lost(&s, 8, &a);
+  CHECK(s.link == WIFI_LINK_IDLE);
+  CHECK(!wifi_sm_link_visible(&s));
+  CHECK(s.allow_auto_reconnect);
+  CHECK((a.bits & WIFI_ACT_POST_LINK_DOWN) != 0 && a.link_down_involuntary && a.link_down_reason == 8);
+  CHECK((a.bits & WIFI_ACT_POST_ASSOC_DONE) == 0);
+  uint32_t al = 99, au = 99;
+  wifi_sm_auth_type(&s, &al, &au);
+  CHECK(al == 0 && au == 0);
+
+  // A failed auto-reconnect attempt stays IDLE without disturbing allow_auto_reconnect.
+  wifi_sm_on_connect_done(&s, WIFI_ASSOC_FAILED, false, 0, 5000, &a);
+  CHECK(a.bits == WIFI_ACT_NONE && s.link == WIFI_LINK_IDLE && s.allow_auto_reconnect);
+
+  // Successful wpa_supplicant auto-reconnect restores CONNECTED, auth type, and posts LINK_UP (not ASSOC_DONE).
+  wifi_sm_on_connect_done(&s, WIFI_ASSOC_OK, true, -45, 14000, &a);
+  CHECK(s.link == WIFI_LINK_CONNECTED);
+  CHECK(wifi_sm_link_visible(&s));
+  CHECK(!s.allow_auto_reconnect);
+  CHECK((a.bits & (WIFI_ACT_POST_LINK_UP | WIFI_ACT_POST_LINK_METRICS)) ==
+        (WIFI_ACT_POST_LINK_UP | WIFI_ACT_POST_LINK_METRICS));
+  CHECK((a.bits & WIFI_ACT_POST_ASSOC_DONE) == 0);
+  CHECK(a.link_rssi_dbm == -45);
+  wifi_sm_auth_type(&s, &al, &au);
+  CHECK(al == 1 && au == 0x20);
+
+  // Explicit disconnect MUST NOT allow auto-reconnect.
+  bool proceed = false;
+  const uint32_t discGen = wifi_sm_disconnect_begin(&s, &a, &proceed);
+  CHECK(proceed && !s.allow_auto_reconnect);
+  wifi_sm_disconnect_finish(&s, discGen);
+  wifi_sm_on_connect_done(&s, WIFI_ASSOC_OK, true, -44, 15000, &a);
+  CHECK(a.bits == WIFI_ACT_NONE && s.link == WIFI_LINK_IDLE);
+
+  // Involuntary drop followed by power cycle MUST NOT allow auto-reconnect from previous power_gen.
+  CHECK(wifi_sm_join_begin(&s, true, true, 1, 0x10, true, 16000, &a, &assocGen) == 0);
+  wifi_sm_on_connect_done(&s, WIFI_ASSOC_OK, true, -42, 16500, &a);
+  wifi_sm_on_link_lost(&s, 8, &a);
+  CHECK(s.allow_auto_reconnect);
+  bool needDisc = false;
+  wifi_sm_power_begin(&s, false, false, 17000, &a, &needDisc);
+  wifi_sm_power_finish(&s, false, &a);
+  CHECK(wifi_sm_power_is_noop(&s, false, true));
+  wifi_sm_power_begin(&s, true, false, 18000, &a, &needDisc);
+  wifi_sm_power_finish(&s, true, &a);
+  CHECK(!s.allow_auto_reconnect);
+  wifi_sm_on_connect_done(&s, WIFI_ASSOC_OK, true, -42, 18500, &a);
+  CHECK(a.bits == WIFI_ACT_NONE && s.link == WIFI_LINK_IDLE);
 }
 
 static void test_link_lost_during_join_and_keep_join() {
@@ -347,6 +412,7 @@ int main() {
   test_initial_and_cached_scan();
   test_on_air_scan_and_power_generation_isolation();
   test_join_connected_disconnect_and_stale_callbacks();
+  test_involuntary_disconnect_auto_reconnect();
   test_link_lost_during_join_and_keep_join();
   test_watchdogs_and_effective_state();
   test_cooldown_and_display_sleep_suppression();

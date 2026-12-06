@@ -173,6 +173,7 @@ jobs:
             --output-trust "$RUNNER_TEMP/owner-trust.bundle" \
             --target ios27 \
             --wifi \
+            --audio \
             --os "${{ inputs.os }}" \
             --os-launchd-plist "../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/xpc/os-launchd.plist" \
             "${extra[@]}"

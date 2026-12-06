@@ -106,9 +106,12 @@ struct WifiControlState {
   int32_t assoc_result;
   uint32_t auth_lower;
   uint32_t auth_upper;
+  uint32_t last_auth_lower;
+  uint32_t last_auth_upper;
   bool assoc_modern;
   bool join_pending;
   bool keyed;
+  bool allow_auto_reconnect;
   bool user_controlled;
   bool keep_join;
   bool display_asleep;
@@ -149,7 +152,12 @@ static inline bool wifi_sm_radio_reported_on(const struct WifiControlState *s, b
 }
 
 static inline bool wifi_sm_link_visible(const struct WifiControlState *s) {
-  return s->radio == WIFI_RADIO_ON && s->link != WIFI_LINK_DISCONNECTING;
+  if (s->radio != WIFI_RADIO_ON) return false;
+  return s->link == WIFI_LINK_JOINING || s->link == WIFI_LINK_CONNECTED || s->keep_join;
+}
+
+static inline bool wifi_sm_power_is_noop(const struct WifiControlState *s, bool want_on, bool raw_sta_off) {
+  return want_on ? (s->radio == WIFI_RADIO_ON && !raw_sta_off) : (s->radio == WIFI_RADIO_OFF && raw_sta_off);
 }
 
 // Effective Apple80211 kState value (0=INIT, 1=SCAN, 2=AUTH, 3=ASSOC, 4=RUN).
@@ -208,6 +216,9 @@ static inline void wifi_sm_power_begin(struct WifiControlState *s, bool want_on,
   s->last_hw_scan_done_ms = 0;
   s->auth_lower = 0;
   s->auth_upper = 0;
+  s->last_auth_lower = 0;
+  s->last_auth_upper = 0;
+  s->allow_auto_reconnect = false;
   memset(&s->air, 0, sizeof(s->air));
   s->cache_cleared_ms = now_ms;
 
@@ -451,6 +462,9 @@ static inline uint32_t wifi_sm_disconnect_begin(struct WifiControlState *s, stru
   s->join_started_ms = 0;
   s->auth_lower = 0;
   s->auth_upper = 0;
+  s->last_auth_lower = 0;
+  s->last_auth_upper = 0;
+  s->allow_auto_reconnect = false;
   s->assoc_gen++;
   s->assoc_result = WIFI_ASSOC_FAILED;
   s->transitions_link++;
@@ -495,6 +509,9 @@ static inline int wifi_sm_join_begin(struct WifiControlState *s, bool modern, bo
   s->assoc_result = WIFI_ASSOC_PENDING;
   s->auth_lower = auth_lower ? auth_lower : 1u;
   s->auth_upper = auth_upper ? auth_upper : (keyed ? 0x10u : 0u);
+  s->last_auth_lower = 0;
+  s->last_auth_upper = 0;
+  s->allow_auto_reconnect = false;
   s->assoc_modern = modern;
   s->join_pending = user_initiated;
   s->keyed = keyed;
@@ -527,7 +544,9 @@ static inline void wifi_sm_on_connect_done(struct WifiControlState *s, enum Wifi
     s->stale_assoc_dropped++;
     return;
   }
-  if (s->link != WIFI_LINK_JOINING && !s->keep_join) {
+  const bool auto_reconnect =
+      (s->link == WIFI_LINK_IDLE && s->allow_auto_reconnect && code == WIFI_ASSOC_OK && raw_sta_up);
+  if (s->link != WIFI_LINK_JOINING && !s->keep_join && !auto_reconnect) {
     s->stale_assoc_dropped++;
     return;
   }
@@ -541,12 +560,20 @@ static inline void wifi_sm_on_connect_done(struct WifiControlState *s, enum Wifi
   s->join_pending = false;
   s->join_started_ms = 0;
   if (code == WIFI_ASSOC_OK) {
+    if (auto_reconnect && !s->auth_lower) {
+      s->auth_lower = s->last_auth_lower;
+      s->auth_upper = s->last_auth_upper;
+    }
+    s->allow_auto_reconnect = false;
     s->link = WIFI_LINK_CONNECTED;
     s->link_up_ms = now_ms;
     s->transitions_link++;
     act->bits |= WIFI_ACT_POST_LINK_UP | WIFI_ACT_POST_LINK_METRICS;
     act->link_rssi_dbm = rssi_dbm;
   } else {
+    s->allow_auto_reconnect = false;
+    s->last_auth_lower = 0;
+    s->last_auth_upper = 0;
     s->link = WIFI_LINK_IDLE;
     s->link_up_ms = 0;
     s->auth_lower = 0;
@@ -570,11 +597,23 @@ static inline void wifi_sm_on_link_lost(struct WifiControlState *s, int32_t reas
     s->stale_link_dropped++;
     return;
   }
+  const bool was_connected = (s->link == WIFI_LINK_CONNECTED);
   const bool was_pending = s->join_pending;
   s->join_pending = false;
   s->link = WIFI_LINK_IDLE;
   s->link_up_ms = 0;
   s->join_started_ms = 0;
+  if (was_connected) {
+    // Preserve last negotiated auth so wpa_supplicant's automatic reconnect after an
+    // involuntary AP deauth (e.g. reason 8) can restore WIFI_LINK_CONNECTED cleanly.
+    s->last_auth_lower = s->auth_lower;
+    s->last_auth_upper = s->auth_upper;
+    s->allow_auto_reconnect = true;
+  } else {
+    s->last_auth_lower = 0;
+    s->last_auth_upper = 0;
+    s->allow_auto_reconnect = false;
+  }
   s->auth_lower = 0;
   s->auth_upper = 0;
   s->assoc_gen++;
@@ -624,6 +663,9 @@ static inline bool wifi_sm_on_join_watchdog(struct WifiControlState *s, uint64_t
   s->join_started_ms = 0;
   s->auth_lower = 0;
   s->auth_upper = 0;
+  s->last_auth_lower = 0;
+  s->last_auth_upper = 0;
+  s->allow_auto_reconnect = false;
   s->assoc_gen++;
   s->assoc_result = WIFI_ASSOC_TIMEOUT;
   s->join_timeouts++;
