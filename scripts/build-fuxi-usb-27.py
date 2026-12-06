@@ -70,6 +70,8 @@ def require(ok, msg):
 
 
 def run(cmd, **kw):
+    if kw.get('text') and 'stdout' not in kw and not kw.get('capture_output'):
+        kw['stdout'] = subprocess.PIPE
     return subprocess.run([str(x) for x in cmd], check=True, **kw).stdout
 
 
