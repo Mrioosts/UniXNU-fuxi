@@ -333,6 +333,19 @@ int authenticateHeader(Image &image, uint32_t pas, uint64_t base) {
     return 0;
 }
 uint64_t gLoadBegan;
+// On fuxi, gDramBase is 0x8c0000000 so PIL memory (0x9ea00000..0xa3080000) is outside is_dram_addr()/pa_valid(),
+// and XNU's VM_WIMG_WCOMB maps it as Device-GRE (CACHE_ATTRINDX_POSTED_COMBINED_REORDERED).
+// Neither bzero (DC ZVA) nor memcpy (unaligned overlapping STP/STR on non-8-byte tails such as seg 2 fsz=0x627884,
+// seg 16 paddr=0x9fa7206c, seg 22/31/53 odd sizes) is legal on ARMv8 Device memory; use strictly aligned volatile stores.
+void copyToDevice(volatile uint8_t *dst, const uint8_t *src, size_t len) {
+    for (; len && ((uintptr_t)dst & 7); --len) *dst++ = *src++;
+    for (; len >= 8; len -= 8, dst += 8, src += 8) {
+        uint64_t word;
+        memcpy(&word, src, sizeof word);
+        *reinterpret_cast<volatile uint64_t *>(dst) = word;
+    }
+    for (; len; --len) *dst++ = *src++;
+}
 int loadSegments(Image &image, uint64_t base, uint64_t size) {
     if (!gLoadBegan) gLoadBegan = mach_absolute_time();
     Window region = {};
@@ -340,32 +353,42 @@ int loadSegments(Image &image, uint64_t base, uint64_t size) {
     constexpr size_t kChunk = 256 * 1024;
     uint8_t *bounce = static_cast<uint8_t *>(IOMallocData(kChunk));
     int rc = bounce ? 0 : -12;
+    unsigned loadedSegs = 0;
     for (unsigned i = 0; !rc && i < image.mdt.count; ++i) {
         const QcomMdtSegment &s = image.mdt.segment[i];
         uint64_t at = 0;
         if (!s.load) continue;
         if (qcom_mdt_place(&image.mdt, i, base, size, &at)) {rc = -7; break;}
+        ++loadedSegs;
         {char t[64]; snprintf(t, sizeof t, "seg %u/%u at %#llx %lluKiB", i, image.mdt.count, (unsigned long long)at,
                               (unsigned long long)(s.file_size >> 10)); note("probe: ", t);}
-        uint8_t *to = const_cast<uint8_t *>(region.va) + at;
+        volatile uint8_t *to = region.va + at;
         for (uint64_t done = 0; !rc && done < s.file_size;) {
             const size_t n = s.file_size - done < kChunk ? (size_t)(s.file_size - done) : kChunk;
-            const bool first = true;   // round 22: every chunk (round 21 stopped inside segment 2)
-            if (first) {char t[64]; snprintf(t, sizeof t, "seg %u/%u read @%#llx+%#llx", i, image.mdt.count, (unsigned long long)s.file_offset, (unsigned long long)done); note("probe: ", t);}
+            const bool traceSeg2 = (base == kAdspBase && i == 2 && done >= 0x400000ull);
+            {char t[64]; snprintf(t, sizeof t, "seg %u/%u read @%#llx+%#llx", i, image.mdt.count, (unsigned long long)s.file_offset, (unsigned long long)done); note("probe: ", t);}
+            if (traceSeg2) {
+                uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - gLoadBegan, &ns);
+                printf("[fuxi-adsp] seg 2 rd +%#llx at %#llx n=%#zx %llu ms\n", (unsigned long long)done,
+                       (unsigned long long)(base + at + done), n, (unsigned long long)(ns / 1000000));
+            }
             if (sheng_fw_read(image.file, s.file_offset + done, bounce, n)) {rc = -5; break;}
-            if (first) {char t[64]; snprintf(t, sizeof t, "seg %u/%u write %#llx", i, image.mdt.count, (unsigned long long)(base + at + done)); note("probe: ", t);}
-            // fuxi round 24: 4 KiB at a time, the address in a counter the log thread prints (where a stall stops), and one console
-            // row per chunk with the milliseconds since the load began (the same address each run: the memory is protected)
+            {char t[64]; snprintf(t, sizeof t, "seg %u/%u write %#llx", i, image.mdt.count, (unsigned long long)(base + at + done)); note("probe: ", t);}
+            if (traceSeg2) {
+                uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - gLoadBegan, &ns);
+                printf("[fuxi-adsp] seg 2 wr +%#llx at %#llx n=%#zx %llu ms\n", (unsigned long long)done,
+                       (unsigned long long)(base + at + done), n, (unsigned long long)(ns / 1000000));
+            }
             for (size_t k = 0; k < n; k += 4096) {
                 native_adsp_stats[9] = (int32_t)(base + at + done + k - kAdspBase);
-                memcpy(to + done + k, bounce + k, n - k < 4096 ? n - k : 4096);
+                copyToDevice(to + done + k, bounce + k, n - k < 4096 ? n - k : 4096);
             }
             if (done == 0 || (done & 0x3fffffull) == 0) {
                 uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - gLoadBegan, &ns);
                 printf("[fuxi-adsp] load seg %u +%#llx at %#llx %llu ms\n", i, (unsigned long long)done, (unsigned long long)(base + at + done),
                        (unsigned long long)(ns / 1000000));
             }
-            if (first) {char t[64]; snprintf(t, sizeof t, "seg %u/%u copied +%#llx", i, image.mdt.count, (unsigned long long)(done + n)); note("probe: ", t);}
+            {char t[64]; snprintf(t, sizeof t, "seg %u/%u copied +%#llx", i, image.mdt.count, (unsigned long long)(done + n)); note("probe: ", t);}
             done += n;
         }
         if (!rc && s.memory_size > s.file_size) {
@@ -379,6 +402,11 @@ int loadSegments(Image &image, uint64_t base, uint64_t size) {
         }
     }
     __asm__ volatile("dsb sy" ::: "memory");
+    {
+        uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - gLoadBegan, &ns);
+        printf("[fuxi-adsp] load done base=%#llx segs=%u rc=%d %llu ms\n", (unsigned long long)base, loadedSegs, rc,
+               (unsigned long long)(ns / 1000000));
+    }
     if (bounce) IOFreeData(bounce, kChunk);
     unmap(region);
     return rc;
@@ -662,7 +690,9 @@ bool start() {
     }
     stage(StLoaded);
     const uint64_t began = mach_absolute_time();
-    if (!scmOk(scm(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1, 0, 0, 0), kPasAdsp, 0, 0))) {
+    const ScmResult authRes = scm(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1, 0, 0, 0), kPasAdsp, 0, 0);
+    printf("[fuxi-adsp] auth_and_reset pas=%u x0=%lld x1=%#llx\n", kPasAdsp, (long long)authRes.x0, (unsigned long long)authRes.x1);
+    if (!scmOk(authRes)) {
         fail(StStarted, -3); shutdownDsp(true, false); vote(0, 0); release(dtb); release(adsp); return false;
     }
     stage(StStarted);
@@ -674,11 +704,14 @@ bool start() {
     release(adsp);  // the metadata may go once the images are authenticated
     if (!ready || (gSlave & kFatal)) {
         readCrashReason();
+        printf("[fuxi-adsp] wait ready failed ready=%u slave=%#x ms=%d text=\"%.64s\"\n",
+               ready ? 1u : 0u, gSlave, native_adsp_stats[8], native_adsp_text);
         fail(StReady, ready ? -5 : -60);
         shutdownDsp(true, true);
         if (!gHandedOver) vote(0, 0);
         return false;
     }
+    printf("[fuxi-adsp] ready in %d ms (slave=%#x)\n", native_adsp_stats[8], gSlave);
     stage(StReady);
     return true;
 }
