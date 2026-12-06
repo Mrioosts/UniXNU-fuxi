@@ -3,6 +3,8 @@
 
 Staged into gpuaddon.bin under audio/ShengAudio.driver/ so patches/xnu/fuxi-audio-hal-mount.patch
 overlays it at /System/Library/Audio/Plug-Ins/HAL/ShengAudio.driver for audiomxd.
+Uses Apple's official macOS SDK CoreAudio AudioServerPlugIn headers (matching UniXNU-sheng) so
+every selector FourCC, UUID, and struct layout matches iOS 27 audiomxd's exact ABI.
 """
 import argparse
 import json
@@ -10,12 +12,12 @@ import plistlib
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 
-FACTORY_UUID = '5348454E-4741-5544-494F-000000000001'
-PLUGIN_TYPE_UUID = '443ABAB8-E7B3-491A-B985-BEB9187030DB'
-BUNDLE_ID = 'org.unixnu.ShengAudio'
+BUNDLE_ID = 'org.unixnu.sheng.audio'
+COREAUDIO_HEADERS = ('AudioServerPlugIn.h', 'AudioHardwareBase.h', 'AudioHardware.h')
 
 
 def main():
@@ -36,8 +38,9 @@ def main():
     code_dir = contents / 'MacOS' if macos else bundle
     code_dir.mkdir(parents=True, exist_ok=True)
 
-    sdk = subprocess.check_output(
-        ['xcrun', '--sdk', 'macosx' if macos else 'iphoneos', '--show-sdk-path'],
+    mac_sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
+    sdk = mac_sdk if macos else subprocess.check_output(
+        ['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'],
         text=True,
     ).strip()
     triple = {
@@ -48,32 +51,45 @@ def main():
 
     src = device / 'hal/ShengAudioPlugIn.c'
     exe = code_dir / 'ShengAudio'
-    subprocess.run([
-        'xcrun', 'clang',
-        '-target', triple,
-        '-isysroot', sdk,
-        '-std=c11',
-        '-O2',
-        '-g0',
-        '-fvisibility=hidden',
-        '-Wall', '-Wextra', '-Werror',
-        '-fstack-protector-strong',
-        '-bundle',
-        '-I', str(device / 'package'),
-        '-I', str(device / 'hal'),
-        str(src),
-        '-framework', 'CoreFoundation',
-        '-lm',
-        '-o', str(exe),
-    ], check=True)
+    with tempfile.TemporaryDirectory(prefix='sheng-audio-hal-hdrs-') as tmp:
+        tmp_path = Path(tmp)
+        ca_headers = tmp_path / 'CoreAudio'
+        ca_headers.mkdir()
+        mac_ca = Path(mac_sdk) / 'System/Library/Frameworks/CoreAudio.framework/Headers'
+        for name in COREAUDIO_HEADERS:
+            header = mac_ca / name
+            if not header.is_file():
+                raise SystemExit(f'Missing macOS SDK CoreAudio header: {header}')
+            (ca_headers / name).symlink_to(header)
+        if not macos and not (Path(sdk) / 'System/Library/Frameworks/IOKit.framework/Headers/IOKitLib.h').is_file():
+            mac_iokit = Path(mac_sdk) / 'System/Library/Frameworks/IOKit.framework/Headers'
+            if mac_iokit.is_dir():
+                (tmp_path / 'IOKit').symlink_to(mac_iokit)
+
+        subprocess.run([
+            'xcrun', 'clang',
+            '-target', triple,
+            '-isysroot', sdk,
+            '-I', str(tmp_path),
+            '-I', str(device / 'package'),
+            '-O2',
+            '-g0',
+            '-fvisibility=hidden',
+            '-Wall', '-Wextra', '-Werror',
+            '-bundle',
+            '-framework', 'CoreFoundation',
+            '-framework', 'IOKit',
+            str(src),
+            '-o', str(exe),
+        ], check=True)
+
     for dsym in bundle.rglob('*.dSYM'):
         if dsym.is_dir():
             shutil.rmtree(dsym)
-    subprocess.run(['strip', '-x', str(exe)], check=True)
 
     exports = subprocess.check_output(['nm', '-gU', str(exe)], text=True)
-    if ' _ShengAudioPlugIn_Create' not in exports:
-        raise SystemExit(f'Missing exported _ShengAudioPlugIn_Create symbol in {exe}')
+    if ' _ShengAudio_Create' not in exports:
+        raise SystemExit(f'Missing exported _ShengAudio_Create symbol in {exe}')
 
     header = exe.read_bytes()[:16]
     magic = int.from_bytes(header[0:4], 'little')
@@ -83,21 +99,15 @@ def main():
     if (magic, cputype, subtype) != (0xfeedfacf, 0x100000c, want_subtype):
         raise SystemExit(f'Unexpected Mach-O header for {args.target}: {(hex(magic), hex(cputype), subtype)}')
 
-    info_plist = {
-        'CFBundleDevelopmentRegion': 'en',
-        'CFBundleExecutable': 'ShengAudio',
-        'CFBundleIdentifier': BUNDLE_ID,
-        'CFBundleInfoDictionaryVersion': '6.0',
-        'CFBundleName': 'ShengAudio',
-        'CFBundlePackageType': 'BNDL',
-        'CFBundleShortVersionString': '1.0',
-        'CFBundleSupportedPlatforms': ['MacOSX'] if macos else ['iPhoneOS'],
-        'CFBundleVersion': '1',
-        'CFPlugInFactories': {FACTORY_UUID: 'ShengAudioPlugIn_Create'},
-        'CFPlugInTypes': {PLUGIN_TYPE_UUID: [FACTORY_UUID]},
-        **({'LSMinimumSystemVersion': '27.0'} if macos else {'MinimumOSVersion': '17.0'}),
-    }
-    (contents / 'Info.plist').write_bytes(plistlib.dumps(info_plist, fmt=plistlib.FMT_XML))
+    info_src = device / 'hal/Info.plist'
+    if macos:
+        info = plistlib.loads(info_src.read_bytes())
+        info['CFBundleSupportedPlatforms'] = ['MacOSX']
+        info.pop('MinimumOSVersion', None)
+        info['LSMinimumSystemVersion'] = '27.0'
+        (contents / 'Info.plist').write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_XML))
+    else:
+        shutil.copy(info_src, contents / 'Info.plist')
 
     subprocess.run([
         'codesign', '--force', '--sign', '-', '--pagesize', '4096',

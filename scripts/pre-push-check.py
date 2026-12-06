@@ -16,6 +16,7 @@ import builtins
 import json
 import os
 from pathlib import Path
+import plistlib
 import py_compile
 import re
 import shutil
@@ -84,7 +85,24 @@ def check_configs():
     if profile.get('adt', {}).get('product', {}).get('audio', {}).get('u32', {}).get('acoustic-id') != 8023:
         raise CheckFailure('profile.toml missing [adt.product.audio.u32] acoustic-id = 8023')
 
-    print(f'  OK: kernel_args={len(cmdline)}/1000 B, {len(board["payload"].get("text_fixups", []))} text_fixups, manifests valid')
+    hal_plist_path = DEVICE / 'hal/Info.plist'
+    hal_src_path = DEVICE / 'hal/ShengAudioPlugIn.c'
+    if not hal_plist_path.is_file() or not hal_src_path.is_file():
+        raise CheckFailure('Missing hal/Info.plist or hal/ShengAudioPlugIn.c')
+    hal_plist = plistlib.loads(hal_plist_path.read_bytes())
+    hal_src = hal_src_path.read_text()
+    factories = hal_plist.get('CFPlugInFactories', {})
+    if len(factories) != 1:
+        raise CheckFailure('hal/Info.plist must declare exactly one CFPlugInFactories entry')
+    fac_uuid, fac_sym = next(iter(factories.items()))
+    if hal_plist.get('CFPlugInTypes', {}).get('443ABAB8-E7B3-491A-B985-BEB9187030DB') != [fac_uuid]:
+        raise CheckFailure('hal/Info.plist CFPlugInTypes does not reference CFPlugInFactories UUID')
+    if f'void *{fac_sym}(' not in hal_src:
+        raise CheckFailure(f'hal/ShengAudioPlugIn.c missing factory function {fac_sym}')
+    if '#include <CoreAudio/AudioServerPlugIn.h>' not in hal_src:
+        raise CheckFailure('hal/ShengAudioPlugIn.c must include official <CoreAudio/AudioServerPlugIn.h> (no hand-written ABI constants)')
+
+    print(f'  OK: kernel_args={len(cmdline)}/1000 B, {len(board["payload"].get("text_fixups", []))} text_fixups, manifests & HAL plist valid')
 
 
 def check_patches(unixnu):

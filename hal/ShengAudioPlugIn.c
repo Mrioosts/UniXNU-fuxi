@@ -1,1345 +1,626 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Standard CoreAudio AudioServerPlugIn driver (ShengAudio.driver) for fuxi iOS 27 (arm64e).
- *
- * Connects to the kernel's ShengAudio IOService (package/ShengAudioService.cpp / AudioProbe.cpp)
- * over the shared-memory contract in package/ShengAudioAbi.h:
- * - Maps control page (memory type 0), 65536-frame stereo int16 playback ring (type 1), and
- *   65536-frame mono int16 capture ring (type 2).
- * - Patches CoreAudio's hardcoded 24 MHz host clock constant to Qualcomm's 19.2 MHz timer via
- *   ShengAudioSetHostClock (stripping PAC on arm64e before decoding instructions).
- * - Locks its own Mach-O segments in RAM (mlock) to prevent real-time IO thread page faults.
- * - Matches UniXNU-sheng's hardware-verified iOS/iPadOS 27 AudioServerPlugIn surface:
- *   object graph (1=PlugIn, 2=Device, 3=OutStream, 4=InStream, 5=OutVolume), Thunderbolt
- *   transport, Raw clock algorithm, 65536-frame zero-timestamp period on the shared timeline,
- *   empty 'cust'/'box#'/'clk#'/'taps' lists, private 'accs'/'auto' device properties, settable
- *   stream active state, explicit Left/Right/Mono channel layouts, and -36..0 dB squared volume. */
-
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// The fuxi/sheng audio device for the iOS audio server: one device with a stereo output stream (the dual CS35L41 speakers)
+// and a mono input stream (the microphones). Samples move through rings shared with the kernel service ShengAudio
+// (package/ShengAudioAbi.h); the service feeds the audio DSP. Objects: the plug-in (1), the device (2), the output stream (3),
+// the input stream (4), the output volume (5).
+// Built against Apple's official <CoreAudio/AudioServerPlugIn.h> headers from the macOS SDK so every FourCC selector,
+// UUID, and struct layout matches audiomxd's exact ABI.
+#include <CoreAudio/AudioServerPlugIn.h>
+#include <TargetConditionals.h>
 #include <CoreFoundation/CoreFoundation.h>
-#include <CoreFoundation/CFPlugInCOM.h>
-#include <dispatch/dispatch.h>
 #include <dlfcn.h>
-#include <mach-o/loader.h>
-#include <mach/mach.h>
+#if __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#endif
+#include <IOKit/IOKitLib.h>
 #include <mach/mach_time.h>
-#include <mach/thread_info.h>
+#include <mach/mach.h>
 #include <mach/thread_policy.h>
+#include <mach-o/loader.h>
 #include <math.h>
-#include <os/log.h>
+#include <stddef.h>
 #include <pthread.h>
 #include <stdatomic.h>
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <os/log.h>
+#include "ShengAudioAbi.h"
 
-#if defined(__has_include)
-#if __has_include(<ptrauth.h>)
-#include <ptrauth.h>
-#endif
-#endif
-
-#include "../package/ShengAudioAbi.h"
-#include "ShengAudioHalMath.h"
-
-/* ---- Standard Apple CoreAudio AudioServerPlugIn ABI definitions (self-contained for iphoneos SDK) ---- */
-
-typedef uint32_t AudioObjectID;
-typedef uint32_t AudioClassID;
-typedef uint32_t AudioObjectPropertySelector;
-typedef uint32_t AudioObjectPropertyScope;
-typedef uint32_t AudioObjectPropertyElement;
-
-typedef struct AudioObjectPropertyAddress {
-    AudioObjectPropertySelector mSelector;
-    AudioObjectPropertyScope mScope;
-    AudioObjectPropertyElement mElement;
-} AudioObjectPropertyAddress;
-
-typedef struct AudioValueRange {
-    Float64 mMinimum;
-    Float64 mMaximum;
-} AudioValueRange;
-
-typedef struct AudioStreamBasicDescription {
-    Float64 mSampleRate;
-    UInt32 mFormatID;
-    UInt32 mFormatFlags;
-    UInt32 mBytesPerPacket;
-    UInt32 mFramesPerPacket;
-    UInt32 mBytesPerFrame;
-    UInt32 mChannelsPerFrame;
-    UInt32 mBitsPerChannel;
-    UInt32 mReserved;
-} AudioStreamBasicDescription;
-
-typedef struct AudioStreamRangedDescription {
-    AudioStreamBasicDescription mFormat;
-    AudioValueRange mSampleRateRange;
-} AudioStreamRangedDescription;
-
-typedef struct AudioChannelDescription {
-    UInt32 mChannelLabel;
-    UInt32 mChannelFlags;
-    Float32 mCoordinates[3];
-} AudioChannelDescription;
-
-typedef struct AudioChannelLayout {
-    UInt32 mChannelLayoutTag;
-    UInt32 mChannelBitmap;
-    UInt32 mNumberChannelDescriptions;
-    AudioChannelDescription mChannelDescriptions[2];
-} AudioChannelLayout;
-
-typedef struct SMPTETime {
-    SInt16 mSubframes;
-    SInt16 mSubframeDivisor;
-    UInt32 mCounter;
-    UInt32 mType;
-    UInt32 mFlags;
-    SInt16 mHours;
-    SInt16 mMinutes;
-    SInt16 mSeconds;
-    SInt16 mFrames;
-} SMPTETime;
-
-typedef struct AudioTimeStamp {
-    Float64 mSampleTime;
-    UInt64 mHostTime;
-    Float64 mRateScalar;
-    UInt64 mWordClockTime;
-    SMPTETime mSMPTETime;
-    UInt32 mFlags;
-    UInt32 mReserved;
-} AudioTimeStamp;
-
-typedef struct AudioServerPlugInClientInfo {
-    UInt32 mClientID;
-    pid_t mProcessID;
-    Boolean mIsNativeEndian;
-    CFStringRef mBundleID;
-} AudioServerPlugInClientInfo;
-
-typedef struct AudioServerPlugInIOCycleInfo {
-    UInt64 mIOCycleCounter;
-    UInt32 mNominalIOBufferFrameSize;
-    AudioTimeStamp mCurrentTime;
-    AudioTimeStamp mInputTime;
-    AudioTimeStamp mOutputTime;
-    Float64 mMainHostTicksPerFrame;
-    Float64 mPlaybackLatency;
-    Float64 mInputLatency;
-} AudioServerPlugInIOCycleInfo;
-
-typedef struct AudioServerPlugInHostInterface AudioServerPlugInHostInterface;
-typedef const AudioServerPlugInHostInterface *AudioServerPlugInHostRef;
-
-struct AudioServerPlugInHostInterface {
-    OSStatus (*PropertiesChanged)(AudioServerPlugInHostRef inHost, AudioObjectID inObjectID,
-                                  UInt32 inNumberAddresses, const AudioObjectPropertyAddress *inAddresses);
-    OSStatus (*CopyFromStorage)(AudioServerPlugInHostRef inHost, CFStringRef inKey, CFPropertyListRef *outData);
-    OSStatus (*WriteToStorage)(AudioServerPlugInHostRef inHost, CFStringRef inKey, CFPropertyListRef inData);
-    OSStatus (*DeleteFromStorage)(AudioServerPlugInHostRef inHost, CFStringRef inKey);
-    OSStatus (*RequestDeviceConfigurationChange)(AudioServerPlugInHostRef inHost, AudioObjectID inDeviceObjectID,
-                                                 UInt64 inChangeAction, void *inChangeInfo);
-};
-
-typedef struct AudioServerPlugInDriverInterface AudioServerPlugInDriverInterface;
-typedef AudioServerPlugInDriverInterface **AudioServerPlugInDriverRef;
-
-struct AudioServerPlugInDriverInterface {
-    IUNKNOWN_C_GUTS;
-    OSStatus (*Initialize)(AudioServerPlugInDriverRef inDriver, AudioServerPlugInHostRef inHost);
-    OSStatus (*CreateDevice)(AudioServerPlugInDriverRef inDriver, CFDictionaryRef inDescription,
-                             const AudioServerPlugInClientInfo *inClientInfo, AudioObjectID *outDeviceObjectID);
-    OSStatus (*DestroyDevice)(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID);
-    OSStatus (*AddDeviceClient)(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID,
-                                const AudioServerPlugInClientInfo *inClientInfo);
-    OSStatus (*RemoveDeviceClient)(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID,
-                                   const AudioServerPlugInClientInfo *inClientInfo);
-    OSStatus (*PerformDeviceConfigurationChange)(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID,
-                                                 UInt64 inChangeAction, void *inChangeInfo);
-    OSStatus (*AbortDeviceConfigurationChange)(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID,
-                                               UInt64 inChangeAction, void *inChangeInfo);
-    Boolean (*HasProperty)(AudioServerPlugInDriverRef inDriver, AudioObjectID inObjectID, pid_t inClientProcessID,
-                           const AudioObjectPropertyAddress *inAddress);
-    OSStatus (*IsPropertySettable)(AudioServerPlugInDriverRef inDriver, AudioObjectID inObjectID, pid_t inClientProcessID,
-                                   const AudioObjectPropertyAddress *inAddress, Boolean *outIsSettable);
-    OSStatus (*GetPropertyDataSize)(AudioServerPlugInDriverRef inDriver, AudioObjectID inObjectID, pid_t inClientProcessID,
-                                    const AudioObjectPropertyAddress *inAddress, UInt32 inQualifierDataSize,
-                                    const void *inQualifierData, UInt32 *outDataSize);
-    OSStatus (*GetPropertyData)(AudioServerPlugInDriverRef inDriver, AudioObjectID inObjectID, pid_t inClientProcessID,
-                                const AudioObjectPropertyAddress *inAddress, UInt32 inQualifierDataSize,
-                                const void *inQualifierData, UInt32 inDataSize, UInt32 *outDataSize, void *outData);
-    OSStatus (*SetPropertyData)(AudioServerPlugInDriverRef inDriver, AudioObjectID inObjectID, pid_t inClientProcessID,
-                                const AudioObjectPropertyAddress *inAddress, UInt32 inQualifierDataSize,
-                                const void *inQualifierData, UInt32 inDataSize, const void *inData);
-    OSStatus (*StartIO)(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID, UInt32 inClientID);
-    OSStatus (*StopIO)(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID, UInt32 inClientID);
-    OSStatus (*GetZeroTimeStamp)(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID, UInt32 inClientID,
-                                 Float64 *outSampleTime, UInt64 *outHostTime, UInt64 *outSeed);
-    OSStatus (*WillDoIOOperation)(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID, UInt32 inClientID,
-                                  UInt32 inOperationID, Boolean *outWillDo, Boolean *outWillDoInPlace);
-    OSStatus (*BeginIOOperation)(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID, UInt32 inClientID,
-                                 UInt32 inOperationID, UInt32 inIOBufferFrameSize,
-                                 const AudioServerPlugInIOCycleInfo *inIOCycleInfo);
-    OSStatus (*DoIOOperation)(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID,
-                              AudioObjectID inStreamObjectID, UInt32 inClientID, UInt32 inOperationID,
-                              UInt32 inIOBufferFrameSize, const AudioServerPlugInIOCycleInfo *inIOCycleInfo,
-                              void *ioMainBuffer, void *ioSecondaryBuffer);
-    OSStatus (*EndIOOperation)(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID, UInt32 inClientID,
-                               UInt32 inOperationID, UInt32 inIOBufferFrameSize,
-                               const AudioServerPlugInIOCycleInfo *inIOCycleInfo);
-};
-
-/* CoreAudio status codes & FourCC constants */
-enum {
-    kAudioHardwareNoError = 0,
-    kAudioHardwareNotRunningError = 0x73746f70,           /* 'stop' */
-    kAudioHardwareUnspecifiedError = 0x77686174,          /* 'what' */
-    kAudioHardwareUnknownPropertyError = 0x77686f3f,      /* 'who?' */
-    kAudioHardwareBadPropertySizeError = 0x2173697a,      /* '!siz' */
-    kAudioHardwareIllegalOperationError = 0x6e6f7065,     /* 'nope' */
-    kAudioHardwareBadObjectError = 0x216f626a,            /* '!obj' */
-    kAudioHardwareBadDeviceError = 0x21646576,            /* '!dev' */
-    kAudioHardwareUnsupportedOperationError = 0x756e6f70, /* 'unop' */
-    kAudioDeviceUnsupportedFormatError = 0x21646174,      /* '!dat' */
-
-    /* Object IDs (matching UniXNU-sheng) */
-    kAudioObjectUnknown = 0,
-    kAudioObjectPlugInObject = 1,
-    kObjDevice = 2,
-    kObjStreamOutput = 3,
-    kObjStreamInput = 4,
-    kObjVolumeOutput = 5,
-
-    /* Class IDs */
-    kAudioObjectClassID = 0x616f626a,                  /* 'aobj' */
-    kAudioPlugInClassID = 0x61706c67,                  /* 'aplg' */
-    kAudioDeviceClassID = 0x61646576,                  /* 'adev' */
-    kAudioStreamClassID = 0x61737472,                  /* 'astr' */
-    kAudioControlClassID = 0x6163746c,                 /* 'actl' */
-    kAudioLevelControlClassID = 0x6c65766c,            /* 'levl' */
-    kAudioVolumeControlClassID = 0x766c6d65,           /* 'vlme' */
-
-    /* Scopes & Elements */
-    kAudioObjectPropertyScopeGlobal = 0x676c6f62,      /* 'glob' */
-    kAudioObjectPropertyScopeInput = 0x696e7074,       /* 'inpt' */
-    kAudioObjectPropertyScopeOutput = 0x6f757470,      /* 'outp' */
-    kAudioObjectPropertyScopeWildcard = 0x2a2a2a2a,    /* '****' */
-    kAudioObjectPropertyElementMain = 0,
-    kAudioObjectPropertyElementWildcard = 0xffffffffu,
-
-    /* Common AudioObject properties */
-    kAudioObjectPropertyBaseClass = 0x62636c73,        /* 'bcls' */
-    kAudioObjectPropertyClass = 0x636c6173,            /* 'clas' */
-    kAudioObjectPropertyOwner = 0x73746476,            /* 'stdv' */
-    kAudioObjectPropertyName = 0x6c6e616d,             /* 'lnam' */
-    kAudioObjectPropertyModelName = 0x6c6d6f64,        /* 'lmod' */
-    kAudioObjectPropertyManufacturer = 0x6c6d616b,     /* 'lmak' */
-    kAudioObjectPropertyElementName = 0x6c63686e,      /* 'lchn' */
-    kAudioObjectPropertyOwnedObjects = 0x6f776e64,     /* 'ownd' */
-    kAudioObjectPropertyIdentify = 0x6964656e,         /* 'iden' */
-    kAudioObjectPropertySerialNumber = 0x736e756d,     /* 'snum' */
-    kAudioObjectPropertyFirmwareVersion = 0x6677766e,  /* 'fwvn' */
-    kAudioObjectPropertyControlList = 0x6374726c,      /* 'ctrl' */
-    kAudioObjectPropertyCustomPropertyInfoList = 0x63757374, /* 'cust' */
-
-    /* PlugIn properties */
-    kAudioPlugInPropertyDeviceList = 0x64657623,       /* 'dev#' */
-    kAudioPlugInPropertyTranslateUIDToDevice = 0x75696464, /* 'uidd' */
-    kAudioPlugInPropertyBoxList = 0x626f7823,          /* 'box#' */
-    kAudioPlugInPropertyClockDeviceList = 0x636c6b23,  /* 'clk#' */
-    kAudioPlugInPropertyResourceBundle = 0x72737263,   /* 'rsrc' */
-
-    /* Device properties */
-    kAudioDevicePropertyDeviceUID = 0x75696420,        /* 'uid ' */
-    kAudioDevicePropertyModelUID = 0x6d756964,         /* 'muid' */
-    kAudioDevicePropertyTransportType = 0x7472616e,    /* 'tran' */
-    kAudioDevicePropertyRelatedDevices = 0x616b696e,   /* 'akin' */
-    kAudioDevicePropertyClockDomain = 0x636c6b64,      /* 'clkd' */
-    kAudioDevicePropertyDeviceIsAlive = 0x6c69766e,    /* 'livn' */
-    kAudioDevicePropertyDeviceIsRunning = 0x676f696e,  /* 'goin' */
-    kAudioDevicePropertyDeviceCanBeDefaultDevice = 0x64666c74,       /* 'dflt' */
-    kAudioDevicePropertyDeviceCanBeDefaultSystemDevice = 0x73666c74, /* 'sflt' */
-    kAudioDevicePropertyLatency = 0x6c746e63,          /* 'ltnc' */
-    kAudioDevicePropertyStreams = 0x73746d23,          /* 'stm#' */
-    kAudioDevicePropertySafetyOffset = 0x73616674,     /* 'saft' */
-    kAudioDevicePropertyNominalSampleRate = 0x6e737274,/* 'nsrt' */
-    kAudioDevicePropertyAvailableNominalSampleRates = 0x6e737223, /* 'nsr#' */
-    kAudioDevicePropertyIsHidden = 0x68696464,         /* 'hidd' */
-    kAudioDevicePropertyPreferredChannelsForStereo = 0x64636832,  /* 'dch2' */
-    kAudioDevicePropertyPreferredChannelLayout = 0x73726e64,      /* 'srnd' */
-    kAudioDevicePropertyZeroTimeStampPeriod = 0x72696e67,         /* 'ring' */
-    kAudioDevicePropertyClockAlgorithm = 0x636c6b61,   /* 'clka' */
-    kAudioDevicePropertyClockIsStable = 0x63737462,    /* 'cstb' */
-    kAudioDevicePropertyConfigurationApplication = 0x63617070,    /* 'capp' */
-    /* Private device/stream selectors queried by iOS/iPadOS 27 audiomxd */
-    kAudioPrivateDeviceAccs = 0x61636373,              /* 'accs' */
-    kAudioPrivateDeviceAuto = 0x6175746f,              /* 'auto' */
-    kAudioPrivateStreamTaps = 0x74617073,              /* 'taps' */
-
-    /* Transport & clock constants */
-    kAudioDeviceTransportTypeThunderbolt = 0x7468756e, /* 'thun' */
-    kAudioDeviceClockAlgorithmRaw = 0x72617769,        /* 'rawi' */
-
-    /* Stream properties */
-    kAudioStreamPropertyIsActive = 0x73616374,         /* 'sact' */
-    kAudioStreamPropertyDirection = 0x73646972,        /* 'sdir' */
-    kAudioStreamPropertyTerminalType = 0x7465726d,     /* 'term' */
-    kAudioStreamPropertyStartingChannel = 0x7363686e,  /* 'schn' */
-    kAudioStreamPropertyLatency = 0x6c746e63,          /* 'ltnc' */
-    kAudioStreamPropertyVirtualFormat = 0x73666d74,    /* 'sfmt' */
-    kAudioStreamPropertyAvailableVirtualFormats = 0x73666d61,  /* 'sfma' */
-    kAudioStreamPropertyPhysicalFormat = 0x70667420,   /* 'pft ' */
-    kAudioStreamPropertyAvailablePhysicalFormats = 0x70667461, /* 'pfta' */
-    kAudioStreamTerminalTypeSpeaker = 0x73706b72,      /* 'spkr' */
-    kAudioStreamTerminalTypeMicrophone = 0x6d696372,   /* 'micr' */
-
-    /* Control properties */
-    kAudioControlPropertyScope = 0x63736370,           /* 'cscp' */
-    kAudioControlPropertyElement = 0x63656c6d,         /* 'celm' */
-    kAudioLevelControlPropertyScalarValue = 0x6c637376,/* 'lcsv' */
-    kAudioLevelControlPropertyDecibelValue = 0x6c636476, /* 'lcdv' */
-    kAudioLevelControlPropertyDecibelRange = 0x6c636472, /* 'lcdr' */
-    kAudioLevelControlPropertyConvertScalarToDecibels = 0x6c637364, /* 'lcsd' */
-    kAudioLevelControlPropertyConvertDecibelsToScalar = 0x6c636473, /* 'lcds' */
-
-    /* Format & layout constants */
-    kAudioFormatLinearPCM = 0x6c70636d,                /* 'lpcm' */
-    kAudioFormatFlagIsFloat = 1u << 0,
-    kAudioFormatFlagIsPacked = 1u << 3,
-    kAudioChannelLayoutTag_UseChannelDescriptions = 0u,
-    kAudioChannelLabel_Left = 1u,
-    kAudioChannelLabel_Right = 2u,
-    kAudioChannelLabel_Mono = 42u,
-
-    /* IO operation IDs */
-    kAudioServerPlugInIOOperationReadInput = 0x7264696e, /* 'rdin' */
-    kAudioServerPlugInIOOperationWriteMix = 0x6d697820,  /* 'mix ' */
-};
-
+enum {kPlugIn = kAudioObjectPlugInObject, kDevice = 2, kOutStream = 3, kInStream = 4, kVolume = 5};
+#define kPlugInBundleID "org.unixnu.sheng.audio"
 #define kDeviceUID "ShengAudioDevice"
-#define kModelUID  "ShengAudioModel"
+#define kModelUID "ShengAudioModel"
+static const Float64 kRate = SHENG_AUDIO_RATE;
+// The time stamp period. It must exceed the safety offset plus an IO cycle, or the audio server never runs IO.
+static const UInt32 kZeroPeriod = SHENG_AUDIO_RING_FRAMES;
+// The time stamps start at the frame IO started on, as in Apple's sample driver, not on a grid from boot.
+static uint64_t gZeroOrigin, gZeroSeed;
 
-/* Standard CoreAudio AudioServerPlugIn UUIDs */
-static const CFUUIDBytes kPlugInTypeUUIDBytes = {
-    0x44, 0x3A, 0xBA, 0xB8, 0xE7, 0xB3, 0x49, 0x1A,
-    0xB9, 0x85, 0xBE, 0xB9, 0x18, 0x70, 0x30, 0xDB
-};
-static const CFUUIDBytes kDriverInterfaceUUIDBytes = {
-    0xEE, 0xA5, 0x77, 0x3D, 0xCC, 0x43, 0x49, 0xF1,
-    0x8E, 0x00, 0x8F, 0x96, 0xE7, 0xD2, 0x3B, 0x17
-};
+static AudioServerPlugInHostRef gHost;
+static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
+static atomic_uint gRefs = 1;
+static atomic_uint gWaitThreadStarted = 0;
+static io_connect_t gConnect;
+static ShengAudioControl *gControl;
+static int16_t *gOut, *gIn;
+static UInt32 gIoUsers;
+static Float32 gVolume = 1.0f;   // the volume control's scalar (slider position)
+static Float64 gHostTicksPerFrame;
+static void setHostClock(void);
 
-/* ---- Dynamic IOKit bindings (IOKit.framework has no public TBD in iphoneos SDK) ---- */
-
-typedef mach_port_t io_object_t;
-typedef io_object_t io_service_t;
-typedef io_object_t io_connect_t;
-
-typedef struct {
-    bool loaded;
-    CFMutableDictionaryRef (*IOServiceMatching)(const char *name);
-    io_service_t (*IOServiceGetMatchingService)(mach_port_t mainPort, CFDictionaryRef matching);
-    kern_return_t (*IOServiceOpen)(io_service_t service, task_port_t owningTask, uint32_t type, io_connect_t *connect);
-    kern_return_t (*IOServiceClose)(io_connect_t connect);
-    kern_return_t (*IOObjectRelease)(io_object_t object);
-    kern_return_t (*IOConnectMapMemory64)(io_connect_t connect, uint32_t memoryType, task_port_t intoTask,
-                                          mach_vm_address_t *atAddress, mach_vm_size_t *ofSize, uint32_t options);
-    kern_return_t (*IOConnectUnmapMemory64)(io_connect_t connect, uint32_t memoryType, task_port_t fromTask,
-                                            mach_vm_address_t atAddress);
-    kern_return_t (*IOConnectCallScalarMethod)(io_connect_t connection, uint32_t selector,
-                                               const uint64_t *input, uint32_t inputCnt,
-                                               uint64_t *output, uint32_t *outputCnt);
-} IoKitApi;
-
-static IoKitApi gIo;
-
-static bool load_iokit(void) {
-    if (gIo.loaded) return gIo.IOServiceOpen != NULL;
-    gIo.loaded = true;
-    void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW | RTLD_LOCAL);
-    if (!h) return false;
-    gIo.IOServiceMatching = dlsym(h, "IOServiceMatching");
-    gIo.IOServiceGetMatchingService = dlsym(h, "IOServiceGetMatchingService");
-    gIo.IOServiceOpen = dlsym(h, "IOServiceOpen");
-    gIo.IOServiceClose = dlsym(h, "IOServiceClose");
-    gIo.IOObjectRelease = dlsym(h, "IOObjectRelease");
-    gIo.IOConnectMapMemory64 = dlsym(h, "IOConnectMapMemory64");
-    gIo.IOConnectUnmapMemory64 = dlsym(h, "IOConnectUnmapMemory64");
-    gIo.IOConnectCallScalarMethod = dlsym(h, "IOConnectCallScalarMethod");
-    return gIo.IOServiceMatching && gIo.IOServiceGetMatchingService && gIo.IOServiceOpen &&
-           gIo.IOServiceClose && gIo.IOObjectRelease && gIo.IOConnectMapMemory64 &&
-           gIo.IOConnectCallScalarMethod;
+// ---- Kernel service ------------------------------------------------------------------------------------------------------------
+static int mapType(uint32_t type, void **out) {
+    mach_vm_address_t address = 0;
+    mach_vm_size_t size = 0;
+    if (IOConnectMapMemory64(gConnect, type, mach_task_self(), &address, &size, kIOMapAnywhere) != kIOReturnSuccess) return -1;
+    *out = (void *)(uintptr_t)address;
+    return 0;
 }
-
-/* ---- Plugin state ---- */
-
-typedef struct {
-    pthread_mutex_t lock;
-    AudioServerPlugInHostRef host;
-    io_connect_t conn;
-    bool connected;
-    bool input_started;
-    bool mlocked;
-
-    ShengAudioControl *ctl;
-    ShengAudioDiag *diag;
-    ShengAudioTrace *trace;
-    int16_t *out_ring;
-    int16_t *in_ring;
-    mach_vm_address_t ctl_addr;
-    mach_vm_address_t out_addr;
-    mach_vm_address_t in_addr;
-
-    uint32_t io_clients;
-    uint64_t io_start_frame;
-    uint64_t io_seed;
-
-    _Atomic uint32_t refs;
-    _Atomic uint32_t volume_bits; /* Float32 bits for lock-free RT reads */
-    _Atomic uint32_t io_running;
-    _Atomic uint32_t wait_thread_started;
-
-    mach_timebase_info_data_t tb;
-} ShengHalState;
-
-static ShengHalState gHal = {
-    .lock = PTHREAD_MUTEX_INITIALIZER,
-    .refs = 1u,
-};
-
-static inline float hal_get_volume_scalar(void) {
-    uint32_t bits = atomic_load_explicit(&gHal.volume_bits, memory_order_acquire);
-    float v = 1.0f;
-    memcpy(&v, &bits, sizeof(v));
-    return v;
+static int connectService(void) {
+    if (gControl) return 0;
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(SHENG_AUDIO_CLASS));
+    if (!service) return -1;
+    kern_return_t kr = IOServiceOpen(service, mach_task_self(), 0, &gConnect);
+    IOObjectRelease(service);
+    if (kr != KERN_SUCCESS) return -1;
+    void *control = NULL, *out = NULL, *in = NULL;
+    if (mapType(ShengAudioMemoryControl, &control) || mapType(ShengAudioMemoryOutput, &out) || mapType(ShengAudioMemoryInput, &in)) {
+        IOServiceClose(gConnect); gConnect = 0; return -1;
+    }
+    ShengAudioControl *c = control;
+    if (c->magic != SHENG_AUDIO_MAGIC || c->version != SHENG_AUDIO_VERSION) {IOServiceClose(gConnect); gConnect = 0; return -1;}
+    gOut = out; gIn = in; gControl = c;
+    gHostTicksPerFrame = (Float64)c->ticks_per_frame_q32 / 4294967296.0;
+    setHostClock();
+    return 0;
 }
+static kern_return_t call(uint32_t selector) {return gConnect ? IOConnectCallScalarMethod(gConnect, selector, NULL, 0, NULL, NULL) : KERN_FAILURE;}
 
-static inline void hal_set_volume_scalar(float v) {
-    v = sheng_hal_clamp_f(v, 0.0f, 1.0f);
-    uint32_t bits = 0;
-    memcpy(&bits, &v, sizeof(bits));
-    atomic_store_explicit(&gHal.volume_bits, bits, memory_order_release);
-}
-
-static void lock_own_segments(void) {
-    if (gHal.mlocked) return;
-    Dl_info info;
-    memset(&info, 0, sizeof(info));
-    if (!dladdr((const void *)&lock_own_segments, &info) || !info.dli_fbase) return;
-    const struct mach_header_64 *mh = (const struct mach_header_64 *)info.dli_fbase;
-    if (mh->magic != MH_MAGIC_64) return;
-    const uint8_t *cmd = (const uint8_t *)(mh + 1);
-    intptr_t slide = 0;
-    bool have_slide = false;
-    for (uint32_t i = 0; i < mh->ncmds; ++i) {
-        const struct load_command *lc = (const struct load_command *)cmd;
-        if (lc->cmd == LC_SEGMENT_64) {
-            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
-            if (!have_slide && strcmp(seg->segname, "__TEXT") == 0) {
-                slide = (intptr_t)mh - (intptr_t)seg->vmaddr;
-                have_slide = true;
-            }
-            if (have_slide && seg->vmsize > 0 && strcmp(seg->segname, "__LINKEDIT") != 0) {
-                uintptr_t addr = (uintptr_t)((intptr_t)seg->vmaddr + slide);
-                (void)mlock((const void *)addr, (size_t)seg->vmsize);
-            }
-        }
-        cmd += lc->cmdsize;
-    }
-    gHal.mlocked = true;
-}
-
-static void diag_record_unknown(AudioObjectID obj, const AudioObjectPropertyAddress *addr, pid_t pid) {
-    if (!addr) return;
-    static uint64_t seen[128];
-    static _Atomic uint32_t seen_count = 0;
-    const uint64_t key = ((uint64_t)obj << 56) ^ ((uint64_t)addr->mSelector << 24) ^ addr->mScope;
-    uint32_t cur = atomic_load_explicit(&seen_count, memory_order_acquire);
-    const uint32_t limit = cur < 128u ? cur : 128u;
-    for (uint32_t i = 0; i < limit; ++i) {
-        if (seen[i] == key) return;
-    }
-    uint32_t idx = atomic_fetch_add_explicit(&seen_count, 1u, memory_order_acq_rel);
-    if (idx < 128u) seen[idx] = key;
-
-    const uint32_t v = addr->mSelector;
-    const uint32_t sc = addr->mScope;
-    ShengAudioDiag *dg = gHal.diag;
-    if (dg && idx < SHENG_AUDIO_DIAG_SLOTS) {
-        dg->selector[idx] = v;
-        dg->where[idx] = ((obj & 0xffu) << 24) | ((sc >> 24) & 0xffu);
-        __atomic_store_n(&dg->count, idx + 1u, __ATOMIC_RELEASE);
-    }
-    os_log_error(OS_LOG_DEFAULT,
-                 "ShengAudio: unknown property object %u selector '%c%c%c%c' scope '%c%c%c%c' element %u pid %d",
-                 obj, (char)(v >> 24), (char)(v >> 16), (char)(v >> 8), (char)v,
-                 (char)(sc >> 24), (char)(sc >> 16), (char)(sc >> 8), (char)sc,
-                 addr->mElement, (int)pid);
-}
-
-static void diag_record_trace(AudioObjectID obj, const AudioObjectPropertyAddress *addr, bool is_set, bool failed) {
-    ShengAudioTrace *tr = gHal.trace;
-    if (!tr || !addr) return;
-    const uint32_t sel = addr->mSelector;
-    const uint32_t where = ((obj & 0xffu) << 24) | (((addr->mScope >> 24) & 0xffu) << 16) |
-                           (is_set ? 1u : 0u) | (failed ? 2u : 0u);
-    uint32_t n = tr->count;
-    const uint32_t limit = n < SHENG_AUDIO_TRACE_SLOTS ? n : SHENG_AUDIO_TRACE_SLOTS;
-    for (uint32_t i = 0; i < limit; ++i) {
-        if (tr->entry[i][0] == sel && tr->entry[i][1] == where) return;
-    }
-    if (n < SHENG_AUDIO_TRACE_SLOTS) {
-        tr->entry[n][0] = sel;
-        tr->entry[n][1] = where;
-        __atomic_store_n(&tr->count, n + 1u, __ATOMIC_RELEASE);
-    }
-}
-
-/* Patch CoreAudio's 24 MHz host-clock constant in the dyld shared cache to the board's 19.2 MHz timer. */
-static void fix_host_clock(void) {
-    if (!gHal.connected || !gHal.diag) return;
-    typedef Float64 (*HostClockFn)(void);
-    void *sym = dlsym(RTLD_DEFAULT, "AudioGetHostClockFrequency");
-    if (!sym) {
-        void *ca = dlopen("/System/Library/Frameworks/CoreAudio.framework/CoreAudio", RTLD_NOW | RTLD_LOCAL);
-        if (ca) sym = dlsym(ca, "AudioGetHostClockFrequency");
-    }
-    if (!sym) {
-        gHal.diag->host_clock_result = -1;
-        return;
-    }
-    HostClockFn signed_fn = (HostClockFn)sym;
-#ifdef __has_feature
+// CoreAudio's host clock frequency is a constant of 24 MHz (Apple's timer) that its IO clock and IO thread read directly; this board's timer
+// runs at 19.2 MHz, so the audio server's IO cycles would come 25 % late without rewriting it. AudioGetHostClockFrequency loads it with adrp
+// and ldr d0: the address is taken from those two instructions and the service sets the constant (on the shared page it cannot be written from here).
+static void setHostClock(void) {
+    ShengAudioDiag *diag = (ShengAudioDiag *)((uint8_t *)gControl + SHENG_AUDIO_DIAG_OFFSET);
+#if TARGET_OS_OSX
+    diag->host_clock_result = -2;
+    return;
+#endif
+    // dlsym signs the pointer for an arm64e caller: the code is read through the stripped address and called through the signed one.
+    void *const signed_symbol = dlsym(RTLD_DEFAULT, "AudioGetHostClockFrequency");
 #if __has_feature(ptrauth_calls)
-    const void *raw_fn = ptrauth_strip(sym, ptrauth_key_function_pointer);
+    const uintptr_t symbol = (uintptr_t)ptrauth_strip(signed_symbol, ptrauth_key_function_pointer);
+    Float64 (*frequency)(void) = (Float64 (*)(void))signed_symbol;
 #else
-    const void *raw_fn = sym;
+    const uintptr_t symbol = (uintptr_t)signed_symbol & (((uintptr_t)1 << 47) - 1);
+    Float64 (*frequency)(void) = (Float64 (*)(void))symbol;
 #endif
-#else
-    const void *raw_fn = sym;
-#endif
-    uintptr_t pc = (uintptr_t)raw_fn;
-    const uint32_t *insns = (const uint32_t *)pc;
-    uint64_t target_branch = sheng_hal_decode_arm64_branch(insns[0], (uint64_t)pc);
-    if (target_branch) {
-        pc = (uintptr_t)target_branch;
-        insns = (const uint32_t *)pc;
-    }
-    uint64_t const_addr = sheng_hal_decode_arm64_f64_load(insns, (uint64_t)pc, 16u);
-    if (!const_addr || (const_addr & 7u)) {
-        gHal.diag->host_clock_result = -1;
-        gHal.diag->host_clock = (uint32_t)signed_fn();
+    if (!symbol) {diag->host_clock_result = -1; return;}
+    const uint32_t *code = (const uint32_t *)symbol, adrp = code[0], ldr = code[1];
+    if ((adrp & 0x9f000000u) != 0x90000000u || (ldr & 0xffc00000u) != 0xfd400000u || ((ldr >> 5) & 31) != (adrp & 31)) {
+        diag->host_clock_result = -1;
         return;
     }
-    kern_return_t kr = gIo.IOConnectCallScalarMethod(gHal.conn, ShengAudioSetHostClock, &const_addr, 1u, NULL, NULL);
-    gHal.diag->host_clock_result = (int32_t)kr;
-    gHal.diag->host_clock = (uint32_t)signed_fn();
+    int64_t page = (int64_t)(((adrp >> 5) & 0x7ffffu) << 2 | ((adrp >> 29) & 3u));
+    if (page & (1 << 20)) page -= 1 << 21;
+    const uint64_t address = ((uintptr_t)code & ~(uintptr_t)0xfff) + (uint64_t)(page << 12) + ((ldr >> 10) & 0xfffu) * 8;
+    const kern_return_t r = IOConnectCallScalarMethod(gConnect, ShengAudioSetHostClock, &address, 1, NULL, NULL);
+    diag->host_clock_result = r;
+    diag->host_clock = (uint32_t)frequency();
 }
 
-static bool connect_service_locked(void) {
-    if (gHal.connected) return true;
-    if (!load_iokit()) return false;
-
-    CFMutableDictionaryRef matching = gIo.IOServiceMatching(SHENG_AUDIO_CLASS);
-    if (!matching) return false;
-    io_service_t svc = gIo.IOServiceGetMatchingService(0, matching);
-    if (!svc) return false;
-
-    io_connect_t conn = 0;
-    kern_return_t kr = gIo.IOServiceOpen(svc, mach_task_self(), 0u, &conn);
-    gIo.IOObjectRelease(svc);
-    if (kr != KERN_SUCCESS || !conn) return false;
-
-    mach_vm_address_t ctl_a = 0, out_a = 0, in_a = 0;
-    mach_vm_size_t ctl_s = 0, out_s = 0, in_s = 0;
-    if (gIo.IOConnectMapMemory64(conn, ShengAudioMemoryControl, mach_task_self(), &ctl_a, &ctl_s, 1u) != KERN_SUCCESS ||
-        ctl_s < 4096u) {
-        gIo.IOServiceClose(conn);
-        return false;
-    }
-    ShengAudioControl *ctl = (ShengAudioControl *)(uintptr_t)ctl_a;
-    if (__atomic_load_n(&ctl->magic, __ATOMIC_ACQUIRE) != SHENG_AUDIO_MAGIC || ctl->version != SHENG_AUDIO_VERSION) {
-        if (gIo.IOConnectUnmapMemory64) gIo.IOConnectUnmapMemory64(conn, ShengAudioMemoryControl, mach_task_self(), ctl_a);
-        gIo.IOServiceClose(conn);
-        return false;
-    }
-    if (gIo.IOConnectMapMemory64(conn, ShengAudioMemoryOutput, mach_task_self(), &out_a, &out_s, 1u) != KERN_SUCCESS ||
-        out_s < (mach_vm_size_t)ctl->ring_frames * ctl->out_channels * 2u) {
-        if (gIo.IOConnectUnmapMemory64) gIo.IOConnectUnmapMemory64(conn, ShengAudioMemoryControl, mach_task_self(), ctl_a);
-        gIo.IOServiceClose(conn);
-        return false;
-    }
-    if (gIo.IOConnectMapMemory64(conn, ShengAudioMemoryInput, mach_task_self(), &in_a, &in_s, 1u) == KERN_SUCCESS &&
-        in_s >= (mach_vm_size_t)ctl->ring_frames * ctl->in_channels * 2u) {
-        gHal.in_addr = in_a;
-        gHal.in_ring = (int16_t *)(uintptr_t)in_a;
-    } else {
-        gHal.in_addr = 0;
-        gHal.in_ring = NULL;
-    }
-
-    gHal.conn = conn;
-    gHal.ctl_addr = ctl_a;
-    gHal.out_addr = out_a;
-    gHal.ctl = ctl;
-    gHal.diag = (ShengAudioDiag *)((uint8_t *)ctl + SHENG_AUDIO_DIAG_OFFSET);
-    gHal.trace = (ShengAudioTrace *)((uint8_t *)ctl + SHENG_AUDIO_TRACE_OFFSET);
-    gHal.out_ring = (int16_t *)(uintptr_t)out_a;
-    gHal.connected = true;
-
-    gHal.diag->ahead_min = 0x7fffffff;
-    gHal.diag->ahead_max = -0x7fffffff;
-    gHal.diag->behind_min = 0x7fffffff;
-    gHal.diag->behind_max = -0x7fffffff;
-    gHal.diag->skew_min = 0x7fffffff;
-    gHal.diag->skew_max = -0x7fffffff;
-    gHal.diag->io_pri_min = 0x7fffffff;
-    gHal.diag->volume_milli = (uint32_t)(hal_get_volume_scalar() * 1000.0f + 0.5f);
-    __atomic_fetch_add(&gHal.diag->loads, 1u, __ATOMIC_ACQ_REL);
-
-    fix_host_clock();
-    os_log_error(OS_LOG_DEFAULT, "ShengAudio: connected to kernel service (clock=%u kr=%d lead=%u)",
-                 gHal.diag->host_clock, gHal.diag->host_clock_result, ctl->lead_frames);
-    return true;
-}
-
-static void *wait_for_service_thread(void *unused) {
+static void *waitForServiceThread(void *unused) {
     (void)unused;
     for (unsigned attempt = 0; attempt < 120u; ++attempt) {
         usleep(500000);
-        pthread_mutex_lock(&gHal.lock);
-        bool ok = connect_service_locked();
-        pthread_mutex_unlock(&gHal.lock);
-        if (ok) return NULL;
+        pthread_mutex_lock(&gLock);
+        const int connected = connectService();
+        if (connected == 0 && gControl) {
+            ShengAudioDiag *diag = (ShengAudioDiag *)((uint8_t *)gControl + SHENG_AUDIO_DIAG_OFFSET);
+            diag->loads += 1;
+            diag->volume_milli = (UInt32)(gVolume * 1000.0f);
+        }
+        pthread_mutex_unlock(&gLock);
+        if (connected == 0) {
+            os_log_error(OS_LOG_DEFAULT, "ShengAudio: connected to kernel service (attempt %u)", attempt + 1u);
+            return NULL;
+        }
     }
     return NULL;
 }
 
-typedef struct {
-    AudioObjectID obj;
-    AudioObjectPropertyAddress addrs[2];
-    UInt32 count;
-} AsyncNotifyCtx;
+// ---- Helpers ---------------------------------------------------------------------------------------------------------------------
+static AudioStreamBasicDescription format(UInt32 channels) {
+    AudioStreamBasicDescription f = {0};
+    f.mSampleRate = kRate;
+    f.mFormatID = kAudioFormatLinearPCM;
+    f.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagsNativeEndian | kAudioFormatFlagIsPacked;
+    f.mBytesPerPacket = 4 * channels; f.mFramesPerPacket = 1; f.mBytesPerFrame = 4 * channels;
+    f.mChannelsPerFrame = channels; f.mBitsPerChannel = 32;
+    return f;
+}
+#define REPLY(type, value) do { if (inDataSize < sizeof(type)) return kAudioHardwareBadPropertySizeError; *(type *)outData = (value); *outDataSize = sizeof(type); return 0; } while (0)
+#define REPLY_STR(text) REPLY(CFStringRef, CFSTR(text))
+static UInt32 latencyFrames(void) {return gControl ? gControl->lead_frames : 2 * SHENG_AUDIO_PERIOD_FRAMES;}
 
-static void notify_property_work(void *ctx_ptr) {
-    AsyncNotifyCtx *ctx = (AsyncNotifyCtx *)ctx_ptr;
-    AudioServerPlugInHostRef host = gHal.host;
-    if (host && host->PropertiesChanged && ctx && ctx->count) {
-        host->PropertiesChanged(host, ctx->obj, ctx->count, ctx->addrs);
+// ---- IUnknown --------------------------------------------------------------------------------------------------------------------
+static HRESULT QueryInterface(void *self, REFIID uuid, LPVOID *out);
+static ULONG AddRef(void *self) {(void)self; return atomic_fetch_add(&gRefs, 1) + 1;}
+static ULONG Release(void *self) {(void)self; UInt32 r = atomic_load(&gRefs); if (r) r = atomic_fetch_sub(&gRefs, 1) - 1; return r;}
+
+// The I/O thread runs this image's code and data every cycle. Under memory pressure a page of them that was paged out costs the
+// cycle a page-in ("PageFaultsOnIOThread"), so the image's segments stay resident. A refused mlock changes nothing.
+static void keepImageResident(void) {
+    Dl_info info;
+    if (!dladdr((const void *)&keepImageResident, &info) || !info.dli_fbase) return;
+    const struct mach_header_64 *header = info.dli_fbase;
+    if (header->magic != MH_MAGIC_64) return;
+    intptr_t slide = 0;
+    const struct load_command *command = (const struct load_command *)(header + 1);
+    const struct load_command *first = command;
+    for (uint32_t i = 0; i < header->ncmds; ++i, command = (const struct load_command *)((const uint8_t *)command + command->cmdsize)) {
+        const struct segment_command_64 *segment = (const struct segment_command_64 *)command;
+        if (command->cmd == LC_SEGMENT_64 && !strcmp(segment->segname, "__TEXT")) slide = (intptr_t)header - (intptr_t)segment->vmaddr;
     }
-    free(ctx);
+    command = first;
+    for (uint32_t i = 0; i < header->ncmds; ++i, command = (const struct load_command *)((const uint8_t *)command + command->cmdsize)) {
+        const struct segment_command_64 *segment = (const struct segment_command_64 *)command;
+        if (command->cmd != LC_SEGMENT_64 || !segment->vmsize || !strcmp(segment->segname, "__LINKEDIT")) continue;
+        (void)mlock((const void *)(uintptr_t)(segment->vmaddr + (uint64_t)slide), (size_t)segment->vmsize);
+    }
+}
+static OSStatus Initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRef host) {
+    keepImageResident();
+    (void)d;
+    gHost = host;
+    pthread_mutex_lock(&gLock);
+    const int connected = connectService();
+    if (connected == 0 && gControl) {
+        ShengAudioDiag *diag = (ShengAudioDiag *)((uint8_t *)gControl + SHENG_AUDIO_DIAG_OFFSET);
+        diag->loads += 1;
+        diag->volume_milli = (UInt32)(gVolume * 1000.0f);
+    }
+    pthread_mutex_unlock(&gLock);
+    os_log_error(OS_LOG_DEFAULT, "ShengAudio: loaded, service %{public}s", connected ? "not connected" : "connected");
+    if (connected && atomic_exchange(&gWaitThreadStarted, 1u) == 0u) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, waitForServiceThread, NULL) == 0) pthread_detach(th);
+    }
+    return 0;
+}
+static OSStatus CreateDevice(AudioServerPlugInDriverRef d, CFDictionaryRef desc, const AudioServerPlugInClientInfo *c, AudioObjectID *o) {(void)d; (void)desc; (void)c; (void)o; return kAudioHardwareUnsupportedOperationError;}
+static OSStatus DestroyDevice(AudioServerPlugInDriverRef d, AudioObjectID o) {(void)d; (void)o; return kAudioHardwareUnsupportedOperationError;}
+static OSStatus AddDeviceClient(AudioServerPlugInDriverRef d, AudioObjectID o, const AudioServerPlugInClientInfo *c) {(void)d; (void)o; (void)c; return 0;}
+static OSStatus RemoveDeviceClient(AudioServerPlugInDriverRef d, AudioObjectID o, const AudioServerPlugInClientInfo *c) {(void)d; (void)o; (void)c; return 0;}
+static OSStatus PerformDeviceConfigurationChange(AudioServerPlugInDriverRef d, AudioObjectID o, UInt64 a, void *i) {(void)d; (void)o; (void)a; (void)i; return 0;}
+static OSStatus AbortDeviceConfigurationChange(AudioServerPlugInDriverRef d, AudioObjectID o, UInt64 a, void *i) {(void)d; (void)o; (void)a; (void)i; return 0;}
+
+// ---- Properties ------------------------------------------------------------------------------------------------------------------
+static Boolean HasProperty(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a);
+static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a,
+                                    UInt32 qs, const void *q, UInt32 *size);
+static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a, UInt32 qs,
+                                const void *q, UInt32 inDataSize, UInt32 *outDataSize, void *outData);
+
+static void trace(AudioObjectID o, const AudioObjectPropertyAddress *a, UInt32 kind, OSStatus r) {
+    if (!gControl) return;
+    ShengAudioTrace *tr = (ShengAudioTrace *)((uint8_t *)gControl + SHENG_AUDIO_TRACE_OFFSET);
+    const UInt32 info = (UInt32)o << 24 | (a->mScope >> 24) << 16 | kind | (r ? 2u : 0u);
+    const UInt32 n = tr->count < SHENG_AUDIO_TRACE_SLOTS ? tr->count : SHENG_AUDIO_TRACE_SLOTS;
+    for (UInt32 i = 0; i < n; ++i) if (tr->entry[i][0] == a->mSelector && tr->entry[i][1] == info) return;
+    if (n < SHENG_AUDIO_TRACE_SLOTS) {tr->entry[n][0] = a->mSelector; tr->entry[n][1] = info; tr->count = n + 1;}
 }
 
-static void notify_volume_changed_async(void) {
-    AudioServerPlugInHostRef host = gHal.host;
-    if (!host || !host->PropertiesChanged) return;
-    AsyncNotifyCtx *ctx = (AsyncNotifyCtx *)malloc(sizeof(*ctx));
-    if (!ctx) return;
-    ctx->obj = kObjVolumeOutput;
-    ctx->count = 2u;
-    ctx->addrs[0] = (AudioObjectPropertyAddress){
-        kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
-    };
-    ctx->addrs[1] = (AudioObjectPropertyAddress){
-        kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
-    };
-    dispatch_async_f(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ctx, notify_property_work);
+static OSStatus IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a, Boolean *out) {
+    (void)d; (void)pid;
+    *out = (o == kVolume && (a->mSelector == kAudioLevelControlPropertyScalarValue || a->mSelector == kAudioLevelControlPropertyDecibelValue)) ||
+           ((o == kOutStream || o == kInStream) && (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat ||
+                                                     a->mSelector == kAudioStreamPropertyIsActive)) ||
+           (o == kDevice && a->mSelector == kAudioDevicePropertyNominalSampleRate);
+    return HasProperty(d, o, pid, a) ? 0 : kAudioHardwareUnknownPropertyError;
 }
 
-/* ---- Helpers for formats & properties ---- */
+// The output volume spans kMinDb..0 dB on a squared curve over the scalar (loud in the middle, fine steps near the bottom); scalar 0
+// mutes.
+static const Float32 kMinDb = -36.0f;
+static Float32 toDb(Float32 scalar) {const Float32 r = 1.0f - (scalar < 0 ? 0 : scalar > 1 ? 1 : scalar); return kMinDb * r * r;}
+static Float32 toScalar(Float32 db) {return db <= kMinDb ? 0.0f : db >= 0 ? 1.0f : 1.0f - sqrtf(db / kMinDb);}
+static Float32 gain(void) {return gVolume <= 0.0f ? 0.0f : powf(10.0f, toDb(gVolume) / 20.0f);}
 
-static void fill_stream_asbd(AudioStreamBasicDescription *asbd, uint32_t channels) {
-    memset(asbd, 0, sizeof(*asbd));
-    asbd->mSampleRate = (Float64)SHENG_AUDIO_RATE;
-    asbd->mFormatID = kAudioFormatLinearPCM;
-    asbd->mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
-    asbd->mBytesPerPacket = channels * 4u;
-    asbd->mFramesPerPacket = 1u;
-    asbd->mBytesPerFrame = channels * 4u;
-    asbd->mChannelsPerFrame = channels;
-    asbd->mBitsPerChannel = 32u;
+static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a, UInt32 size, const void *data) {
+    if (o == kVolume && size >= sizeof(Float32)) {
+        Float32 v = *(const Float32 *)data;
+        if (a->mSelector == kAudioLevelControlPropertyDecibelValue) v = toScalar(v);
+        else if (a->mSelector != kAudioLevelControlPropertyScalarValue) return kAudioHardwareUnknownPropertyError;
+        gVolume = v < 0 ? 0 : v > 1 ? 1 : v;
+        if (gControl) {
+            ShengAudioDiag *diag = (ShengAudioDiag *)((uint8_t *)gControl + SHENG_AUDIO_DIAG_OFFSET);
+            diag->volume_milli = (UInt32)(gVolume * 1000.0f);
+            diag->volume_sets += 1;
+        }
+        AudioObjectPropertyAddress changed[2] = {{kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+                                                 {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain}};
+        if (gHost && gHost->PropertiesChanged) gHost->PropertiesChanged(gHost, kVolume, 2, changed);
+        return 0;
+    }
+    if ((o == kOutStream || o == kInStream) && (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat)) {
+        const AudioStreamBasicDescription *f = data;
+        return size >= sizeof *f && f->mSampleRate == kRate && f->mChannelsPerFrame == (o == kOutStream ? 2u : 1u) ? 0 : kAudioDeviceUnsupportedFormatError;
+    }
+    if (o == kDevice && a->mSelector == kAudioDevicePropertyNominalSampleRate)
+        return size >= sizeof(Float64) && *(const Float64 *)data == kRate ? 0 : kAudioDeviceUnsupportedFormatError;
+    if ((o == kOutStream || o == kInStream) && a->mSelector == kAudioStreamPropertyIsActive) return size >= sizeof(UInt32) ? 0 : kAudioHardwareBadPropertySizeError;
+    return kAudioHardwareUnknownPropertyError;
 }
 
-static uint32_t current_lead_frames(void) {
-    if (gHal.ctl && gHal.ctl->lead_frames >= SHENG_AUDIO_PERIOD_FRAMES) return gHal.ctl->lead_frames;
-    return 30u * SHENG_AUDIO_PERIOD_FRAMES;
+static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a, UInt32 qs,
+                                const void *q, UInt32 size, const void *data) {
+    (void)d; (void)pid; (void)qs; (void)q;
+    const OSStatus r = setProperty(o, a, size, data);
+    trace(o, a, 1, r);
+    return r;
 }
 
-static uint32_t current_ring_frames(void) {
-    if (gHal.ctl && gHal.ctl->ring_frames) return gHal.ctl->ring_frames;
-    return SHENG_AUDIO_RING_FRAMES;
+static Boolean HasProperty(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a) {
+    UInt32 size = 0;
+    return GetPropertyDataSize(d, o, pid, a, 0, NULL, &size) == 0;
 }
 
-static UInt32 list_owned_objects(AudioObjectID obj, AudioObjectPropertyScope scope, AudioObjectID out[3]) {
+static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a,
+                                    UInt32 qs, const void *q, UInt32 *size) {
+    UInt8 scratch[1024];
+    UInt32 written = 0;
+    OSStatus r = GetPropertyData(d, o, pid, a, qs, q, sizeof scratch, &written, scratch);
+    if (r == 0) *size = written;
+    return r;
+}
+
+static UInt32 objects(AudioObjectID o, AudioObjectPropertyScope scope, AudioObjectID *list) {
     UInt32 n = 0;
-    if (obj == kAudioObjectPlugInObject) {
-        out[n++] = kObjDevice;
-    } else if (obj == kObjDevice) {
-        if (scope != kAudioObjectPropertyScopeInput) out[n++] = kObjStreamOutput;
-        if (scope != kAudioObjectPropertyScopeOutput) out[n++] = kObjStreamInput;
-        if (scope != kAudioObjectPropertyScopeInput) out[n++] = kObjVolumeOutput;
+    if (o == kPlugIn) list[n++] = kDevice;
+    else if (o == kDevice) {
+        if (scope != kAudioObjectPropertyScopeInput) list[n++] = kOutStream;
+        if (scope != kAudioObjectPropertyScopeOutput) list[n++] = kInStream;
+        if (scope != kAudioObjectPropertyScopeInput) list[n++] = kVolume;
     }
     return n;
 }
 
-/* ---- IUnknown ---- */
-
-static AudioServerPlugInDriverInterface gDriverInterface;
-static AudioServerPlugInDriverInterface *gDriverInterfacePtr = &gDriverInterface;
-
-static ULONG hal_AddRef(void *inDriver) {
-    (void)inDriver;
-    return atomic_fetch_add_explicit(&gHal.refs, 1u, memory_order_acq_rel) + 1u;
-}
-
-static ULONG hal_Release(void *inDriver) {
-    (void)inDriver;
-    uint32_t r = atomic_load_explicit(&gHal.refs, memory_order_acquire);
-    if (r) r = atomic_fetch_sub_explicit(&gHal.refs, 1u, memory_order_acq_rel) - 1u;
-    return r;
-}
-
-static HRESULT hal_QueryInterface(void *inDriver, REFIID inUUID, LPVOID *outInterface) {
-    if (!outInterface) return E_INVALIDARG;
-    *outInterface = NULL;
-    CFUUIDRef req = CFUUIDCreateFromUUIDBytes(NULL, inUUID);
-    if (!req) return E_NOINTERFACE;
-    CFUUIDRef iunk = IUnknownUUID;
-    CFUUIDRef drv = CFUUIDCreateFromUUIDBytes(NULL, kDriverInterfaceUUIDBytes);
-    bool match = CFEqual(req, iunk) || (drv && CFEqual(req, drv));
-    if (drv) CFRelease(drv);
-    CFRelease(req);
-    if (!match) return E_NOINTERFACE;
-    hal_AddRef(inDriver);
-    *outInterface = &gDriverInterfacePtr;
-    return S_OK;
-}
-
-/* ---- Lifecycle ---- */
-
-static OSStatus hal_Initialize(AudioServerPlugInDriverRef inDriver, AudioServerPlugInHostRef inHost) {
-    (void)inDriver;
-    mach_timebase_info(&gHal.tb);
-    hal_set_volume_scalar(1.0f);
-    lock_own_segments();
-
-    pthread_mutex_lock(&gHal.lock);
-    gHal.host = inHost;
-    bool ok = connect_service_locked();
-    pthread_mutex_unlock(&gHal.lock);
-
-    os_log_error(OS_LOG_DEFAULT, "ShengAudio: loaded, service %{public}s", ok ? "connected" : "waiting");
-
-    if (!ok && atomic_exchange(&gHal.wait_thread_started, 1u) == 0u) {
-        pthread_t th;
-        if (pthread_create(&th, NULL, wait_for_service_thread, NULL) == 0) pthread_detach(th);
+static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *a, UInt32 qs, const void *q, UInt32 inDataSize,
+                             UInt32 *outDataSize, void *outData) {
+    const AudioObjectPropertySelector s = a->mSelector;
+    // Lists every object answers, empty here: custom properties ('cust'), and on the plug-in its boxes and clock devices. The audio
+    // server's device manager reads them for each new device and drops a device whose answer is an unknown-property error.
+    if (o <= kVolume && (s == kAudioObjectPropertyCustomPropertyInfoList || ((s == kAudioPlugInPropertyBoxList ||
+        s == kAudioPlugInPropertyClockDeviceList) && o == kPlugIn) || ((s == 'taps') && (o == kOutStream || o == kInStream)))) {
+        *outDataSize = 0;
+        return 0;
     }
-    return kAudioHardwareNoError;
-}
-
-static OSStatus hal_CreateDevice(AudioServerPlugInDriverRef d, CFDictionaryRef desc,
-                                 const AudioServerPlugInClientInfo *ci, AudioObjectID *outID) {
-    (void)d; (void)desc; (void)ci; (void)outID;
-    return kAudioHardwareUnsupportedOperationError;
-}
-static OSStatus hal_DestroyDevice(AudioServerPlugInDriverRef d, AudioObjectID id) {
-    (void)d; (void)id;
-    return kAudioHardwareUnsupportedOperationError;
-}
-static OSStatus hal_AddDeviceClient(AudioServerPlugInDriverRef d, AudioObjectID id,
-                                    const AudioServerPlugInClientInfo *ci) {
-    (void)d; (void)id; (void)ci;
-    return kAudioHardwareNoError;
-}
-static OSStatus hal_RemoveDeviceClient(AudioServerPlugInDriverRef d, AudioObjectID id,
-                                       const AudioServerPlugInClientInfo *ci) {
-    (void)d; (void)id; (void)ci;
-    return kAudioHardwareNoError;
-}
-static OSStatus hal_PerformDeviceConfigurationChange(AudioServerPlugInDriverRef d, AudioObjectID id,
-                                                     UInt64 action, void *info) {
-    (void)d; (void)id; (void)action; (void)info;
-    return kAudioHardwareNoError;
-}
-static OSStatus hal_AbortDeviceConfigurationChange(AudioServerPlugInDriverRef d, AudioObjectID id,
-                                                   UInt64 action, void *info) {
-    (void)d; (void)id; (void)action; (void)info;
-    return kAudioHardwareNoError;
-}
-
-/* ---- Property queries ---- */
-
-#define REPLY(type, val) do { \
-    if (inDataSize < sizeof(type)) return kAudioHardwareBadPropertySizeError; \
-    *(type *)outData = (val); \
-    *outDataSize = (UInt32)sizeof(type); \
-    return kAudioHardwareNoError; \
-} while (0)
-#define REPLY_STR(lit) REPLY(CFStringRef, CFSTR(lit))
-
-static OSStatus property_data_core(AudioObjectID obj, const AudioObjectPropertyAddress *addr,
-                                   UInt32 qSize, const void *qData,
-                                   UInt32 inDataSize, UInt32 *outDataSize, void *outData) {
-    const AudioObjectPropertySelector sel = addr->mSelector;
-    const AudioObjectPropertyScope scope = addr->mScope;
-
-    /* Empty lists required by iOS/iPadOS 27 audiomxd device manager: returning 'who?' for 'cust'
-     * drops the entire device during enumeration. */
-    if (obj >= kAudioObjectPlugInObject && obj <= kObjVolumeOutput) {
-        if (sel == kAudioObjectPropertyCustomPropertyInfoList ||
-            (obj == kAudioObjectPlugInObject &&
-             (sel == kAudioPlugInPropertyBoxList || sel == kAudioPlugInPropertyClockDeviceList)) ||
-            ((obj == kObjStreamOutput || obj == kObjStreamInput) && sel == kAudioPrivateStreamTaps)) {
-            *outDataSize = 0u;
-            return kAudioHardwareNoError;
-        }
-    }
-
-    switch (obj) {
-    case kAudioObjectPlugInObject:
-        switch (sel) {
+    switch (o) {
+    case kPlugIn:
+        switch (s) {
         case kAudioObjectPropertyBaseClass: REPLY(AudioClassID, kAudioObjectClassID);
         case kAudioObjectPropertyClass: REPLY(AudioClassID, kAudioPlugInClassID);
         case kAudioObjectPropertyOwner: REPLY(AudioObjectID, kAudioObjectUnknown);
-        case kAudioObjectPropertyName: REPLY_STR("ShengAudio");
         case kAudioObjectPropertyManufacturer: REPLY_STR("UniXNU");
-        case kAudioPlugInPropertyResourceBundle: REPLY_STR("");
         case kAudioObjectPropertyOwnedObjects:
-        case kAudioPlugInPropertyDeviceList:
-            if (inDataSize < sizeof(AudioObjectID)) { *outDataSize = 0u; return kAudioHardwareNoError; }
-            *(AudioObjectID *)outData = kObjDevice;
-            *outDataSize = (UInt32)sizeof(AudioObjectID);
-            return kAudioHardwareNoError;
+        case kAudioPlugInPropertyDeviceList: {
+            if (inDataSize < sizeof(AudioObjectID)) {*outDataSize = 0; return 0;}
+            ((AudioObjectID *)outData)[0] = kDevice; *outDataSize = sizeof(AudioObjectID); return 0;
+        }
         case kAudioPlugInPropertyTranslateUIDToDevice: {
-            CFStringRef uid = (qSize >= sizeof(CFStringRef) && qData) ? *(const CFStringRef *)qData : NULL;
-            const AudioObjectID found =
-                (uid && CFStringCompare(uid, CFSTR(kDeviceUID), 0) == kCFCompareEqualTo)
-                    ? kObjDevice
-                    : kAudioObjectUnknown;
-            REPLY(AudioObjectID, found);
+            CFStringRef uid = qs >= sizeof(CFStringRef) ? *(const CFStringRef *)q : NULL;
+            REPLY(AudioObjectID, uid && CFStringCompare(uid, CFSTR(kDeviceUID), 0) == kCFCompareEqualTo ? kDevice : kAudioObjectUnknown);
         }
-        default:
-            return kAudioHardwareUnknownPropertyError;
+        case kAudioPlugInPropertyResourceBundle: REPLY_STR("");
+        default: return kAudioHardwareUnknownPropertyError;
         }
-
-    case kObjDevice:
-        switch (sel) {
+    case kDevice:
+        switch (s) {
         case kAudioObjectPropertyBaseClass: REPLY(AudioClassID, kAudioObjectClassID);
         case kAudioObjectPropertyClass: REPLY(AudioClassID, kAudioDeviceClassID);
-        case kAudioObjectPropertyOwner: REPLY(AudioObjectID, kAudioObjectPlugInObject);
+        case kAudioObjectPropertyOwner: REPLY(AudioObjectID, kPlugIn);
         case kAudioObjectPropertyName: REPLY_STR("Speaker");
         case kAudioObjectPropertyManufacturer: REPLY_STR("UniXNU");
+        case kAudioDevicePropertyDeviceUID: REPLY_STR(kDeviceUID);
+        case kAudioDevicePropertyModelUID: REPLY_STR(kModelUID);
         case kAudioObjectPropertyModelName: REPLY_STR("Speaker");
         case kAudioObjectPropertySerialNumber: REPLY_STR("0001");
         case kAudioObjectPropertyFirmwareVersion: REPLY_STR("1.0");
-        case kAudioObjectPropertyIdentify: REPLY(UInt32, 0u);
+        case kAudioObjectPropertyIdentify: REPLY(UInt32, 0);
+        // Private device properties the audio server reads for each new device.
+        case 'accs': REPLY(UInt32, 0);
+        case 'auto': REPLY(UInt32, 0);
         case kAudioObjectPropertyElementName: REPLY_STR("");
-        case kAudioDevicePropertyDeviceUID: REPLY_STR(kDeviceUID);
-        case kAudioDevicePropertyModelUID: REPLY_STR(kModelUID);
         case kAudioDevicePropertyConfigurationApplication: REPLY_STR("com.apple.Preferences");
-        /* Private selectors audiomxd reads on every new device. */
-        case kAudioPrivateDeviceAccs: REPLY(UInt32, 0u);
-        case kAudioPrivateDeviceAuto: REPLY(UInt32, 0u);
-        /* Thunderbolt transport makes VirtualAudio expose one output + one input port on iOS. */
+        // Thunderbolt: the audio server's routing layer makes a device of this transport a driver device with one output and one input
+        // port of its own.
         case kAudioDevicePropertyTransportType: REPLY(UInt32, kAudioDeviceTransportTypeThunderbolt);
-        case kAudioDevicePropertyRelatedDevices: REPLY(AudioObjectID, kObjDevice);
-        case kAudioDevicePropertyClockDomain: REPLY(UInt32, 0u);
-        case kAudioDevicePropertyDeviceIsAlive: REPLY(UInt32, 1u);
-        case kAudioDevicePropertyDeviceIsRunning:
-            REPLY(UInt32, atomic_load_explicit(&gHal.io_running, memory_order_acquire) ? 1u : 0u);
-        case kAudioDevicePropertyDeviceCanBeDefaultDevice: REPLY(UInt32, 1u);
-        case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice: REPLY(UInt32, 1u);
-        case kAudioDevicePropertyLatency: REPLY(UInt32, current_lead_frames());
-        case kAudioDevicePropertySafetyOffset: REPLY(UInt32, current_lead_frames() + 2u * SHENG_AUDIO_PERIOD_FRAMES);
-        case kAudioDevicePropertyNominalSampleRate: REPLY(Float64, (Float64)SHENG_AUDIO_RATE);
-        case kAudioDevicePropertyAvailableNominalSampleRates: {
-            AudioValueRange r = { (Float64)SHENG_AUDIO_RATE, (Float64)SHENG_AUDIO_RATE };
-            REPLY(AudioValueRange, r);
-        }
-        case kAudioDevicePropertyIsHidden: REPLY(UInt32, 0u);
-        case kAudioDevicePropertyZeroTimeStampPeriod: REPLY(UInt32, current_ring_frames());
+        case kAudioDevicePropertyRelatedDevices: REPLY(AudioObjectID, kDevice);
+        case kAudioDevicePropertyClockDomain: REPLY(UInt32, 0);
+        case kAudioDevicePropertyDeviceIsAlive: REPLY(UInt32, 1);
+        case kAudioDevicePropertyDeviceIsRunning: REPLY(UInt32, gIoUsers > 0);
+        case kAudioDevicePropertyDeviceCanBeDefaultDevice: REPLY(UInt32, 1);
+        case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice: REPLY(UInt32, 1);
+        case kAudioDevicePropertyLatency: REPLY(UInt32, latencyFrames());
+        case kAudioDevicePropertySafetyOffset: REPLY(UInt32, latencyFrames() + 2 * SHENG_AUDIO_PERIOD_FRAMES);
+        case kAudioDevicePropertyNominalSampleRate: REPLY(Float64, kRate);
+        case kAudioDevicePropertyAvailableNominalSampleRates: REPLY(AudioValueRange, ((AudioValueRange){kRate, kRate}));
+        case kAudioDevicePropertyIsHidden: REPLY(UInt32, 0);
+        case kAudioDevicePropertyZeroTimeStampPeriod: REPLY(UInt32, kZeroPeriod);
+        case kAudioDevicePropertyClockIsStable: REPLY(UInt32, 1);
         case kAudioDevicePropertyClockAlgorithm: REPLY(UInt32, kAudioDeviceClockAlgorithmRaw);
-        case kAudioDevicePropertyClockIsStable: REPLY(UInt32, 1u);
         case kAudioDevicePropertyPreferredChannelsForStereo: {
-            if (inDataSize < 2u * sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-            UInt32 *ch = (UInt32 *)outData;
-            ch[0] = 1u;
-            ch[1] = (scope == kAudioObjectPropertyScopeInput) ? 1u : 2u;
-            *outDataSize = (UInt32)(2u * sizeof(UInt32));
-            return kAudioHardwareNoError;
+            if (inDataSize < 2 * sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+            ((UInt32 *)outData)[0] = 1; ((UInt32 *)outData)[1] = a->mScope == kAudioObjectPropertyScopeInput ? 1 : 2;
+            *outDataSize = 2 * sizeof(UInt32); return 0;
         }
         case kAudioDevicePropertyPreferredChannelLayout: {
-            const UInt32 channels = (scope == kAudioObjectPropertyScopeInput) ? 1u : 2u;
-            const UInt32 bytes =
-                (UInt32)(offsetof(AudioChannelLayout, mChannelDescriptions) + channels * sizeof(AudioChannelDescription));
+            const UInt32 channels = a->mScope == kAudioObjectPropertyScopeInput ? 1 : 2;
+            const UInt32 bytes = (UInt32)(offsetof(AudioChannelLayout, mChannelDescriptions) + channels * sizeof(AudioChannelDescription));
             if (inDataSize < bytes) return kAudioHardwareBadPropertySizeError;
-            AudioChannelLayout *lay = (AudioChannelLayout *)outData;
-            memset(lay, 0, bytes);
-            lay->mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions;
-            lay->mNumberChannelDescriptions = channels;
-            lay->mChannelDescriptions[0].mChannelLabel =
-                (channels == 1u) ? kAudioChannelLabel_Mono : kAudioChannelLabel_Left;
-            if (channels == 2u) lay->mChannelDescriptions[1].mChannelLabel = kAudioChannelLabel_Right;
-            *outDataSize = bytes;
-            return kAudioHardwareNoError;
+            AudioChannelLayout *l = outData;
+            memset(l, 0, bytes);
+            l->mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions;
+            l->mNumberChannelDescriptions = channels;
+            l->mChannelDescriptions[0].mChannelLabel = channels == 1 ? kAudioChannelLabel_Mono : kAudioChannelLabel_Left;
+            if (channels == 2) l->mChannelDescriptions[1].mChannelLabel = kAudioChannelLabel_Right;
+            *outDataSize = bytes; return 0;
         }
         case kAudioObjectPropertyOwnedObjects:
         case kAudioDevicePropertyStreams:
         case kAudioObjectPropertyControlList: {
             AudioObjectID list[3];
-            const UInt32 n = list_owned_objects(kObjDevice, scope, list);
-            UInt32 out = 0;
+            UInt32 n = objects(kDevice, a->mScope, list), out = 0;
             for (UInt32 i = 0; i < n; ++i) {
-                if (sel == kAudioDevicePropertyStreams && list[i] == kObjVolumeOutput) continue;
-                if (sel == kAudioObjectPropertyControlList && list[i] != kObjVolumeOutput) continue;
-                if ((out + 1u) * sizeof(AudioObjectID) > inDataSize) break;
+                if (s == kAudioDevicePropertyStreams && list[i] == kVolume) continue;
+                if (s == kAudioObjectPropertyControlList && list[i] != kVolume) continue;
+                if ((out + 1) * sizeof(AudioObjectID) > inDataSize) break;
                 ((AudioObjectID *)outData)[out++] = list[i];
             }
-            *outDataSize = out * (UInt32)sizeof(AudioObjectID);
-            return kAudioHardwareNoError;
+            *outDataSize = out * (UInt32)sizeof(AudioObjectID); return 0;
         }
-        default:
-            return kAudioHardwareUnknownPropertyError;
+        default: return kAudioHardwareUnknownPropertyError;
         }
-
-    case kObjStreamOutput:
-    case kObjStreamInput: {
-        const bool is_in = (obj == kObjStreamInput);
-        const uint32_t channels = is_in ? SHENG_AUDIO_IN_CHANNELS : SHENG_AUDIO_OUT_CHANNELS;
-        switch (sel) {
+    case kOutStream:
+    case kInStream: {
+        const UInt32 channels = o == kOutStream ? 2 : 1;
+        switch (s) {
         case kAudioObjectPropertyBaseClass: REPLY(AudioClassID, kAudioObjectClassID);
         case kAudioObjectPropertyClass: REPLY(AudioClassID, kAudioStreamClassID);
-        case kAudioObjectPropertyOwner: REPLY(AudioObjectID, kObjDevice);
-        case kAudioObjectPropertyName:
-            if (is_in) REPLY_STR("Microphone");
-            REPLY_STR("Speaker");
-        case kAudioObjectPropertyOwnedObjects:
-            *outDataSize = 0u;
-            return kAudioHardwareNoError;
-        case kAudioStreamPropertyIsActive: REPLY(UInt32, 1u);
-        case kAudioStreamPropertyDirection: REPLY(UInt32, is_in ? 1u : 0u);
-        case kAudioStreamPropertyTerminalType:
-            REPLY(UInt32, is_in ? kAudioStreamTerminalTypeMicrophone : kAudioStreamTerminalTypeSpeaker);
-        case kAudioStreamPropertyStartingChannel: REPLY(UInt32, 1u);
-        case kAudioStreamPropertyLatency: REPLY(UInt32, 0u);
+        case kAudioObjectPropertyOwner: REPLY(AudioObjectID, kDevice);
+        case kAudioObjectPropertyName: if (o == kOutStream) REPLY_STR("Speaker"); REPLY_STR("Microphone");
+        case kAudioObjectPropertyOwnedObjects: *outDataSize = 0; return 0;
+        case kAudioStreamPropertyIsActive: REPLY(UInt32, 1);
+        case kAudioStreamPropertyDirection: REPLY(UInt32, o == kInStream);
+        case kAudioStreamPropertyTerminalType: REPLY(UInt32, o == kOutStream ? kAudioStreamTerminalTypeSpeaker : kAudioStreamTerminalTypeMicrophone);
+        case kAudioStreamPropertyStartingChannel: REPLY(UInt32, 1);
+        case kAudioStreamPropertyLatency: REPLY(UInt32, 0);
         case kAudioStreamPropertyVirtualFormat:
-        case kAudioStreamPropertyPhysicalFormat: {
-            if (inDataSize < sizeof(AudioStreamBasicDescription)) return kAudioHardwareBadPropertySizeError;
-            fill_stream_asbd((AudioStreamBasicDescription *)outData, channels);
-            *outDataSize = (UInt32)sizeof(AudioStreamBasicDescription);
-            return kAudioHardwareNoError;
-        }
+        case kAudioStreamPropertyPhysicalFormat: REPLY(AudioStreamBasicDescription, format(channels));
         case kAudioStreamPropertyAvailableVirtualFormats:
         case kAudioStreamPropertyAvailablePhysicalFormats: {
-            if (inDataSize < sizeof(AudioStreamRangedDescription)) return kAudioHardwareBadPropertySizeError;
-            AudioStreamRangedDescription *rd = (AudioStreamRangedDescription *)outData;
-            fill_stream_asbd(&rd->mFormat, channels);
-            rd->mSampleRateRange.mMinimum = (Float64)SHENG_AUDIO_RATE;
-            rd->mSampleRateRange.mMaximum = (Float64)SHENG_AUDIO_RATE;
-            *outDataSize = (UInt32)sizeof(AudioStreamRangedDescription);
-            return kAudioHardwareNoError;
+            AudioStreamRangedDescription r = {format(channels), {kRate, kRate}};
+            REPLY(AudioStreamRangedDescription, r);
         }
-        default:
-            return kAudioHardwareUnknownPropertyError;
+        default: return kAudioHardwareUnknownPropertyError;
         }
     }
-
-    case kObjVolumeOutput:
-        switch (sel) {
+    case kVolume:
+        switch (s) {
         case kAudioObjectPropertyBaseClass: REPLY(AudioClassID, kAudioLevelControlClassID);
         case kAudioObjectPropertyClass: REPLY(AudioClassID, kAudioVolumeControlClassID);
-        case kAudioObjectPropertyOwner: REPLY(AudioObjectID, kObjDevice);
-        case kAudioObjectPropertyOwnedObjects:
-            *outDataSize = 0u;
-            return kAudioHardwareNoError;
+        case kAudioObjectPropertyOwner: REPLY(AudioObjectID, kDevice);
+        case kAudioObjectPropertyOwnedObjects: *outDataSize = 0; return 0;
         case kAudioControlPropertyScope: REPLY(AudioObjectPropertyScope, kAudioObjectPropertyScopeOutput);
         case kAudioControlPropertyElement: REPLY(AudioObjectPropertyElement, kAudioObjectPropertyElementMain);
-        case kAudioLevelControlPropertyScalarValue: REPLY(Float32, hal_get_volume_scalar());
-        case kAudioLevelControlPropertyDecibelValue: REPLY(Float32, sheng_hal_scalar_to_db(hal_get_volume_scalar()));
-        case kAudioLevelControlPropertyDecibelRange: {
-            AudioValueRange r = { (Float64)SHENG_HAL_MIN_DB, (Float64)SHENG_HAL_MAX_DB };
-            REPLY(AudioValueRange, r);
-        }
+        case kAudioLevelControlPropertyScalarValue: REPLY(Float32, gVolume);
+        case kAudioLevelControlPropertyDecibelValue: REPLY(Float32, toDb(gVolume));
+        case kAudioLevelControlPropertyDecibelRange: REPLY(AudioValueRange, ((AudioValueRange){kMinDb, 0.0}));
         case kAudioLevelControlPropertyConvertScalarToDecibels:
             if (inDataSize < sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
-            *(Float32 *)outData = sheng_hal_scalar_to_db(*(const Float32 *)outData);
-            *outDataSize = (UInt32)sizeof(Float32);
-            return kAudioHardwareNoError;
+            *(Float32 *)outData = toDb(*(Float32 *)outData); *outDataSize = sizeof(Float32); return 0;
         case kAudioLevelControlPropertyConvertDecibelsToScalar:
             if (inDataSize < sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
-            *(Float32 *)outData = sheng_hal_db_to_scalar(*(const Float32 *)outData);
-            *outDataSize = (UInt32)sizeof(Float32);
-            return kAudioHardwareNoError;
-        default:
-            return kAudioHardwareUnknownPropertyError;
+            *(Float32 *)outData = toScalar(*(Float32 *)outData); *outDataSize = sizeof(Float32); return 0;
+        default: return kAudioHardwareUnknownPropertyError;
         }
-
     default:
         return kAudioHardwareBadObjectError;
     }
 }
 
-#undef REPLY
-#undef REPLY_STR
-
-static OSStatus hal_GetPropertyData(AudioServerPlugInDriverRef inDriver, AudioObjectID inObjectID,
-                                    pid_t inClientProcessID, const AudioObjectPropertyAddress *inAddress,
-                                    UInt32 inQualifierDataSize, const void *inQualifierData,
-                                    UInt32 inDataSize, UInt32 *outDataSize, void *outData) {
-    (void)inDriver;
-    if (!inAddress || !outDataSize || (inDataSize && !outData)) return kAudioHardwareIllegalOperationError;
-    const OSStatus r = property_data_core(inObjectID, inAddress, inQualifierDataSize, inQualifierData,
-                                          inDataSize, outDataSize, outData);
-    diag_record_trace(inObjectID, inAddress, false, r != kAudioHardwareNoError);
-    if (r == kAudioHardwareUnknownPropertyError) diag_record_unknown(inObjectID, inAddress, inClientProcessID);
+// Every property the audio server asks for and the plug-in does not answer is logged once (object, selector, scope).
+static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a, UInt32 qs,
+                                const void *q, UInt32 inDataSize, UInt32 *outDataSize, void *outData) {
+    (void)d;
+    const OSStatus r = propertyData(o, a, qs, q, inDataSize, outDataSize, outData);
+    trace(o, a, 0, r);
+    if (r == kAudioHardwareUnknownPropertyError) {
+        static UInt64 seen[128];
+        static atomic_uint count;
+        const UInt64 key = (UInt64)o << 56 ^ (UInt64)a->mSelector << 24 ^ a->mScope;
+        unsigned n = atomic_load(&count);
+        for (unsigned i = 0; i < n && i < 128; ++i) if (seen[i] == key) return r;
+        n = atomic_fetch_add(&count, 1);
+        if (n < 128) seen[n] = key;
+        const UInt32 v = a->mSelector, sc = a->mScope;
+        if (gControl && n < SHENG_AUDIO_DIAG_SLOTS) {
+            ShengAudioDiag *diag = (ShengAudioDiag *)((uint8_t *)gControl + SHENG_AUDIO_DIAG_OFFSET);
+            diag->selector[n] = v;
+            diag->where[n] = (UInt32)o << 24 | (sc >> 24);
+            diag->count = n + 1;
+        }
+        os_log_error(OS_LOG_DEFAULT, "ShengAudio: unknown property object %u selector '%c%c%c%c' scope '%c%c%c%c' element %u pid %d", o,
+               (char)(v >> 24), (char)(v >> 16), (char)(v >> 8), (char)v, (char)(sc >> 24), (char)(sc >> 16), (char)(sc >> 8), (char)sc,
+               a->mElement, pid);
+    }
     return r;
 }
 
-static OSStatus hal_GetPropertyDataSize(AudioServerPlugInDriverRef inDriver, AudioObjectID inObjectID,
-                                        pid_t inClientProcessID, const AudioObjectPropertyAddress *inAddress,
-                                        UInt32 inQualifierDataSize, const void *inQualifierData,
-                                        UInt32 *outDataSize) {
-    if (!inAddress || !outDataSize) return kAudioHardwareIllegalOperationError;
-    UInt8 scratch[1024];
-    UInt32 written = 0;
-    const OSStatus r = hal_GetPropertyData(inDriver, inObjectID, inClientProcessID, inAddress,
-                                           inQualifierDataSize, inQualifierData, sizeof(scratch), &written, scratch);
-    if (r == kAudioHardwareNoError) *outDataSize = written;
+// ---- IO ----------------------------------------------------------------------------------------------------------------------------
+static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client) {
+    (void)d; (void)client;
+    if (o != kDevice) return kAudioHardwareBadObjectError;
+    pthread_mutex_lock(&gLock);
+    OSStatus r = 0;
+    if (gIoUsers == 0) {
+        if (connectService()) r = kAudioHardwareNotRunningError;
+        else if (!gControl) r = kAudioHardwareNotRunningError;
+        else {
+            setHostClock();   // again: the shared page may have been read back from disk since
+            if (call(ShengAudioStartOutput) != KERN_SUCCESS) r = kAudioHardwareNotRunningError;
+            else {
+                call(ShengAudioStartInput);
+                const uint64_t host = mach_absolute_time(), anchor = gControl->out_anchor_host;
+                gZeroOrigin = host > anchor ? (uint64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0;
+                gZeroSeed++;
+            }
+        }
+    }
+    if (!r) gIoUsers++;
+    pthread_mutex_unlock(&gLock);
     return r;
 }
-
-static Boolean hal_HasProperty(AudioServerPlugInDriverRef inDriver, AudioObjectID inObjectID,
-                               pid_t inClientProcessID, const AudioObjectPropertyAddress *inAddress) {
-    UInt32 size = 0;
-    return hal_GetPropertyDataSize(inDriver, inObjectID, inClientProcessID, inAddress, 0u, NULL, &size) ==
-           kAudioHardwareNoError;
+static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client) {
+    (void)d; (void)client;
+    if (o != kDevice) return kAudioHardwareBadObjectError;
+    pthread_mutex_lock(&gLock);
+    if (gIoUsers && --gIoUsers == 0) {call(ShengAudioStopOutput); call(ShengAudioStopInput);}
+    pthread_mutex_unlock(&gLock);
+    return 0;
 }
-
-static OSStatus hal_IsPropertySettable(AudioServerPlugInDriverRef inDriver, AudioObjectID inObjectID,
-                                       pid_t inClientProcessID, const AudioObjectPropertyAddress *inAddress,
-                                       Boolean *outIsSettable) {
-    if (!inAddress || !outIsSettable) return kAudioHardwareIllegalOperationError;
-    const AudioObjectPropertySelector sel = inAddress->mSelector;
-    *outIsSettable =
-        (inObjectID == kObjVolumeOutput &&
-         (sel == kAudioLevelControlPropertyScalarValue || sel == kAudioLevelControlPropertyDecibelValue)) ||
-        ((inObjectID == kObjStreamOutput || inObjectID == kObjStreamInput) &&
-         (sel == kAudioStreamPropertyVirtualFormat || sel == kAudioStreamPropertyPhysicalFormat ||
-          sel == kAudioStreamPropertyIsActive)) ||
-        (inObjectID == kObjDevice && sel == kAudioDevicePropertyNominalSampleRate);
-    return hal_HasProperty(inDriver, inObjectID, inClientProcessID, inAddress)
-               ? kAudioHardwareNoError
-               : kAudioHardwareUnknownPropertyError;
-}
-
-static OSStatus hal_SetPropertyData(AudioServerPlugInDriverRef inDriver, AudioObjectID inObjectID,
-                                    pid_t inClientProcessID, const AudioObjectPropertyAddress *inAddress,
-                                    UInt32 inQualifierDataSize, const void *inQualifierData,
-                                    UInt32 inDataSize, const void *inData) {
-    (void)inDriver; (void)inClientProcessID; (void)inQualifierDataSize; (void)inQualifierData;
-    if (!inAddress || !inData) return kAudioHardwareIllegalOperationError;
-    const AudioObjectPropertySelector sel = inAddress->mSelector;
-    OSStatus status = kAudioHardwareUnknownPropertyError;
-
-    if (inObjectID == kObjVolumeOutput && inDataSize >= sizeof(Float32)) {
-        if (sel == kAudioLevelControlPropertyScalarValue || sel == kAudioLevelControlPropertyDecibelValue) {
-            float val = *(const Float32 *)inData;
-            float scalar = (sel == kAudioLevelControlPropertyDecibelValue)
-                               ? sheng_hal_db_to_scalar(val)
-                               : sheng_hal_clamp_f(val, 0.0f, 1.0f);
-            hal_set_volume_scalar(scalar);
-            if (gHal.diag) {
-                gHal.diag->volume_milli = (uint32_t)(scalar * 1000.0f + 0.5f);
-                __atomic_fetch_add(&gHal.diag->volume_sets, 1u, __ATOMIC_ACQ_REL);
-            }
-            notify_volume_changed_async();
-            status = kAudioHardwareNoError;
-        }
-    } else if (inObjectID == kObjStreamOutput || inObjectID == kObjStreamInput) {
-        if (sel == kAudioStreamPropertyVirtualFormat || sel == kAudioStreamPropertyPhysicalFormat) {
-            if (inDataSize < sizeof(AudioStreamBasicDescription)) {
-                status = kAudioHardwareBadPropertySizeError;
-            } else {
-                const AudioStreamBasicDescription *asbd = (const AudioStreamBasicDescription *)inData;
-                const uint32_t want_ch = (inObjectID == kObjStreamInput) ? SHENG_AUDIO_IN_CHANNELS : SHENG_AUDIO_OUT_CHANNELS;
-                status = (asbd->mSampleRate == (Float64)SHENG_AUDIO_RATE && asbd->mChannelsPerFrame == want_ch)
-                             ? kAudioHardwareNoError
-                             : kAudioDeviceUnsupportedFormatError;
-            }
-        } else if (sel == kAudioStreamPropertyIsActive) {
-            status = inDataSize >= sizeof(UInt32) ? kAudioHardwareNoError : kAudioHardwareBadPropertySizeError;
-        }
-    } else if (inObjectID == kObjDevice && sel == kAudioDevicePropertyNominalSampleRate) {
-        if (inDataSize < sizeof(Float64)) status = kAudioHardwareBadPropertySizeError;
-        else status = (*(const Float64 *)inData == (Float64)SHENG_AUDIO_RATE) ? kAudioHardwareNoError : kAudioDeviceUnsupportedFormatError;
-    }
-
-    diag_record_trace(inObjectID, inAddress, true, status != kAudioHardwareNoError);
-    return status;
-}
-
-/* ---- IO Operations ---- */
-
-static OSStatus hal_StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID, UInt32 inClientID) {
-    (void)inDriver; (void)inClientID;
-    if (inDeviceObjectID != kObjDevice) return kAudioHardwareBadObjectError;
-
-    pthread_mutex_lock(&gHal.lock);
-    OSStatus r = kAudioHardwareNoError;
-    if (gHal.io_clients == 0u) {
-        if (!connect_service_locked() || !gHal.ctl) {
-            r = kAudioHardwareNotRunningError;
-        } else {
-            /* Re-apply host clock fix in case the shared cache page was paged back from disk. */
-            fix_host_clock();
-            kern_return_t kr = gIo.IOConnectCallScalarMethod(gHal.conn, ShengAudioStartOutput, NULL, 0u, NULL, NULL);
-            if (kr != KERN_SUCCESS) {
-                r = kAudioHardwareNotRunningError;
-            } else {
-                gHal.input_started = false;
-                if ((__atomic_load_n(&gHal.ctl->state, __ATOMIC_ACQUIRE) & ShengAudioInputReady) && gHal.in_ring) {
-                    if (gIo.IOConnectCallScalarMethod(gHal.conn, ShengAudioStartInput, NULL, 0u, NULL, NULL) == KERN_SUCCESS) {
-                        gHal.input_started = true;
-                    }
-                }
-                const uint64_t now = mach_absolute_time();
-                gHal.io_start_frame = sheng_hal_frames_now(gHal.ctl->out_anchor_host, now, gHal.ctl->ticks_per_frame_q32);
-                gHal.io_seed++;
-                if (gHal.diag) {
-                    gHal.diag->last_end = 0u;
-                    gHal.diag->last_host = 0u;
-                }
-                atomic_store_explicit(&gHal.io_running, 1u, memory_order_release);
-            }
-        }
-    }
-    if (r == kAudioHardwareNoError) gHal.io_clients++;
-    pthread_mutex_unlock(&gHal.lock);
-    if (r != kAudioHardwareNoError) os_log_error(OS_LOG_DEFAULT, "ShengAudio: StartIO failed (%d)", (int)r);
-    return r;
-}
-
-static OSStatus hal_StopIO(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID, UInt32 inClientID) {
-    (void)inDriver; (void)inClientID;
-    if (inDeviceObjectID != kObjDevice) return kAudioHardwareBadObjectError;
-
-    pthread_mutex_lock(&gHal.lock);
-    if (gHal.io_clients > 0u) {
-        gHal.io_clients--;
-        if (gHal.io_clients == 0u) {
-            atomic_store_explicit(&gHal.io_running, 0u, memory_order_release);
-            if (gHal.connected) {
-                (void)gIo.IOConnectCallScalarMethod(gHal.conn, ShengAudioStopOutput, NULL, 0u, NULL, NULL);
-                if (gHal.input_started) {
-                    (void)gIo.IOConnectCallScalarMethod(gHal.conn, ShengAudioStopInput, NULL, 0u, NULL, NULL);
-                    gHal.input_started = false;
-                }
-            }
-        }
-    }
-    pthread_mutex_unlock(&gHal.lock);
-    return kAudioHardwareNoError;
-}
-
-static OSStatus hal_GetZeroTimeStamp(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID,
-                                     UInt32 inClientID, Float64 *outSampleTime, UInt64 *outHostTime,
-                                     UInt64 *outSeed) {
-    (void)inDriver; (void)inClientID;
-    if (inDeviceObjectID != kObjDevice || !gHal.ctl) return kAudioHardwareNotRunningError;
+static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client, Float64 *sampleTime, UInt64 *hostTime, UInt64 *seed) {
+    (void)d; (void)o; (void)client;
+    if (!gControl) return kAudioHardwareNotRunningError;
     uint32_t seq;
     uint64_t anchor;
-    do {
-        seq = __atomic_load_n(&gHal.ctl->out_seq, __ATOMIC_ACQUIRE);
-        anchor = gHal.ctl->out_anchor_host;
-    } while ((seq & 1u) || seq != __atomic_load_n(&gHal.ctl->out_seq, __ATOMIC_ACQUIRE));
+    do {seq = gControl->out_seq; anchor = gControl->out_anchor_host;} while ((seq & 1) || seq != gControl->out_seq);
     const uint64_t now = mach_absolute_time();
-    sheng_hal_zero_timestamp(anchor, gHal.ctl->ticks_per_frame_q32,
-                             gHal.io_start_frame, current_ring_frames(), now, outSampleTime, outHostTime);
-    if (outSeed) *outSeed = 1u + (uint64_t)(seq / 2u) + gHal.io_seed;
-    return kAudioHardwareNoError;
+    const Float64 period = gHostTicksPerFrame * kZeroPeriod;
+    const uint64_t origin = anchor + (uint64_t)((Float64)gZeroOrigin * gHostTicksPerFrame);
+    const uint64_t wraps = now > origin ? (uint64_t)((Float64)(now - origin) / period) : 0;
+    *sampleTime = (Float64)(gZeroOrigin + wraps * kZeroPeriod);
+    *hostTime = origin + (uint64_t)((Float64)wraps * period);
+    *seed = 1 + seq / 2 + gZeroSeed;
+    return 0;
 }
-
-static OSStatus hal_WillDoIOOperation(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID,
-                                      UInt32 inClientID, UInt32 inOperationID, Boolean *outWillDo,
-                                      Boolean *outWillDoInPlace) {
-    (void)inDriver; (void)inDeviceObjectID; (void)inClientID;
-    if (!outWillDo || !outWillDoInPlace) return kAudioHardwareIllegalOperationError;
-    *outWillDo = (inOperationID == kAudioServerPlugInIOOperationWriteMix ||
-                  inOperationID == kAudioServerPlugInIOOperationReadInput);
-    *outWillDoInPlace = true;
-    return kAudioHardwareNoError;
+static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client, UInt32 op, Boolean *will, Boolean *inPlace) {
+    (void)d; (void)o; (void)client;
+    *will = op == kAudioServerPlugInIOOperationWriteMix || op == kAudioServerPlugInIOOperationReadInput;
+    *inPlace = true;
+    return 0;
 }
-
-static OSStatus hal_BeginIOOperation(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID,
-                                     UInt32 inClientID, UInt32 inOperationID, UInt32 inIOBufferFrameSize,
-                                     const AudioServerPlugInIOCycleInfo *inIOCycleInfo) {
-    (void)inDriver; (void)inDeviceObjectID; (void)inClientID; (void)inOperationID;
-    (void)inIOBufferFrameSize; (void)inIOCycleInfo;
-    return kAudioHardwareNoError;
+static OSStatus BeginIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client, UInt32 op, UInt32 frames, const AudioServerPlugInIOCycleInfo *info) {
+    (void)d; (void)o; (void)client; (void)op; (void)frames; (void)info; return 0;
 }
-
-static void sample_io_thread_info(ShengAudioDiag *dg) {
-    mach_port_t self = mach_thread_self();
-    thread_extended_info_data_t ext;
-    mach_msg_type_number_t cnt = THREAD_EXTENDED_INFO_COUNT;
-    if (thread_info(self, THREAD_EXTENDED_INFO, (thread_info_t)&ext, &cnt) == KERN_SUCCESS) {
-        dg->io_pri = ext.pth_curpri;
-        dg->io_base = ext.pth_priority;
-        dg->io_policy = ext.pth_policy;
-        if (ext.pth_curpri < dg->io_pri_min) dg->io_pri_min = ext.pth_curpri;
+static void noteThread(ShengAudioDiag *diag) {
+    const thread_act_t self = mach_thread_self();
+    thread_extended_info_data_t info;
+    mach_msg_type_number_t count = THREAD_EXTENDED_INFO_COUNT;
+    if (thread_info(self, THREAD_EXTENDED_INFO, (thread_info_t)&info, &count) == KERN_SUCCESS) {
+        diag->io_pri = info.pth_curpri;
+        diag->io_base = info.pth_priority;
+        diag->io_policy = info.pth_policy;
+        if (!diag->io_pri_min || info.pth_curpri < diag->io_pri_min) diag->io_pri_min = info.pth_curpri;
     }
     thread_time_constraint_policy_data_t tc;
-    cnt = THREAD_TIME_CONSTRAINT_POLICY_COUNT;
-    boolean_t get_default = FALSE;
-    if (thread_policy_get(self, THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&tc, &cnt, &get_default) == KERN_SUCCESS) {
-        dg->io_tc = get_default ? 0 : 1;
-        dg->io_period = tc.period;
-        dg->io_computation = tc.computation;
-        dg->io_constraint = tc.constraint;
-    } else {
-        dg->io_tc = -1;
-    }
+    count = THREAD_TIME_CONSTRAINT_POLICY_COUNT;
+    boolean_t def = false;
+    if (thread_policy_get(self, THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&tc, &count, &def) == KERN_SUCCESS) {
+        diag->io_tc = def ? 0 : 1;
+        diag->io_period = tc.period;
+        diag->io_computation = tc.computation;
+        diag->io_constraint = tc.constraint;
+    } else diag->io_tc = -1;
     mach_port_deallocate(mach_task_self(), self);
 }
-
-static OSStatus hal_DoIOOperation(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID,
-                                  AudioObjectID inStreamObjectID, UInt32 inClientID, UInt32 inOperationID,
-                                  UInt32 inIOBufferFrameSize, const AudioServerPlugInIOCycleInfo *inIOCycleInfo,
-                                  void *ioMainBuffer, void *ioSecondaryBuffer) {
-    (void)inDriver; (void)inDeviceObjectID; (void)inClientID; (void)ioSecondaryBuffer;
-    if (!gHal.ctl || !inIOCycleInfo || !ioMainBuffer) return kAudioHardwareNoError;
-
-    ShengAudioControl *ctl = gHal.ctl;
-    ShengAudioDiag *dg = gHal.diag;
-    const uint32_t ring_frames = current_ring_frames();
-    const uint64_t now_host = mach_absolute_time();
-    const uint64_t now_frame = sheng_hal_frames_now(ctl->out_anchor_host, now_host, ctl->ticks_per_frame_q32);
-
-    if (inOperationID == kAudioServerPlugInIOOperationWriteMix && inStreamObjectID == kObjStreamOutput) {
-        const uint64_t start_frame = inIOCycleInfo->mOutputTime.mSampleTime >= 0.0
-                                         ? (uint64_t)inIOCycleInfo->mOutputTime.mSampleTime
-                                         : 0u;
-        const uint64_t end_frame = start_frame + (uint64_t)inIOBufferFrameSize;
-
-        const float gain = sheng_hal_gain_from_scalar(hal_get_volume_scalar(), false);
-        const uint32_t peak = sheng_hal_mix_write_stereo(gHal.out_ring, ring_frames, start_frame,
-                                                         (const float *)ioMainBuffer, inIOBufferFrameSize, gain);
-        atomic_thread_fence(memory_order_release);
-
-        if (end_frame > ctl->out_written) ctl->out_written = end_frame;
-        ctl->out_written_host = now_host;
-
-        if (dg) {
-            const uint32_t w = dg->writes;
-            dg->io_frames = inIOBufferFrameSize;
-            dg->frames_total += inIOBufferFrameSize;
-            if (peak > dg->mix_peak) dg->mix_peak = peak;
-
-            const int64_t ahead64 = (int64_t)start_frame - (int64_t)now_frame;
-            const int32_t ahead = ahead64 > 0x7fffffff ? 0x7fffffff : (ahead64 < -0x7fffffff ? -0x7fffffff : (int32_t)ahead64);
-            if (ahead < dg->ahead_min) dg->ahead_min = ahead;
-            if (ahead > dg->ahead_max) dg->ahead_max = ahead;
-
-            const uint64_t cur_frame = inIOCycleInfo->mCurrentTime.mSampleTime >= 0.0
-                                           ? (uint64_t)inIOCycleInfo->mCurrentTime.mSampleTime
-                                           : 0u;
-            const int64_t skew64 = (int64_t)cur_frame - (int64_t)now_frame;
-            const int32_t skew = skew64 > 0x7fffffff ? 0x7fffffff : (skew64 < -0x7fffffff ? -0x7fffffff : (int32_t)skew64);
-            if (skew < dg->skew_min) dg->skew_min = skew;
-            if (skew > dg->skew_max) dg->skew_max = skew;
-
-            if (dg->last_host && now_host > dg->last_host && gHal.tb.denom) {
-                const uint64_t dt_ms = (((now_host - dg->last_host) * gHal.tb.numer) / gHal.tb.denom) / 1000000u;
-                dg->interval[sheng_hal_interval_bucket(dt_ms)]++;
-                if (dt_ms < 160u && dg->last_end && start_frame > dg->last_end) {
-                    dg->gaps++;
-                    dg->gap_frames += (uint32_t)(start_frame - dg->last_end);
-                }
-            }
-            if (dg->last_end && start_frame < dg->last_end) {
-                const uint32_t back = (uint32_t)(dg->last_end - start_frame);
-                dg->overlaps++;
-                if (back > dg->overlap_max) dg->overlap_max = back;
-            }
-            if (end_frame > dg->last_end) dg->last_end = end_frame;
-            dg->last_host = now_host;
-            if ((w & 255u) == 0u) sample_io_thread_info(dg);
-            __atomic_store_n(&dg->writes, w + 1u, __ATOMIC_RELEASE);
+static inline int16_t toS16(Float32 v) {v *= 32767.0f; return (int16_t)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : v);}
+static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, AudioObjectID stream, UInt32 client, UInt32 op, UInt32 frames,
+                              const AudioServerPlugInIOCycleInfo *info, void *main, void *secondary) {
+    (void)d; (void)o; (void)client; (void)secondary;
+    if (!gControl) return 0;
+    const uint64_t host = mach_absolute_time(), anchor = gControl->out_anchor_host;
+    const int64_t nowFrames = host > anchor ? (int64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0;
+    ShengAudioDiag *diag = (ShengAudioDiag *)((uint8_t *)gControl + SHENG_AUDIO_DIAG_OFFSET);
+    if (op == kAudioServerPlugInIOOperationWriteMix && stream == kOutStream) {
+        const int32_t ahead = (int32_t)((int64_t)info->mOutputTime.mSampleTime - nowFrames);
+        const int32_t skew = (int32_t)((int64_t)info->mCurrentTime.mSampleTime - nowFrames);
+        if (!diag->writes || skew < diag->skew_min) diag->skew_min = skew;
+        if (!diag->writes || skew > diag->skew_max) diag->skew_max = skew;
+        if (!diag->writes || ahead < diag->ahead_min) diag->ahead_min = ahead;
+        if (!diag->writes || ahead > diag->ahead_max) diag->ahead_max = ahead;
+        diag->io_frames = frames;
+        if (diag->writes % 256 == 0) noteThread(diag);
+        diag->writes += 1;
+        const Float32 *src = main;
+        uint64_t t = (uint64_t)info->mOutputTime.mSampleTime;
+        const Float32 g = gain();
+        Float32 peak = 0;
+        for (UInt32 i = 0; i < 2 * frames; ++i) {const Float32 v = fabsf(src[i]); if (v > peak) peak = v;}
+        const UInt32 p = (UInt32)(fminf(peak, 1.0f) * 32767.0f);
+        if (p > diag->mix_peak) diag->mix_peak = p;
+        if (diag->last_host) {
+            const Float64 ms = (Float64)(host - diag->last_host) / gHostTicksPerFrame / (kRate / 1000.0);
+            diag->interval[ms < 15 ? 0 : ms < 25 ? 1 : ms < 40 ? 2 : ms < 80 ? 3 : ms < 160 ? 4 : 5] += 1;
+            if (ms < 160 && t > diag->last_end) {diag->gaps += 1; diag->gap_frames += (uint32_t)(t - diag->last_end);}
         }
-        return kAudioHardwareNoError;
+        diag->last_host = host;
+        diag->last_end = t + frames;
+        diag->frames_total += frames;
+        const uint64_t written = gControl->out_written;
+        if (t < written) {
+            diag->overlaps += 1;
+            if (written - t > diag->overlap_max) diag->overlap_max = (uint32_t)(written - t);
+        }
+        for (UInt32 i = 0; i < frames; ++i, ++t) {
+            int16_t *dst = gOut + 2 * (t % SHENG_AUDIO_RING_FRAMES);
+            dst[0] = toS16(dst[0] / 32767.0f + src[2 * i] * g);
+            dst[1] = toS16(dst[1] / 32767.0f + src[2 * i + 1] * g);
+        }
+        if (t > gControl->out_written) gControl->out_written = t;
+        gControl->out_written_host = host;
+    } else if (op == kAudioServerPlugInIOOperationReadInput && stream == kInStream) {
+        const int32_t behind = (int32_t)(nowFrames - (int64_t)info->mInputTime.mSampleTime);
+        if (!diag->behind_max || behind < diag->behind_min) diag->behind_min = behind;
+        if (behind > diag->behind_max) diag->behind_max = behind;
+        Float32 *dst = main;
+        uint64_t t = (uint64_t)info->mInputTime.mSampleTime;
+        const uint64_t written = gControl->in_written;
+        if (t + frames > written) diag->in_misses += 1;
+        for (UInt32 i = 0; i < frames; ++i, ++t) dst[i] = t < written ? gIn[t % SHENG_AUDIO_RING_FRAMES] / 32768.0f : 0.0f;
     }
-
-    if (inOperationID == kAudioServerPlugInIOOperationReadInput && inStreamObjectID == kObjStreamInput) {
-        if (!(__atomic_load_n(&ctl->state, __ATOMIC_ACQUIRE) & ShengAudioInputReady) || !gHal.in_ring) {
-            memset(ioMainBuffer, 0, (size_t)inIOBufferFrameSize * sizeof(float));
-            return kAudioHardwareNoError;
-        }
-        const uint64_t start_frame = inIOCycleInfo->mInputTime.mSampleTime >= 0.0
-                                         ? (uint64_t)inIOCycleInfo->mInputTime.mSampleTime
-                                         : 0u;
-        const uint64_t end_frame = start_frame + (uint64_t)inIOBufferFrameSize;
-        if (end_frame > ctl->in_written && dg) dg->in_misses++;
-        if (dg) {
-            const int64_t behind64 = (int64_t)now_frame - (int64_t)start_frame;
-            const int32_t behind = behind64 > 0x7fffffff ? 0x7fffffff : (behind64 < -0x7fffffff ? -0x7fffffff : (int32_t)behind64);
-            if (behind < dg->behind_min) dg->behind_min = behind;
-            if (behind > dg->behind_max) dg->behind_max = behind;
-        }
-        sheng_hal_read_capture_mono(gHal.in_ring, ring_frames, start_frame, (float *)ioMainBuffer, inIOBufferFrameSize);
-        return kAudioHardwareNoError;
-    }
-
-    return kAudioHardwareNoError;
+    return 0;
+}
+static OSStatus EndIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client, UInt32 op, UInt32 frames, const AudioServerPlugInIOCycleInfo *info) {
+    (void)d; (void)o; (void)client; (void)op; (void)frames; (void)info; return 0;
 }
 
-static OSStatus hal_EndIOOperation(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID,
-                                   UInt32 inClientID, UInt32 inOperationID, UInt32 inIOBufferFrameSize,
-                                   const AudioServerPlugInIOCycleInfo *inIOCycleInfo) {
-    (void)inDriver; (void)inDeviceObjectID; (void)inClientID; (void)inOperationID;
-    (void)inIOBufferFrameSize; (void)inIOCycleInfo;
-    return kAudioHardwareNoError;
+static AudioServerPlugInDriverInterface gInterface = {
+    NULL, QueryInterface, AddRef, Release, Initialize, CreateDevice, DestroyDevice, AddDeviceClient, RemoveDeviceClient,
+    PerformDeviceConfigurationChange, AbortDeviceConfigurationChange, HasProperty, IsPropertySettable, GetPropertyDataSize,
+    GetPropertyData, SetPropertyData, StartIO, StopIO, GetZeroTimeStamp, WillDoIOOperation, BeginIOOperation, DoIOOperation, EndIOOperation};
+static AudioServerPlugInDriverInterface *gInterfacePtr = &gInterface;
+
+static HRESULT QueryInterface(void *self, REFIID uuid, LPVOID *out) {
+    CFUUIDRef requested = CFUUIDCreateFromUUIDBytes(NULL, uuid);
+    HRESULT r = E_NOINTERFACE;
+    if (CFEqual(requested, IUnknownUUID) || CFEqual(requested, kAudioServerPlugInDriverInterfaceUUID)) {
+        AddRef(self);
+        *out = &gInterfacePtr;
+        r = S_OK;
+    }
+    CFRelease(requested);
+    return r;
 }
 
-/* ---- Interface Table & Factory Entry Point ---- */
-
-static AudioServerPlugInDriverInterface gDriverInterface = {
-    ._reserved = NULL,
-    .QueryInterface = hal_QueryInterface,
-    .AddRef = hal_AddRef,
-    .Release = hal_Release,
-    .Initialize = hal_Initialize,
-    .CreateDevice = hal_CreateDevice,
-    .DestroyDevice = hal_DestroyDevice,
-    .AddDeviceClient = hal_AddDeviceClient,
-    .RemoveDeviceClient = hal_RemoveDeviceClient,
-    .PerformDeviceConfigurationChange = hal_PerformDeviceConfigurationChange,
-    .AbortDeviceConfigurationChange = hal_AbortDeviceConfigurationChange,
-    .HasProperty = hal_HasProperty,
-    .IsPropertySettable = hal_IsPropertySettable,
-    .GetPropertyDataSize = hal_GetPropertyDataSize,
-    .GetPropertyData = hal_GetPropertyData,
-    .SetPropertyData = hal_SetPropertyData,
-    .StartIO = hal_StartIO,
-    .StopIO = hal_StopIO,
-    .GetZeroTimeStamp = hal_GetZeroTimeStamp,
-    .WillDoIOOperation = hal_WillDoIOOperation,
-    .BeginIOOperation = hal_BeginIOOperation,
-    .DoIOOperation = hal_DoIOOperation,
-    .EndIOOperation = hal_EndIOOperation,
-};
-
-__attribute__((visibility("default")))
-void *ShengAudioPlugIn_Create(CFAllocatorRef inAllocator, CFUUIDRef inRequestedTypeUUID) {
-    (void)inAllocator;
-    if (!inRequestedTypeUUID) return NULL;
-    CFUUIDRef expected = CFUUIDCreateFromUUIDBytes(NULL, kPlugInTypeUUIDBytes);
-    if (!expected) return NULL;
-    bool ok = CFEqual(inRequestedTypeUUID, expected);
-    CFRelease(expected);
-    return ok ? (void *)&gDriverInterfacePtr : NULL;
+__attribute__((visibility("default"))) void *ShengAudio_Create(CFAllocatorRef allocator, CFUUIDRef type) {
+    (void)allocator;
+    if (!CFEqual(type, kAudioServerPlugInTypeUUID)) return NULL;
+    if (!gHostTicksPerFrame) {
+        mach_timebase_info_data_t tb;
+        mach_timebase_info(&tb);
+        gHostTicksPerFrame = 1e9 / kRate * tb.denom / tb.numer;
+    }
+    return &gInterfacePtr;
 }
