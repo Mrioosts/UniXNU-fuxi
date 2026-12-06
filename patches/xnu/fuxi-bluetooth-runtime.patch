@@ -1,6 +1,6 @@
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8721,6 +8721,21 @@
+@@ -8721,6 +8721,22 @@
  		audio_status = audio_error;
  	}
  	printf("audio: plug-in mount stage %d status %d\n", audio_stage, audio_status);
