@@ -24,6 +24,9 @@ jobs:
         with:
           repository: Mrioosts/UniXNU
           path: UniXNU
+      - name: tools
+        run: |
+          brew install blacktop/tap/ipsw
       - name: inspect V57AP 24A446 VirtualAudio, BuiltinAudioPlugin, and AID8023
         working-directory: UniXNU-fuxi
         run: |
@@ -303,9 +306,15 @@ jobs:
                           except Exception as e:
                               print(f'  plist err {gp}: {e}', flush=True)
 
+                  # Check audiomxd linkage too
+                  for am in (os_mp / 'usr/sbin/audiomxd', os_mp / 'usr/libexec/audiomxd'):
+                      if am.is_file():
+                          print(f'\n=== otool -L {am.relative_to(os_mp)} ===', flush=True)
+                          print(subprocess.check_output(['xcrun', 'otool', '-L', str(am)], text=True), flush=True)
+
                   # Inspect any VirtualAudio Mach-O on OS
                   for p in va_hits:
-                      if p.is_file() and p.name == 'VirtualAudio':
+                      if p.is_file() and p.read_bytes()[:4] == b'\xcf\xfa\xed\xfe':
                           inspect_virtual_audio(p, f'OS/{p.relative_to(os_mp)}')
                           found_va_bin = True
               finally:
@@ -324,7 +333,7 @@ jobs:
                   try:
                       va_hits, graph_hits, aid_hits = walk_find(sysos_mp, 'SystemOS')
                       for p in va_hits:
-                          if p.is_file() and p.name == 'VirtualAudio':
+                          if p.is_file() and p.read_bytes()[:4] == b'\xcf\xfa\xed\xfe':
                               inspect_virtual_audio(p, f'SystemOS/{p.relative_to(sysos_mp)}')
                               found_va_bin = True
                   finally:
