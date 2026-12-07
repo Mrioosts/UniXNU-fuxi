@@ -158,12 +158,18 @@ jobs:
         with:
           path: UniXNU-fuxi/.cache/firmware/qca
           key: fuxi-qca-bt-fw-${{ hashFiles('UniXNU-fuxi/firmware/bluetooth/manifest.json') }}
+      - name: restore appsync signer cache
+        if: ${{ !inputs.root_image_only }}
+        uses: actions/cache@v4
+        with:
+          path: UniXNU/.cache/appsync-signer
+          key: appsync-signer-ios27-${{ hashFiles('UniXNU/scripts/appsync/signer.py', 'UniXNU/scripts/appsync/signer-sources.json', 'UniXNU/scripts/appsync/ldid-library.cpp', 'UniXNU/scripts/appsync/ldid-adhoc.patch') }}
       - name: restore os assets cache
         if: ${{ !inputs.root_image_only }}
         uses: actions/cache@v4
         with:
           path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-assets
-          key: fuxi-os-assets-${{ inputs.os }}-v1
+          key: fuxi-os-assets-${{ inputs.os }}-v2
       - name: gpu addon and owner trust
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
@@ -182,10 +188,12 @@ jobs:
             --wifi \
             --audio \
             --bluetooth \
+            --appsync \
             --os "${{ inputs.os }}" \
             --os-launchd-plist "$assets/os-launchd.plist" \
             --os-bluetoothd "$assets/bluetoothd" \
             --os-bt-audio-plugin "$assets/BTAudioHALPlugin.driver" \
+            --os-appsync-root "$assets/appsync" \
             "${extra[@]}"
       - name: check rust metal bridge output
         id: bridge-output

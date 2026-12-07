@@ -1,6 +1,15 @@
 --- a/bsd/kern/kern_exec.c	2026-12-05 19:00:00
-+++ b/bsd/kern/kern_exec.c	2026-12-05 19:00:00
-@@ -8684,6 +8684,43 @@
++++ b/bsd/kern/kern_exec.c	2026-12-06 23:55:00
+@@ -8600,6 +8600,8 @@
+ 	if (path) {
+ 		kfree_data(path, 256);
+ 	}
+ }
++volatile int native_audio_hal_stage = -1;
++volatile int native_audio_hal_status = -1;
+ static void
+ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+@@ -8686,6 +8688,45 @@
  	    wifi_bin_point, sizeof(wifi_bin_point), "/usr/libexec/launchd_cache_loader",
  	    "/usr/libexec/unixnu-wpa_supplicant", &wifi_bin_stage, &wifi_bin_status);
  	printf("wifi: service executable mount stage %d status %d\n", wifi_bin_stage, wifi_bin_status);
@@ -38,6 +47,8 @@
 +				}
 +			}
 +		}
++		native_audio_hal_stage = audio_stage;
++		native_audio_hal_status = audio_error;
 +		audio_status = audio_error;
 +	}
 +	printf("audio: plug-in mount stage %d status %d\n", audio_stage, audio_status);

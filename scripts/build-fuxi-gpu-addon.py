@@ -828,11 +828,26 @@ __attribute__((constructor)) static void fuxiStatusBarLayout(void) {
     return source
 
 
-def ensure_os_assets(unixnu, device, os_profile, launchd_dest, bluetoothd_dest, bt_audio_dest, keep_dmg, mod, work):
+APPSYNC_OS_ASSETS = (
+    ('usr/libexec/installd', False),
+    ('System/Library/PrivateFrameworks/MobileInstallation.framework/XPCServices/'
+     'com.apple.MobileInstallationHelperService.xpc', True),
+    ('System/Library/CoreServices/SpringBoard.app', True),
+)
+APPSYNC_REQUIRED_FILES = (
+    'usr/libexec/installd',
+    'System/Library/PrivateFrameworks/MobileInstallation.framework/XPCServices/'
+    'com.apple.MobileInstallationHelperService.xpc/com.apple.MobileInstallationHelperService',
+    'System/Library/CoreServices/SpringBoard.app/SpringBoard',
+)
+
+
+def ensure_os_assets(unixnu, device, os_profile, launchd_dest, bluetoothd_dest, bt_audio_dest, appsync_dest, keep_dmg, mod, work):
     need_launchd = launchd_dest is not None and not launchd_dest.is_file()
     need_bt = bluetoothd_dest is not None and not bluetoothd_dest.is_file()
     need_bt_audio = bt_audio_dest is not None and not (bt_audio_dest / 'Info.plist').is_file()
-    if not (need_launchd or need_bt or need_bt_audio):
+    need_appsync = appsync_dest is not None and any(not (appsync_dest / rel).is_file() for rel in APPSYNC_REQUIRED_FILES)
+    if not (need_launchd or need_bt or need_bt_audio or need_appsync):
         return
     sys.path.insert(0, str(unixnu / 'scripts'))
     from unixnu.cli import parser as cli_parser
@@ -869,6 +884,22 @@ def ensure_os_assets(unixnu, device, os_profile, launchd_dest, bluetoothd_dest, 
                     shutil.rmtree(bt_audio_dest)
                 bt_audio_dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copytree(src, bt_audio_dest, symlinks=True)
+            if need_appsync:
+                for rel, is_dir in APPSYNC_OS_ASSETS:
+                    src = mount / rel
+                    dst = appsync_dest / rel
+                    if is_dir:
+                        if not src.is_dir():
+                            raise SystemExit(f'Missing {rel} in mounted OS image {mount}')
+                        if dst.exists():
+                            shutil.rmtree(dst)
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copytree(src, dst)
+                    else:
+                        if not src.is_file():
+                            raise SystemExit(f'Missing {rel} in mounted OS image {mount}')
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src, dst)
     finally:
         if not keep_dmg and os_dmg.is_file():
             os_dmg.unlink()
@@ -884,10 +915,12 @@ def main():
     parser.add_argument('--wifi', action='store_true', help='Bundle signed unixnu-wpa_supplicant, WCN7850 firmware, and merged launchd cache')
     parser.add_argument('--audio', action='store_true', help='Bundle signed ShengAudio.driver (+ system BTAudioHALPlugin.driver) under audio/')
     parser.add_argument('--bluetooth', action='store_true', help='Bundle signed BlueTool, patched bluetoothd, QcaBTType0.dylib, and WCN7850 BT firmware')
+    parser.add_argument('--appsync', action='store_true', help='Bundle UniXNU AppSync (UniXNUAppSync.dylib, libunixnu-ldid.dylib, patched installd/helper/SpringBoard)')
     parser.add_argument('--os', default='ios-27.0.1-24A446-v57ap', help='OS profile name for OS asset extraction')
     parser.add_argument('--os-launchd-plist', type=Path, default=None, help='Cached original System/Library/xpc/launchd.plist path')
     parser.add_argument('--os-bluetoothd', type=Path, default=None, help='Cached original usr/sbin/bluetoothd path')
     parser.add_argument('--os-bt-audio-plugin', type=Path, default=None, help='Cached original BTAudioHALPlugin.driver directory path')
+    parser.add_argument('--os-appsync-root', type=Path, default=None, help='Cached original OS assets root for AppSync (installd, helper, SpringBoard)')
     parser.add_argument('--keep-dmg', action='store_true', help='Keep downloaded OS DMG after extracting OS assets')
     args = parser.parse_args()
 
@@ -955,19 +988,24 @@ def main():
     wifi_cache_report = None
     audio_report = None
     bluetooth_report = None
+    appsync_report = None
     system_bundles = ()
+    system_executables = {}
     with tempfile.TemporaryDirectory(prefix='fuxi-gpu-addon-', dir=out_addon.parent) as td:
         work = Path(td)
         need_launchd = args.target != 'macos27' and (args.wifi or args.bluetooth)
         need_bt_audio = args.target != 'macos27' and args.audio
+        need_appsync = args.target != 'macos27' and args.appsync
         plist_path = ((args.os_launchd_plist.expanduser().resolve() if args.os_launchd_plist else (work / 'os-launchd.plist'))
                       if need_launchd else None)
         bluetoothd_path = ((args.os_bluetoothd.expanduser().resolve() if args.os_bluetoothd else (work / 'os-bluetoothd'))
                            if args.bluetooth else None)
         bt_audio_path = ((args.os_bt_audio_plugin.expanduser().resolve() if args.os_bt_audio_plugin else (work / 'BTAudioHALPlugin.driver'))
                          if need_bt_audio else None)
-        if need_launchd or args.bluetooth or need_bt_audio:
-            ensure_os_assets(unixnu, device, args.os, plist_path, bluetoothd_path, bt_audio_path, args.keep_dmg, mod, work)
+        appsync_os_root = ((args.os_appsync_root.expanduser().resolve() if args.os_appsync_root else (work / 'os-appsync'))
+                           if need_appsync else None)
+        if need_launchd or args.bluetooth or need_bt_audio or need_appsync:
+            ensure_os_assets(unixnu, device, args.os, plist_path, bluetoothd_path, bt_audio_path, appsync_os_root, args.keep_dmg, mod, work)
 
         candidate_addon = work / 'gpuaddon.bin'
         subprocess.run(
@@ -1064,7 +1102,32 @@ def main():
                 check=True,
             )
             candidate_addon = bt_cache_addon
-        hashes = mod.addon_hashes(candidate_addon, work / 'addon', system_bundles=system_bundles)
+        if need_appsync:
+            appsync_dir = work / 'appsync'
+            subprocess.run(
+                [sys.executable, str(device / 'scripts/build-appsync.py'),
+                 '--unixnu', str(unixnu), '--os-root', str(appsync_os_root), '--output', str(appsync_dir)],
+                cwd=device,
+                check=True,
+            )
+            appsync_report = json.loads((appsync_dir / 'report.json').read_text())
+            appsync_dirs = []
+            for prefix, relative in appsync_report['directories'].items():
+                appsync_dirs += [prefix, str(appsync_dir / relative)]
+            appsync_addon = work / 'gpuaddon-appsync.bin'
+            subprocess.run(
+                [sys.executable, str(unixnu / 'scripts/addon-add-dir.py'),
+                 str(candidate_addon), str(appsync_addon), *appsync_dirs],
+                cwd=unixnu,
+                check=True,
+            )
+            system_executables.update(appsync_report.get('system_executables', {}))
+            candidate_addon = appsync_addon
+        hashes = mod.addon_hashes(
+            candidate_addon, work / 'addon',
+            system_bundles=system_bundles,
+            system_executables=system_executables or None,
+        )
         if not hashes:
             raise SystemExit('No verified executable CDHashes extracted from GPU addon')
         candidate_trust = work / 'owner-trust.bundle'
@@ -1092,8 +1155,10 @@ def main():
         report['audio_hal'] = audio_report
     if bluetooth_report is not None:
         report['bluetooth'] = bluetooth_report
+    if appsync_report is not None:
+        report['appsync'] = appsync_report
     out_addon.with_suffix('.json').write_text(json.dumps(report, indent=2) + '\n')
-    print(f'PASS: fuxi GPU+WiFi+Audio+BT addon ({out_addon.stat().st_size} bytes) + owner trust ({len(hashes)} CDHashes)')
+    print(f'PASS: fuxi GPU+WiFi+Audio+BT+AppSync addon ({out_addon.stat().st_size} bytes) + owner trust ({len(hashes)} CDHashes)')
 
 
 if __name__ == '__main__':

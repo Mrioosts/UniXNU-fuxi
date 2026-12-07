@@ -50,7 +50,7 @@ static const char *const kWatchedProcs[FUXI_WATCHED] = {
 	"kbd",
 	"Spotlight",
 	"Preferences",
-	"wifid",
+	"audiomxd",
 	"iconservicesagent",
 };
 
