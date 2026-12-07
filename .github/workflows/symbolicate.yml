@@ -212,63 +212,58 @@ jobs:
                   raw = va_bin.read_bytes()
                   segs = parse_macho_segments(raw)
                   stubs = parse_stubs(va_bin)
-                  print(f'=== 0. Parsed {len(stubs)} stubs ===', flush=True)
-                  for a in (0x55f6cc, 0x55f95c, 0x55f96c, 0x55f9dc, 0x55f9ec, 0x55fdbc, 0x55fddc, 0x56023c, 0x55fabc):
-                      print(f'  stub {hex(a)} = {stubs.get(a, "UNKNOWN")}', flush=True)
-
-                  # 1. List ALL HAL plug-ins on V57AP OS image
-                  print('\n=== 1. V57AP HAL Plug-In directories ===', flush=True)
-                  for rel in ('System/Library/Audio/Plug-Ins/HAL', 'Library/Audio/Plug-Ins/HAL'):
+                  # 0. Dump Virtual ProductID table at 0x617394[0..5] and ALL Audio Tunings directories
+                  print('=== 0. Virtual ProductID table 0x617394[0..5] & Tunings dirs ===', flush=True)
+                  fo_tbl = va_to_foff(segs, 0x617394)
+                  if fo_tbl is not None:
+                      vals = struct.unpack_from('<6I', raw, fo_tbl)
+                      for idx, v in enumerate(vals):
+                          print(f'  DeviceClass {idx+1} -> ProductID = {v} (0x{v:x})', flush=True)
+                  for rel in ('Library/Audio', 'System/Library/Audio/Tunings'):
                       d = os_mp / rel
                       if d.is_dir():
-                          print(f'  /{rel}: {sorted(p.name for p in d.iterdir())}', flush=True)
+                          entries = sorted(d.iterdir())
+                          print(f'  /{rel}: {[p.name for p in entries]}', flush=True)
+                          for sub in entries:
+                              if sub.is_dir():
+                                  kids = sorted(p.name for p in sub.iterdir())
+                                  print(f'    /{rel}/{sub.name}: {kids[:60]}', flush=True)
 
-                  # 2. Find EVERY reference to 0x39e740 (block calling DeferredInitialization 0x3b0988)
-                  print('\n=== 2. Who schedules 0x39e740 (DeferredInitialization block)? ===', flush=True)
-                  xrefs_39e740 = scan_adrp_xrefs(raw, segs, {0x39e740: 'DeferredInit_block'})
-                  print(f'  ADRP+ADD xrefs to 0x39e740: {[hex(pc) for pc, _, _ in xrefs_39e740]}', flush=True)
-                  # Also scan raw binary for 32-bit low offset 0x0039e740 in data segments (arm64e chained auth pointers)
-                  data_hits = []
-                  needle = struct.pack('<I', 0x39e740)
-                  pos = 0
-                  while True:
-                      idx = raw.find(needle, pos)
-                      if idx < 0:
-                          break
-                      va = foff_to_va(segs, idx)
-                      if va is not None:
-                          data_hits.append(va)
-                      pos = idx + 4
-                  print(f'  Data ptr hits for 0x39e740: {[hex(v) for v in data_hits]}', flush=True)
-                  for pc, _, _ in xrefs_39e740[:6]:
-                      disasm_range(va_bin, raw, segs, stubs, max(0x2408, pc - 0x160), pc + 0x100, f'caller of 0x39e740 @{hex(pc)}')
-                  for dva in data_hits[:4]:
-                      # Check ADRP+ADD xrefs to block literal / descriptor around dva
-                      cand = {dva - off: f'blk@{hex(dva-off)}' for off in (0, 8, 16, 24)}
-                      bx = scan_adrp_xrefs(raw, segs, cand)
-                      print(f'  ADRP xrefs to data block around {hex(dva)}: {[(hex(p), s) for p, _, s in bx]}', flush=True)
-                      for p, _, s in bx[:4]:
-                          disasm_range(va_bin, raw, segs, stubs, max(0x2408, p - 0x180), p + 0x120, f'schedule {s} @{hex(p)}')
+                  # 1. Disassemble GetProductType defaults override (0x31b600..0x31b7fc) and ProductIsVirtual (0x168b8..0x16940)
+                  print('\n=== 1. GetProductType defaults override & ProductIsVirtual ===', flush=True)
+                  disasm_range(va_bin, raw, segs, stubs, 0x31b600, 0x31b7fc, 'GetProductType prologue & defaults key')
+                  disasm_range(va_bin, raw, segs, stubs, 0x168b8, 0x16940, 'ProductIsVirtual 0x168b8')
 
-                  # 3. Disassemble DeferredInitialization() iOS path (0x3b156c..0x3b1e40) with resolved stubs
-                  print('\n=== 3. DeferredInitialization iOS path (0x3b156c..0x3b1e40) ===', flush=True)
-                  disasm_range(va_bin, raw, segs, stubs, 0x3b156c, 0x3b1e40, 'DeferredInit iOS path')
+                  # 2. Disassemble DeferredInitialization core (0x3b0cb0..0x3b156c) & tail (0x3b1e00..0x3b2a90)
+                  print('\n=== 2. DeferredInitialization core (0x3b0cb0..0x3b156c) ===', flush=True)
+                  disasm_range(va_bin, raw, segs, stubs, 0x3b0cb0, 0x3b156c, 'DeferredInit core')
+                  print('\n=== 3. DeferredInitialization tail (0x3b1e00..0x3b2a90) ===', flush=True)
+                  disasm_range(va_bin, raw, segs, stubs, 0x3b1e00, 0x3b2a90, 'DeferredInit tail')
 
-                  # 4. Disassemble GetProductType entry (0x31b700..0x31b9a0) and VirtualAudio Initialize (0x39e000..0x39e658)
-                  print('\n=== 4. GetProductType entry (0x31b700..0x31b9a0) & VirtualAudio Initialize tail (0x39e100..0x39e658) ===', flush=True)
-                  disasm_range(va_bin, raw, segs, stubs, 0x31b700, 0x31b9a0, 'GetProductType entry')
-                  disasm_range(va_bin, raw, segs, stubs, 0x39e100, 0x39e658, 'VirtualAudio Initialize tail')
-
-                  # 5. Symbolicate audiomxd tid=655 hot PC (unslid 0x289a81a7c) in dyld_shared_cache_arm64e
-                  print('\n=== 5. Symbolicate audiomxd hot PC 0x289a81a7c ===', flush=True)
-                  dsc = os_mp / 'System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e'
-                  if not dsc.is_file():
-                      dsc = os_mp / 'System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e'
-                  if dsc.is_file():
-                      p = subprocess.run(['ipsw', 'dyld', 'a2s', str(dsc), '0x289a81a7c'], text=True, capture_output=True)
-                      print((p.stdout or p.stderr).strip(), flush=True)
-                  else:
-                      print('  dyld_shared_cache_arm64e not in OS dmg (in SystemCryptex)', flush=True)
+                  # 4. Also check 0x3b1d50..0x3b1e00 callees (0x5bf8c, 0x1624e4, 0x428d0, 0xc2f94, 0x91800) string xrefs
+                  print('\n=== 4. String xrefs in DeferredInit route-setup callees ===', flush=True)
+                  for name, lo, hi in [
+                      ('0x5bf8c', 0x5bf8c, 0x5c300),
+                      ('0x1624e4', 0x1624e4, 0x162b00),
+                      ('0x428d0', 0x428d0, 0x42f00),
+                      ('0xc2f94', 0xc2f94, 0xc3600),
+                      ('0x91800', 0x91800, 0x92200),
+                  ]:
+                      print(f'  -- {name} ({hex(lo)}..{hex(hi)}) --', flush=True)
+                      p = subprocess.run(['xcrun', 'objdump', '--disassemble',
+                                          f'--start-address={hex(lo)}', f'--stop-address={hex(hi)}', str(va_bin)],
+                                         text=True, capture_output=True)
+                      pages = {}
+                      for line in p.stdout.splitlines():
+                          m_a = re.search(r'adrp\s+(x\d+),\s+0x([0-9a-fA-F]+)', line)
+                          if m_a:
+                              pages[m_a.group(1)] = int(m_a.group(2), 16)
+                          m_r = re.search(r'(?:add|ldr)\s+(?:x\d+),\s+\[?(x\d+),\s+#0x([0-9a-fA-F]+)\]?', line)
+                          if m_r and m_r.group(1) in pages:
+                              va = pages[m_r.group(1)] + int(m_r.group(2), 16)
+                              cs = read_cstr_at_va(raw, segs, va)
+                              if cs and len(cs) >= 4:
+                                  print(f'    {line.strip()}  ;; "{cs[:120]}"', flush=True)
               finally:
                   subprocess.run(['hdiutil', 'detach', os_dev], capture_output=True)
                   if os_dmg.is_file():
