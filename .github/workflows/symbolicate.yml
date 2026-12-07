@@ -27,7 +27,7 @@ jobs:
       - name: tools
         run: |
           brew install blacktop/tap/ipsw
-      - name: disassemble VirtualAudio DeferredInit, GetProductType, and HAL DeviceFactory
+      - name: disassemble VirtualAudio DeferredInit callers, body, ProductIsVirtual, and stubs
         working-directory: UniXNU-fuxi
         run: |
           python3 - <<'PY' | tee /tmp/v57ap-va-init.txt
@@ -94,7 +94,38 @@ jobs:
                   return s.decode('ascii')
               return None
 
-          def disasm_range(binary, raw, segs, start_va, stop_va, title):
+          def parse_stubs(binary):
+              stubs = {}
+              p = subprocess.run(['xcrun', 'objdump', '--macho', '--disassemble', '--section=__TEXT,__stubs', str(binary)],
+                                 text=True, capture_output=True)
+              cur_addr = None
+              for line in p.stdout.splitlines():
+                  m_sym = re.search(r'symbol stub for:\s+(\S+)', line)
+                  if m_sym and cur_addr is not None:
+                      stubs[cur_addr] = m_sym.group(1)
+                      cur_addr = None
+                      continue
+                  m_a = re.match(r'^([0-9a-fA-F]{16}):', line)
+                  if m_a and cur_addr is None:
+                      cur_addr = int(m_a.group(1), 16)
+                  m_inline = re.search(r'^([0-9a-fA-F]{16}).*symbol stub for:\s+(\S+)', line)
+                  if m_inline:
+                      stubs[int(m_inline.group(1), 16)] = m_inline.group(2)
+              # Also parse via otool -tv __TEXT __stubs if objdump didn't annotate
+              if not stubs:
+                  p2 = subprocess.run(['xcrun', 'otool', '-tvV', '-s', '__TEXT', '__stubs', str(binary)],
+                                      text=True, capture_output=True)
+                  cur = None
+                  for line in p2.stdout.splitlines():
+                      m1 = re.match(r'^([0-9a-fA-F]{16})\s', line)
+                      if m1:
+                          cur = int(m1.group(1), 16)
+                      m2 = re.search(r'symbol stub for:\s+(\S+)', line)
+                      if m2 and cur is not None:
+                          stubs[cur] = m2.group(1)
+              return stubs
+
+          def disasm_range(binary, raw, segs, stubs, start_va, stop_va, title):
               print(f'\n--- DISASM {title} ({hex(start_va)}..{hex(stop_va)}) ---', flush=True)
               p = subprocess.run([
                   'xcrun', 'objdump', '--disassemble',
@@ -112,7 +143,12 @@ jobs:
                       va = pages[m_ref.group(1)] + int(m_ref.group(2), 16)
                       cs = read_cstr_at_va(raw, segs, va)
                       if cs and len(cs) >= 3:
-                          note = f'  ;; {hex(va)} "{cs[:130]}"'
+                          note = f'  ;; {hex(va)} "{cs[:120]}"'
+                  m_bl = re.search(r'\bbl\s+0x([0-9a-fA-F]+)', line)
+                  if m_bl:
+                      tgt = int(m_bl.group(1), 16)
+                      if tgt in stubs:
+                          note += f'  ;; STUB {stubs[tgt]}'
                   print(line + note, flush=True)
 
           def find_str_vas(raw, segs, patterns):
@@ -126,19 +162,20 @@ jobs:
                           s1 = m.end()
                       va = foff_to_va(segs, s0)
                       if va is not None and va not in out:
-                          s = raw[s0:s1].decode('utf-8', 'replace')
-                          out[va] = s
+                          out[va] = raw[s0:s1].decode('utf-8', 'replace')
               return out
 
-          def scan_adrp_xrefs(raw, segs, target_vas):
+          def scan_adrp_xrefs(raw, segs, target_vas, lo_va=None, hi_va=None):
               text_seg = next(s for s in segs if s[0] == '__TEXT')
               _, vm0, _, fo0, fsz0 = text_seg
               code_len = min(fsz0, len(raw) - fo0)
+              start_off = fo0 if lo_va is None else max(fo0, fo0 + (lo_va - vm0))
+              end_off = fo0 + code_len - 8 if hi_va is None else min(fo0 + code_len - 8, fo0 + (hi_va - vm0))
               by_page = {}
               for sva in target_vas:
                   by_page.setdefault(sva & ~0xfff, []).append(sva)
               xrefs = []
-              for off in range(fo0, fo0 + code_len - 8, 4):
+              for off in range(start_off, end_off, 4):
                   w = struct.unpack_from('<I', raw, off)[0]
                   if (w & 0x9f000000) != 0x90000000:
                       continue
@@ -161,6 +198,23 @@ jobs:
                               break
               return xrefs
 
+          def scan_bl_callers(raw, segs, target_va):
+              text_seg = next(s for s in segs if s[0] == '__TEXT')
+              _, vm0, _, fo0, fsz0 = text_seg
+              code_len = min(fsz0, len(raw) - fo0)
+              callers = []
+              for off in range(fo0, fo0 + code_len, 4):
+                  w = struct.unpack_from('<I', raw, off)[0]
+                  if (w & 0x7c000000) != 0x14000000:
+                      continue
+                  imm26 = w & 0x03ffffff
+                  if imm26 & (1 << 25):
+                      imm26 -= (1 << 26)
+                  pc = vm0 + (off - fo0)
+                  if pc + (imm26 << 2) == target_va:
+                      callers.append((pc, 'bl' if (w >> 31) else 'b'))
+              return callers
+
           with tempfile.TemporaryDirectory(prefix='fuxi-va-init-') as td:
               td = Path(td)
               os_dmg = src.disk_image('OS')
@@ -170,110 +224,88 @@ jobs:
               os_mp = td / 'os'
               os_dev = attach_dmg(os_dmg, os_mp)
               try:
-                  va_plugin = os_mp / 'Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin'
-                  va_bin = va_plugin / 'VirtualAudio'
+                  va_bin = os_mp / 'Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio'
                   raw = va_bin.read_bytes()
                   segs = parse_macho_segments(raw)
+                  stubs = parse_stubs(va_bin)
+                  print(f'=== 0. Parsed {len(stubs)} stubs ===', flush=True)
+                  for a in (0x55f6cc, 0x55f95c, 0x55f96c, 0x55fddc, 0x56023c):
+                      print(f'  stub {hex(a)} = {stubs.get(a, "UNKNOWN")}', flush=True)
 
-                  print('=== 1. VirtualAudio.plugin Info.plist & FeatureFlags ===', flush=True)
-                  for pp in (va_plugin / 'Info.plist', os_mp / 'System/Library/FeatureFlags/Domain/VirtualAudio.plist'):
-                      if pp.is_file():
-                          print(f'  {pp.relative_to(os_mp)}: {plistlib.loads(pp.read_bytes())}', flush=True)
+                  # 1. Exact start of DeferredInitialization (before 0x3b0994) and ALL its callers!
+                  print('\n=== 1. DeferredInitialization prologue & callers ===', flush=True)
+                  disasm_range(va_bin, raw, segs, stubs, 0x3b0978, 0x3b09a4, 'DeferredInit entry')
+                  # Find pacibsp (0xd503237f) in 0x3b0960..0x3b0994
+                  fo_base = va_to_foff(segs, 0x3b0960)
+                  def_entry = None
+                  for va in range(0x3b0994, 0x3b0950, -4):
+                      if struct.unpack_from('<I', raw, va_to_foff(segs, va))[0] == 0xd503237f:
+                          def_entry = va
+                          break
+                  print(f'  DeferredInit pacibsp entry = {hex(def_entry) if def_entry else None}', flush=True)
+                  if def_entry:
+                      callers = scan_bl_callers(raw, segs, def_entry)
+                      print(f'  Direct b/bl callers ({len(callers)}): {[(hex(c), k) for c, k in callers]}', flush=True)
+                      for c, k in callers[:8]:
+                          disasm_range(va_bin, raw, segs, stubs, max(0x2408, c - 0x100), c + 0x60, f'caller {hex(c)} ({k})')
 
-                  print('\n=== 2. /Library/Audio/Tunings/AID8023 files ===', flush=True)
-                  aid = os_mp / 'Library/Audio/Tunings/AID8023'
-                  if aid.is_dir():
-                      files = sorted(p.relative_to(aid).as_posix() for p in aid.rglob('*') if p.is_file())
-                      print(f'  count={len(files)}: {files[:40]}', flush=True)
-
-                  # 3. Find ALL DeferredInitialization / InitializeState / GetProductType / IsAcousticIDHandled strings
-                  print('\n=== 3. VirtualAudio DeferredInit & AcousticID strings ===', flush=True)
-                  init_pats = [
-                      rb'[Dd]eferred[ _]?[Ii]nit[A-Za-z0-9 _:\-\'%()\[\]]*',
-                      rb'PlugInInitializeState[A-Za-z0-9_:]*',
-                      rb'Initialization state[A-Za-z0-9 _:\-\'%()]*',
-                      rb'No Audio Device[A-Za-z0-9 _:\-\'%()]*',
-                      rb'Product with AcousticID[A-Za-z0-9 _:\-\'%()]*',
-                      rb'IsAcousticIDHandled[A-Za-z0-9 _:\-\'%()]*',
-                      rb'GetProductType[A-Za-z0-9 _:\-\'%()]*',
-                      rb'Device_Speaker_Aspen|Device_Codec_Aspen|Device_Thunderbolt_Aspen',
-                      rb'WaitFor[A-Za-z0-9_]*Device[A-Za-z0-9_]*',
-                      rb'CreateDevice[A-Za-z0-9_]*',
-                      rb'AddDevice[A-Za-z0-9_]*',
-                      rb'Unknown transport type[A-Za-z0-9 _:\-\'%()]*',
-                      rb'Unsupported transport[A-Za-z0-9 _:\-\'%()]*',
-                      rb'transport type[A-Za-z0-9 _:\-\'%()]*',
-                      rb'Speaker[A-Za-z0-9_]*UID|BuiltIn[A-Za-z0-9_]*UID|Codec[A-Za-z0-9_]*UID',
+                  # 2. Activation Device / DeferredInit trigger strings & xrefs
+                  print('\n=== 2. Activation Device & Init Trigger Strings ===', flush=True)
+                  act_pats = [
+                      rb'Activation[ _]?Device[A-Za-z0-9 _:\-\'%()]*',
+                      rb'mActivationDevice[A-Za-z0-9_]*',
+                      rb'[Aa]ctivation[A-Za-z0-9 _:\-\'%()]*[Dd]evice[A-Za-z0-9 _:\-\'%()]*',
+                      rb'[Tt]ime[d ]*out[A-Za-z0-9 _:\-\'%()]*[Ii]nit[A-Za-z0-9 _:\-\'%()]*',
+                      rb'[Ww]aiting for[A-Za-z0-9 _:\-\'%()]*',
+                      rb'ProductIsVirtual[A-Za-z0-9 _:\-\'%()]*',
+                      rb'BuiltInSpeakerDevice|SpeakerDevice|CodecDevice',
+                      rb'Device_Speaker_Aspen|Device_Codec_Aspen',
                   ]
-                  svas = find_str_vas(raw, segs, init_pats)
-                  for va, s in sorted(svas.items()):
-                      if len(s) < 220:
+                  asvas = find_str_vas(raw, segs, act_pats)
+                  for va, s in sorted(asvas.items()):
+                      if len(s) < 200:
                           print(f'  {hex(va)}: {s}', flush=True)
-
-                  # 4. Xrefs to DeferredInit, AcousticID, transport type, and Device_Thunderbolt_Aspen
-                  print('\n=== 4. Xrefs to Init / AcousticID / Transport ===', flush=True)
-                  key_vas = {
-                      va: s for va, s in svas.items()
-                      if any(k in s for k in (
-                          'Deferred', 'deferred', 'Initialization state',
-                          'AcousticID', 'GetProductType', 'transport type', 'Transport',
-                          'No Audio Device', 'Waiting for', 'Device_Thunderbolt_Aspen',
-                      )) and 'mDeferredInitializationState !=' not in s
-                  }
-                  xrefs = scan_adrp_xrefs(raw, segs, key_vas)
-                  for pc, sva, s in xrefs[:60]:
-                      print(f'  code={hex(pc)} -> "{s[:140]}"', flush=True)
-
-                  # Disassemble GetProductType / IsAcousticIDHandled + DeferredInit + transport switch
-                  text_seg = next(s for s in segs if s[0] == '__TEXT')
-                  _, vm0, _, fo0, fsz0 = text_seg
+                  axrefs = scan_adrp_xrefs(raw, segs, asvas)
+                  print(f'  Activation/Trigger xrefs ({len(axrefs)}):', flush=True)
+                  for pc, sva, s in axrefs[:50]:
+                      print(f'    code={hex(pc)} -> "{s[:120]}"', flush=True)
                   shown = set()
-                  for pc, sva, s in xrefs:
-                      if any(k in s for k in ('Deferred', 'deferred', 'Initialization state', 'AcousticID', 'GetProductType', 'transport type', 'No Audio Device')):
+                  for pc, sva, s in axrefs:
+                      if any(k in s for k in ('Activation', 'Waiting for', 'timed out', 'Timed out', 'BuiltInSpeakerDevice', 'SpeakerDevice')):
                           b = pc & ~0x3ff
-                          if b in shown or len(shown) >= 14:
+                          if b in shown or len(shown) >= 6:
                               continue
                           shown.add(b)
-                          disasm_range(va_bin, raw, segs, max(vm0, pc - 0xa0), pc + 0x160, f'xref "{s[:65]}"')
+                          disasm_range(va_bin, raw, segs, stubs, max(0x2408, pc - 0xa0), pc + 0xc0, f'act "{s[:55]}"')
 
-                  # 5. Find exact switch/cmp on FourCC 'bltn' (0x626c746e) and 'thun' (0x7468756e) in __TEXT!
-                  print('\n=== 5. FourCC bltn (0x626c746e) & thun (0x7468756e) sites ===', flush=True)
-                  code_len = min(fsz0, len(raw) - fo0)
-                  fourcc_hits = []
-                  for off in range(fo0, fo0 + code_len - 8, 4):
-                      w0 = struct.unpack_from('<I', raw, off)[0]
-                      w1 = struct.unpack_from('<I', raw, off + 4)[0]
-                      # movz wR, #lo16 followed by movk wR, #hi16, lsl #16
-                      if (w0 & 0xffe00000) == 0x52800000 and (w1 & 0xffe00000) == 0x72a00000 and (w0 & 0x1f) == (w1 & 0x1f):
-                          val = ((w0 >> 5) & 0xffff) | (((w1 >> 5) & 0xffff) << 16)
-                          if val in (0x626c746e, 0x7468756e, 0x73706b72, 0x6973706b):
-                              pc = vm0 + (off - fo0)
-                              fourcc_hits.append((pc, val))
-                  for pc, val in fourcc_hits[:30]:
-                      cc = val.to_bytes(4, 'big').decode('ascii', 'replace')
-                      print(f'  fourcc {cc!r} ({hex(val)}) at {hex(pc)}', flush=True)
-                  shown_cc = set()
-                  for pc, val in fourcc_hits:
-                      if val in (0x626c746e, 0x7468756e):
-                          b = pc & ~0x3ff
-                          if b in shown_cc or len(shown_cc) >= 8:
-                              continue
-                          shown_cc.add(b)
-                          cc = val.to_bytes(4, 'big').decode('ascii', 'replace')
-                          disasm_range(va_bin, raw, segs, max(vm0, pc - 0x60), pc + 0x100, f'fourcc {cc!r} @{hex(pc)}')
+                  # 3. Scan ALL string references inside DeferredInitialization iPhone path (0x3b156c..0x3b29d8)
+                  print('\n=== 3. All string xrefs inside DeferredInitialization (0x3b0980..0x3b2a90) ===', flush=True)
+                  text_seg = next(s for s in segs if s[0] == '__TEXT')
+                  _, vm0, _, fo0, fsz0 = text_seg
+                  pages = {}
+                  for va in range(0x3b0980, 0x3b2a90, 4):
+                      w = struct.unpack_from('<I', raw, fo0 + (va - vm0))[0]
+                      if (w & 0x9f000000) == 0x90000000:
+                          imm = (((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 0x3)
+                          if imm & (1 << 20):
+                              imm -= (1 << 21)
+                          pages[w & 0x1f] = (va & ~0xfff) + (imm << 12)
+                      elif (w & 0xffc00000) == 0x91000000:
+                          rn = (w >> 5) & 0x1f
+                          if rn in pages:
+                              tva = pages[rn] + ((w >> 10) & 0xfff)
+                              cs = read_cstr_at_va(raw, segs, tva)
+                              if cs and len(cs) >= 4 and cs not in ('VirtualAudio_PlugIn.mm',):
+                                  print(f'  {hex(va)} -> {hex(tva)} "{cs[:120]}"', flush=True)
 
-                  # 6. Find writes to [x*, #0x6c] in VirtualAudio_PlugIn range (0x2408..0x55000)
-                  print('\n=== 6. Stores to [x*, #0x6c] (mDeferredInitializationState) in 0x2408..0x55000 ===', flush=True)
-                  w6c = []
-                  for off in range(fo0 + 0x2408, min(fo0 + 0x55000, fo0 + code_len), 4):
-                      w = struct.unpack_from('<I', raw, off)[0]
-                      # str wRt, [xRn, #0x6c]: 0xb9006c00 mask 0xfffffc00 (imm12=0x1b -> 0x1b<<10 = 0x6c00)
-                      if (w & 0xfffffc00) == 0xb9006c00:
-                          pc = vm0 + (off - fo0)
-                          w6c.append(pc)
-                  print(f'  str [x*, #0x6c] hits ({len(w6c)}): {[hex(x) for x in w6c[:25]]}', flush=True)
-                  for pc in w6c[:8]:
-                      disasm_range(va_bin, raw, segs, max(vm0, pc - 0x60), pc + 0x40, f'store +0x6c @{hex(pc)}')
+                  # 4. PlatformUtilities_Aspen.mm: who jumps to 0x31bec8 (ProductIsVirtual) & what does 0x31ae50 do?
+                  print('\n=== 4. Branches to 0x31bec8 (ProductIsVirtual) & GetProductType (0x31b700..0x31b9a0, 0x31bb60..0x31bde8) ===', flush=True)
+                  disasm_range(va_bin, raw, segs, stubs, 0x31bb60, 0x31bde8, 'GetProductType mid (0x31bb60..0x31bde8)')
+                  disasm_range(va_bin, raw, segs, stubs, 0x31ae50, 0x31aff0, 'PlatformUtilities call_once 0x31ae50')
+
+                  # 5. DeviceFactory.cpp: what precedes 0x108bb4 (all transport registrations!)
+                  print('\n=== 5. DeviceFactory transport registration (0x1088a0..0x108bc0) ===', flush=True)
+                  disasm_range(va_bin, raw, segs, stubs, 0x1088a0, 0x108bc0, 'DeviceFactory pre-thun')
               finally:
                   subprocess.run(['hdiutil', 'detach', os_dev], capture_output=True)
                   if os_dmg.is_file():
