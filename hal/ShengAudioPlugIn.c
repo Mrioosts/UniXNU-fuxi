@@ -16,6 +16,7 @@
 #include <mach/mach_time.h>
 #include <mach/mach.h>
 #include <mach/thread_policy.h>
+#include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <math.h>
 #include <stddef.h>
@@ -41,6 +42,7 @@ static AudioServerPlugInHostRef gHost;
 static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_uint gRefs = 1;
 static atomic_uint gWaitThreadStarted = 0;
+static atomic_uint gVaProbeStarted = 0;
 static io_connect_t gConnect;
 static ShengAudioControl *gControl;
 static int16_t *gOut, *gIn;
@@ -107,6 +109,72 @@ static void setHostClock(void) {
     const kern_return_t r = IOConnectCallScalarMethod(gConnect, ShengAudioSetHostClock, &address, 1, NULL, NULL);
     diag->host_clock_result = r;
     diag->host_clock = (uint32_t)frequency();
+}
+
+static void sampleVirtualAudio(void) {
+    if (!gControl) return;
+    ShengAudioDiag *diag = (ShengAudioDiag *)((uint8_t *)gControl + SHENG_AUDIO_DIAG_OFFSET);
+    static const uint8_t kV57VaUuid[16] = {
+        0x67, 0x76, 0xa3, 0xc8, 0x2b, 0xff, 0x39, 0x18,
+        0x8f, 0xaa, 0x0a, 0x28, 0x40, 0x18, 0xeb, 0x88
+    };
+    const uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; ++i) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name || !strstr(name, "/VirtualAudio.plugin/VirtualAudio")) continue;
+        const struct mach_header_64 *hdr = (const struct mach_header_64 *)(const void *)_dyld_get_image_header(i);
+        if (!hdr || hdr->magic != MH_MAGIC_64) {diag->va_state = 1u; return;}
+        const intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+        const struct load_command *lc = (const struct load_command *)(hdr + 1);
+        int uuid_ok = 0;
+        const uint8_t *va_data = NULL;
+        for (uint32_t c = 0; c < hdr->ncmds; ++c, lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize)) {
+            if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(struct uuid_command)) {
+                const struct uuid_command *uc = (const struct uuid_command *)lc;
+                if (memcmp(uc->uuid, kV57VaUuid, sizeof kV57VaUuid) == 0) uuid_ok = 1;
+            } else if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+                const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+                if (!strcmp(seg->segname, "__DATA") && seg->vmaddr == 0x750000ull && seg->vmsize >= 0x10000ull)
+                    va_data = (const uint8_t *)(uintptr_t)(seg->vmaddr + (uint64_t)slide);
+            }
+        }
+        if (!uuid_ok || !va_data) {diag->va_state = 1u; return;}
+        const uint8_t virt = *(const volatile uint8_t *)(va_data + 0x4610u);
+        const uint8_t virt_g = *(const volatile uint8_t *)(va_data + 0x4618u);
+        const uint32_t pid = *(const volatile uint32_t *)(va_data + 0x44d0u);
+        const uint8_t pid_g = *(const volatile uint8_t *)(va_data + 0x44d8u);
+        const uint32_t aid = *(const volatile uint32_t *)(va_data + 0x45e0u);
+        const uint8_t hdm_g = *(const volatile uint8_t *)(va_data + 0x2d48u);
+        const uint32_t hdm_devs = (uint32_t)(*(const volatile uint64_t *)(va_data + 0x2d20u));
+        const uint32_t hdm_flt = *(const volatile uint32_t *)(va_data + 0x2d28u);
+        const uint64_t pm_ptr = *(const volatile uint64_t *)(va_data + 0x34b8u);
+        const uint64_t def_once = *(const volatile uint64_t *)(va_data + 0xe900u);
+        uint32_t flags = 0;
+        if (virt) flags |= 1u << 0;
+        if (virt_g & 1u) flags |= 1u << 1;
+        if (pid_g & 1u) flags |= 1u << 2;
+        if (hdm_g & 1u) flags |= 1u << 3;
+        if (pm_ptr) flags |= 1u << 4;
+        if (def_once == ~(uint64_t)0) flags |= 1u << 5;
+        diag->va_flags = flags;
+        diag->va_pid = pid;
+        diag->va_aid = aid;
+        diag->va_hdm_filter = hdm_flt;
+        diag->va_hdm_devs = hdm_devs;
+        diag->va_state = 2u;
+        return;
+    }
+}
+
+static void *vaProbeThread(void *unused) {
+    (void)unused;
+    for (unsigned i = 0; i < 15u; ++i) {
+        usleep(2000000);
+        pthread_mutex_lock(&gLock);
+        sampleVirtualAudio();
+        pthread_mutex_unlock(&gLock);
+    }
+    return NULL;
 }
 
 static void *waitForServiceThread(void *unused) {
@@ -185,6 +253,10 @@ static OSStatus Initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRe
     if (connected && atomic_exchange(&gWaitThreadStarted, 1u) == 0u) {
         pthread_t th;
         if (pthread_create(&th, NULL, waitForServiceThread, NULL) == 0) pthread_detach(th);
+    }
+    if (atomic_exchange(&gVaProbeStarted, 1u) == 0u) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, vaProbeThread, NULL) == 0) pthread_detach(th);
     }
     return 0;
 }

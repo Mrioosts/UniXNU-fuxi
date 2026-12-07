@@ -75,7 +75,19 @@ typedef struct {
      * constant was not found, else the kernel's return). */
     volatile uint32_t host_clock;
     volatile int32_t host_clock_result;
+    /* fuxi: live VirtualAudio.plugin state sampled in-process by ShengAudioPlugIn (UUID-guarded for V57AP 24A446). */
+    volatile uint32_t va_state;                   /* 0=not found, 1=uuid/layout mismatch, 2=V57AP 24A446 matched */
+    volatile uint32_t va_flags;                   /* bit0=virt, bit1=virt_g, bit2=pid_g, bit3=hdm_g, bit4=pm_ok, bit5=definit_done */
+    volatile uint32_t va_pid;                     /* gProductType (+0x7544d0) */
+    volatile uint32_t va_aid;                     /* gAcousticID (+0x7545e0) */
+    volatile uint32_t va_hdm_filter;              /* HALDeviceManager.mDeviceFilter (+0x752d28) */
+    volatile uint32_t va_hdm_devs;                /* HALDeviceManager.mCachedDevices.size() (+0x752d20) */
 } ShengAudioDiag;
+#if defined(__cplusplus)
+static_assert(sizeof(ShengAudioDiag) <= 512u, "ShengAudioDiag overlaps ShengAudioTrace");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(ShengAudioDiag) <= 512u, "ShengAudioDiag overlaps ShengAudioTrace");
+#endif
 /* After it, every distinct property access in the order the audio server made it: selector, then object << 24 | scope's first byte << 16 |
  * kind (1 set, 0 get) | 2 if it failed. */
 #define SHENG_AUDIO_TRACE_OFFSET 2560u
