@@ -1930,11 +1930,11 @@ void gpuDcvsThread(void *, wait_result_t) {
     nanoseconds_to_absolutetime((uint64_t)bootArg("gpu-dcvs-boost-ms", 300) * 1000000, &boostAbs);
     nanoseconds_to_absolutetime(50000000ull, &wakeAbs);
     uint32_t touches = &native_hid_input_events ? native_hid_input_events[6] : 0;
-    bool idle = false;
+    bool idle = false, idlePoll = false;
     const bool tracePerf=bootArg("gpu-perf",0)==1;unsigned perfTick=0;
     for (;;) {
         const bool dispOn = __atomic_load_n(&gGpuDisplayPowered, __ATOMIC_ACQUIRE);
-        IOSleep(dispOn ? 16 : 200);
+        IOSleep(dispOn ? (idlePoll ? 48 : 16) : 200);
         const uint64_t busy = gpuBusyTicks(), t = mach_absolute_time();
         if(tracePerf && !(++perfTick&1))gpuPerfTick(busy);
         uint64_t ns = 0;
@@ -2024,6 +2024,7 @@ void gpuDcvsThread(void *, wait_result_t) {
             else native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1;
             down = 0;
         }
+        idlePoll = dispOn && idle && cur == floor && t >= touchEnd && t >= wakeEnd;
         if (winNs >= 10000000000ull) {
             native_gpu_dcvs[4] = (uint32_t)(winBusy * 100 / winNs);
             for (unsigned l = 1; l <= kGpuTop; ++l) {native_gpu_dcvs[4 + l] = (uint32_t)(atLevel[l] * 100 / winNs); atLevel[l] = 0;}

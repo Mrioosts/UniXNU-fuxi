@@ -527,7 +527,7 @@ static void touchThread(void *, wait_result_t) {
         for (;;) {
             native_touch_loop_step = 1;
             if (irqArmed) {
-                const uint32_t waitMs = native_touch_contacts ? 16u : 100u;
+                const uint32_t waitMs = native_touch_contacts ? 16u : 500u;
                 assert_wait_timeout((event_t)&gTouchIrqEvents, THREAD_UNINT, waitMs, kMillisecondScale);
                 if (gTouchIrqEvents != seen || lineLow(*s)) clear_wait(current_thread(), THREAD_AWAKENED);
                 else if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) ++s->idleWakes;

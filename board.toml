@@ -107,17 +107,6 @@ loader = "firmware"
 title = "UniXNU"
 panic_screen = true
 text_fixups = [
-  # V57AP (iPhone 17) VirtualAudio (24A446): bypass closed-loop HAL Speaker Protection checks
-  # (fuxi has no Apple AOP / Thiele-Small data) in Playback (0x1460b4), PlaybackAndRecord
-  # (0x10e6e4), Broadcast (0x35ae74), the Playback kHardwareOnlyReadOnly volume-mode precondition
-  # check (0x1464e0, which otherwise throws inside DeferredInitialization initial route setup and
-  # leaves mDeferredInitializationState stuck at 1), and the Device_Speaker_Aspen std::terminate
-  # audit (0x173350).
-  "VirtualAudio,1460b4,73170036,1f2003d5",
-  "VirtualAudio,10e6e4,000600b7,30000014",
-  "VirtualAudio,35ae74,c0010036,1f2003d5",
-  "VirtualAudio,1464e0,81870054,1f2003d5",
-  "VirtualAudio,173350,801d0035,1f2003d5",
   # V57AP (iPhone 17) QuartzCore -[CASecureIndicatorLayer _copyRenderLayer:layerFlags:commitFlags:]
   # (VA 0x18456f058, dyld_shared_cache_arm64e.01+0x416f058): change b.ne +0x44 (21020054) to
   # unconditional b +0x44 (11000014) so SpringBoard skips Apple Exclave/SIL indicator-name

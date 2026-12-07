@@ -74,12 +74,11 @@ amfi-only-platform-code = 1
 [adt.product.bytes]
 "product-id" = "17af4e7fd5db10aeff272d7e6f43e9e8cb96c1ad"
 
-# /product/audio acoustic-id (MobileGestalt AcousticID): VirtualAudio loads
-# /System/Library/Audio/Tunings/AID<n>/VAD/graph_configurations.plist; without it
-# AcousticID answers 0 (AID0 does not exist) and VirtualAudio stays uninitialized.
-# 24A446 OS volume ships AID8023.
-[adt.product.audio.u32]
-"acoustic-id" = 8023
+# Do NOT set [adt.product.audio.u32] "acoustic-id": matching UniXNU-sheng
+# (ipados-27.0.1-24A446), leaving AcousticID = 0 keeps VirtualAudio in
+# ProductID::Unknown mode so it accepts ShengAudioDevice (Thunderbolt transport)
+# with 1 output + 1 input port instead of requiring iPhone 17 AID8023 built-in
+# Speaker/HPMic/AOP/Exclave hardware properties.
 
 [payload.adt]
 "chip_id" = "8150"

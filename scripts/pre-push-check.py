@@ -89,8 +89,8 @@ def check_configs():
             if not re.fullmatch(r'[0-9a-f]{64}', entry.get('sha256', '')) or entry.get('bytes', 0) <= 0:
                 raise CheckFailure(f'Invalid manifest entry {name} in {mf}')
 
-    if profile.get('adt', {}).get('product', {}).get('audio', {}).get('u32', {}).get('acoustic-id') != 8023:
-        raise CheckFailure('profile.toml missing [adt.product.audio.u32] acoustic-id = 8023')
+    if 'acoustic-id' in profile.get('adt', {}).get('product', {}).get('audio', {}).get('u32', {}):
+        raise CheckFailure('profile.toml must NOT set [adt.product.audio.u32] acoustic-id (breaks VirtualAudio Thunderbolt routing on ShengAudioDevice)')
 
     hal_plist_path = DEVICE / 'hal/Info.plist'
     hal_src_path = DEVICE / 'hal/ShengAudioPlugIn.c'
@@ -108,6 +108,8 @@ def check_configs():
         raise CheckFailure(f'hal/ShengAudioPlugIn.c missing factory function {fac_sym}')
     if '#include <CoreAudio/AudioServerPlugIn.h>' not in hal_src:
         raise CheckFailure('hal/ShengAudioPlugIn.c must include official <CoreAudio/AudioServerPlugIn.h> (no hand-written ABI constants)')
+    if 'kAudioDeviceTransportTypeThunderbolt' not in hal_src:
+        raise CheckFailure('hal/ShengAudioPlugIn.c must expose kAudioDeviceTransportTypeThunderbolt for VirtualAudio driver-device routing')
 
     print(f'  OK: kernel_args={len(cmdline)}/1000 B, {len(board["payload"].get("text_fixups", []))} text_fixups, manifests & HAL plist valid')
 
