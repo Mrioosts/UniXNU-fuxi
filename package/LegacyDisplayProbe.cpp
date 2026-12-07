@@ -84,6 +84,7 @@ extern "C" void fuxi_stall_diag_tick(unsigned sec);
 extern "C" {extern volatile uint32_t native_wifi_stats[29]; extern volatile uint32_t native_wifi_ep[16]; extern volatile uint32_t native_wifi_mhi[16];}
 extern "C" volatile uint32_t native_touch_contacts, native_touch_hid_reports, native_touch_irq_stats[4];
 extern "C" volatile int native_touch_last_x, native_touch_last_y;
+extern "C" volatile int32_t native_haptics_stats[10];
 
 static IOService *pendingLegacyDisplay;
 static IOService *activeGOPPresenter, *activeGOPNub;
@@ -692,10 +693,11 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
                (int)native_wifi_mhi[0], native_wifi_mhi[1], native_wifi_mhi[3], native_wifi_mhi[4], native_wifi_mhi[5],
                native_wifi_mhi[6], native_wifi_mhi[7], native_wifi_mhi[8]);
         const volatile uint32_t *d = native_legacy_direct;
-        printf("[fuxi-snap-io t=%us] touch n=%u raw=(%d,%d) hid=%u irq=%u/%u | dpu flips=%u fence=%u(max=%uus to=%u slow=%u)\n",
+        printf("[fuxi-snap-io t=%us] touch n=%u raw=(%d,%d) hid=%u irq=%u/%u | dpu flips=%u fence=%u(max=%uus to=%u slow=%u) | hap=%d(%d/%d)\n",
                sec, native_touch_contacts, native_touch_last_x, native_touch_last_y,
                native_touch_hid_reports, native_touch_irq_stats[1], native_touch_irq_stats[2],
-               d[0], d[9], d[11], d[12], d[13]);
+               d[0], d[9], d[11], d[12], d[13],
+               (int)native_haptics_stats[0], (int)native_haptics_stats[6], (int)native_haptics_stats[8]);
         {
             const ShengAudioDiag *dg = sheng_audio_diag();
             const ShengAudioTrace *tr = dg ? reinterpret_cast<const ShengAudioTrace *>(
