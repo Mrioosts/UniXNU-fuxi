@@ -24,14 +24,11 @@ jobs:
         with:
           repository: Mrioosts/UniXNU
           path: UniXNU
-      - name: tools
-        run: |
-          brew install blacktop/tap/ipsw
-      - name: inspect V57AP 24A446 VirtualAudio, AID8023, HAL plugins, and IOKit
+      - name: inspect V57AP 24A446 VirtualAudio, BuiltinAudioPlugin, and AID8023
         working-directory: UniXNU-fuxi
         run: |
           python3 - <<'PY' | tee /tmp/v57ap-audio-inspect.txt
-          import plistlib, re, struct, subprocess, sys, tempfile
+          import os, plistlib, re, struct, subprocess, sys, tempfile
           from pathlib import Path
 
           root = Path.cwd()
@@ -63,7 +60,7 @@ jobs:
               off = 32
               for _ in range(ncmds):
                   cmd, cmdsize = struct.unpack_from('<II', raw, off)
-                  if cmd == 0x19:  # LC_SEGMENT_64
+                  if cmd == 0x19:
                       segname = raw[off+8:off+24].split(b'\0', 1)[0].decode('ascii', 'replace')
                       vmaddr, vmsize, fileoff, filesize = struct.unpack_from('<QQQQ', raw, off + 24)
                       segs.append((segname, vmaddr, vmsize, fileoff, filesize))
@@ -116,10 +113,161 @@ jobs:
                           note = f'  ;; {hex(va)} "{cs[:120]}"'
                   print(line + note, flush=True)
 
+          def inspect_virtual_audio(va_bin, rel_label):
+              raw = va_bin.read_bytes()
+              if raw[:4] != b'\xcf\xfa\xed\xfe':
+                  print(f'  skip non-macho: {rel_label}', flush=True)
+                  return
+              segs = parse_macho_segments(raw)
+              print(f'\n=== VIRTUALAUDIO BINARY: {rel_label} ({len(raw)} bytes) ===', flush=True)
+              for s in segs:
+                  print(f'  seg {s[0]:16s} vm={hex(s[1])} sz={hex(s[2])} foff={hex(s[3])} fsz={hex(s[4])}', flush=True)
+
+              print('\n-- 1. Text fixup sites (including 0x1464e0) --', flush=True)
+              for foff, label in [
+                  (0x1460b4, 'round61 Playback'),
+                  (0x10e6e4, 'round61 PlaybackAndRecord'),
+                  (0x35ae74, 'round61 Broadcast'),
+                  (0x173350, 'round67 Aspen std::terminate audit'),
+                  (0x1464e0, 'round62 Playback kHardwareOnlyReadOnly'),
+              ]:
+                  if foff + 4 > len(raw):
+                      print(f'  site foff={hex(foff)} OUT OF RANGE ({label})', flush=True)
+                      continue
+                  word = raw[foff:foff+4].hex()
+                  va = foff_to_va(segs, foff)
+                  print(f'  site foff={hex(foff)} va={hex(va) if va is not None else None} bytes={word} ({label})', flush=True)
+                  if va is not None:
+                      disasm_range(va_bin, raw, segs, va - 0x24, va + 0x38, f'{label} @{hex(foff)}')
+
+              print('\n-- 2. Key strings in VirtualAudio --', flush=True)
+              needles = [
+                  b'VirtualAudio PlugIn is not initialized yet',
+                  b'mDeferredInitializationState',
+                  b'No Audio Device Available',
+                  b'Device_Speaker_Aspen',
+                  b'Device_Codec',
+                  b'Thunderbolt',
+                  b'HAL Speaker Protection',
+                  b'kHardwareOnlyReadOnly',
+                  b'AcousticID',
+                  b'graph_configurations',
+                  b'DeferredInit',
+                  b'PerformDeferredInitialization',
+                  b'deferred init',
+                  b'BuiltInSpeaker',
+                  b'Speaker_Aspen',
+                  b'AppleAOP',
+                  b'DriverDevice',
+                  b'routing database',
+              ]
+              target_str_vas = {}
+              for nd in needles:
+                  pos = 0
+                  found = []
+                  while True:
+                      idx = raw.find(nd, pos)
+                      if idx < 0:
+                          break
+                      s0 = raw.rfind(b'\0', max(0, idx - 120), idx) + 1
+                      s1 = raw.find(b'\0', idx, min(len(raw), idx + 200))
+                      if s1 < 0:
+                          s1 = idx + len(nd)
+                      s = raw[s0:s1].decode('utf-8', 'replace')
+                      va = foff_to_va(segs, s0)
+                      found.append((va, s))
+                      if va is not None and nd in (
+                          b'No Audio Device Available',
+                          b'Device_Speaker_Aspen',
+                          b'Device_Codec',
+                          b'Thunderbolt',
+                          b'PerformDeferredInitialization',
+                          b'DeferredInit',
+                          b'deferred init',
+                          b'graph_configurations',
+                          b'routing database',
+                      ):
+                          target_str_vas[va] = s
+                      pos = idx + len(nd)
+                      if len(found) >= 10:
+                          break
+                  if found:
+                      print(f'  STR {nd.decode()!r}: {len(found)} hits', flush=True)
+                      for va, s in found[:8]:
+                          print(f'    {hex(va) if va is not None else None}: {s[:180]}', flush=True)
+
+              text_seg = next((s for s in segs if s[0] == '__TEXT'), None)
+              if text_seg and target_str_vas:
+                  _, vm0, _, fo0, fsz0 = text_seg
+                  code_len = min(fsz0, len(raw) - fo0)
+                  by_page = {}
+                  for sva in target_str_vas:
+                      by_page.setdefault(sva & ~0xfff, []).append(sva)
+                  xrefs = []
+                  for off in range(fo0, fo0 + code_len - 8, 4):
+                      w = struct.unpack_from('<I', raw, off)[0]
+                      if (w & 0x9f000000) != 0x90000000:
+                          continue
+                      pc = vm0 + (off - fo0)
+                      imm = (((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 0x3)
+                      if imm & (1 << 20):
+                          imm -= (1 << 21)
+                      page = (pc & ~0xfff) + (imm << 12)
+                      if page not in by_page:
+                          continue
+                      rd = w & 0x1f
+                      for k in range(1, 5):
+                          if off + k * 4 + 4 > fo0 + code_len:
+                              break
+                          w2 = struct.unpack_from('<I', raw, off + k * 4)[0]
+                          if (w2 & 0xffc00000) == 0x91000000 and ((w2 >> 5) & 0x1f) == rd:
+                              imm12 = (w2 >> 10) & 0xfff
+                              va = page + imm12
+                              if va in target_str_vas:
+                                  xrefs.append((pc, va, target_str_vas[va]))
+                                  break
+                  print(f'\n-- 3. Xrefs ({len(xrefs)}) --', flush=True)
+                  for pc, sva, s in xrefs[:50]:
+                      print(f'  code_va={hex(pc)} (foff={hex(va_to_foff(segs, pc))}) -> "{s[:140]}"', flush=True)
+                  shown = set()
+                  for pc, sva, s in xrefs:
+                      bucket = pc & ~0x3ff
+                      if bucket in shown or len(shown) >= 14:
+                          continue
+                      shown.add(bucket)
+                      disasm_range(va_bin, raw, segs, max(vm0, pc - 0x90), pc + 0x130, f'xref "{s[:60]}"')
+
+          def walk_find(root_dir, label):
+              va_hits, graph_hits, aid_hits = [], [], []
+              for dirpath, dirnames, filenames in os.walk(root_dir):
+                  # skip huge unrelated dirs
+                  if 'com.apple.dyld' in dirpath:
+                      dirnames[:] = []
+                      continue
+                  for d in dirnames:
+                      dl = d.lower()
+                      if 'virtualaudio' in dl or 'aid8023' in dl:
+                          p = Path(dirpath) / d
+                          if 'virtualaudio' in dl:
+                              va_hits.append(p)
+                          if 'aid8023' in dl:
+                              aid_hits.append(p)
+                  for f in filenames:
+                      fl = f.lower()
+                      if 'virtualaudio' in fl:
+                          va_hits.append(Path(dirpath) / f)
+                      if 'graph_config' in fl or ('routing' in fl and fl.endswith('.plist')):
+                          graph_hits.append(Path(dirpath) / f)
+              print(f'[{label}] VirtualAudio hits ({len(va_hits)}): {[str(p.relative_to(root_dir)) for p in va_hits[:30]]}', flush=True)
+              print(f'[{label}] graph/routing plist hits ({len(graph_hits)}): {[str(p.relative_to(root_dir)) for p in graph_hits[:30]]}', flush=True)
+              print(f'[{label}] AID8023 dir hits ({len(aid_hits)}): {[str(p.relative_to(root_dir)) for p in aid_hits[:20]]}', flush=True)
+              return va_hits, graph_hits, aid_hits
+
           with tempfile.TemporaryDirectory(prefix='fuxi-audio-inspect-') as td:
               td = Path(td)
+              found_va_bin = False
 
-              # 1. Inspect OS volume: HAL plugins, AID8023 tunings, VirtualAudio binary
+              # 1. OS volume
               os_dmg = src.disk_image('OS')
               aea = os_dmg.with_suffix(os_dmg.suffix + '.aea')
               if aea.is_file() and aea.with_suffix(aea.suffix + '.json').is_file():
@@ -127,212 +275,62 @@ jobs:
               os_mp = td / 'os'
               os_dev = attach_dmg(os_dmg, os_mp)
               try:
-                  print('=== 1. /System/Library/Audio/Plug-Ins/HAL ===', flush=True)
-                  hal_dir = os_mp / 'System/Library/Audio/Plug-Ins/HAL'
-                  if hal_dir.is_dir():
-                      for item in sorted(hal_dir.iterdir()):
-                          print(f'  HAL: {item.name}', flush=True)
-                          ip = item / 'Info.plist'
-                          if ip.is_file():
-                              pl = plistlib.loads(ip.read_bytes())
-                              print(f'    Info.plist keys={list(pl.keys())}', flush=True)
-                              for k in ('CFBundleIdentifier', 'CFBundleExecutable', 'CFPlugInFactories', 'CFPlugInTypes', 'AudioServerPlugIn_IOKit'):
-                                  if k in pl:
-                                      print(f'    {k}: {pl[k]}', flush=True)
-                              exe = item / pl.get('CFBundleExecutable', '')
-                              if exe.is_file():
-                                  ot = subprocess.check_output(['xcrun', 'otool', '-L', str(exe)], text=True)
-                                  for l in ot.splitlines():
-                                      if any(w in l for w in ('IOKit', 'CoreAudio', 'VirtualAudio', 'CoreFoundation')):
-                                          print(f'    otool: {l.strip()}', flush=True)
+                  va_hits, graph_hits, aid_hits = walk_find(os_mp, 'OS')
 
-                  print('\n=== 2. /System/Library/Audio/Tunings ===', flush=True)
-                  tunings = os_mp / 'System/Library/Audio/Tunings'
-                  if tunings.is_dir():
-                      print('  Tunings dirs:', [p.name for p in sorted(tunings.iterdir())], flush=True)
-                      aid = tunings / 'AID8023'
-                      if aid.is_dir():
-                          all_files = sorted(p.relative_to(aid).as_posix() for p in aid.rglob('*') if p.is_file())
-                          print(f'  AID8023 files ({len(all_files)}):', flush=True)
-                          for f in all_files[:80]:
-                              print(f'    {f}', flush=True)
-                          for plist_rel in all_files:
-                              if not plist_rel.endswith('.plist'):
-                                  continue
-                              low = plist_rel.lower()
-                              if any(k in low for k in ('graph', 'route', 'routing', 'device', 'vad', 'port', 'speaker', 'config')):
-                                  fp = aid / plist_rel
-                                  try:
-                                      obj = plistlib.loads(fp.read_bytes())
-                                  except Exception as e:
-                                      print(f'  [plist err] {plist_rel}: {e}', flush=True)
-                                      continue
-                                  txt = repr(obj)
-                                  hits = sorted(set(re.findall(r'(?:Device_[A-Za-z0-9_]+|VirtualAudio[A-Za-z0-9_]*|Speaker[A-Za-z0-9_]*|BuiltIn[A-Za-z0-9_]*|Thunderbolt[A-Za-z0-9_]*|Aspen[A-Za-z0-9_]*|Codec[A-Za-z0-9_]*|Hardware[A-Za-z0-9_]*)', txt)))
-                                  print(f'  PLIST {plist_rel} (len={len(txt)}): top_keys={list(obj.keys())[:20] if isinstance(obj, dict) else type(obj).__name__}', flush=True)
-                                  if hits:
-                                      print(f'    tokens: {hits[:50]}', flush=True)
-                                  if 'graph_configurations' in low or 'routing' in low or len(txt) < 4000:
-                                      print(f'    preview: {txt[:3000]}', flush=True)
+                  # Inspect BuiltinAudioPlugin strings & Info.plist
+                  bap = os_mp / 'System/Library/Audio/Plug-Ins/HAL/BuiltinAudioPlugin.driver/BuiltinAudioPlugin'
+                  if bap.is_file():
+                      raw_b = bap.read_bytes()
+                      print(f'\n=== BuiltinAudioPlugin ({len(raw_b)} bytes) KEY STRINGS ===', flush=True)
+                      strs = re.findall(rb'[A-Za-z0-9_.:/\-]{5,80}', raw_b)
+                      interesting = sorted(set(
+                          s.decode('ascii', 'ignore') for s in strs
+                          if any(k in s for k in (b'Speaker', b'Aspen', b'Codec', b'BuiltIn', b'Device_', b'Mic', b'UID', b'VirtualAudio', b'Port', b'Transport', b'Volume', b'Protection', b'Apple', b'IOAudio'))
+                      ))
+                      for s in interesting[:120]:
+                          print(f'  {s}', flush=True)
 
-                  print('\n=== 3. LOCATE AND INSPECT VirtualAudio BINARY ===', flush=True)
-                  va_bins = [p for p in (os_mp / 'System/Library').rglob('VirtualAudio') if p.is_file()]
-                  print('  Found VirtualAudio paths:', [str(p.relative_to(os_mp)) for p in va_bins], flush=True)
-                  for va_bin in va_bins:
-                      raw = va_bin.read_bytes()
-                      if raw[:4] != b'\xcf\xfa\xed\xfe':
-                          continue
-                      segs = parse_macho_segments(raw)
-                      print(f'  Binary: {va_bin.relative_to(os_mp)} ({len(raw)} bytes)', flush=True)
-                      for s in segs:
-                          print(f'    seg {s[0]:16s} vm={hex(s[1])} sz={hex(s[2])} foff={hex(s[3])} fsz={hex(s[4])}', flush=True)
+                  # Dump graph_configurations / routing plists
+                  for gp in graph_hits[:10]:
+                      if gp.is_file():
+                          try:
+                              obj = plistlib.loads(gp.read_bytes())
+                              txt = repr(obj)
+                              tokens = sorted(set(re.findall(r'(?:Device_[A-Za-z0-9_]+|VirtualAudio[A-Za-z0-9_]*|Speaker[A-Za-z0-9_]*|BuiltIn[A-Za-z0-9_]*|Thunderbolt[A-Za-z0-9_]*|Aspen[A-Za-z0-9_]*|Codec[A-Za-z0-9_]*)', txt)))
+                              print(f'\n=== PLIST {gp.relative_to(os_mp)} (len={len(txt)}) ===', flush=True)
+                              print(f'  tokens: {tokens[:60]}', flush=True)
+                              print(f'  preview: {txt[:3500]}', flush=True)
+                          except Exception as e:
+                              print(f'  plist err {gp}: {e}', flush=True)
 
-                      # 3a. Verify exact fixup offsets + 0x1464e0
-                      print('\n  -- 3a. VirtualAudio text_fixup sites --', flush=True)
-                      for foff, label in [
-                          (0x1460b4, 'round61 Playback'),
-                          (0x10e6e4, 'round61 PlaybackAndRecord'),
-                          (0x35ae74, 'round61 Broadcast'),
-                          (0x173350, 'round67 Aspen std::terminate audit'),
-                          (0x1464e0, 'round62 Playback kHardwareOnlyReadOnly'),
-                      ]:
-                          word = raw[foff:foff+4].hex()
-                          va = foff_to_va(segs, foff)
-                          print(f'  site foff={hex(foff)} va={hex(va) if va is not None else None} bytes={word} ({label})', flush=True)
-                          if va is not None:
-                              disasm_range(va_bin, raw, segs, va - 0x24, va + 0x38, f'{label} @{hex(foff)}')
-
-                      # 3b. Search strings for deferred init & device requirements
-                      print('\n  -- 3b. VirtualAudio key strings & xrefs --', flush=True)
-                      needles = [
-                          b'VirtualAudio PlugIn is not initialized yet',
-                          b'mDeferredInitializationState',
-                          b'No Audio Device Available',
-                          b'Device_Speaker_Aspen',
-                          b'Device_Codec',
-                          b'Thunderbolt',
-                          b'HAL Speaker Protection',
-                          b'kHardwareOnlyReadOnly',
-                          b'AcousticID',
-                          b'graph_configurations',
-                          b'DeferredInit',
-                          b'PerformDeferredInitialization',
-                          b'deferred init',
-                          b'Initialized',
-                          b'BuiltInSpeaker',
-                          b'Speaker_Aspen',
-                      ]
-                      target_str_vas = {}
-                      for nd in needles:
-                          pos = 0
-                          found = []
-                          while True:
-                              idx = raw.find(nd, pos)
-                              if idx < 0:
-                                  break
-                              # expand to full C string
-                              s0 = raw.rfind(b'\0', max(0, idx - 120), idx) + 1
-                              s1 = raw.find(b'\0', idx, min(len(raw), idx + 200))
-                              if s1 < 0:
-                                  s1 = idx + len(nd)
-                              s = raw[s0:s1].decode('utf-8', 'replace')
-                              va = foff_to_va(segs, s0)
-                              found.append((va, s))
-                              if va is not None and nd in (
-                                  b'No Audio Device Available',
-                                  b'Device_Speaker_Aspen',
-                                  b'Device_Codec',
-                                  b'Thunderbolt',
-                                  b'VirtualAudio PlugIn is not initialized yet',
-                                  b'PerformDeferredInitialization',
-                                  b'DeferredInit',
-                                  b'HAL Speaker Protection',
-                              ):
-                                  target_str_vas[va] = s
-                              pos = idx + len(nd)
-                              if len(found) >= 8:
-                                  break
-                          if found:
-                              print(f'  STR {nd.decode()!r}: {len(found)} hits', flush=True)
-                              for va, s in found[:6]:
-                                  print(f'    {hex(va) if va is not None else None}: {s[:160]}', flush=True)
-
-                      # Scan __TEXT for adrp+add referencing target_str_vas
-                      text_seg = next((s for s in segs if s[0] == '__TEXT'), None)
-                      if text_seg and target_str_vas:
-                          _, vm0, _, fo0, fsz0 = text_seg
-                          # scan code region (first 6 MiB or text filesize)
-                          code_len = min(fsz0, len(raw) - fo0)
-                          # map page -> set of target VAs
-                          by_page = {}
-                          for sva in target_str_vas:
-                              by_page.setdefault(sva & ~0xfff, []).append(sva)
-                          xrefs = []
-                          # quick word scan for ADRP hitting any page in by_page
-                          for off in range(fo0, fo0 + code_len - 8, 4):
-                              w = struct.unpack_from('<I', raw, off)[0]
-                              if (w & 0x9f000000) != 0x90000000:
-                                  continue
-                              pc = vm0 + (off - fo0)
-                              imm = (((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 0x3)
-                              if imm & (1 << 20):
-                                  imm -= (1 << 21)
-                              page = (pc & ~0xfff) + (imm << 12)
-                              if page not in by_page:
-                                  continue
-                              rd = w & 0x1f
-                              for k in range(1, 5):
-                                  if off + k * 4 + 4 > fo0 + code_len:
-                                      break
-                                  w2 = struct.unpack_from('<I', raw, off + k * 4)[0]
-                                  if (w2 & 0xffc00000) == 0x91000000 and ((w2 >> 5) & 0x1f) == rd:
-                                      imm12 = (w2 >> 10) & 0xfff
-                                      va = page + imm12
-                                      if va in target_str_vas:
-                                          xrefs.append((pc, va, target_str_vas[va]))
-                                          break
-                          print(f'\n  -- 3c. Xrefs to key strings ({len(xrefs)}) --', flush=True)
-                          for pc, sva, s in xrefs[:40]:
-                              print(f'    code_va={hex(pc)} (foff={hex(va_to_foff(segs, pc))}) -> "{s[:120]}"', flush=True)
-                          # Disassemble around key init / device / transport xrefs (cap to 10 sites)
-                          shown_funcs = set()
-                          for pc, sva, s in xrefs:
-                              if any(k in s for k in ('No Audio Device Available', 'Device_Speaker_Aspen', 'Device_Codec', 'Thunderbolt', 'DeferredInit')):
-                                  bucket = pc & ~0x3ff
-                                  if bucket in shown_funcs or len(shown_funcs) >= 12:
-                                      continue
-                                  shown_funcs.add(bucket)
-                                  disasm_range(va_bin, raw, segs, max(vm0, pc - 0x80), pc + 0x120, f'xref "{s[:60]}"')
+                  # Inspect any VirtualAudio Mach-O on OS
+                  for p in va_hits:
+                      if p.is_file() and p.name == 'VirtualAudio':
+                          inspect_virtual_audio(p, f'OS/{p.relative_to(os_mp)}')
+                          found_va_bin = True
               finally:
                   subprocess.run(['hdiutil', 'detach', os_dev], capture_output=True)
                   if os_dmg.is_file():
                       os_dmg.unlink()
 
-              # 2. Check dyld_shared_cache_arm64e for IOKit & CoreAudio paths
-              print('\n=== 4. dyld_shared_cache_arm64e IOKit / CoreAudio / VirtualAudio IMAGES ===', flush=True)
-              sysos_dmg = src.disk_image('Cryptex1,SystemOS')
-              aea = sysos_dmg.with_suffix(sysos_dmg.suffix + '.aea')
-              if aea.is_file() and aea.with_suffix(aea.suffix + '.json').is_file():
-                  aea.unlink()
-              sysos_mp = td / 'sysos'
-              sysos_dev = attach_dmg(sysos_dmg, sysos_mp)
-              try:
-                  dsc_dir = sysos_mp / 'System/Library/Caches/com.apple.dyld'
-                  if not (dsc_dir / 'dyld_shared_cache_arm64e').is_file():
-                      dsc_dir = next(sysos_mp.rglob('dyld_shared_cache_arm64e')).parent
-                  dsc = str(dsc_dir / 'dyld_shared_cache_arm64e')
-                  p_info = subprocess.run(['ipsw', 'dyld', 'info', '-l', dsc], text=True, capture_output=True)
-                  if p_info.returncode != 0:
-                      p_info = subprocess.run(['ipsw', 'dyld', 'info', '--dylibs', dsc], text=True, capture_output=True)
-                  out_lines = (p_info.stdout or p_info.stderr).splitlines()
-                  print(f'  ipsw dyld info rc={p_info.returncode} total_lines={len(out_lines)}', flush=True)
-                  for line in out_lines:
-                      if any(k in line for k in ('IOKit', 'VirtualAudio', 'CoreAudio', 'AudioServer', 'AudioToolbox', 'MediaExperience')):
-                          print(' ', line, flush=True)
-              finally:
-                  subprocess.run(['hdiutil', 'detach', sysos_dev], capture_output=True)
-                  if sysos_dmg.is_file():
-                      sysos_dmg.unlink()
+              # 2. If VirtualAudio wasn't on OS, check Cryptex1,SystemOS
+              if not found_va_bin:
+                  sysos_dmg = src.disk_image('Cryptex1,SystemOS')
+                  aea = sysos_dmg.with_suffix(sysos_dmg.suffix + '.aea')
+                  if aea.is_file() and aea.with_suffix(aea.suffix + '.json').is_file():
+                      aea.unlink()
+                  sysos_mp = td / 'sysos'
+                  sysos_dev = attach_dmg(sysos_dmg, sysos_mp)
+                  try:
+                      va_hits, graph_hits, aid_hits = walk_find(sysos_mp, 'SystemOS')
+                      for p in va_hits:
+                          if p.is_file() and p.name == 'VirtualAudio':
+                              inspect_virtual_audio(p, f'SystemOS/{p.relative_to(sysos_mp)}')
+                              found_va_bin = True
+                  finally:
+                      subprocess.run(['hdiutil', 'detach', sysos_dev], capture_output=True)
+                      if sysos_dmg.is_file():
+                          sysos_dmg.unlink()
           PY
       - name: upload inspection output
         if: always()
