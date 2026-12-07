@@ -212,58 +212,91 @@ jobs:
                   raw = va_bin.read_bytes()
                   segs = parse_macho_segments(raw)
                   stubs = parse_stubs(va_bin)
-                  # 0. Dump Virtual ProductID table at 0x617394[0..5] and ALL Audio Tunings directories
-                  print('=== 0. Virtual ProductID table 0x617394[0..5] & Tunings dirs ===', flush=True)
-                  fo_tbl = va_to_foff(segs, 0x617394)
-                  if fo_tbl is not None:
-                      vals = struct.unpack_from('<6I', raw, fo_tbl)
-                      for idx, v in enumerate(vals):
-                          print(f'  DeviceClass {idx+1} -> ProductID = {v} (0x{v:x})', flush=True)
-                  for rel in ('Library/Audio', 'System/Library/Audio/Tunings'):
-                      d = os_mp / rel
-                      if d.is_dir():
-                          entries = sorted(d.iterdir())
-                          print(f'  /{rel}: {[p.name for p in entries]}', flush=True)
-                          for sub in entries:
-                              if sub.is_dir():
-                                  kids = sorted(p.name for p in sub.iterdir())
-                                  print(f'    /{rel}/{sub.name}: {kids[:60]}', flush=True)
-
-                  # 1. Disassemble GetProductType defaults override (0x31b600..0x31b7fc) and ProductIsVirtual (0x168b8..0x16940)
-                  print('\n=== 1. GetProductType defaults override & ProductIsVirtual ===', flush=True)
-                  disasm_range(va_bin, raw, segs, stubs, 0x31b600, 0x31b7fc, 'GetProductType prologue & defaults key')
-                  disasm_range(va_bin, raw, segs, stubs, 0x168b8, 0x16940, 'ProductIsVirtual 0x168b8')
-
-                  # 2. Disassemble DeferredInitialization core (0x3b0cb0..0x3b156c) & tail (0x3b1e00..0x3b2a90)
-                  print('\n=== 2. DeferredInitialization core (0x3b0cb0..0x3b156c) ===', flush=True)
-                  disasm_range(va_bin, raw, segs, stubs, 0x3b0cb0, 0x3b156c, 'DeferredInit core')
-                  print('\n=== 3. DeferredInitialization tail (0x3b1e00..0x3b2a90) ===', flush=True)
-                  disasm_range(va_bin, raw, segs, stubs, 0x3b1e00, 0x3b2a90, 'DeferredInit tail')
-
-                  # 4. Also check 0x3b1d50..0x3b1e00 callees (0x5bf8c, 0x1624e4, 0x428d0, 0xc2f94, 0x91800) string xrefs
-                  print('\n=== 4. String xrefs in DeferredInit route-setup callees ===', flush=True)
-                  for name, lo, hi in [
-                      ('0x5bf8c', 0x5bf8c, 0x5c300),
-                      ('0x1624e4', 0x1624e4, 0x162b00),
-                      ('0x428d0', 0x428d0, 0x42f00),
-                      ('0xc2f94', 0xc2f94, 0xc3600),
-                      ('0x91800', 0x91800, 0x92200),
+                  # 0. Exact file offset & bytes of GetProductType Virtual table load (0x31b860) and callers of key platform helpers
+                  print('=== 0. VirtualAudio 0x31b860 & platform helper callers ===', flush=True)
+                  fo_31b860 = va_to_foff(segs, 0x31b860)
+                  print(f'  0x31b860 fileoff={hex(fo_31b860)} bytes={raw[fo_31b860:fo_31b860+4].hex()}', flush=True)
+                  for hname, hva in [
+                      ('GetDeviceClass_0x31cfcc', 0x31cfcc),
+                      ('GetAcousticID_0x31c3c0', 0x31c3c0),
+                      ('ProductIsVirtual_0x168b8', 0x168b8),
+                      ('GetProductTypeCached_0x1692c', 0x1692c),
                   ]:
-                      print(f'  -- {name} ({hex(lo)}..{hex(hi)}) --', flush=True)
+                      cs = scan_bl_callers(raw, segs, hva)
+                      print(f'  {hname}: {len(cs)} callers: {[hex(p) for p, _ in cs[:30]]}', flush=True)
+
+                  # 1. Scan for kAudioDeviceTransportTypeThunderbolt ('thun' = 0x7468756e) in text & data!
+                  print('\n=== 1. Thunderbolt ("thun" = 0x7468756e) references in VirtualAudio ===', flush=True)
+                  text_seg = next(s for s in segs if s[0] == '__TEXT')
+                  _, vm0, _, fo0, fsz0 = text_seg
+                  thun_pcs = []
+                  for off in range(fo0, min(fo0 + fsz0, len(raw)) - 8, 4):
+                      w0 = struct.unpack_from('<I', raw, off)[0]
+                      # movz wRd, #0x756e (imm16=0x756e in bits [20:5])
+                      if (w0 & 0x7f800000) == 0x52800000 and ((w0 >> 5) & 0xffff) == 0x756e:
+                          rd = w0 & 0x1f
+                          for k in range(1, 6):
+                              w1 = struct.unpack_from('<I', raw, off + k * 4)[0]
+                              if (w1 & 0x7fe00000) == 0x72a00000 and ((w1 >> 5) & 0xffff) == 0x7468 and (w1 & 0x1f) == rd:
+                                  thun_pcs.append(vm0 + (off - fo0))
+                                  break
+                  print(f'  movz/movk "thun" PCs: {[hex(p) for p in thun_pcs]}', flush=True)
+                  data_thun = []
+                  needle = struct.pack('<I', 0x7468756e)
+                  pos = 0
+                  while True:
+                      idx = raw.find(needle, pos)
+                      if idx < 0:
+                          break
+                      va = foff_to_va(segs, idx)
+                      if va is not None:
+                          data_thun.append(va)
+                      pos = idx + 4
+                  print(f'  Raw 0x7468756e hits: {[hex(v) for v in data_thun[:20]]}', flush=True)
+                  for pc in thun_pcs[:6]:
+                      disasm_range(va_bin, raw, segs, stubs, max(0x2408, pc - 0x120), pc + 0x180, f'thun @{hex(pc)}')
+
+                  # 2. Disassemble PortManager::AddDevice (0x23e90c..0x23f000)
+                  print('\n=== 2. PortManager::AddDevice (0x23e90c..0x23f000) ===', flush=True)
+                  disasm_range(va_bin, raw, segs, stubs, 0x23e90c, 0x23f000, 'PortManager::AddDevice')
+
+                  # 3. Disassemble HasFeature (0x549bfc..0x549d80) & compare ProductID 195 vs 196
+                  print('\n=== 3. HasFeature 0x549bfc & ProductID 195 (0xc3) vs 196 (0xc4) ===', flush=True)
+                  disasm_range(va_bin, raw, segs, stubs, 0x549bfc, 0x549dc0, 'HasFeature 0x549bfc')
+                  # Also check direct cmp wN, #0xc3 / #0xc4
+                  for label, imm in [('195 (0xc3)', 0xc3), ('196 (0xc4)', 0xc4)]:
+                      hits = []
+                      for off in range(fo0, min(fo0 + fsz0, len(raw)) - 4, 4):
+                          w = struct.unpack_from('<I', raw, off)[0]
+                          # subs wzr, wRn, #imm12 -> (w & 0x7fc0001f) == 0x7100001f
+                          if (w & 0x7fc0001f) == 0x7100001f and ((w >> 10) & 0xfff) == imm:
+                              hits.append(vm0 + (off - fo0))
+                      print(f'  cmp wN, #{label}: {len(hits)} hits: {[hex(p) for p in hits[:30]]}', flush=True)
+
+                  # 4. Resolve key stubs via dyld_info -imports + stub disassembly
+                  print('\n=== 4. Key stub targets (0x55f6ac, 0x55f95c, 0x55f96c, 0x55eadc) ===', flush=True)
+                  imp_out = subprocess.run(['xcrun', 'dyld_info', '-imports', str(va_bin)], text=True, capture_output=True).stdout
+                  got_sym = {}
+                  for line in imp_out.splitlines():
+                      m = re.search(r'0x([0-9a-fA-F]+)\s+\S+\s+(\S+)$', line.strip())
+                      if m:
+                          got_sym[int(m.group(1), 16)] = m.group(2)
+                  print(f'  dyld_info parsed {len(got_sym)} imports', flush=True)
+                  for sa in (0x55eadc, 0x55f6ac, 0x55f95c, 0x55f96c, 0x56023c, 0x560bbc):
                       p = subprocess.run(['xcrun', 'objdump', '--disassemble',
-                                          f'--start-address={hex(lo)}', f'--stop-address={hex(hi)}', str(va_bin)],
+                                          f'--start-address={hex(sa)}', f'--stop-address={hex(sa+16)}', str(va_bin)],
                                          text=True, capture_output=True)
-                      pages = {}
-                      for line in p.stdout.splitlines():
-                          m_a = re.search(r'adrp\s+(x\d+),\s+0x([0-9a-fA-F]+)', line)
-                          if m_a:
-                              pages[m_a.group(1)] = int(m_a.group(2), 16)
-                          m_r = re.search(r'(?:add|ldr)\s+(?:x\d+),\s+\[?(x\d+),\s+#0x([0-9a-fA-F]+)\]?', line)
-                          if m_r and m_r.group(1) in pages:
-                              va = pages[m_r.group(1)] + int(m_r.group(2), 16)
-                              cs = read_cstr_at_va(raw, segs, va)
-                              if cs and len(cs) >= 4:
-                                  print(f'    {line.strip()}  ;; "{cs[:120]}"', flush=True)
+                      page = None
+                      tgt = None
+                      for l in p.stdout.splitlines():
+                          ma = re.search(r'adrp\s+x\d+,\s+0x([0-9a-fA-F]+)', l)
+                          if ma:
+                              page = int(ma.group(1), 16)
+                          mr = re.search(r'(?:add|ldr)\s+x\d+,\s+\[?x\d+,\s+#0x([0-9a-fA-F]+)\]?', l)
+                          if mr and page is not None:
+                              tgt = page + int(mr.group(1), 16)
+                              break
+                      print(f'  stub {hex(sa)} -> got {hex(tgt) if tgt else None} = {got_sym.get(tgt, "?")}', flush=True)
               finally:
                   subprocess.run(['hdiutil', 'detach', os_dev], capture_output=True)
                   if os_dmg.is_file():
