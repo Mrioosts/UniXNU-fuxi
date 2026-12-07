@@ -232,53 +232,87 @@ jobs:
                   for a in (0x55f6cc, 0x55f95c, 0x55f96c, 0x55fddc, 0x56023c):
                       print(f'  stub {hex(a)} = {stubs.get(a, "UNKNOWN")}', flush=True)
 
-                  # 1. DeviceFactory.cpp: lookup entry (0x107b00..0x107f20) + ALL 29 UID entries (0x1081e0..0x1089c8)
-                  print('\n=== 1. DeviceFactory lookup entry (0x107b80..0x107ef4) ===', flush=True)
-                  disasm_range(va_bin, raw, segs, stubs, 0x107b80, 0x107ef4, 'DeviceFactory lookup')
+                  # 1. Resolve DeviceFactory transport map tail (0x108ba0..0x108d60) to see 'thun' and other external transports
+                  print('\n=== 1. DeviceFactory transport map tail (0x108ba0..0x108d60) ===', flush=True)
+                  disasm_range(va_bin, raw, segs, stubs, 0x108ba0, 0x108d60, 'DeviceFactory transport tail')
 
-                  print('\n=== 2. DeviceFactory 29-entry UID map (0x1081e0..0x1089c8) ===', flush=True)
-                  disasm_range(va_bin, raw, segs, stubs, 0x1081e0, 0x1089c8, 'DeviceFactory 29 UIDs')
+                  # Helper: read target VA of chained-fixup authenticated rebase slot at vtable_va + off
+                  def read_vt_slot(raw, segs, vt_va, off):
+                      fo = va_to_foff(segs, vt_va + off)
+                      if fo is None or fo + 8 > len(raw):
+                          return None
+                      q = struct.unpack_from('<Q', raw, fo)[0]
+                      # arm64e DYLD_CHAINED_PTR_64_OFFSET / AUTH_REBASE: low 32 bits are target offset from __TEXT
+                      return q & 0xffffffff
 
-                  # 3. Device_Speaker_Aspen.cpp methods & strings
-                  print('\n=== 3. Device_Speaker_Aspen & HPMic strings/xrefs ===', flush=True)
-                  spkr_pats = [
-                      rb'Device_Speaker_Aspen[A-Za-z0-9_.:/\- ]*',
-                      rb'Device_HPMic[A-Za-z0-9_.:/\- ]*',
-                      rb'BuiltInSpeaker[A-Za-z0-9_.:/\- ]*',
-                      rb'BuiltInMic[A-Za-z0-9_.:/\- ]*',
-                      rb'Speaker[A-Za-z0-9_]*Device[A-Za-z0-9_]*',
-                      rb'HPMic[A-Za-z0-9_]*',
+                  # 2. Resolve and disassemble Speaker (0x7218c0), HPMic (0x722630), and Thunderbolt/USB/DP factories (slot +0x10+0x30 = +0x40)
+                  print('\n=== 2. DeviceFactory vtable slot +0x40 targets ===', flush=True)
+                  vt_map = [
+                      ('Speaker', 0x7218c0),
+                      ('HPMic', 0x722630),
+                      ('DigitalMic', 0x721cb0),
+                      ('USB_transport', 0x7229f8),
+                      ('DP_HDMI_transport', 0x722aa0),
+                      ('AirPlay_transport', 0x722828),
                   ]
-                  ssvas = find_str_vas(raw, segs, spkr_pats)
-                  for va, s in sorted(ssvas.items()):
+                  for name, vt in vt_map:
+                      t = read_vt_slot(raw, segs, vt, 0x40)
+                      t2 = read_vt_slot(raw, segs, vt, 0x38)
+                      print(f'  {name} vt={hex(vt)} slot+0x38={hex(t2) if t2 else None} slot+0x40={hex(t) if t else None}', flush=True)
+                      if t and 0x2408 <= t < 0x560000:
+                          disasm_range(va_bin, raw, segs, stubs, t, t + 0x260, f'{name} factory {hex(t)}')
+
+                  # 3. Scan __TEXT for FourCCs 'drte' (0x64727465), 'siso' (0x7369736f), 'exsm' (0x6578736d), 'thun' (0x7468756e)
+                  print('\n=== 3. FourCC hits (drte, siso, exsm, thun) in VirtualAudio ===', flush=True)
+                  targets = {0x64727465: 'drte', 0x7369736f: 'siso', 0x6578736d: 'exsm', 0x7468756e: 'thun'}
+                  text_seg = next(s for s in segs if s[0] == '__TEXT')
+                  _, vm0, _, fo0, fsz0 = text_seg
+                  code_len = min(fsz0, len(raw) - fo0)
+                  hits = []
+                  for off in range(fo0, fo0 + code_len - 8, 4):
+                      w1 = struct.unpack_from('<I', raw, off)[0]
+                      # movz wR, #imm16 (0x52800000) followed within 3 insns by movk wR, #imm16, lsl #16 (0x72a00000)
+                      if (w1 & 0xffe00000) == 0x52800000:
+                          rd = w1 & 0x1f
+                          lo = (w1 >> 5) & 0xffff
+                          for k in range(1, 4):
+                              if off + k * 4 + 4 > fo0 + code_len:
+                                  break
+                              w2 = struct.unpack_from('<I', raw, off + k * 4)[0]
+                              if (w2 & 0xffe00000) == 0x72a00000 and (w2 & 0x1f) == rd:
+                                  hi = (w2 >> 5) & 0xffff
+                                  val = (hi << 16) | lo
+                                  if val in targets:
+                                      pc = vm0 + (off - fo0)
+                                      hits.append((pc, targets[val]))
+                                  break
+                  print(f'  Found {len(hits)} FourCC hits:', flush=True)
+                  for pc, tag in hits:
+                      print(f'    {hex(pc)}: {tag}', flush=True)
+                  for pc, tag in hits[:12]:
+                      disasm_range(va_bin, raw, segs, stubs, max(0x2408, pc - 0x40), pc + 0xc0, f'FourCC {tag} @ {hex(pc)}')
+
+                  # 4. Also check CoreAudio / AudioServerPlugIn 'drte' in dyld_shared_cache? No, check VirtualAudio strings for drte/SampleRate/DataRate/Speaker/Thunderbolt
+                  print('\n=== 4. VirtualAudio strings for Thunderbolt / DriverDevice / drte / Precondition ===', flush=True)
+                  pats = [
+                      rb'Thunderbolt[A-Za-z0-9_.:/\- ]*',
+                      rb'Device_Thunderbolt[A-Za-z0-9_.:/\- ]*',
+                      rb'Device_Driver[A-Za-z0-9_.:/\- ]*',
+                      rb'Device_External[A-Za-z0-9_.:/\- ]*',
+                      rb'drte[A-Za-z0-9_.:/\- ]*',
+                      rb'HAL PRECONDITION[A-Za-z0-9_.:/\- %()]*',
+                      rb'IsSpeakerPhysicalDeviceDescription[A-Za-z0-9_.:/\- %()]*',
+                  ]
+                  svas = find_str_vas(raw, segs, pats)
+                  for va, s in sorted(svas.items()):
                       if len(s) < 180:
                           print(f'  {hex(va)}: {s}', flush=True)
-                  disasm_range(va_bin, raw, segs, stubs, 0x68d60, 0x69260, 'Device_Speaker_Aspen 0x68d60..0x69260')
-                  disasm_range(va_bin, raw, segs, stubs, 0x10a4c0, 0x10a6b0, 'Device_Speaker_Aspen 0x10a4c0..0x10a6b0')
-                  disasm_range(va_bin, raw, segs, stubs, 0x156de0, 0x156f80, 'Device_Speaker_Aspen 0x156de0..0x156f80')
-
-                  # 4. BuiltinAudioPlugin full strings & Info.plist
-                  print('\n=== 4. BuiltinAudioPlugin Info.plist & all ASCII strings ===', flush=True)
-                  bap_dir = os_mp / 'System/Library/Audio/Plug-Ins/HAL/BuiltinAudioPlugin.driver'
-                  if (bap_dir / 'Info.plist').is_file():
-                      print(plistlib.loads((bap_dir / 'Info.plist').read_bytes()), flush=True)
-                  bap = bap_dir / 'BuiltinAudioPlugin'
-                  if bap.is_file():
-                      braw = bap.read_bytes()
-                      bstrs = sorted(set(s.decode('ascii', 'ignore') for s in re.findall(rb'[ -~]{4,100}', braw)))
-                      for s in bstrs:
-                          if any(k in s for k in ('Speaker', 'Mic', 'UID', 'BuiltIn', 'bltn', 'thun', 'Channel', 'Stream', 'Volume', 'Format', 'Rate', 'Input', 'Output', 'Config', 'Driver', 'ASDT', 'IOP', 'IOA2', 'Port', 'Model', 'Name', 'Device')):
-                              print(f'  {s}', flush=True)
-
-                  # 5. AID8023 VAD graph_configurations speaker & mic channel requirements
-                  print('\n=== 5. AID8023 speaker & mic keys in graph_configurations.plist ===', flush=True)
-                  gc = os_mp / 'Library/Audio/Tunings/AID8023/VAD/graph_configurations.plist'
-                  if gc.is_file():
-                      gobj = plistlib.loads(gc.read_bytes())
-                      if isinstance(gobj, dict):
-                          for k, v in gobj.items():
-                              if any(w in k.lower() for w in ('speaker', 'mic', 'playback', 'default', 'ringtone', 'media')):
-                                  print(f'  {k}: {repr(v)[:240]}', flush=True)
+                  # Also check xrefs to IsSpeakerPhysicalDeviceDescription (0x63bb2f)
+                  isp = [va for va, s in svas.items() if 'IsSpeakerPhysicalDeviceDescription' in s]
+                  if isp:
+                      for pc, sva, s in scan_adrp_xrefs(raw, segs, {v: svas[v] for v in isp}):
+                          print(f'  xref {hex(pc)} -> {s}', flush=True)
+                          disasm_range(va_bin, raw, segs, stubs, max(0x2408, pc - 0x100), pc + 0x80, f'IsSpeaker @ {hex(pc)}')
               finally:
                   subprocess.run(['hdiutil', 'detach', os_dev], capture_output=True)
                   if os_dmg.is_file():

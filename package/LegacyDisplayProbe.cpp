@@ -731,11 +731,12 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
                     }
                     printf("%s\n", ubuf);
                 }
-                const uint32_t tc = (tr && tr->count) ? (tr->count < 16u ? tr->count : 16u) : 0u;
-                if (tc) {
+                const uint32_t tc = (tr && tr->count) ? (tr->count < SHENG_AUDIO_TRACE_SLOTS ? tr->count : SHENG_AUDIO_TRACE_SLOTS) : 0u;
+                for (uint32_t base = 0; base < tc; base += 16u) {
                     char tbuf[240];
-                    int at = snprintf(tbuf, sizeof tbuf, "[fuxi-audio t=%us] tr:", sec);
-                    for (uint32_t i = 0; i < tc && at < (int)sizeof tbuf - 16; ++i) {
+                    int at = snprintf(tbuf, sizeof tbuf, "[fuxi-audio t=%us] tr[%u]:", sec, base);
+                    const uint32_t end = (base + 16u < tc) ? (base + 16u) : tc;
+                    for (uint32_t i = base; i < end && at < (int)sizeof tbuf - 16; ++i) {
                         const uint32_t v = tr->entry[i][0], w = tr->entry[i][1];
                         at += snprintf(tbuf + at, sizeof tbuf - (size_t)at, " %u:%c%c%c%c/%c%c",
                                        w >> 24, fc(v, 24), fc(v, 16), fc(v, 8), fc(v, 0),
