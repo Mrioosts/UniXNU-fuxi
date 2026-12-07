@@ -129,6 +129,13 @@ text_fixups = [
   # to tbnz w0, #0, +0x260 (00130037) so UIKeyboardDictationAvailabilityDidChangeNotification
   # returns cleanly instead of re-entering UISystemKeyboardDockController/_UISearchBarVisualProviderIOS.
   "dyld_shared_cache_arm64e.01,4c191dc,40030037,00130037",
+  # V57AP (iPhone 17) VirtualAudio PlatformUtilities_Aspen::GetProductType()
+  # (VA/fileoff 0x31b860): under vmm-present=1, VirtualAudio indexes table 0x617394[DeviceClassNumber-1],
+  # yielding ProductID 195 (0xc3, Virtual iPhone) on iPhone vs 196 (0xc4, Virtual iPad, UniXNU-sheng) on iPad.
+  # RoutingManager (0x268e10/0x268eac) and HasFeature (0x549bfc) switch on 195 vs 196; change
+  # ldr w19, [x9, w8, uxtw #2] (335968b8) to mov w19, #0xc4 (93188052) so VirtualAudio uses the
+  # proven Virtual iPad (196) Thunderbolt ('thun') driver-device routing path while keeping iPhone UI/AcousticID=0.
+  "VirtualAudio,31b860,335968b8,93188052",
 ]
 kernel_args = [
   "debug=0x14e",

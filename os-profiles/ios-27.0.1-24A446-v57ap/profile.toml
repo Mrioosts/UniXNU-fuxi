@@ -75,10 +75,10 @@ amfi-only-platform-code = 1
 "product-id" = "17af4e7fd5db10aeff272d7e6f43e9e8cb96c1ad"
 
 # Do NOT set [adt.product.audio.u32] "acoustic-id": matching UniXNU-sheng
-# (ipados-27.0.1-24A446), leaving AcousticID = 0 keeps VirtualAudio in
-# ProductID::Unknown mode so it accepts ShengAudioDevice (Thunderbolt transport)
-# with 1 output + 1 input port instead of requiring iPhone 17 AID8023 built-in
-# Speaker/HPMic/AOP/Exclave hardware properties.
+# (ipados-27.0.1-24A446), leaving AcousticID = 0 while board.toml's VirtualAudio
+# text_fixup at 0x31b860 selects Virtual iPad ProductID 196 (0xc4) lets
+# VirtualAudio route ShengAudioDevice (Thunderbolt 'thun') with 1 output + 1 input
+# port instead of requiring iPhone 17 AID8023 built-in Speaker/HPMic/AOP/Exclave hardware.
 
 [payload.adt]
 "chip_id" = "8150"
