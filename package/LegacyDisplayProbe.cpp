@@ -75,7 +75,8 @@ extern "C" volatile int native_audio_hal_stage, native_audio_hal_status;
 extern "C" volatile int native_appsync_lib_stage, native_appsync_lib_status,
                         native_appsync_sb_stage, native_appsync_sb_status;
 extern "C" uint32_t cs_text_fixup_parsed, cs_text_fixup_applied;
-extern "C" volatile int32_t native_audio_stats[16], native_audio_service[10];
+extern "C" volatile int32_t native_audio_stats[16], native_audio_service[10],
+                            native_mic_stats[16], native_mic_capture[8];
 #include "ShengAudioAbi.h"
 extern "C" const ShengAudioDiag *sheng_audio_diag(void);
 extern "C" void native_source_storage_mark_internal(void);
@@ -699,7 +700,7 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
             const ShengAudioDiag *dg = sheng_audio_diag();
             const ShengAudioTrace *tr = dg ? reinterpret_cast<const ShengAudioTrace *>(
                 reinterpret_cast<const uint8_t *>(dg) - SHENG_AUDIO_DIAG_OFFSET + SHENG_AUDIO_TRACE_OFFSET) : nullptr;
-            printf("[fuxi-audio t=%us] hal_mnt=%d/%d gestalt=%d fixup=%u/%u appsync=%d/%d,%d/%d | stage=%d dsp=%d amps=%#x svc=%d(o=%d m=%d mf=%d) | hal(ld=%u unk=%u tr=%u wr=%u fr=%u vol=%u/%u clk=%u/%d)\n",
+            printf("[fuxi-audio t=%us] hal_mnt=%d/%d gestalt=%d fixup=%u/%u appsync=%d/%d,%d/%d | stage=%d dsp=%d amps=%#x svc=%d(o=%d m=%d mf=%d) | mic=%d(sl=%#x id=%#x cap=%d/%d pk=%d) | hal(ld=%u unk=%u tr=%u wr=%u fr=%u vol=%u/%u clk=%u/%d)\n",
                    sec, native_audio_hal_stage, native_audio_hal_status,
                    native_gestalt_cache_status, cs_text_fixup_parsed, cs_text_fixup_applied,
                    native_appsync_lib_stage, native_appsync_lib_status,
@@ -707,31 +708,40 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
                    (int)native_audio_stats[0], (int)native_audio_stats[1], (unsigned)native_audio_stats[6],
                    (int)native_audio_service[0], (int)native_audio_service[1],
                    (int)native_audio_service[5], (int)native_audio_service[8],
+                   (int)native_mic_stats[0], (unsigned)native_mic_stats[5], (unsigned)native_mic_stats[9],
+                   (int)native_mic_capture[0], (int)native_mic_capture[3], (int)native_mic_capture[5],
                    dg ? (unsigned)dg->loads : 0u, dg ? (unsigned)dg->count : 0u,
                    tr ? (unsigned)tr->count : 0u, dg ? (unsigned)dg->writes : 0u,
                    dg ? (unsigned)dg->frames_total : 0u,
                    dg ? (unsigned)dg->volume_milli : 0u, dg ? (unsigned)dg->volume_sets : 0u,
                    dg ? (unsigned)dg->host_clock : 0u, dg ? (int)dg->host_clock_result : -99);
             if (dg) {
-                const char *paths = reinterpret_cast<const char *>(dg) - SHENG_AUDIO_DIAG_OFFSET + SHENG_AUDIO_PATHS_OFFSET;
-                char info[SHENG_AUDIO_PATH_BYTES];
-                memcpy(info, paths, sizeof info);
-                info[sizeof info - 1] = 0;
-                if (info[0]) printf("[fuxi-audio t=%us] info: %s\n", sec, info);
+                auto fc = [](uint32_t x, unsigned sh) -> char {
+                    const char c = (char)(x >> sh);
+                    return c >= 32 && c < 127 ? c : '.';
+                };
                 const uint32_t uc = dg->count < 8u ? dg->count : 8u;
                 if (uc) {
                     char ubuf[160];
                     int at = snprintf(ubuf, sizeof ubuf, "[fuxi-audio t=%us] unk:", sec);
                     for (uint32_t i = 0; i < uc && at < (int)sizeof ubuf - 16; ++i) {
                         const uint32_t v = dg->selector[i], w = dg->where[i];
-                        auto fc = [](uint32_t x, unsigned sh) -> char {
-                            const char c = (char)(x >> sh);
-                            return c >= 32 && c < 127 ? c : '.';
-                        };
                         at += snprintf(ubuf + at, sizeof ubuf - (size_t)at, " %u:%c%c%c%c/%c",
                                        w >> 24, fc(v, 24), fc(v, 16), fc(v, 8), fc(v, 0), fc(w, 0));
                     }
                     printf("%s\n", ubuf);
+                }
+                const uint32_t tc = (tr && tr->count) ? (tr->count < 16u ? tr->count : 16u) : 0u;
+                if (tc) {
+                    char tbuf[240];
+                    int at = snprintf(tbuf, sizeof tbuf, "[fuxi-audio t=%us] tr:", sec);
+                    for (uint32_t i = 0; i < tc && at < (int)sizeof tbuf - 16; ++i) {
+                        const uint32_t v = tr->entry[i][0], w = tr->entry[i][1];
+                        at += snprintf(tbuf + at, sizeof tbuf - (size_t)at, " %u:%c%c%c%c/%c%c",
+                                       w >> 24, fc(v, 24), fc(v, 16), fc(v, 8), fc(v, 0),
+                                       fc(w, 16), (w & 2u) ? '!' : ((w & 1u) ? 's' : 'g'));
+                    }
+                    printf("%s\n", tbuf);
                 }
             }
         }

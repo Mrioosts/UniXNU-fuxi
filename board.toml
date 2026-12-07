@@ -196,10 +196,9 @@ kernel_args = [
   "wifi=5",
   "touch-hid=1",
   "thermal=1",
-  # thermal-ms=200 dropped: same as ThermalProbe.cpp default, keeps the command line under 1000 bytes
+  # thermal-ms=200 and cpufreq-boost-max-c=75 dropped: match driver defaults, keeping headroom for optional usb_debug
   "cpufreq=4",
   "cpufreq-boost=1",
-  "cpufreq-boost-max-c=75",
   "bluetooth=1",
   "appsync=1",
 ]

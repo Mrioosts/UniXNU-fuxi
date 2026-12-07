@@ -45,6 +45,7 @@ extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_audio_service_static_init(void) __asm__("__GLOBAL__sub_I_ShengAudioService.cpp");
 extern "C" void sheng_audio_service_start(void);
+extern "C" bool sm8550_gcc_update32(volatile uint32_t *, uint32_t, uint32_t);
 
 extern "C" ShengAdspChannel *sheng_adsp_channel(const char *, uint32_t, uint32_t, int, const ShengAdspClient *, void *);
 extern "C" int sheng_adsp_send(ShengAdspChannel *, const void *, uint32_t);
@@ -424,10 +425,10 @@ bool setupClocks() {
     if (!mapRegion(kGcc, 0x1000, gAudio.gccLow) || !mapRegion(kGcc + 0x18000, 0x1000, gAudio.gcc18) ||
         !mapRegion(kGcc + 0x1e000, 0x1000, gAudio.gcc1e) || !mapRegion(kGcc + 0x23000, 0x1000, gAudio.gcc23) ||
         !mapRegion(kGcc + 0x52000, 0x1000, gAudio.gccVote)) return false;
-    wr32(gAudio.gccVote.va, TB_GCC_GPLL0_ENABLE & 0xfff, rd32(gAudio.gccVote.va, TB_GCC_GPLL0_ENABLE & 0xfff) | 1u);
+    if (!sm8550_gcc_update32(reinterpret_cast<volatile uint32_t *>(gAudio.gccVote.va + (TB_GCC_GPLL0_ENABLE & 0xfff)), 0, 1u)) return false;
     for (unsigned i = 0; i < 10000 && !(rd32(gAudio.gccLow.va, TB_GCC_GPLL0_MODE) & (1u << 31)); ++i) IODelay(10);
-    wr32(gAudio.gccVote.va, kVote1 & 0xfff, rd32(gAudio.gccVote.va, kVote1 & 0xfff) | kVote1Bits);
-    wr32(gAudio.gccVote.va, kVote2 & 0xfff, rd32(gAudio.gccVote.va, kVote2 & 0xfff) | kVote2Bits);
+    if (!sm8550_gcc_update32(reinterpret_cast<volatile uint32_t *>(gAudio.gccVote.va + (kVote1 & 0xfff)), 0, kVote1Bits)) return false;
+    if (!sm8550_gcc_update32(reinterpret_cast<volatile uint32_t *>(gAudio.gccVote.va + (kVote2 & 0xfff)), 0, kVote2Bits)) return false;
     auto halt = [](uint32_t reg) -> uint32_t {
         const uintptr_t page = (reg >> 12) == 0x18 ? gAudio.gcc18.va : (reg >> 12) == 0x1e ? gAudio.gcc1e.va : gAudio.gcc23.va;
         return rd32(page, reg & 0xfff);
@@ -881,6 +882,7 @@ bool micRail() {
     native_mic_stats[2] = 1;
     if (!mapRegion(0x17a20000ULL, 0x10000, rsc)) return false;
     const QcomRscLayout layout = qcom_rsc_layout(rd32(rsc.va, 0));
+    AppsSmmuLock tcsOwner;   // TCS 2 is shared with USB, touch, and cpufreq mem-bcm
     auto send = [&](uint32_t address, uint32_t value) {
         QcomRpmhWrite writes[16];
         const unsigned n = qcom_rpmh_active_request(&layout, 2, &address, &value, 1, writes, 16);
@@ -1245,8 +1247,6 @@ void startAudioPd() {
 
 void audioThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "sheng-audio");
-    // Let UFS, touch, and Wi-Fi bring-up settle while still registering adsp_apps before AdspProbe boots ADSP at 20 s.
-    IOSleep(5000);
     const uint64_t start = nowMs();
     stage(10);
     if (!setupBuffer() || !setupShared()) {fail(10); return;}
@@ -1401,9 +1401,9 @@ void audioLogThread(void *, wait_result_t) {
 
 extern "C" void sheng_audio_probe(void) {
     unsigned mode = 0;
-    // fuxi Audio Step 2: default mode=1 (silent serve to ShengAudio.driver CoreAudio HAL plug-in;
-    // audio=3 plays the 1500 ms 750 Hz -30 dB speaker test tone at boot, audio=0 disables).
-    if (!PE_parse_boot_argn("audio", &mode, sizeof mode)) mode = 1;
+    // fuxi Audio: default mode=5 (serve speakers + bring up WCD938x microphone path;
+    // audio=1 is speaker-only, audio=7 adds 1500 ms 750 Hz test tone, audio=0 disables).
+    if (!PE_parse_boot_argn("audio", &mode, sizeof mode)) mode = 5;
     if (!mode || mode > 15 || native_audio_stats[0]) return;
     gAudio.mode = mode;
     gAudio.toneMs = (mode & 2) ? 1500 : 0;

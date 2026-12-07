@@ -21,6 +21,10 @@ on:
         description: "Fast path: skip XNU/UEFI build and only build userdata-root-sparse.img against pinned policies"
         type: boolean
         default: false
+      usb_debug:
+        description: "Use USB CDC-ACM serial debug log (qcom-usb-debug=1) instead of native Apple USB Device mode (usb=1)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -254,6 +258,26 @@ jobs:
         with:
           path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root/fuxi-data.dbr
           key: ${{ steps.data-seed-cache.outputs.cache-primary-key }}
+      - name: enable usb debug serial mode
+        if: ${{ inputs.usb_debug && !inputs.root_image_only }}
+        working-directory: UniXNU-fuxi
+        run: |
+          python3 - <<'PY'
+          import pathlib, tomllib
+          p = pathlib.Path('board.toml')
+          text = p.read_text()
+          old = '  "usb=1",\n'
+          new = '  "qcom-usb-debug=1",\n  "qcom-usb-ctl=1",\n'
+          if old not in text:
+              raise SystemExit('Expected "usb=1" in board.toml kernel_args')
+          updated = text.replace(old, new, 1)
+          p.write_text(updated)
+          board = tomllib.loads(updated)
+          cmdline = ' '.join(board['payload']['kernel_args'])
+          print(f'usb_debug enabled: kernel_args={len(cmdline)}/1000 B')
+          if len(cmdline) >= 1000:
+              raise SystemExit(f'kernel_args too long with usb_debug: {len(cmdline)} >= 1000')
+          PY
       - name: package
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
@@ -310,7 +334,7 @@ jobs:
         if: ${{ !inputs.root_image_only }}
         uses: actions/upload-artifact@v4
         with:
-          name: images-${{ inputs.os }}
+          name: images-${{ inputs.os }}${{ inputs.usb_debug && '-usb-debug' || '' }}
           retention-days: 7
           if-no-files-found: error
           path: |

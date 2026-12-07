@@ -19,7 +19,6 @@
 #include <mach-o/loader.h>
 #include <math.h>
 #include <stddef.h>
-#include <stdio.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -49,7 +48,6 @@ static UInt32 gIoUsers;
 static Float32 gVolume = 1.0f;   // the volume control's scalar (slider position)
 static Float64 gHostTicksPerFrame;
 static void setHostClock(void);
-static void recordGestaltInfo(void);
 
 // ---- Kernel service ------------------------------------------------------------------------------------------------------------
 static int mapType(uint32_t type, void **out) {
@@ -75,7 +73,6 @@ static int connectService(void) {
     gOut = out; gIn = in; gControl = c;
     gHostTicksPerFrame = (Float64)c->ticks_per_frame_q32 / 4294967296.0;
     setHostClock();
-    recordGestaltInfo();
     return 0;
 }
 static kern_return_t call(uint32_t selector) {return gConnect ? IOConnectCallScalarMethod(gConnect, selector, NULL, 0, NULL, NULL) : KERN_FAILURE;}
@@ -110,34 +107,6 @@ static void setHostClock(void) {
     const kern_return_t r = IOConnectCallScalarMethod(gConnect, ShengAudioSetHostClock, &address, 1, NULL, NULL);
     diag->host_clock_result = r;
     diag->host_clock = (uint32_t)frequency();
-}
-
-static void recordGestaltInfo(void) {
-    if (!gControl) return;
-    char *slot = (char *)((uint8_t *)gControl + SHENG_AUDIO_PATHS_OFFSET);
-    if (slot[0]) return;
-    int32_t aid = -1;
-    char ptype[48] = "unknown";
-    void *mg = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_LAZY);
-    if (mg) {
-        typedef CFTypeRef (*mg_copy_fn)(CFStringRef);
-        mg_copy_fn copyAnswer = (mg_copy_fn)dlsym(mg, "MGCopyAnswer");
-        if (copyAnswer) {
-            CFTypeRef vAid = copyAnswer(CFSTR("AcousticID"));
-            if (vAid) {
-                if (CFGetTypeID(vAid) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)vAid, kCFNumberSInt32Type, &aid);
-                CFRelease(vAid);
-            }
-            CFTypeRef vPt = copyAnswer(CFSTR("ProductType"));
-            if (vPt) {
-                if (CFGetTypeID(vPt) == CFStringGetTypeID())
-                    CFStringGetCString((CFStringRef)vPt, ptype, (CFIndex)sizeof ptype, kCFStringEncodingUTF8);
-                CFRelease(vPt);
-            }
-        }
-    }
-    snprintf(slot, SHENG_AUDIO_PATH_BYTES, "pid=%d AcousticID=%d ProductType=%s", (int)getpid(), (int)aid, ptype);
-    os_log_error(OS_LOG_DEFAULT, "ShengAudio: %{public}s", slot);
 }
 
 static void *waitForServiceThread(void *unused) {

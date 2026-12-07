@@ -1005,7 +1005,7 @@ extern "C" void fuxi_cpufreq_display_power(bool on) {
 
 extern "C" void sheng_cpufreq_probe(void) {
     unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 350, frameMs = 180, framePct = 50, hidBoost = 1;
-    unsigned boostEn = 0, boostMaxC = 72, boostResumeC = 0, memBcmEn = 1;
+    unsigned boostEn = 0, boostMaxC = 75, boostResumeC = 0, memBcmEn = 1;
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));
     PE_parse_boot_argn("cpufreq-min", &minMHz, sizeof(minMHz));
