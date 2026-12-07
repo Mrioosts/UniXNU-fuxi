@@ -232,80 +232,53 @@ jobs:
                   for a in (0x55f6cc, 0x55f95c, 0x55f96c, 0x55fddc, 0x56023c):
                       print(f'  stub {hex(a)} = {stubs.get(a, "UNKNOWN")}', flush=True)
 
-                  # 1. Exact start of DeferredInitialization (before 0x3b0994) and ALL its callers!
-                  print('\n=== 1. DeferredInitialization prologue & callers ===', flush=True)
-                  disasm_range(va_bin, raw, segs, stubs, 0x3b0978, 0x3b09a4, 'DeferredInit entry')
-                  # Find pacibsp (0xd503237f) in 0x3b0960..0x3b0994
-                  fo_base = va_to_foff(segs, 0x3b0960)
-                  def_entry = None
-                  for va in range(0x3b0994, 0x3b0950, -4):
-                      if struct.unpack_from('<I', raw, va_to_foff(segs, va))[0] == 0xd503237f:
-                          def_entry = va
-                          break
-                  print(f'  DeferredInit pacibsp entry = {hex(def_entry) if def_entry else None}', flush=True)
-                  if def_entry:
-                      callers = scan_bl_callers(raw, segs, def_entry)
-                      print(f'  Direct b/bl callers ({len(callers)}): {[(hex(c), k) for c, k in callers]}', flush=True)
-                      for c, k in callers[:8]:
-                          disasm_range(va_bin, raw, segs, stubs, max(0x2408, c - 0x100), c + 0x60, f'caller {hex(c)} ({k})')
+                  # 1. DeviceFactory.cpp: lookup entry (0x107b00..0x107f20) + ALL 29 UID entries (0x1081e0..0x1089c8)
+                  print('\n=== 1. DeviceFactory lookup entry (0x107b80..0x107ef4) ===', flush=True)
+                  disasm_range(va_bin, raw, segs, stubs, 0x107b80, 0x107ef4, 'DeviceFactory lookup')
 
-                  # 2. Activation Device / DeferredInit trigger strings & xrefs
-                  print('\n=== 2. Activation Device & Init Trigger Strings ===', flush=True)
-                  act_pats = [
-                      rb'Activation[ _]?Device[A-Za-z0-9 _:\-\'%()]*',
-                      rb'mActivationDevice[A-Za-z0-9_]*',
-                      rb'[Aa]ctivation[A-Za-z0-9 _:\-\'%()]*[Dd]evice[A-Za-z0-9 _:\-\'%()]*',
-                      rb'[Tt]ime[d ]*out[A-Za-z0-9 _:\-\'%()]*[Ii]nit[A-Za-z0-9 _:\-\'%()]*',
-                      rb'[Ww]aiting for[A-Za-z0-9 _:\-\'%()]*',
-                      rb'ProductIsVirtual[A-Za-z0-9 _:\-\'%()]*',
-                      rb'BuiltInSpeakerDevice|SpeakerDevice|CodecDevice',
-                      rb'Device_Speaker_Aspen|Device_Codec_Aspen',
+                  print('\n=== 2. DeviceFactory 29-entry UID map (0x1081e0..0x1089c8) ===', flush=True)
+                  disasm_range(va_bin, raw, segs, stubs, 0x1081e0, 0x1089c8, 'DeviceFactory 29 UIDs')
+
+                  # 3. Device_Speaker_Aspen.cpp methods & strings
+                  print('\n=== 3. Device_Speaker_Aspen & HPMic strings/xrefs ===', flush=True)
+                  spkr_pats = [
+                      rb'Device_Speaker_Aspen[A-Za-z0-9_.:/\- ]*',
+                      rb'Device_HPMic[A-Za-z0-9_.:/\- ]*',
+                      rb'BuiltInSpeaker[A-Za-z0-9_.:/\- ]*',
+                      rb'BuiltInMic[A-Za-z0-9_.:/\- ]*',
+                      rb'Speaker[A-Za-z0-9_]*Device[A-Za-z0-9_]*',
+                      rb'HPMic[A-Za-z0-9_]*',
                   ]
-                  asvas = find_str_vas(raw, segs, act_pats)
-                  for va, s in sorted(asvas.items()):
-                      if len(s) < 200:
+                  ssvas = find_str_vas(raw, segs, spkr_pats)
+                  for va, s in sorted(ssvas.items()):
+                      if len(s) < 180:
                           print(f'  {hex(va)}: {s}', flush=True)
-                  axrefs = scan_adrp_xrefs(raw, segs, asvas)
-                  print(f'  Activation/Trigger xrefs ({len(axrefs)}):', flush=True)
-                  for pc, sva, s in axrefs[:50]:
-                      print(f'    code={hex(pc)} -> "{s[:120]}"', flush=True)
-                  shown = set()
-                  for pc, sva, s in axrefs:
-                      if any(k in s for k in ('Activation', 'Waiting for', 'timed out', 'Timed out', 'BuiltInSpeakerDevice', 'SpeakerDevice')):
-                          b = pc & ~0x3ff
-                          if b in shown or len(shown) >= 6:
-                              continue
-                          shown.add(b)
-                          disasm_range(va_bin, raw, segs, stubs, max(0x2408, pc - 0xa0), pc + 0xc0, f'act "{s[:55]}"')
+                  disasm_range(va_bin, raw, segs, stubs, 0x68d60, 0x69260, 'Device_Speaker_Aspen 0x68d60..0x69260')
+                  disasm_range(va_bin, raw, segs, stubs, 0x10a4c0, 0x10a6b0, 'Device_Speaker_Aspen 0x10a4c0..0x10a6b0')
+                  disasm_range(va_bin, raw, segs, stubs, 0x156de0, 0x156f80, 'Device_Speaker_Aspen 0x156de0..0x156f80')
 
-                  # 3. Scan ALL string references inside DeferredInitialization iPhone path (0x3b156c..0x3b29d8)
-                  print('\n=== 3. All string xrefs inside DeferredInitialization (0x3b0980..0x3b2a90) ===', flush=True)
-                  text_seg = next(s for s in segs if s[0] == '__TEXT')
-                  _, vm0, _, fo0, fsz0 = text_seg
-                  pages = {}
-                  for va in range(0x3b0980, 0x3b2a90, 4):
-                      w = struct.unpack_from('<I', raw, fo0 + (va - vm0))[0]
-                      if (w & 0x9f000000) == 0x90000000:
-                          imm = (((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 0x3)
-                          if imm & (1 << 20):
-                              imm -= (1 << 21)
-                          pages[w & 0x1f] = (va & ~0xfff) + (imm << 12)
-                      elif (w & 0xffc00000) == 0x91000000:
-                          rn = (w >> 5) & 0x1f
-                          if rn in pages:
-                              tva = pages[rn] + ((w >> 10) & 0xfff)
-                              cs = read_cstr_at_va(raw, segs, tva)
-                              if cs and len(cs) >= 4 and cs not in ('VirtualAudio_PlugIn.mm',):
-                                  print(f'  {hex(va)} -> {hex(tva)} "{cs[:120]}"', flush=True)
+                  # 4. BuiltinAudioPlugin full strings & Info.plist
+                  print('\n=== 4. BuiltinAudioPlugin Info.plist & all ASCII strings ===', flush=True)
+                  bap_dir = os_mp / 'System/Library/Audio/Plug-Ins/HAL/BuiltinAudioPlugin.driver'
+                  if (bap_dir / 'Info.plist').is_file():
+                      print(plistlib.loads((bap_dir / 'Info.plist').read_bytes()), flush=True)
+                  bap = bap_dir / 'BuiltinAudioPlugin'
+                  if bap.is_file():
+                      braw = bap.read_bytes()
+                      bstrs = sorted(set(s.decode('ascii', 'ignore') for s in re.findall(rb'[ -~]{4,100}', braw)))
+                      for s in bstrs:
+                          if any(k in s for k in ('Speaker', 'Mic', 'UID', 'BuiltIn', 'bltn', 'thun', 'Channel', 'Stream', 'Volume', 'Format', 'Rate', 'Input', 'Output', 'Config', 'Driver', 'ASDT', 'IOP', 'IOA2', 'Port', 'Model', 'Name', 'Device')):
+                              print(f'  {s}', flush=True)
 
-                  # 4. PlatformUtilities_Aspen.mm: who jumps to 0x31bec8 (ProductIsVirtual) & what does 0x31ae50 do?
-                  print('\n=== 4. Branches to 0x31bec8 (ProductIsVirtual) & GetProductType (0x31b700..0x31b9a0, 0x31bb60..0x31bde8) ===', flush=True)
-                  disasm_range(va_bin, raw, segs, stubs, 0x31bb60, 0x31bde8, 'GetProductType mid (0x31bb60..0x31bde8)')
-                  disasm_range(va_bin, raw, segs, stubs, 0x31ae50, 0x31aff0, 'PlatformUtilities call_once 0x31ae50')
-
-                  # 5. DeviceFactory.cpp: what precedes 0x108bb4 (all transport registrations!)
-                  print('\n=== 5. DeviceFactory transport registration (0x1088a0..0x108bc0) ===', flush=True)
-                  disasm_range(va_bin, raw, segs, stubs, 0x1088a0, 0x108bc0, 'DeviceFactory pre-thun')
+                  # 5. AID8023 VAD graph_configurations speaker & mic channel requirements
+                  print('\n=== 5. AID8023 speaker & mic keys in graph_configurations.plist ===', flush=True)
+                  gc = os_mp / 'Library/Audio/Tunings/AID8023/VAD/graph_configurations.plist'
+                  if gc.is_file():
+                      gobj = plistlib.loads(gc.read_bytes())
+                      if isinstance(gobj, dict):
+                          for k, v in gobj.items():
+                              if any(w in k.lower() for w in ('speaker', 'mic', 'playback', 'default', 'ringtone', 'media')):
+                                  print(f'  {k}: {repr(v)[:240]}', flush=True)
               finally:
                   subprocess.run(['hdiutil', 'detach', os_dev], capture_output=True)
                   if os_dmg.is_file():
