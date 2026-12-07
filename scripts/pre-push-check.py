@@ -54,6 +54,13 @@ def check_configs():
     profile = tomllib.loads((DEVICE / 'os-profiles/ios-27.0.1-24A446-v57ap/profile.toml').read_text())
     tomllib.loads((DEVICE / 'feeds.toml').read_text())
 
+    size_mib = board['payload'].get('size_mib', 0)
+    if not isinstance(size_mib, int) or size_mib < 64 or size_mib > 185:
+        raise CheckFailure(
+            f'board.toml [payload].size_mib={size_mib} must be in 64..185 '
+            '(boot_a/boot_b is 192 MiB and UEFI+header add ~3 MiB)'
+        )
+
     kernel_args = board['payload']['kernel_args']
     cmdline = ' '.join(kernel_args)
     if len(cmdline) >= 1000:
