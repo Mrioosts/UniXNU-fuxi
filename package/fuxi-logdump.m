@@ -10,7 +10,9 @@
 // Optional: /private/var/ngpu/etc/logdump/processes.txt, one process name (or path part) per line, replaces the built-in list.
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/sysctl.h>
@@ -87,11 +89,30 @@ static bool wanted(const char *path)
     return false;
 }
 
+static bool noisy(const char *text)
+{
+    static const char *const skip[] = {
+        "MediaSafetyNet", "runningboardd", "Decoded RBSProcessHandle",
+        "Received state update", "Update skipped", "Hit the server",
+        "CFPrefsManagedSource", "Update delivered for", "Country code",
+        "country code", "Ping timer fired", "IOPowerSources",
+        "com.apple.iokit.powerdxpc", "Monitoring process with pid",
+        "Updating configuration of monitor", "Successfully synced configuration",
+        "VirtualAudio_PlugIn.mm:5943", "VirtualAudio_PlugIn.mm:6300", "VirtualAudio_PlugIn.mm:6303",
+    };
+    for (unsigned i = 0; i < sizeof skip / sizeof skip[0]; ++i) if (strstr(text, skip[i])) return true;
+    return false;
+}
+
 static bool urgent(const char *text)
 {
-    static const char *const words[] = {"rror", "ail", "fault", "ault", "denied", "Denied", "nvalid", "nable to", "annot",
-                                        "imeout", "imed out", "rejected", "not allowed", "unsupported", "nsupported", "-1",
-                                        "EXCEPTION", "ASSERTION", "CAException", "VirtualAudio", "Deferred", "Initial route", "srzl", "ShengAudio"};
+    static const char *const words[] = {
+        "rror", "ail", "fault", "ault", "denied", "Denied", "nvalid", "nable to", "annot",
+        "imeout", "imed out", "rejected", "not allowed", "unsupported", "nsupported", "-1",
+        "EXCEPTION", "ASSERTION", "PRECONDITION", "CAException", "ExceptionBarrier",
+        "VirtualAudio", "Routing", "Deferred", "Speaker", "Graph", "Tuning", "Could not",
+        "Unknown product", "Initial route", "srzl", "ShengAudio", "PortManager", "SystemSettings",
+    };
     for (unsigned i = 0; i < sizeof words / sizeof words[0]; ++i) if (strstr(text, words[i])) return true;
     return false;
 }
@@ -129,6 +150,8 @@ int main(void)
         if (!forPid || !resume || !formatted) {sleep(3600); return 1;}
         static double windowStart;
         static unsigned windowLines, dropped, layoutA, layoutB, seen, kept;
+        static volatile pid_t gAudiomxdPid = 0;
+        static volatile double gRespawnAt = 0.0;
         const double started = now();
         // 0x100 | 0x20: process info and log messages (the iOS 17 port's flags)
         void *stream = forPid(-1, 0x100 | 0x20, ^bool(fx_stream_entry *entry, int error) {
@@ -149,34 +172,51 @@ int main(void)
             if (seen <= 15) printf("FXLOG path @%zu %.80s\n", offset - 24, path);
             if (!wanted(path)) return true;
             if (offset == 52) ++layoutA; else ++layoutB;
+            const char *name = strrchr(path, '/');
+            name = name ? name + 1 : path;
+            if (gAudiomxdPid == 0 && entry->pid > 1 && !strcmp(name, "audiomxd")) {
+                gAudiomxdPid = entry->pid;
+            }
             char *text = formatted((uint8_t *)entry + offset);
             if (!text) return true;
             ++kept;
-            const char *name = strrchr(path, '/');
-            name = name ? name + 1 : path;
             const double at = now() - started;
             if (gFile && gFileBytes < kFileCap) {
                 const int n = fprintf(gFile, "%9.3f %s[%d] %.400s\n", at, name, entry->pid, text);
                 if (n > 0) gFileBytes += (size_t)n;
                 fflush(gFile);
             }
-            // console: 25 lines a second; past that only error-like lines, 40 a second at most
-            const double t = now();
-            if (t - windowStart >= 1.0) {
-                if (dropped) printf("FXLOG %9.3f (%u lines not on the console; all in the file)\n", at, dropped);
-                windowStart = t; windowLines = 0; dropped = 0;
+            if (!noisy(text)) {
+                const double t = now();
+                if (t - windowStart >= 1.0) {
+                    if (dropped) printf("FXLOG %9.3f (%u lines not on the console; all in the file)\n", at, dropped);
+                    windowStart = t; windowLines = 0; dropped = 0;
+                }
+                const bool inBurst = (gRespawnAt > 0.0 && (t - gRespawnAt) < 20.0);
+                const unsigned normCap = inBurst ? 80 : 25;
+                const unsigned urgCap = inBurst ? 140 : 40;
+                const bool important = urgent(text);
+                if (windowLines < normCap || (important && windowLines < urgCap)) {
+                    ++windowLines;
+                    printf("FXLOG %9.3f %s[%d] %.240s\n", at, name, entry->pid, text);
+                } else ++dropped;
             }
-            const bool important = urgent(text);
-            if (windowLines < 25 || (important && windowLines < 40)) {
-                ++windowLines;
-                printf("FXLOG %9.3f %s[%d] %.240s\n", at, name, entry->pid, text);
-            } else ++dropped;
             free(text);
             return true;
         });
         printf("FXLOG stream %s\n", stream ? "open" : "failed");
         if (!stream) {sleep(3600); return 1;}
         resume(stream);
+        // One-shot audiomxd respawn (usb_debug=1 only): launchd immediately restarts audiomxd
+        // while FXLOG is already attached, capturing VirtualAudio::DeferredInitialization() from line 1.
+        for (int wait_s = 0; wait_s < 15 && gAudiomxdPid <= 1; ++wait_s) sleep(1);
+        if (gAudiomxdPid > 1) {
+            sleep(2);
+            pid_t target = gAudiomxdPid;
+            gRespawnAt = now();
+            int krc = kill(target, SIGKILL);
+            printf("FXLOG respawn: kill(audiomxd[%d], SIGKILL) rc=%d errno=%d\n", (int)target, krc, krc ? errno : 0);
+        }
         for (;;) {
             sleep(60);
             printf("FXLOG status: seen %u kept %u layout %u/%u file %zu bytes\n", seen, kept, layoutA, layoutB, gFileBytes);
