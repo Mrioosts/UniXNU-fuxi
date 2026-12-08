@@ -27,11 +27,11 @@ jobs:
       - name: tools
         run: |
           brew install blacktop/tap/ipsw
-      - name: inspect AudioToolbox 0x1b8121260 gate, 0x1b1efacd0 log, and AQMESetAudioObjectPropertyData
+      - name: inspect AQMESetAudioObjectPropertyData body (0x1b1dc53f4) and AQIONodeManager::systemMixEngine
         working-directory: UniXNU-fuxi
         run: |
           set -o pipefail
-          python3 -u - <<'PY' 2>&1 | tee /tmp/v57ap-at-gate.txt
+          python3 -u - <<'PY' 2>&1 | tee /tmp/v57ap-aqme-setprop.txt
           import plistlib, re, struct, subprocess, sys, tempfile
           from pathlib import Path
 
@@ -223,21 +223,6 @@ jobs:
                       stub_cache[va] = res
                       return res
 
-                  # 1. Resolve key stubs directly!
-                  print('=== 1. Key AudioToolbox stub targets ===', flush=True)
-                  for sva, desc in (
-                      (0x1b8121260, 'flag 0x1e78e23d5 getter("com.apple.audio.AudioToolbox")'),
-                      (0x1b8129bf0, '1b1efb220 call when flag==0'),
-                      (0x1b8129c90, '1b1efb2e0 call (OneTimeInit?)'),
-                      (0x1b81296e0, '1b1efb428 call'),
-                      (0x1b8129480, '1b1efb318 call'),
-                      (0x1b80344e0, '1b1efb300 call'),
-                  ):
-                      b = dsc_read_bytes(sva, 16)
-                      insns = [hex(x) for x in struct.unpack('<IIII', b)] if b else []
-                      print(f'  {hex(sva)} ({desc}): raw={insns} -> {resolve_stub(sva)}', flush=True)
-
-                  # Extract AudioToolbox
                   ext_dir = td / 'ext'
                   ext_dir.mkdir()
                   subprocess.run(['ipsw', 'dyld', 'extract', dsc, 'AudioToolbox', '-o', str(ext_dir)], check=True)
@@ -252,24 +237,22 @@ jobs:
                       if len(parts) >= 3 and re.fullmatch(r'[0-9a-fA-F]+', parts[0]):
                           at_syms[int(parts[0], 16)] = parts[2]
 
-                  # 2. Disassemble 0x1b1efacd0..0x1b1efae40 (what _AudioToolboxServerInit logs/does when flag==1!)
-                  disasm_range(at_bin, at_raw, at_segs, 0x1b1efacd0, 0x1b1efae40,
-                               '_AudioToolboxServerInit 0x1b1efacd0..0x1b1efae40 (flag==1 path)',
+                  # 1. AQMESetAudioObjectPropertyData body (0x1b1dc53f4..0x1b1dc5830)
+                  disasm_range(at_bin, at_raw, at_segs, 0x1b1dc53f4, 0x1b1dc5660,
+                               'AQMESetAudioObjectPropertyData body (0x1b1dc53f4..0x1b1dc5660)',
                                dsc_read_cstr, at_syms, resolve_stub)
 
-                  # 3. Disassemble AQMESetAudioObjectPropertyData (0x1b1dc4ff0..0x1b1dc5220)
-                  disasm_range(at_bin, at_raw, at_segs, 0x1b1dc4ff0, 0x1b1dc5220,
-                               'AQMESetAudioObjectPropertyData (0x1b1dc4ff0..0x1b1dc5220)',
+                  # 2. AQIONodeManager::systemMixEngine() (0x1b1dc5838..0x1b1dc5a38)
+                  disasm_range(at_bin, at_raw, at_segs, 0x1b1dc5838, 0x1b1dc5a38,
+                               'AQIONodeManager::systemMixEngine() (0x1b1dc5838..0x1b1dc5a38)',
                                dsc_read_cstr, at_syms, resolve_stub)
 
-                  # 4. Also check what 0x1b1dc4ff0 calls (if it's a wrapper around AudioObjectSetPropertyData)
-                  # and disassemble the other 9 callback targets' names from at_syms
-                  print('\n=== 4. All 10 callbacks passed at 0x1b1efb234..0x1b1efb2d4 ===', flush=True)
-                  for idx, va in enumerate((
-                      0x1b1dc21f0, 0x1b1dc2830, 0x1b1dc5830, 0x1b1efc548, 0x1b1dc4ff0,
-                      0x1b1efc5f4, 0x1b1efc8c4, 0x1b1dc5a3c, 0x1b1efc918, 0x1b1efdb4c,
-                  )):
-                      print(f'  cb[{idx}] (+{hex(0x8 + idx*8)} -> {hex(0x1e514e720 + idx*8)}): {hex(va)} {at_syms.get(va, "?")}', flush=True)
+                  # 3. Also check AQMixEngine::SetAudioObjectPropertyData or similar symbols in AudioToolbox
+                  print('\n=== 3. MixEngine / SetAudioObjectPropertyData symbols in AudioToolbox ===', flush=True)
+                  for a, n in sorted(at_syms.items()):
+                      if any(k in n for k in ('SetAudioObjectProperty', 'systemMixEngine', 'AQMESetAudio', 'MixEngine', 'SetPropertyData')):
+                          if len(n) < 140:
+                              print(f'  {hex(a)} {n}', flush=True)
               finally:
                   subprocess.run(['hdiutil', 'detach', sysos_dev], capture_output=True)
                   if sysos_dmg.is_file():
@@ -279,5 +262,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: v57ap-at-gate
-          path: /tmp/v57ap-at-gate.txt
+          name: v57ap-aqme-setprop
+          path: /tmp/v57ap-aqme-setprop.txt
