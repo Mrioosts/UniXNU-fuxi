@@ -182,14 +182,25 @@ jobs:
         with:
           path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-assets
           key: fuxi-os-assets-${{ inputs.os }}-v2
+      - name: check CoreADI fp-engines config
+        id: fp-engines-check
+        if: ${{ !inputs.root_image_only }}
+        env:
+          FP_ENGINES_URL: ${{ inputs.fp_engines_url || secrets.FUXI_FP_ENGINES_URL }}
+        run: |
+          if [ -n "$FP_ENGINES_URL" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: restore unicorn ios arm64 cache
-        if: ${{ !inputs.root_image_only && (inputs.fp_engines_url != '' || secrets.FUXI_FP_ENGINES_URL != '') }}
+        if: ${{ !inputs.root_image_only && steps.fp-engines-check.outputs.enabled == 'true' }}
         uses: actions/cache@v4
         with:
           path: UniXNU-fuxi/.cache/unicorn-ios
           key: fuxi-unicorn-ios-arm64-v1-${{ hashFiles('UniXNU-fuxi/scripts/build-fuxi-fpengine.py') }}
       - name: build fuxi-fpengine and stage CoreADI libraries
-        if: ${{ !inputs.root_image_only && (inputs.fp_engines_url != '' || secrets.FUXI_FP_ENGINES_URL != '') }}
+        if: ${{ !inputs.root_image_only && steps.fp-engines-check.outputs.enabled == 'true' }}
         working-directory: UniXNU-fuxi
         env:
           FP_ENGINES_URL: ${{ inputs.fp_engines_url || secrets.FUXI_FP_ENGINES_URL }}
