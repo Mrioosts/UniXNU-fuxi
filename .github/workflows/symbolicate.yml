@@ -27,11 +27,11 @@ jobs:
       - name: tools
         run: |
           brew install blacktop/tap/ipsw
-      - name: inspect _MediaServerCMSessionOneTimeInitialization, audiomxd main tail, and VA 0x91800 / device list (+0x90)
+      - name: inspect AudioToolbox MediaServerCMSessionOneTimeInitialization caller & flag 0x1e78e23d5, and VA 0x15bf38 / 0x26ed00
         working-directory: UniXNU-fuxi
         run: |
           set -o pipefail
-          python3 -u - <<'PY' 2>&1 | tee /tmp/v57ap-onetime-vad.txt
+          python3 -u - <<'PY' 2>&1 | tee /tmp/v57ap-at-onetime.txt
           import plistlib, re, struct, subprocess, sys, tempfile
           from pathlib import Path
 
@@ -151,7 +151,7 @@ jobs:
                           cs = extra_read_cstr(va)
                       if cs and len(cs) >= 3:
                           note = f'  ;; {hex(va)} "{cs[:120]}"'
-                      elif 0x750000 <= va < 0x770000 or 0x1e514e000 <= va < 0x1e514f000:
+                      elif 0x750000 <= va < 0x770000:
                           note = f'  ;; DATA {hex(va)}'
                   m_bl = re.search(r'\b(?:bl|b)\s+0x([0-9a-fA-F]+)', line)
                   if m_bl:
@@ -163,9 +163,9 @@ jobs:
                   print(line + note, flush=True)
 
           # =====================================================================
-          # PART A: MediaExperience _MediaServerCMSessionOneTimeInitialization + AudioToolboxServerInit caller
+          # PART A: AudioToolbox _MediaServerCMSessionOneTimeInitialization caller & 0x1e78e23d5 flag
           # =====================================================================
-          print('=== PART A: MediaExperience _MediaServerCMSessionOneTimeInitialization & AudioToolbox ===', flush=True)
+          print('=== PART A: AudioToolbox _MediaServerCMSessionOneTimeInitialization & _AudioToolboxServerInit ===', flush=True)
           with tempfile.TemporaryDirectory(prefix='fuxi-sysos-') as td:
               td = Path(td)
               sysos_dmg = src.disk_image('Cryptex1,SystemOS')
@@ -218,77 +218,92 @@ jobs:
 
                   ext_dir = td / 'ext'
                   ext_dir.mkdir()
-                  subprocess.run(['ipsw', 'dyld', 'extract', dsc, 'MediaExperience', '-o', str(ext_dir)], check=True)
-                  mx_bin = next(ext_dir.glob('MediaExperience*'))
-                  mx_raw = mx_bin.read_bytes()
-                  mx_segs = parse_macho_segments(mx_raw)
-                  mx_stubs = parse_stubs_fixed(mx_bin)
+                  subprocess.run(['ipsw', 'dyld', 'extract', dsc, 'AudioToolbox', '-o', str(ext_dir)], check=True)
+                  at_bin = next(ext_dir.glob('AudioToolbox*'))
+                  at_raw = at_bin.read_bytes()
+                  at_segs = parse_macho_segments(at_raw)
+                  at_secs = parse_macho_sections(at_raw)
+                  at_stubs = parse_stubs_fixed(at_bin)
 
-                  p_nm = subprocess.run(['xcrun', 'nm', '-n', str(mx_bin)], text=True, capture_output=True)
+                  p_nm = subprocess.run(['xcrun', 'nm', '-n', str(at_bin)], text=True, capture_output=True)
+                  at_syms = {}
                   sym_list = []
-                  sym_by_addr = {}
                   for line in p_nm.stdout.splitlines():
                       parts = line.split()
                       if len(parts) >= 3 and re.fullmatch(r'[0-9a-fA-F]+', parts[0]):
                           a = int(parts[0], 16)
-                          sym_by_addr[a] = parts[2]
+                          at_syms[a] = parts[2]
                           sym_list.append((a, parts[2]))
                   sym_list.sort()
 
-                  # A1. Disassemble _MediaServerCMSessionOneTimeInitialization
-                  onetime = next((a for a, n in sym_list if n == '_MediaServerCMSessionOneTimeInitialization'), None)
-                  print(f'  _MediaServerCMSessionOneTimeInitialization = {hex(onetime) if onetime else None}', flush=True)
-                  if onetime:
-                      disasm_range(mx_bin, mx_raw, mx_segs, mx_stubs, onetime, onetime + 0x220,
-                                   '_MediaServerCMSessionOneTimeInitialization', dsc_read_cstr, sym_by_addr)
+                  def func_for(va):
+                      lo, hi = 0, len(sym_list) - 1
+                      best = (0, '?')
+                      while lo <= hi:
+                          mid = (lo + hi) // 2
+                          if sym_list[mid][0] <= va:
+                              best = sym_list[mid]
+                              lo = mid + 1
+                          else:
+                              hi = mid - 1
+                      return f'{best[1]}+{hex(va - best[0])}'
 
-                  # A2. Check AudioToolboxServerInit & callers of MediaServerCMSessionOneTimeInitialization
-                  print('\n--- A2. ipsw dyld xref for _MediaServerCMSessionOneTimeInitialization ---', flush=True)
-                  for img in ('AudioToolbox', 'libAudioToolboxUtility', 'AudioSession', 'CoreAudio'):
-                      p_ex = subprocess.run(['ipsw', 'dyld', 'extract', dsc, img, '-o', str(ext_dir)],
-                                            text=True, capture_output=True)
-                      print(f'  extract {img}: rc={p_ex.returncode}', flush=True)
-                  for bpath in sorted(ext_dir.iterdir()):
-                      if bpath == mx_bin or not bpath.is_file():
-                          continue
-                      p_sym = subprocess.run(['xcrun', 'nm', '-n', str(bpath)], text=True, capture_output=True)
-                      hits = [l for l in p_sym.stdout.splitlines()
-                              if 'OneTimeInit' in l or 'AudioToolboxServerInit' in l or 'CMSMVAUtility' in l or 'MXInitialize' in l]
-                      if hits:
-                          print(f'  [{bpath.name}] matching syms ({len(hits)}):', flush=True)
-                          for h in hits[:30]:
-                              print('   ', h, flush=True)
-                      # Check otool -Iv for MediaServerCMSessionOneTimeInitialization
-                      p_iv = subprocess.run(['xcrun', 'otool', '-Iv', str(bpath)], text=True, capture_output=True)
-                      for l in p_iv.stdout.splitlines():
-                          if 'OneTimeInit' in l or 'MXInit' in l:
-                              print(f'  [{bpath.name}] import: {l}', flush=True)
-                      # If AudioToolbox has AudioToolboxServerInit, disassemble it!
-                      if bpath.name == 'AudioToolbox':
-                          at_raw = bpath.read_bytes()
-                          at_segs = parse_macho_segments(at_raw)
-                          at_stubs = parse_stubs_fixed(bpath)
-                          at_syms = {}
-                          for line in p_sym.stdout.splitlines():
-                              parts = line.split()
-                              if len(parts) >= 3 and re.fullmatch(r'[0-9a-fA-F]+', parts[0]):
-                                  at_syms[int(parts[0], 16)] = parts[2]
-                          for a, n in sorted(at_syms.items()):
-                              if n in ('_AudioToolboxServerInit', '_AudioToolboxServerStart'):
-                                  disasm_range(bpath, at_raw, at_segs, at_stubs, a, a + 0x260,
-                                               f'AudioToolbox {n}', dsc_read_cstr, at_syms)
-                          # Also search AudioToolbox strings for MediaServerCMSessionOneTimeInitialization
-                          idx = at_raw.find(b'MediaServerCMSessionOneTimeInitialization')
-                          print(f'  AudioToolbox raw string MediaServerCMSessionOneTimeInitialization idx={idx}', flush=True)
+                  # A1. Find stub address(es) for _MediaServerCMSessionOneTimeInitialization and all BL callers!
+                  ot_stubs = [a for a, n in at_stubs.items() if 'MediaServerCMSessionOneTimeInitialization' in n]
+                  print(f'  AudioToolbox stubs for MediaServerCMSessionOneTimeInitialization: {[hex(a) for a in ot_stubs]}', flush=True)
+                  # Also check branch islands/direct calls to 0x1ae9cb3f8!
+                  targets = set(ot_stubs) | {0x1ae9cb3f8}
+                  # Scan AudioToolbox __text for BL/B to targets or to stubs that jump to 0x1ae9cb3f8
+                  callers = []
+                  for seg, sect, addr, size, foff in at_secs:
+                      if seg == '__TEXT' and sect == '__text':
+                          data = at_raw[foff:foff+size]
+                          for off in range(0, len(data) - 3, 4):
+                              insn = struct.unpack_from('<I', data, off)[0]
+                              if (insn & 0x7c000000) == 0x14000000:
+                                  imm = insn & 0x3ffffff
+                                  if imm & (1 << 25):
+                                      imm -= (1 << 26)
+                                  pc = addr + off
+                                  tgt = pc + (imm << 2)
+                                  if tgt in targets:
+                                      callers.append((pc, tgt))
+                  print(f'  Direct callers in AudioToolbox ({len(callers)}): {[(hex(pc), func_for(pc), hex(t)) for pc, t in callers]}', flush=True)
+
+                  # Also check ipsw dyld xref on MediaServerCMSessionOneTimeInitialization in AudioToolbox
+                  p_xr = subprocess.run(['ipsw', 'dyld', 'xref', dsc, '0x1ae9cb3f8', '--image', 'AudioToolbox'],
+                                        text=True, capture_output=True)
+                  print('  ipsw dyld xref AudioToolbox -> 0x1ae9cb3f8:', flush=True)
+                  print((p_xr.stdout or p_xr.stderr)[:2000], flush=True)
+
+                  for pc, _ in callers[:4]:
+                      disasm_range(at_bin, at_raw, at_segs, at_stubs, pc - 0xe0, pc + 0x40,
+                                   f'AudioToolbox caller of OneTimeInit @ {hex(pc)} ({func_for(pc)})',
+                                   dsc_read_cstr, at_syms)
+
+                  # A2. Inspect 0x1b1efc1ac..0x1b1efc260 (what sets flag 0x1e78e23d5 in _AudioToolboxServerInit!)
+                  disasm_range(at_bin, at_raw, at_segs, at_stubs, 0x1b1efc1ac, 0x1b1efc360,
+                               '_AudioToolboxServerInit flag 0x1e78e23d5 init (0x1b1efc1ac..0x1b1efc360)',
+                               dsc_read_cstr, at_syms)
+
+                  # A3. Inspect _AudioToolboxServerInit 0x1b1efb1e0..0x1b1efb480 (where tbz 0x1e78e23d5 jumps!)
+                  disasm_range(at_bin, at_raw, at_segs, at_stubs, 0x1b1efb1e0, 0x1b1efb480,
+                               '_AudioToolboxServerInit 0x1b1efb1e0..0x1b1efb480',
+                               dsc_read_cstr, at_syms)
+
+                  # A4. Inspect block 0x1b1e98798 (dispatched in _AudioToolboxServerInit @ 0x1b1efac84!)
+                  disasm_range(at_bin, at_raw, at_segs, at_stubs, 0x1b1e98798, 0x1b1e98960,
+                               'AudioToolbox block 0x1b1e98798',
+                               dsc_read_cstr, at_syms)
               finally:
                   subprocess.run(['hdiutil', 'detach', sysos_dev], capture_output=True)
                   if sysos_dmg.is_file():
                       sysos_dmg.unlink()
 
           # =====================================================================
-          # PART B: OS dmg -> audiomxd main tail & VirtualAudio 0x91800 / VirtualAudio_PlugIn device creation
+          # PART B: VirtualAudio 0x15bf38 (device configuration), 0x26ed00, and 0x91c00..0x91dc0
           # =====================================================================
-          print('\n=== PART B: audiomxd main tail & VirtualAudio 0x91800 / device creation ===', flush=True)
+          print('\n=== PART B: VirtualAudio 0x15bf38, 0x26ed00, and 0x91c00..0x91dc0 ===', flush=True)
           with tempfile.TemporaryDirectory(prefix='fuxi-os-') as td:
               td = Path(td)
               os_dmg = src.disk_image('OS')
@@ -298,56 +313,14 @@ jobs:
               os_mp = td / 'os'
               os_dev = attach_dmg(os_dmg, os_mp)
               try:
-                  # B1. /usr/libexec/audiomxd full main tail (0x100001100..0x100001800) with stubs!
-                  amx_bin = os_mp / 'usr/libexec/audiomxd'
-                  amx_raw = amx_bin.read_bytes()
-                  amx_segs = parse_macho_segments(amx_raw)
-                  amx_stubs = parse_stubs_fixed(amx_bin)
-                  print(f'  audiomxd stubs ({len(amx_stubs)}):', flush=True)
-                  for a, s in sorted(amx_stubs.items()):
-                      if any(k in s for k in ('Audio', 'MX', 'CMS', 'Server', 'HAL', 'Init', 'Media')):
-                          print(f'    {hex(a)} {s}', flush=True)
-                  disasm_range(amx_bin, amx_raw, amx_segs, amx_stubs, 0x100001100, 0x100001780,
-                               'audiomxd main tail (0x100001100..0x100001780)')
-
-                  # B2. VirtualAudio: 0x91800 (initial route config called from DeferredInit @ 0x3b1df8)
                   va_bin = os_mp / 'Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio'
                   va_raw = va_bin.read_bytes()
                   va_segs = parse_macho_segments(va_raw)
-                  va_secs = parse_macho_sections(va_raw)
                   va_stubs = parse_stubs_fixed(va_bin)
 
-                  disasm_range(va_bin, va_raw, va_segs, va_stubs, 0x91800, 0x91c00,
-                               'VA 0x91800 (DeferredInit initial route config)')
-
-                  # B3. VirtualAudio: callers of 0x11e5d0..0x11e6c0 (GetUIDForVirtualAudioDeviceType) & 0x7398e0..0x739980 vtable
-                  print('\n--- B3. VirtualAudio vtable around 0x739940 (SetPropertyData=0x5050) ---', flush=True)
-                  fo = va_to_foff(va_segs, 0x7398e0)
-                  if fo is not None:
-                      for off in range(0, 0xa0, 8):
-                          q = struct.unpack_from('<Q', va_raw, fo + off)[0]
-                          print(f'  {hex(0x7398e0 + off)}: {hex(q)} (low32={hex(q & 0xffffffff)})', flush=True)
-
-                  # B4. Search VirtualAudio for "VirtualAudio_PlugIn::AddDevice" or "AddDevice" or "CreateDevice" or "mDeviceList" strings & xrefs
-                  print('\n--- B4. VirtualAudio Device creation / PlugIn object list strings ---', flush=True)
-                  for seg, sect, addr, size, foff in va_secs:
-                      if sect == '__cstring':
-                          blob = va_raw[foff:foff+size]
-                          for pat in (b'AddDevice', b'CreateDevice', b'PublishDevice', b'kAudioHardwarePropertyDevices',
-                                      b'PropertiesChanged', b'DefaultVAD', b'kVirtualAudioDeviceTypeDefault',
-                                      b'RouteChange', b'Not ready', b'deferred'):
-                              p0 = 0
-                              hits = 0
-                              while hits < 8:
-                                  k = blob.find(pat, p0)
-                                  if k < 0:
-                                      break
-                                  s0 = blob.rfind(b'\0', 0, k) + 1
-                                  s1 = blob.find(b'\0', k)
-                                  s = blob[s0:s1].decode('ascii', 'replace')
-                                  print(f'  STR {hex(addr+s0)}: "{s[:120]}"', flush=True)
-                                  p0 = k + len(pat)
-                                  hits += 1
+                  disasm_range(va_bin, va_raw, va_segs, va_stubs, 0x26ed00, 0x26ed70, 'VA 0x26ed00')
+                  disasm_range(va_bin, va_raw, va_segs, va_stubs, 0x15bf38, 0x15c260, 'VA 0x15bf38 (device configuration)')
+                  disasm_range(va_bin, va_raw, va_segs, va_stubs, 0x91c00, 0x91dc0, 'VA 0x91800 tail (0x91c00..0x91dc0)')
               finally:
                   subprocess.run(['hdiutil', 'detach', os_dev], capture_output=True)
                   if os_dmg.is_file():
@@ -357,5 +330,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: v57ap-onetime-vad
-          path: /tmp/v57ap-onetime-vad.txt
+          name: v57ap-at-onetime
+          path: /tmp/v57ap-at-onetime.txt
