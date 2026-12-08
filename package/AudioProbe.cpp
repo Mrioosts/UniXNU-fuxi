@@ -1340,6 +1340,22 @@ char fourcc(uint32_t v, unsigned shift) {const char c = (char)(v >> shift); retu
 void halDiagRows() {
     const ShengAudioDiag *dg = sheng_audio_diag();
     if (!dg) return;
+    static uint32_t lastVaState, lastVaFlags, lastVaPid, lastVaAid, lastVaFlt, lastVaDevs,
+                    lastVaPorts, lastVaP0, lastVaP1, lastVaAvail, lastVaLists;
+    const uint32_t vs = dg->va_state, vf = dg->va_flags, vp = dg->va_pid, va = dg->va_aid,
+                   vflt = dg->va_hdm_filter, vd = dg->va_hdm_devs, vpm = dg->va_pm_ports,
+                   vp0 = dg->va_pm_p0, vp1 = dg->va_pm_p1, vav = dg->va_pm_avail, vl = dg->va_pm_lists;
+    if (vs && (vs != lastVaState || vf != lastVaFlags || vp != lastVaPid || va != lastVaAid ||
+               vflt != lastVaFlt || vd != lastVaDevs || vpm != lastVaPorts || vp0 != lastVaP0 ||
+               vp1 != lastVaP1 || vav != lastVaAvail || vl != lastVaLists)) {
+        const char p0s[5] = {fourcc(vp0, 24), fourcc(vp0, 16), fourcc(vp0, 8), fourcc(vp0, 0), '\0'};
+        const char p1s[5] = {fourcc(vp1, 24), fourcc(vp1, 16), fourcc(vp1, 8), fourcc(vp1, 0), '\0'};
+        IOLog("fuxi va: st %u fl %#x pid %u aid %u flt %u dev %u pm %u:%s/%s av %#x l %#x\n",
+              vs, vf, vp, va, vflt, vd, vpm, p0s, p1s, vav, vl);
+        lastVaState = vs; lastVaFlags = vf; lastVaPid = vp; lastVaAid = va;
+        lastVaFlt = vflt; lastVaDevs = vd; lastVaPorts = vpm; lastVaP0 = vp0;
+        lastVaP1 = vp1; lastVaAvail = vav; lastVaLists = vl;
+    }
     const ShengAudioTrace *tr = reinterpret_cast<const ShengAudioTrace *>(reinterpret_cast<const uint8_t *>(dg) - SHENG_AUDIO_DIAG_OFFSET +
                                                                          SHENG_AUDIO_TRACE_OFFSET);
     static uint32_t lastDiag, lastTrace, lastWrites, lastVol, lastLoads, lastReq;

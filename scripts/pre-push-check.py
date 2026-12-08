@@ -421,7 +421,22 @@ def check_symbol_hygiene():
                 missing.append(f'{script.name}: missing package/{m.group(1)}')
     if missing:
         raise CheckFailure('\n'.join(missing))
-    print('  OK: no duplicate GCC/SMMU locks and all referenced package/ sources exist')
+
+    # Guard against XNU kernel printf()/IOLog() exceeding OS_LOG_BUFFER_MAX_SIZE (256 B / 240 B payload):
+    # passing > ~40 scalar format specifiers hangs inside os_log_with_args() at 100% CPU before _doprnt().
+    spec_re = re.compile(r'%(?!%)[#0\- +]*\d*(?:\.\d+)?(?:ll|l|h|hh|z)?[duxXcsfp]')
+    call_re = re.compile(r'\b(?:printf|IOLog)\s*\(\s*"((?:[^"\\]|\\.)*)"')
+    too_many = []
+    for ext in ('*.c', '*.cpp', '*.h'):
+        for src_path in sorted((DEVICE / 'package').glob(ext)):
+            for lineno, line in enumerate(src_path.read_text(errors='ignore').splitlines(), 1):
+                for m in call_re.finditer(line):
+                    n = len(spec_re.findall(m.group(1)))
+                    if n > 32:
+                        too_many.append(f'{src_path.relative_to(DEVICE)}:{lineno}: printf/IOLog has {n} format specifiers (> 32 XNU os_log limit)')
+    if too_many:
+        raise CheckFailure('\n'.join(too_many))
+    print('  OK: no duplicate GCC/SMMU locks, all package/ sources exist, and kernel printf/IOLog arg counts <= 32')
 
 
 def check_porting_record(unixnu, base):
