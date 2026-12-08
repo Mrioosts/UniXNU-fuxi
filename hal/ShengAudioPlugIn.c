@@ -144,10 +144,12 @@ static void sampleVirtualAudio(void) {
         const uint32_t pid = *(const volatile uint32_t *)(va_data + 0x44d0u);
         const uint8_t pid_g = *(const volatile uint8_t *)(va_data + 0x44d8u);
         const uint32_t aid = *(const volatile uint32_t *)(va_data + 0x45e0u);
+        const uint8_t usb_sup = *(const volatile uint8_t *)(va_data + 0x4600u);
         const uint8_t hdm_g = *(const volatile uint8_t *)(va_data + 0x2d48u);
         const uint32_t hdm_devs = (uint32_t)(*(const volatile uint64_t *)(va_data + 0x2d20u));
         const uint32_t hdm_flt = *(const volatile uint32_t *)(va_data + 0x2d28u);
         const uint64_t pm_ptr = *(const volatile uint64_t *)(va_data + 0x34b8u);
+        const uint64_t rtr_ptr = *(const volatile uint64_t *)(va_data + 0x5ec8u);
         const uint64_t def_once = *(const volatile uint64_t *)(va_data + 0xe900u);
         uint32_t flags = 0;
         if (virt) flags |= 1u << 0;
@@ -156,11 +158,67 @@ static void sampleVirtualAudio(void) {
         if (hdm_g & 1u) flags |= 1u << 3;
         if (pm_ptr) flags |= 1u << 4;
         if (def_once == ~(uint64_t)0) flags |= 1u << 5;
+        if (rtr_ptr) flags |= 1u << 6;
+        if (usb_sup) flags |= 1u << 9;
+        if (rtr_ptr >= 0x100000000ull && rtr_ptr < 0x0001000000000000ull && (rtr_ptr & 7ull) == 0) {
+            const uint8_t *rtr = (const uint8_t *)(uintptr_t)rtr_ptr;
+            if (*(const volatile uint64_t *)(rtr + 0x1d0u) != 0) flags |= 1u << 7;
+        }
+        uint32_t pm_ports = 0, pm_p0 = 0, pm_p1 = 0, pm_avail = 0, pm_lists = 0;
+        if (pm_ptr >= 0x100000000ull && pm_ptr < 0x0001000000000000ull && (pm_ptr & 7ull) == 0) {
+            const uint8_t *pm = (const uint8_t *)(uintptr_t)pm_ptr;
+            if (*(const volatile uint64_t *)(pm + 0x138u) != 0) flags |= 1u << 8;
+            const uint64_t beg = *(const volatile uint64_t *)(pm + 0x120u);
+            const uint64_t end = *(const volatile uint64_t *)(pm + 0x128u);
+            if (beg >= 0x100000000ull && end >= beg && (end - beg) <= 64ull * 16ull && (beg & 7ull) == 0) {
+                pm_ports = (uint32_t)((end - beg) >> 4);
+                const uint32_t lim = pm_ports < 16u ? pm_ports : 16u;
+                uint32_t first0 = 0, first1 = 0;
+                for (uint32_t pi = 0; pi < lim; ++pi) {
+                    const uint64_t p_addr = *(const volatile uint64_t *)(uintptr_t)(beg + (uint64_t)pi * 16ull);
+                    if (p_addr < 0x100000000ull || p_addr >= 0x0001000000000000ull || (p_addr & 7ull) != 0) continue;
+                    const uint8_t *p = (const uint8_t *)(uintptr_t)p_addr;
+                    const uint32_t ptype = *(const volatile uint32_t *)(p + 0xc8u);
+                    if (*(const volatile uint8_t *)(p + 0x298u)) pm_avail |= 1u << pi;
+                    if (!first0) first0 = ptype;
+                    else if (!first1) first1 = ptype;
+                    if (ptype != 0x706e756cu && ptype != 0x6e756c6cu) {
+                        if (!pm_p0) pm_p0 = ptype;
+                        else if (!pm_p1) pm_p1 = ptype;
+                    }
+                }
+                if (!pm_p0) pm_p0 = first0;
+                if (!pm_p1) pm_p1 = first1;
+            }
+            const uint32_t l0 = (uint32_t)(*(const volatile uint64_t *)(pm + 0x168u)) & 0xffu;
+            const uint32_t l1 = (uint32_t)(*(const volatile uint64_t *)(pm + 0x208u)) & 0xffu;
+            const uint32_t l2 = (uint32_t)(*(const volatile uint64_t *)(pm + 0x220u)) & 0xffu;
+            const uint32_t l3 = (uint32_t)(*(const volatile uint64_t *)(pm + 0x258u)) & 0xffu;
+            pm_lists = l0 | (l1 << 8) | (l2 << 16) | (l3 << 24);
+        }
+        if ((hdm_g & 1u) && hdm_devs > 0 && hdm_devs <= 16u) {
+            const uint64_t sentinel = (uint64_t)(uintptr_t)(va_data + 0x2d10u);
+            uint64_t node = *(const volatile uint64_t *)(va_data + 0x2d18u);
+            for (uint32_t di = 0; di < 2u && di < hdm_devs; ++di) {
+                if (node == sentinel || node < 0x100000000ull || node >= 0x0001000000000000ull || (node & 7ull) != 0) break;
+                const uint64_t dev_addr = *(const volatile uint64_t *)(uintptr_t)(node + 0x10u);
+                if (dev_addr >= 0x100000000ull && dev_addr < 0x0001000000000000ull && (dev_addr & 7ull) == 0) {
+                    const uint32_t np = (uint32_t)(*(const volatile uint64_t *)(uintptr_t)(dev_addr + 0x1c8u)) & 0xffu;
+                    pm_avail |= np << (16u + di * 8u);
+                }
+                node = *(const volatile uint64_t *)(uintptr_t)(node + 0x08u);
+            }
+        }
         diag->va_flags = flags;
         diag->va_pid = pid;
         diag->va_aid = aid;
         diag->va_hdm_filter = hdm_flt;
         diag->va_hdm_devs = hdm_devs;
+        diag->va_pm_ports = pm_ports;
+        diag->va_pm_p0 = pm_p0;
+        diag->va_pm_p1 = pm_p1;
+        diag->va_pm_avail = pm_avail;
+        diag->va_pm_lists = pm_lists;
         diag->va_state = 2u;
         return;
     }
@@ -168,8 +226,8 @@ static void sampleVirtualAudio(void) {
 
 static void *vaProbeThread(void *unused) {
     (void)unused;
-    for (unsigned i = 0; i < 15u; ++i) {
-        usleep(2000000);
+    for (unsigned i = 0; i < 60u; ++i) {
+        usleep(3000000);
         pthread_mutex_lock(&gLock);
         sampleVirtualAudio();
         pthread_mutex_unlock(&gLock);

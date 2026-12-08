@@ -702,7 +702,13 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
             const ShengAudioDiag *dg = sheng_audio_diag();
             const ShengAudioTrace *tr = dg ? reinterpret_cast<const ShengAudioTrace *>(
                 reinterpret_cast<const uint8_t *>(dg) - SHENG_AUDIO_DIAG_OFFSET + SHENG_AUDIO_TRACE_OFFSET) : nullptr;
-            printf("[fuxi-audio t=%us] hal_mnt=%d/%d gestalt=%d fixup=%u/%u appsync=%d/%d,%d/%d | stage=%d dsp=%d amps=%#x svc=%d(o=%d m=%d mf=%d) | mic=%d(sl=%#x id=%#x cap=%d/%d pk=%d) | hal(ld=%u unk=%u tr=%u wr=%u fr=%u vol=%u/%u clk=%u/%d) | va(st=%u fl=%#x pid=%u aid=%u flt=%u dev=%u)\n",
+            auto va_fc = [](uint32_t x, unsigned sh) -> char {
+                const char c = (char)((x >> sh) & 0xffu);
+                return c >= 32 && c < 127 ? c : '.';
+            };
+            const uint32_t p0 = dg ? dg->va_pm_p0 : 0u;
+            const uint32_t p1 = dg ? dg->va_pm_p1 : 0u;
+            printf("[fuxi-audio t=%us] hal_mnt=%d/%d gestalt=%d fixup=%u/%u appsync=%d/%d,%d/%d | stage=%d dsp=%d amps=%#x svc=%d(o=%d m=%d mf=%d) | mic=%d(sl=%#x id=%#x cap=%d/%d pk=%d) | hal(ld=%u unk=%u tr=%u wr=%u fr=%u vol=%u/%u clk=%u/%d) | va(st=%u fl=%#x pid=%u aid=%u flt=%u dev=%u pm=%u:%c%c%c%c/%c%c%c%c av=%#x l=%#x)\n",
                    sec, native_audio_hal_stage, native_audio_hal_status,
                    native_gestalt_cache_status, cs_text_fixup_parsed, cs_text_fixup_applied,
                    native_appsync_lib_stage, native_appsync_lib_status,
@@ -719,7 +725,11 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
                    dg ? (unsigned)dg->host_clock : 0u, dg ? (int)dg->host_clock_result : -99,
                    dg ? (unsigned)dg->va_state : 0u, dg ? (unsigned)dg->va_flags : 0u,
                    dg ? (unsigned)dg->va_pid : 0u, dg ? (unsigned)dg->va_aid : 0u,
-                   dg ? (unsigned)dg->va_hdm_filter : 0u, dg ? (unsigned)dg->va_hdm_devs : 0u);
+                   dg ? (unsigned)dg->va_hdm_filter : 0u, dg ? (unsigned)dg->va_hdm_devs : 0u,
+                   dg ? (unsigned)dg->va_pm_ports : 0u,
+                   va_fc(p0, 24), va_fc(p0, 16), va_fc(p0, 8), va_fc(p0, 0),
+                   va_fc(p1, 24), va_fc(p1, 16), va_fc(p1, 8), va_fc(p1, 0),
+                   dg ? (unsigned)dg->va_pm_avail : 0u, dg ? (unsigned)dg->va_pm_lists : 0u);
             if (dg) {
                 auto fc = [](uint32_t x, unsigned sh) -> char {
                     const char c = (char)(x >> sh);

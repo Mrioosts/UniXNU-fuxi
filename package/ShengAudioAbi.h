@@ -77,11 +77,16 @@ typedef struct {
     volatile int32_t host_clock_result;
     /* fuxi: live VirtualAudio.plugin state sampled in-process by ShengAudioPlugIn (UUID-guarded for V57AP 24A446). */
     volatile uint32_t va_state;                   /* 0=not found, 1=uuid/layout mismatch, 2=V57AP 24A446 matched */
-    volatile uint32_t va_flags;                   /* bit0=virt, bit1=virt_g, bit2=pid_g, bit3=hdm_g, bit4=pm_ok, bit5=definit_done */
+    volatile uint32_t va_flags;                   /* b0=virt b1=virt_g b2=pid_g b3=hdm_g b4=pm b5=definit b6=rtr b7=srzl b8=pm_lst b9=usb_sup */
     volatile uint32_t va_pid;                     /* gProductType (+0x7544d0) */
     volatile uint32_t va_aid;                     /* gAcousticID (+0x7545e0) */
     volatile uint32_t va_hdm_filter;              /* HALDeviceManager.mDeviceFilter (+0x752d28) */
     volatile uint32_t va_hdm_devs;                /* HALDeviceManager.mCachedDevices.size() (+0x752d20) */
+    volatile uint32_t va_pm_ports;                /* sPortManager->mPorts.size() ([pm+0x120..0x128]) */
+    volatile uint32_t va_pm_p0;                   /* first non-pnull (or first) port 4CC in sPortManager->mPorts */
+    volatile uint32_t va_pm_p1;                   /* second non-pnull (or second) port 4CC in sPortManager->mPorts */
+    volatile uint32_t va_pm_avail;                /* [15:0]=port avail mask, [23:16]=dev0 mPorts, [31:24]=dev1 mPorts */
+    volatile uint32_t va_pm_lists;                /* packed sPortManager list/map sizes: +168 | +208<<8 | +220<<16 | +258<<24 */
 } ShengAudioDiag;
 #if defined(__cplusplus)
 static_assert(sizeof(ShengAudioDiag) <= 512u, "ShengAudioDiag overlaps ShengAudioTrace");
