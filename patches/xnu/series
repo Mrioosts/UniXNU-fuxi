@@ -23,4 +23,5 @@ fuxi-audio-hal-mount.patch
 fuxi-bluetooth-runtime.patch
 fuxi-appsync-user-trust.patch
 fuxi-appsync-runtime.patch
+fuxi-vmm-present-proc-filter.patch
 fuxi-appleid-compat-inject.patch

@@ -140,6 +140,15 @@ text_fixups = [
   "VirtualAudio,35ae74,c0010036,1f2003d5",
   "VirtualAudio,173350,801d0035,1f2003d5",
   "VirtualAudio,1464e0,81870054,1f2003d5",
+  # V57AP (24A446, AID8023) VirtualAudio IsVirtualized() + TapStreamPolicy fixes:
+  # 1) 0x31caac (bl MGCopyAnswer("IsVirtualDevice") -> mov x0, #0): with vmm-present=1, IsVirtualized()
+  #    otherwise hijacks GetProductID() to virtual pid=195 ("v101") instead of real V57AP pid=8023,
+  #    causing RoutingManager::RoutingManager to skip AID8023/VAD/graph_configurations.plist and throw.
+  # 2) 0x449284 (eor w0, w8, #1 -> mov w0, #1): EnableTapStreamPolicy() otherwise returns 0 (enabled)
+  #    for pid=8023, causing Device_Speaker_Aspen::Initialize (0x3ee808) to throw "TapStream is enabled
+  #    by policy but not found" because ShengAudio.driver's Speaker exposes no 'injm' input tap stream.
+  "VirtualAudio,31caac,f80a0994,000080d2",
+  "VirtualAudio,449284,00010052,20008052",
 ]
 kernel_args = [
   "debug=0x14e",
@@ -268,6 +277,10 @@ model = "V57AP"
 # Match 1080x2400 @3x (360x800 pt) closely with iPhone 375x812 @3x (2436) layout geometry
 # instead of V57AP's 402x874 (2622), keeping 1:1 native pixel scanout without cramped widgets/SpringBoard.
 "artwork-device-subtype" = 2436
+# Match real V57AP DeviceTree.v57ap.im4p /product traits so Settings -> Accessibility -> Touch exposes
+# Reachability ("便捷访问") and SpringBoard enables the swipe-down gesture + Picture-in-Picture.
+"ui-reachability" = 1
+"ui-pip" = 1
 
 [adt.buttons.string]
 compatible = "buttons"
