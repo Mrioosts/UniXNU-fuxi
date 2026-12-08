@@ -1356,6 +1356,13 @@ void halDiagRows() {
         lastVaFlt = vflt; lastVaDevs = vd; lastVaPorts = vpm; lastVaP0 = vp0;
         lastVaP1 = vp1; lastVaAvail = vav; lastVaLists = vl;
     }
+    static uint32_t lastVaCaInfo, lastVaCaSrzl, lastVaCaVain, lastVaCaDev;
+    const uint32_t vca = dg->va_ca_info, vsz = dg->va_ca_srzl, vvn = dg->va_ca_vain, vvd = dg->va_ca_dev;
+    if ((vca || vsz || vvn || vvd) &&
+        (vca != lastVaCaInfo || vsz != lastVaCaSrzl || vvn != lastVaCaVain || vvd != lastVaCaDev)) {
+        IOLog("fuxi va-ca: info %#x srzl %#x vain %#x dev %#x\n", vca, vsz, vvn, vvd);
+        lastVaCaInfo = vca; lastVaCaSrzl = vsz; lastVaCaVain = vvn; lastVaCaDev = vvd;
+    }
     const ShengAudioTrace *tr = reinterpret_cast<const ShengAudioTrace *>(reinterpret_cast<const uint8_t *>(dg) - SHENG_AUDIO_DIAG_OFFSET +
                                                                          SHENG_AUDIO_TRACE_OFFSET);
     static uint32_t lastDiag, lastTrace, lastWrites, lastVol, lastLoads, lastReq;
