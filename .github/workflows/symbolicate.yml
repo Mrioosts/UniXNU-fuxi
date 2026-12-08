@@ -15,7 +15,7 @@ permissions:
 jobs:
   symbolicate:
     runs-on: macos-26
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,11 +27,11 @@ jobs:
       - name: tools
         run: |
           brew install blacktop/tap/ipsw
-      - name: inspect AudioToolbox MediaServerCMSessionOneTimeInitialization caller & flag 0x1e78e23d5, and VA 0x15bf38 / 0x26ed00
+      - name: inspect AudioToolbox 0x1b8121260 gate, 0x1b1efacd0 log, and AQMESetAudioObjectPropertyData
         working-directory: UniXNU-fuxi
         run: |
           set -o pipefail
-          python3 -u - <<'PY' 2>&1 | tee /tmp/v57ap-at-onetime.txt
+          python3 -u - <<'PY' 2>&1 | tee /tmp/v57ap-at-gate.txt
           import plistlib, re, struct, subprocess, sys, tempfile
           from pathlib import Path
 
@@ -70,25 +70,6 @@ jobs:
                   off += cmdsize
               return segs
 
-          def parse_macho_sections(raw):
-              magic, _, _, _, ncmds, _, _, _ = struct.unpack_from('<IIIIIIII', raw, 0)
-              assert magic == 0xfeedfacf
-              secs = []
-              off = 32
-              for _ in range(ncmds):
-                  cmd, cmdsize = struct.unpack_from('<II', raw, off)
-                  if cmd == 0x19:
-                      nsects = struct.unpack_from('<I', raw, off + 64)[0]
-                      soff = off + 72
-                      for _ in range(nsects):
-                          sectname = raw[soff:soff+16].split(b'\0', 1)[0].decode('ascii', 'replace')
-                          segname = raw[soff+16:soff+32].split(b'\0', 1)[0].decode('ascii', 'replace')
-                          addr, size, foff = struct.unpack_from('<QQI', raw, soff + 32)
-                          secs.append((segname, sectname, addr, size, foff))
-                          soff += 80
-                  off += cmdsize
-              return secs
-
           def va_to_foff(segs, va):
               for _, vmaddr, vmsize, fileoff, filesize in segs:
                   if vmaddr <= va < vmaddr + min(vmsize, filesize):
@@ -108,29 +89,8 @@ jobs:
                   return s.decode('ascii')
               return None
 
-          def parse_stubs_fixed(binary):
-              stubs = {}
-              p = subprocess.run(['xcrun', 'otool', '-Iv', str(binary)], text=True, capture_output=True)
-              for line in p.stdout.splitlines():
-                  m = re.match(r'^0x([0-9a-fA-F]+)\s+\d+\s+(\S+)', line.strip())
-                  if m:
-                      stubs[int(m.group(1), 16)] = m.group(2)
-              for sec in ('__auth_stubs', '__stubs'):
-                  p2 = subprocess.run(['xcrun', 'otool', '-tvV', '-s', '__TEXT', sec, str(binary)],
-                                      text=True, capture_output=True)
-                  pending_sym = None
-                  for line in p2.stdout.splitlines():
-                      ms = re.search(r'symbol stub for:\s+(\S+)', line)
-                      if ms:
-                          pending_sym = ms.group(1)
-                      ma = re.match(r'^([0-9a-fA-F]{16})\s', line)
-                      if ma and pending_sym:
-                          stubs[int(ma.group(1), 16)] = pending_sym
-                          pending_sym = None
-              return stubs
-
-          def disasm_range(binary, raw, segs, stubs, start_va, stop_va, title,
-                           extra_read_cstr=None, local_syms=None):
+          def disasm_range(binary, raw, segs, start_va, stop_va, title,
+                           extra_read_cstr=None, local_syms=None, resolve_stub=None):
               print(f'\n--- DISASM {title} ({hex(start_va)}..{hex(stop_va)}) ---', flush=True)
               p = subprocess.run([
                   'xcrun', 'objdump', '--disassemble',
@@ -151,21 +111,17 @@ jobs:
                           cs = extra_read_cstr(va)
                       if cs and len(cs) >= 3:
                           note = f'  ;; {hex(va)} "{cs[:120]}"'
-                      elif 0x750000 <= va < 0x770000:
-                          note = f'  ;; DATA {hex(va)}'
                   m_bl = re.search(r'\b(?:bl|b)\s+0x([0-9a-fA-F]+)', line)
                   if m_bl:
                       tgt = int(m_bl.group(1), 16)
-                      if tgt in stubs:
-                          note += f'  ;; STUB {stubs[tgt]}'
-                      elif local_syms and tgt in local_syms:
+                      if local_syms and tgt in local_syms:
                           note += f'  ;; LOCAL {local_syms[tgt]}'
+                      elif resolve_stub and (tgt >= 0x1b8000000 or tgt < 0x1b1d00000):
+                          sym = resolve_stub(tgt)
+                          if sym:
+                              note += f'  ;; {sym}'
                   print(line + note, flush=True)
 
-          # =====================================================================
-          # PART A: AudioToolbox _MediaServerCMSessionOneTimeInitialization caller & 0x1e78e23d5 flag
-          # =====================================================================
-          print('=== PART A: AudioToolbox _MediaServerCMSessionOneTimeInitialization & _AudioToolboxServerInit ===', flush=True)
           with tempfile.TemporaryDirectory(prefix='fuxi-sysos-') as td:
               td = Path(td)
               sysos_dmg = src.disk_image('Cryptex1,SystemOS')
@@ -216,69 +172,16 @@ jobs:
                               return s.decode('ascii')
                       return None
 
-                  ext_dir = td / 'ext'
-                  ext_dir.mkdir()
-                  subprocess.run(['ipsw', 'dyld', 'extract', dsc, 'AudioToolbox', '-o', str(ext_dir)], check=True)
-                  at_bin = next(ext_dir.glob('AudioToolbox*'))
-                  at_raw = at_bin.read_bytes()
-                  at_segs = parse_macho_segments(at_raw)
-                  at_secs = parse_macho_sections(at_raw)
-                  at_stubs = parse_stubs_fixed(at_bin)
-
-                  p_nm = subprocess.run(['xcrun', 'nm', '-n', str(at_bin)], text=True, capture_output=True)
-                  at_syms = {}
-                  sym_list = []
-                  for line in p_nm.stdout.splitlines():
-                      parts = line.split()
-                      if len(parts) >= 3 and re.fullmatch(r'[0-9a-fA-F]+', parts[0]):
-                          a = int(parts[0], 16)
-                          at_syms[a] = parts[2]
-                          sym_list.append((a, parts[2]))
-                  sym_list.sort()
-
-                  def func_for(va):
-                      lo, hi = 0, len(sym_list) - 1
-                      best = (0, '?')
-                      while lo <= hi:
-                          mid = (lo + hi) // 2
-                          if sym_list[mid][0] <= va:
-                              best = sym_list[mid]
-                              lo = mid + 1
-                          else:
-                              hi = mid - 1
-                      return f'{best[1]}+{hex(va - best[0])}'
-
-                  # A1. Find callers of _MediaServerCMSessionOneTimeInitialization (0x1ae9cb3f8) in AudioToolbox
-                  # (decode direct BL, branch-island B, and shared-cache ADRP+ADD/LDR stub targets in pure Python — fast!)
-                  text_lo = min(a for seg, sect, a, sz, _ in at_secs if seg == '__TEXT' and sect == '__text')
-                  text_hi = max(a + sz for seg, sect, a, sz, _ in at_secs if seg == '__TEXT' and sect == '__text')
-                  ext_callers = {}
-                  for seg, sect, addr, size, foff in at_secs:
-                      if seg == '__TEXT' and sect == '__text':
-                          data = at_raw[foff:foff+size]
-                          for off in range(0, len(data) - 3, 4):
-                              insn = struct.unpack_from('<I', data, off)[0]
-                              if (insn & 0x7c000000) == 0x14000000:
-                                  imm = insn & 0x3ffffff
-                                  if imm & (1 << 25):
-                                      imm -= (1 << 26)
-                                  pc = addr + off
-                                  tgt = pc + (imm << 2)
-                                  if tgt < text_lo or tgt >= text_hi:
-                                      ext_callers.setdefault(tgt, []).append(pc)
-
-                  def resolve_dsc_stub(va):
+                  def decode_dsc_stub(va):
                       b = dsc_read_bytes(va, 16)
                       if not b or len(b) < 12:
                           return None
                       i0, i1, i2 = struct.unpack_from('<III', b, 0)
-                      # Case 1: direct B rel26 branch island
                       if (i0 & 0xfc000000) == 0x14000000:
                           imm = i0 & 0x3ffffff
                           if imm & (1 << 25):
                               imm -= (1 << 26)
                           return va + (imm << 2)
-                      # Case 2: ADRP x16/x17 + ADD/LDR x16/x17
                       if (i0 & 0x9f000000) == 0x90000000:
                           immlo = (i0 >> 29) & 3
                           immhi = (i0 >> 5) & 0x7ffff
@@ -286,17 +189,15 @@ jobs:
                           if imm & (1 << 20):
                               imm -= (1 << 21)
                           page = (va & ~0xfff) + (imm << 12)
-                          if (i1 & 0xff800000) == 0x91000000:  # add imm
-                              imm12 = (i1 >> 10) & 0xfff
-                              target = page + imm12
-                              # If i2 is ldr x16, [x16] -> deref pointer
+                          if (i1 & 0xff800000) == 0x91000000:
+                              target = page + ((i1 >> 10) & 0xfff)
                               if (i2 & 0xffc00000) == 0xf9400000:
                                   pb = dsc_read_bytes(target, 8)
                                   if pb:
                                       q = struct.unpack('<Q', pb)[0]
                                       return 0x180000000 + (q & 0xffffffff)
                               return target
-                          elif (i1 & 0xffc00000) == 0xf9400000:  # ldr x16, [x16, #imm]
+                          elif (i1 & 0xffc00000) == 0xf9400000:
                               imm12 = ((i1 >> 10) & 0xfff) << 3
                               pb = dsc_read_bytes(page + imm12, 8)
                               if pb:
@@ -304,77 +205,79 @@ jobs:
                                   return 0x180000000 + (q & 0xffffffff)
                       return None
 
-                  callers = []
-                  for tgt, pcs in ext_callers.items():
-                      final = tgt if tgt == 0x1ae9cb3f8 else resolve_dsc_stub(tgt)
-                      if final == 0x1ae9cb3f8 or (final and resolve_dsc_stub(final) == 0x1ae9cb3f8):
-                          for pc in pcs:
-                              callers.append((pc, tgt))
-                  print(f'  External targets scanned: {len(ext_callers)}, OneTimeInit callers ({len(callers)}): {[(hex(pc), func_for(pc), hex(t)) for pc, t in callers]}', flush=True)
+                  stub_cache = {}
+                  def resolve_stub(va):
+                      if va in stub_cache:
+                          return stub_cache[va]
+                      tgt = decode_dsc_stub(va)
+                      if tgt:
+                          t2 = decode_dsc_stub(tgt)
+                          final = t2 if t2 else tgt
+                          p = subprocess.run(['ipsw', 'dyld', 'a2s', dsc, hex(final)], text=True, capture_output=True)
+                          sym = (p.stdout or '').strip().splitlines()
+                          res = f'STUB->{hex(final)} {sym[0] if sym else "?"}'
+                      else:
+                          p = subprocess.run(['ipsw', 'dyld', 'a2s', dsc, hex(va)], text=True, capture_output=True)
+                          sym = (p.stdout or '').strip().splitlines()
+                          res = f'DSC {sym[0] if sym else "?"}'
+                      stub_cache[va] = res
+                      return res
 
-                  # Also check if any AudioToolbox stub jumps into MediaExperience (0x1ae7fb000..0x1aeb00000)
-                  mx_calls = []
-                  for tgt, pcs in ext_callers.items():
-                      final = tgt if 0x1ae7fb000 <= tgt < 0x1aeb00000 else resolve_dsc_stub(tgt)
-                      if final and 0x1ae7fb000 <= final < 0x1aeb00000:
-                          mx_calls.append((final, tgt, [(hex(pc), func_for(pc)) for pc in pcs[:3]]))
-                  print(f'  AudioToolbox -> MediaExperience calls ({len(mx_calls)}):', flush=True)
-                  for final, tgt, plist in sorted(mx_calls)[:30]:
-                      print(f'    MX {hex(final)} (via {hex(tgt)}): {plist}', flush=True)
+                  # 1. Resolve key stubs directly!
+                  print('=== 1. Key AudioToolbox stub targets ===', flush=True)
+                  for sva, desc in (
+                      (0x1b8121260, 'flag 0x1e78e23d5 getter("com.apple.audio.AudioToolbox")'),
+                      (0x1b8129bf0, '1b1efb220 call when flag==0'),
+                      (0x1b8129c90, '1b1efb2e0 call (OneTimeInit?)'),
+                      (0x1b81296e0, '1b1efb428 call'),
+                      (0x1b8129480, '1b1efb318 call'),
+                      (0x1b80344e0, '1b1efb300 call'),
+                  ):
+                      b = dsc_read_bytes(sva, 16)
+                      insns = [hex(x) for x in struct.unpack('<IIII', b)] if b else []
+                      print(f'  {hex(sva)} ({desc}): raw={insns} -> {resolve_stub(sva)}', flush=True)
 
-                  for pc, _ in callers[:4]:
-                      disasm_range(at_bin, at_raw, at_segs, at_stubs, pc - 0xe0, pc + 0x40,
-                                   f'AudioToolbox caller of OneTimeInit @ {hex(pc)} ({func_for(pc)})',
-                                   dsc_read_cstr, at_syms)
+                  # Extract AudioToolbox
+                  ext_dir = td / 'ext'
+                  ext_dir.mkdir()
+                  subprocess.run(['ipsw', 'dyld', 'extract', dsc, 'AudioToolbox', '-o', str(ext_dir)], check=True)
+                  at_bin = next(ext_dir.glob('AudioToolbox*'))
+                  at_raw = at_bin.read_bytes()
+                  at_segs = parse_macho_segments(at_raw)
 
-                  # A2. Inspect 0x1b1efc1ac..0x1b1efc260 (what sets flag 0x1e78e23d5 in _AudioToolboxServerInit!)
-                  disasm_range(at_bin, at_raw, at_segs, at_stubs, 0x1b1efc1ac, 0x1b1efc360,
-                               '_AudioToolboxServerInit flag 0x1e78e23d5 init (0x1b1efc1ac..0x1b1efc360)',
-                               dsc_read_cstr, at_syms)
+                  p_nm = subprocess.run(['xcrun', 'nm', '-n', str(at_bin)], text=True, capture_output=True)
+                  at_syms = {}
+                  for line in p_nm.stdout.splitlines():
+                      parts = line.split()
+                      if len(parts) >= 3 and re.fullmatch(r'[0-9a-fA-F]+', parts[0]):
+                          at_syms[int(parts[0], 16)] = parts[2]
 
-                  # A3. Inspect _AudioToolboxServerInit 0x1b1efb1e0..0x1b1efb480 (where tbz 0x1e78e23d5 jumps!)
-                  disasm_range(at_bin, at_raw, at_segs, at_stubs, 0x1b1efb1e0, 0x1b1efb480,
-                               '_AudioToolboxServerInit 0x1b1efb1e0..0x1b1efb480',
-                               dsc_read_cstr, at_syms)
+                  # 2. Disassemble 0x1b1efacd0..0x1b1efae40 (what _AudioToolboxServerInit logs/does when flag==1!)
+                  disasm_range(at_bin, at_raw, at_segs, 0x1b1efacd0, 0x1b1efae40,
+                               '_AudioToolboxServerInit 0x1b1efacd0..0x1b1efae40 (flag==1 path)',
+                               dsc_read_cstr, at_syms, resolve_stub)
 
-                  # A4. Inspect block 0x1b1e98798 (dispatched in _AudioToolboxServerInit @ 0x1b1efac84!)
-                  disasm_range(at_bin, at_raw, at_segs, at_stubs, 0x1b1e98798, 0x1b1e98960,
-                               'AudioToolbox block 0x1b1e98798',
-                               dsc_read_cstr, at_syms)
+                  # 3. Disassemble AQMESetAudioObjectPropertyData (0x1b1dc4ff0..0x1b1dc5220)
+                  disasm_range(at_bin, at_raw, at_segs, 0x1b1dc4ff0, 0x1b1dc5220,
+                               'AQMESetAudioObjectPropertyData (0x1b1dc4ff0..0x1b1dc5220)',
+                               dsc_read_cstr, at_syms, resolve_stub)
+
+                  # 4. Also check what 0x1b1dc4ff0 calls (if it's a wrapper around AudioObjectSetPropertyData)
+                  # and disassemble the other 9 callback targets' names from at_syms
+                  print('\n=== 4. All 10 callbacks passed at 0x1b1efb234..0x1b1efb2d4 ===', flush=True)
+                  for idx, va in enumerate((
+                      0x1b1dc21f0, 0x1b1dc2830, 0x1b1dc5830, 0x1b1efc548, 0x1b1dc4ff0,
+                      0x1b1efc5f4, 0x1b1efc8c4, 0x1b1dc5a3c, 0x1b1efc918, 0x1b1efdb4c,
+                  )):
+                      print(f'  cb[{idx}] (+{hex(0x8 + idx*8)} -> {hex(0x1e514e720 + idx*8)}): {hex(va)} {at_syms.get(va, "?")}', flush=True)
               finally:
                   subprocess.run(['hdiutil', 'detach', sysos_dev], capture_output=True)
                   if sysos_dmg.is_file():
                       sysos_dmg.unlink()
-
-          # =====================================================================
-          # PART B: VirtualAudio 0x15bf38 (device configuration), 0x26ed00, and 0x91c00..0x91dc0
-          # =====================================================================
-          print('\n=== PART B: VirtualAudio 0x15bf38, 0x26ed00, and 0x91c00..0x91dc0 ===', flush=True)
-          with tempfile.TemporaryDirectory(prefix='fuxi-os-') as td:
-              td = Path(td)
-              os_dmg = src.disk_image('OS')
-              aea = os_dmg.with_suffix(os_dmg.suffix + '.aea')
-              if aea.is_file() and aea.with_suffix(aea.suffix + '.json').is_file():
-                  aea.unlink()
-              os_mp = td / 'os'
-              os_dev = attach_dmg(os_dmg, os_mp)
-              try:
-                  va_bin = os_mp / 'Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio'
-                  va_raw = va_bin.read_bytes()
-                  va_segs = parse_macho_segments(va_raw)
-                  va_stubs = parse_stubs_fixed(va_bin)
-
-                  disasm_range(va_bin, va_raw, va_segs, va_stubs, 0x26ed00, 0x26ed70, 'VA 0x26ed00')
-                  disasm_range(va_bin, va_raw, va_segs, va_stubs, 0x15bf38, 0x15c260, 'VA 0x15bf38 (device configuration)')
-                  disasm_range(va_bin, va_raw, va_segs, va_stubs, 0x91c00, 0x91dc0, 'VA 0x91800 tail (0x91c00..0x91dc0)')
-              finally:
-                  subprocess.run(['hdiutil', 'detach', os_dev], capture_output=True)
-                  if os_dmg.is_file():
-                      os_dmg.unlink()
           PY
       - name: upload inspection output
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: v57ap-at-onetime
-          path: /tmp/v57ap-at-onetime.txt
+          name: v57ap-at-gate
+          path: /tmp/v57ap-at-gate.txt
