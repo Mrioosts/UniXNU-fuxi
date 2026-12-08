@@ -27,11 +27,11 @@ jobs:
       - name: tools
         run: |
           brew install blacktop/tap/ipsw
-      - name: inspect MediaExperience 0x1e514e718 table, vaemAudioDevicesChanged, FigVAEndpointManagerCreate middle, and VA SetPropertyData thunk
+      - name: inspect _MediaServerCMSessionOneTimeInitialization, audiomxd main tail, and VA 0x91800 / device list (+0x90)
         working-directory: UniXNU-fuxi
         run: |
           set -o pipefail
-          python3 -u - <<'PY' 2>&1 | tee /tmp/v57ap-srzl-table.txt
+          python3 -u - <<'PY' 2>&1 | tee /tmp/v57ap-onetime-vad.txt
           import plistlib, re, struct, subprocess, sys, tempfile
           from pathlib import Path
 
@@ -129,47 +129,6 @@ jobs:
                           pending_sym = None
               return stubs
 
-          def scan_adrp_range_refs(raw, secs, lo_va, hi_va):
-              hits = []
-              for seg, sect, addr, size, foff in secs:
-                  if seg == '__TEXT' and sect == '__text':
-                      data = raw[foff:foff+size]
-                      pages = {}
-                      for off in range(0, len(data) - 3, 4):
-                          insn = struct.unpack_from('<I', data, off)[0]
-                          pc = addr + off
-                          if (insn & 0x9f000000) == 0x90000000:
-                              rd = insn & 0x1f
-                              immlo = (insn >> 29) & 3
-                              immhi = (insn >> 5) & 0x7ffff
-                              imm = (immhi << 2) | immlo
-                              if imm & (1 << 20):
-                                  imm -= (1 << 21)
-                              pages[rd] = (pc & ~0xfff) + (imm << 12)
-                          elif (insn & 0xff800000) == 0x91000000:  # add imm
-                              rn = (insn >> 5) & 0x1f
-                              rd = insn & 0x1f
-                              if rn in pages:
-                                  imm12 = (insn >> 10) & 0xfff
-                                  sh = (insn >> 22) & 1
-                                  va = pages[rn] + (imm12 << (12 if sh else 0))
-                                  if lo_va <= va < hi_va:
-                                      hits.append((pc, 'add', va))
-                              if rd in pages and rd != rn:
-                                  pages.pop(rd, None)
-                          elif (insn & 0x3b000000) == 0x39000000:  # ldr/str unsigned imm
-                              rn = (insn >> 5) & 0x1f
-                              if rn in pages:
-                                  size_bits = (insn >> 30) & 3
-                                  imm12 = (insn >> 10) & 0xfff
-                                  va = pages[rn] + (imm12 << size_bits)
-                                  if lo_va <= va < hi_va:
-                                      op = 'ldr' if ((insn >> 22) & 3) else 'str'
-                                      hits.append((pc, op, va))
-                          elif (insn & 0x7c000000) == 0x14000000:  # b/bl clears volatile
-                              pages.clear()
-              return hits
-
           def disasm_range(binary, raw, segs, stubs, start_va, stop_va, title,
                            extra_read_cstr=None, local_syms=None):
               print(f'\n--- DISASM {title} ({hex(start_va)}..{hex(stop_va)}) ---', flush=True)
@@ -204,9 +163,9 @@ jobs:
                   print(line + note, flush=True)
 
           # =====================================================================
-          # PART A: MediaExperience 0x1e514e718 table, _vaemAudioDevicesChanged, _FigVAEndpointManagerCreate middle
+          # PART A: MediaExperience _MediaServerCMSessionOneTimeInitialization + AudioToolboxServerInit caller
           # =====================================================================
-          print('=== PART A: MediaExperience 0x1e514e718 table & VAD startup ===', flush=True)
+          print('=== PART A: MediaExperience _MediaServerCMSessionOneTimeInitialization & AudioToolbox ===', flush=True)
           with tempfile.TemporaryDirectory(prefix='fuxi-sysos-') as td:
               td = Path(td)
               sysos_dmg = src.disk_image('Cryptex1,SystemOS')
@@ -263,7 +222,6 @@ jobs:
                   mx_bin = next(ext_dir.glob('MediaExperience*'))
                   mx_raw = mx_bin.read_bytes()
                   mx_segs = parse_macho_segments(mx_raw)
-                  mx_secs = parse_macho_sections(mx_raw)
                   mx_stubs = parse_stubs_fixed(mx_bin)
 
                   p_nm = subprocess.run(['xcrun', 'nm', '-n', str(mx_bin)], text=True, capture_output=True)
@@ -277,67 +235,60 @@ jobs:
                           sym_list.append((a, parts[2]))
                   sym_list.sort()
 
-                  def func_for(va):
-                      lo, hi = 0, len(sym_list) - 1
-                      best = (0, '?')
-                      while lo <= hi:
-                          mid = (lo + hi) // 2
-                          if sym_list[mid][0] <= va:
-                              best = sym_list[mid]
-                              lo = mid + 1
-                          else:
-                              hi = mid - 1
-                      return f'{best[1]}+{hex(va - best[0])}'
+                  # A1. Disassemble _MediaServerCMSessionOneTimeInitialization
+                  onetime = next((a for a, n in sym_list if n == '_MediaServerCMSessionOneTimeInitialization'), None)
+                  print(f'  _MediaServerCMSessionOneTimeInitialization = {hex(onetime) if onetime else None}', flush=True)
+                  if onetime:
+                      disasm_range(mx_bin, mx_raw, mx_segs, mx_stubs, onetime, onetime + 0x220,
+                                   '_MediaServerCMSessionOneTimeInitialization', dsc_read_cstr, sym_by_addr)
 
-                  # A1. Static bytes at 0x1e514e718..0x1e514e7a0 and all xrefs
-                  print('\n--- A1. Static __DATA at 0x1e514e718..0x1e514e7a0 ---', flush=True)
-                  for off in range(0, 0x88, 8):
-                      va = 0x1e514e718 + off
-                      b = dsc_read_bytes(va, 8)
-                      val = struct.unpack('<Q', b)[0] if b else None
-                      print(f'  [{hex(va)}] (+{hex(off)}): {hex(val) if val is not None else None}', flush=True)
-
-                  refs = scan_adrp_range_refs(mx_raw, mx_secs, 0x1e514e718, 0x1e514e798)
-                  print(f'\n--- A1b. Xrefs to 0x1e514e718..0x1e514e798 ({len(refs)}) ---', flush=True)
-                  seen_funcs = []
-                  for pc, op, va in refs:
-                      fn = func_for(pc)
-                      print(f'  {hex(pc)} ({fn}): {op} {hex(va)} (+{hex(va - 0x1e514e718)})', flush=True)
-                      fname = fn.split('+')[0]
-                      if fname not in seen_funcs and ('CMSMVAUtility' in fname or 'Initialize' in fname or 'Register' in fname or 'VA' in fname):
-                          seen_funcs.append(fname)
-
-                  print('\n--- A1c. All CMSMVAUtility symbols in MediaExperience ---', flush=True)
-                  cmva_syms = [(a, n) for a, n in sym_list if 'CMSMVAUtility' in n or 'AudioObjectSetPropertyData' in n]
-                  for a, n in cmva_syms[:40]:
-                      print(f'  {hex(a)} {n}', flush=True)
-
-                  # Disassemble every CMSMVAUtility init/register function or first 6 non-trivial xrefs
-                  for a, n in cmva_syms:
-                      if any(k in n for k in ('Init', 'Reg', 'Set', 'Load', 'Setup', 'Install')):
-                          idx = next((i for i, x in enumerate(sym_list) if x[0] == a), None)
-                          end = min(a + 0x200, sym_list[idx + 1][0]) if idx is not None and idx + 1 < len(sym_list) else a + 0x120
-                          if end > a:
-                              disasm_range(mx_bin, mx_raw, mx_segs, mx_stubs, a, end, n, dsc_read_cstr, sym_by_addr)
-
-                  # A2. Rest of _vaemAudioDevicesChanged (0x1ae8ed520..0x1ae8ed8a8)
-                  disasm_range(mx_bin, mx_raw, mx_segs, mx_stubs, 0x1ae8ed520, 0x1ae8ed8a8,
-                               '_vaemAudioDevicesChanged body (0x1ae8ed520..0x1ae8ed8a8)',
-                               dsc_read_cstr, sym_by_addr)
-
-                  # A3. Middle of _FigVAEndpointManagerCreate (0x1ae8f2ee0..0x1ae8f3520)
-                  disasm_range(mx_bin, mx_raw, mx_segs, mx_stubs, 0x1ae8f2ee0, 0x1ae8f3520,
-                               '_FigVAEndpointManagerCreate middle (0x1ae8f2ee0..0x1ae8f3520)',
-                               dsc_read_cstr, sym_by_addr)
+                  # A2. Check AudioToolboxServerInit & callers of MediaServerCMSessionOneTimeInitialization
+                  print('\n--- A2. ipsw dyld xref for _MediaServerCMSessionOneTimeInitialization ---', flush=True)
+                  for img in ('AudioToolbox', 'libAudioToolboxUtility', 'AudioSession', 'CoreAudio'):
+                      p_ex = subprocess.run(['ipsw', 'dyld', 'extract', dsc, img, '-o', str(ext_dir)],
+                                            text=True, capture_output=True)
+                      print(f'  extract {img}: rc={p_ex.returncode}', flush=True)
+                  for bpath in sorted(ext_dir.iterdir()):
+                      if bpath == mx_bin or not bpath.is_file():
+                          continue
+                      p_sym = subprocess.run(['xcrun', 'nm', '-n', str(bpath)], text=True, capture_output=True)
+                      hits = [l for l in p_sym.stdout.splitlines()
+                              if 'OneTimeInit' in l or 'AudioToolboxServerInit' in l or 'CMSMVAUtility' in l or 'MXInitialize' in l]
+                      if hits:
+                          print(f'  [{bpath.name}] matching syms ({len(hits)}):', flush=True)
+                          for h in hits[:30]:
+                              print('   ', h, flush=True)
+                      # Check otool -Iv for MediaServerCMSessionOneTimeInitialization
+                      p_iv = subprocess.run(['xcrun', 'otool', '-Iv', str(bpath)], text=True, capture_output=True)
+                      for l in p_iv.stdout.splitlines():
+                          if 'OneTimeInit' in l or 'MXInit' in l:
+                              print(f'  [{bpath.name}] import: {l}', flush=True)
+                      # If AudioToolbox has AudioToolboxServerInit, disassemble it!
+                      if bpath.name == 'AudioToolbox':
+                          at_raw = bpath.read_bytes()
+                          at_segs = parse_macho_segments(at_raw)
+                          at_stubs = parse_stubs_fixed(bpath)
+                          at_syms = {}
+                          for line in p_sym.stdout.splitlines():
+                              parts = line.split()
+                              if len(parts) >= 3 and re.fullmatch(r'[0-9a-fA-F]+', parts[0]):
+                                  at_syms[int(parts[0], 16)] = parts[2]
+                          for a, n in sorted(at_syms.items()):
+                              if n in ('_AudioToolboxServerInit', '_AudioToolboxServerStart'):
+                                  disasm_range(bpath, at_raw, at_segs, at_stubs, a, a + 0x260,
+                                               f'AudioToolbox {n}', dsc_read_cstr, at_syms)
+                          # Also search AudioToolbox strings for MediaServerCMSessionOneTimeInitialization
+                          idx = at_raw.find(b'MediaServerCMSessionOneTimeInitialization')
+                          print(f'  AudioToolbox raw string MediaServerCMSessionOneTimeInitialization idx={idx}', flush=True)
               finally:
                   subprocess.run(['hdiutil', 'detach', sysos_dev], capture_output=True)
                   if sysos_dmg.is_file():
                       sysos_dmg.unlink()
 
           # =====================================================================
-          # PART B: VirtualAudio SetPropertyData C-interface thunk & VirtualAudioDevice_Default creation
+          # PART B: OS dmg -> audiomxd main tail & VirtualAudio 0x91800 / VirtualAudio_PlugIn device creation
           # =====================================================================
-          print('\n=== PART B: VirtualAudio C-interface SetPropertyData thunk & VAD creation ===', flush=True)
+          print('\n=== PART B: audiomxd main tail & VirtualAudio 0x91800 / device creation ===', flush=True)
           with tempfile.TemporaryDirectory(prefix='fuxi-os-') as td:
               td = Path(td)
               os_dmg = src.disk_image('OS')
@@ -347,69 +298,56 @@ jobs:
               os_mp = td / 'os'
               os_dev = attach_dmg(os_dmg, os_mp)
               try:
+                  # B1. /usr/libexec/audiomxd full main tail (0x100001100..0x100001800) with stubs!
+                  amx_bin = os_mp / 'usr/libexec/audiomxd'
+                  amx_raw = amx_bin.read_bytes()
+                  amx_segs = parse_macho_segments(amx_raw)
+                  amx_stubs = parse_stubs_fixed(amx_bin)
+                  print(f'  audiomxd stubs ({len(amx_stubs)}):', flush=True)
+                  for a, s in sorted(amx_stubs.items()):
+                      if any(k in s for k in ('Audio', 'MX', 'CMS', 'Server', 'HAL', 'Init', 'Media')):
+                          print(f'    {hex(a)} {s}', flush=True)
+                  disasm_range(amx_bin, amx_raw, amx_segs, amx_stubs, 0x100001100, 0x100001780,
+                               'audiomxd main tail (0x100001100..0x100001780)')
+
+                  # B2. VirtualAudio: 0x91800 (initial route config called from DeferredInit @ 0x3b1df8)
                   va_bin = os_mp / 'Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio'
-                  raw = va_bin.read_bytes()
-                  segs = parse_macho_segments(raw)
-                  secs = parse_macho_sections(raw)
-                  stubs = parse_stubs_fixed(va_bin)
+                  va_raw = va_bin.read_bytes()
+                  va_segs = parse_macho_segments(va_raw)
+                  va_secs = parse_macho_sections(va_raw)
+                  va_stubs = parse_stubs_fixed(va_bin)
 
-                  # B1. Find all BL/B callers of 0x5050 (SetPropertyData) and check AudioServerPlugInDriverInterface
-                  print('\n--- B1. Direct callers of 0x5050 (SetPropertyData) ---', flush=True)
-                  callers = []
-                  for seg, sect, addr, size, foff in secs:
-                      if seg == '__TEXT' and sect == '__text':
-                          data = raw[foff:foff+size]
-                          for off in range(0, len(data) - 3, 4):
-                              insn = struct.unpack_from('<I', data, off)[0]
-                              if (insn & 0x7c000000) == 0x14000000:
-                                  imm = insn & 0x3ffffff
-                                  if imm & (1 << 25):
-                                      imm -= (1 << 26)
-                                  pc = addr + off
-                                  if pc + (imm << 2) == 0x5050:
-                                      callers.append(pc)
-                  print(f'  Direct callers of 0x5050: {[hex(c) for c in callers]}', flush=True)
-                  for c in callers[:5]:
-                      disasm_range(va_bin, raw, segs, stubs, c - 0x80, c + 0x40, f'Caller of 0x5050 @ {hex(c)}')
+                  disasm_range(va_bin, va_raw, va_segs, va_stubs, 0x91800, 0x91c00,
+                               'VA 0x91800 (DeferredInit initial route config)')
 
-                  # Also check vtable pointers to 0x5050 in __DATA_CONST / __DATA
-                  print('\n--- B1b. Pointer refs to 0x5050 in data sections ---', flush=True)
-                  for seg, sect, addr, size, foff in secs:
-                      if seg in ('__DATA_CONST', '__DATA'):
-                          data = raw[foff:foff+size]
-                          for off in range(0, len(data) - 7, 8):
-                              q = struct.unpack_from('<Q', data, off)[0]
-                              if (q & 0xffffffff) == 0x5050:
-                                  print(f'  {seg},{sect} @ {hex(addr+off)}: {hex(q)}', flush=True)
+                  # B3. VirtualAudio: callers of 0x11e5d0..0x11e6c0 (GetUIDForVirtualAudioDeviceType) & 0x7398e0..0x739980 vtable
+                  print('\n--- B3. VirtualAudio vtable around 0x739940 (SetPropertyData=0x5050) ---', flush=True)
+                  fo = va_to_foff(va_segs, 0x7398e0)
+                  if fo is not None:
+                      for off in range(0, 0xa0, 8):
+                          q = struct.unpack_from('<Q', va_raw, fo + off)[0]
+                          print(f'  {hex(0x7398e0 + off)}: {hex(q)} (low32={hex(q & 0xffffffff)})', flush=True)
 
-                  # B2. Xrefs to "VirtualAudioDevice_Default" (0x6203d5) and "Unable to locate a concrete route" (0x61d367)
-                  print('\n--- B2. Xrefs to VirtualAudioDevice_Default (0x6203d5) & 0x61d367 ---', flush=True)
-                  for target, label in ((0x6203d5, 'VirtualAudioDevice_Default'), (0x61d367, 'Unable to locate concrete route')):
-                      hits = scan_adrp_range_refs(raw, secs, target, target + 4)
-                      print(f'  {label} ({hex(target)}): {[(hex(pc), op) for pc, op, _ in hits]}', flush=True)
-                      for pc, _, _ in hits[:3]:
-                          disasm_range(va_bin, raw, segs, stubs, pc - 0x60, pc + 0xa0, f'{label} xref @ {hex(pc)}')
-
-                  # B3. Inspect VirtualAudio_PlugIn GetPropertyData('dev#') / 'dev#' (0x64657623) sites
-                  print('\n--- B3. movz/movk dev# (0x64657623) sites in VirtualAudio ---', flush=True)
-                  dev_pcs = []
-                  for seg, sect, addr, size, foff in secs:
-                      if seg == '__TEXT' and sect == '__text':
-                          data = raw[foff:foff+size]
-                          for off in range(0, len(data) - 7, 4):
-                              i0 = struct.unpack_from('<I', data, off)[0]
-                              if (i0 & 0xffe00000) == 0x52800000 and ((i0 >> 5) & 0xffff) == 0x7623:
-                                  rd = i0 & 0x1f
-                                  for d in (4, 8, 12, 16):
-                                      if off + d + 4 <= len(data):
-                                          i1 = struct.unpack_from('<I', data, off + d)[0]
-                                          if (i1 & 0xffe0001f) == (0x72a00000 | rd) and ((i1 >> 5) & 0xffff) == 0x6465:
-                                              dev_pcs.append(addr + off)
-                                              break
-                  print(f'  dev# hits ({len(dev_pcs)}): {[hex(p) for p in dev_pcs[:12]]}', flush=True)
-                  # Check only those inside PlugIn property handlers (< 0x40000)
-                  for pc in [p for p in dev_pcs if p < 0x40000][:6]:
-                      disasm_range(va_bin, raw, segs, stubs, pc - 0x20, pc + 0x50, f'VA dev# site @ {hex(pc)}')
+                  # B4. Search VirtualAudio for "VirtualAudio_PlugIn::AddDevice" or "AddDevice" or "CreateDevice" or "mDeviceList" strings & xrefs
+                  print('\n--- B4. VirtualAudio Device creation / PlugIn object list strings ---', flush=True)
+                  for seg, sect, addr, size, foff in va_secs:
+                      if sect == '__cstring':
+                          blob = va_raw[foff:foff+size]
+                          for pat in (b'AddDevice', b'CreateDevice', b'PublishDevice', b'kAudioHardwarePropertyDevices',
+                                      b'PropertiesChanged', b'DefaultVAD', b'kVirtualAudioDeviceTypeDefault',
+                                      b'RouteChange', b'Not ready', b'deferred'):
+                              p0 = 0
+                              hits = 0
+                              while hits < 8:
+                                  k = blob.find(pat, p0)
+                                  if k < 0:
+                                      break
+                                  s0 = blob.rfind(b'\0', 0, k) + 1
+                                  s1 = blob.find(b'\0', k)
+                                  s = blob[s0:s1].decode('ascii', 'replace')
+                                  print(f'  STR {hex(addr+s0)}: "{s[:120]}"', flush=True)
+                                  p0 = k + len(pat)
+                                  hits += 1
               finally:
                   subprocess.run(['hdiutil', 'detach', os_dev], capture_output=True)
                   if os_dmg.is_file():
@@ -419,5 +357,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: v57ap-srzl-table
-          path: /tmp/v57ap-srzl-table.txt
+          name: v57ap-onetime-vad
+          path: /tmp/v57ap-onetime-vad.txt
