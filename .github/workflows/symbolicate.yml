@@ -27,7 +27,7 @@ jobs:
       - name: tools
         run: |
           brew install blacktop/tap/ipsw
-      - name: disassemble VirtualAudio DeferredInit callers, body, ProductIsVirtual, and stubs
+      - name: disassemble VirtualAudio srzl, sPortManager lists, ptbo routing, and GetDeviceClass
         working-directory: UniXNU-fuxi
         run: |
           python3 - <<'PY' | tee /tmp/v57ap-va-init.txt
@@ -122,12 +122,14 @@ jobs:
                   if m_adrp:
                       pages[m_adrp.group(1)] = int(m_adrp.group(2), 16)
                   note = ''
-                  m_ref = re.search(r'(?:add|ldr)\s+(?:x\d+),\s+\[?(x\d+),\s+#0x([0-9a-fA-F]+)\]?', line)
+                  m_ref = re.search(r'(?:add|ldr|str)\s+(?:[xw]\d+),\s+\[?(x\d+),\s+#0x([0-9a-fA-F]+)\]?', line)
                   if m_ref and m_ref.group(1) in pages:
                       va = pages[m_ref.group(1)] + int(m_ref.group(2), 16)
                       cs = read_cstr_at_va(raw, segs, va)
                       if cs and len(cs) >= 3:
                           note = f'  ;; {hex(va)} "{cs[:120]}"'
+                      elif 0x750000 <= va < 0x770000:
+                          note = f'  ;; DATA {hex(va)}'
                   m_bl = re.search(r'\bbl\s+0x([0-9a-fA-F]+)', line)
                   if m_bl:
                       tgt = int(m_bl.group(1), 16)
@@ -171,16 +173,42 @@ jobs:
                   if page not in by_page:
                       continue
                   rd = w & 0x1f
-                  for k in range(1, 5):
+                  for k in range(1, 6):
                       if off + k * 4 + 4 > fo0 + code_len:
                           break
                       w2 = struct.unpack_from('<I', raw, off + k * 4)[0]
+                      va = None
                       if (w2 & 0xffc00000) == 0x91000000 and ((w2 >> 5) & 0x1f) == rd:
                           va = page + ((w2 >> 10) & 0xfff)
-                          if va in target_vas:
-                              xrefs.append((pc, va, target_vas[va]))
-                              break
+                      elif (w2 & 0xffc00000) in (0xf9400000, 0xf9000000) and ((w2 >> 5) & 0x1f) == rd:
+                          va = page + (((w2 >> 10) & 0xfff) * 8)
+                      elif (w2 & 0xffc00000) in (0xb9400000, 0xb9000000) and ((w2 >> 5) & 0x1f) == rd:
+                          va = page + (((w2 >> 10) & 0xfff) * 4)
+                      if va in target_vas:
+                          xrefs.append((pc, va, target_vas[va]))
+                          break
               return xrefs
+
+          def scan_fourccs(raw, segs, targets):
+              text_seg = next(s for s in segs if s[0] == '__TEXT')
+              _, vm0, _, fo0, fsz0 = text_seg
+              code_len = min(fsz0, len(raw) - fo0)
+              hits = []
+              for off in range(fo0, fo0 + code_len - 8, 4):
+                  w1 = struct.unpack_from('<I', raw, off)[0]
+                  if (w1 & 0xffe00000) == 0x52800000:
+                      rd = w1 & 0x1f
+                      lo = (w1 >> 5) & 0xffff
+                      for k in range(1, 5):
+                          if off + k * 4 + 4 > fo0 + code_len:
+                              break
+                          w2 = struct.unpack_from('<I', raw, off + k * 4)[0]
+                          if (w2 & 0xffe00000) == 0x72a00000 and (w2 & 0x1f) == rd:
+                              val = (((w2 >> 5) & 0xffff) << 16) | lo
+                              if val in targets:
+                                  hits.append((vm0 + (off - fo0), targets[val]))
+                              break
+              return hits
 
           def scan_bl_callers(raw, segs, target_va):
               text_seg = next(s for s in segs if s[0] == '__TEXT')
@@ -212,25 +240,86 @@ jobs:
                   raw = va_bin.read_bytes()
                   segs = parse_macho_segments(raw)
                   stubs = parse_stubs(va_bin)
-                  # 0. Disassemble legacy GetProductType (0x74190) and ProductIsVirtual impl (0x31ca8c)
-                  print('=== 0. legacy GetProductType 0x74190 & ProductIsVirtual impl 0x31ca8c ===', flush=True)
-                  disasm_range(va_bin, raw, segs, stubs, 0x74190, 0x743c0, 'legacy GetProductType 0x74190')
-                  disasm_range(va_bin, raw, segs, stubs, 0x31ca8c, 0x31cc80, 'ProductIsVirtual impl 0x31ca8c')
 
-                  # 1. Disassemble GetProductTypeCached (0x1692c..0x169b0) and GetProductType tail (0x31b8ec..0x31bee0)
-                  print('\n=== 1. GetProductTypeCached 0x1692c & GetProductType tail ===', flush=True)
-                  disasm_range(va_bin, raw, segs, stubs, 0x1692c, 0x169b0, 'GetProductTypeCached 0x1692c')
-                  disasm_range(va_bin, raw, segs, stubs, 0x31b8ec, 0x31bc20, 'GetProductType tail 0x31b8ec..0x31bc20')
-                  disasm_range(va_bin, raw, segs, stubs, 0x31bc20, 0x31bee0, 'GetProductType tail 0x31bc20..0x31bee0')
+                  # 1. FourCC hits for 'srzl', 'ptbo', 'ptbi', 'pap ', 'fltr' in VirtualAudio __TEXT
+                  print('=== 1. FourCC hits (srzl, ptbo, ptbi, pap ) in VirtualAudio ===', flush=True)
+                  f_hits = scan_fourccs(raw, segs, {
+                      0x73727a6c: 'srzl',
+                      0x7074626f: 'ptbo',
+                      0x70746269: 'ptbi',
+                      0x70617020: 'pap ',
+                  })
+                  for pc, tag in f_hits:
+                      print(f'  {hex(pc)}: {tag}', flush=True)
+                  for pc, tag in [h for h in f_hits if h[1] == 'srzl'][:8]:
+                      disasm_range(va_bin, raw, segs, stubs, max(0x2408, pc - 0x40), pc + 0x120, f'FourCC srzl @ {hex(pc)}')
+                  for pc, tag in [h for h in f_hits if h[1] == 'ptbo'][:8]:
+                      disasm_range(va_bin, raw, segs, stubs, max(0x2408, pc - 0x60), pc + 0x100, f'FourCC ptbo @ {hex(pc)}')
 
-                  # 2. Disassemble RoutingManager ctor around 195 vs 196 (0x268d90..0x269080) & GetDeviceClass (0x31cfcc..0x31d100)
-                  print('\n=== 2. RoutingManager ctor 0x268d90 & GetDeviceClass 0x31cfcc ===', flush=True)
-                  disasm_range(va_bin, raw, segs, stubs, 0x268d90, 0x269060, 'RoutingManager ctor 0x268d90')
-                  disasm_range(va_bin, raw, segs, stubs, 0x31cfcc, 0x31d120, 'GetDeviceClass 0x31cfcc')
+                  # 2. Xrefs to Router singleton (0x755ec8), sPortManager (0x7534b8), and HALDeviceManager::mDeviceFilter (0x752d28)
+                  print('\n=== 2. Xrefs to Router (0x755ec8), sPortManager (0x7534b8), mDeviceFilter (0x752d28) ===', flush=True)
+                  dxrefs = scan_adrp_xrefs(raw, segs, {
+                      0x755ec8: 'Router_singleton',
+                      0x7534b8: 'sPortManager',
+                      0x752d28: 'mDeviceFilter',
+                  })
+                  for pc, va, tag in dxrefs:
+                      print(f'  {hex(pc)} -> {tag} ({hex(va)})', flush=True)
+                  for pc, va, tag in [x for x in dxrefs if x[2] == 'mDeviceFilter'][:8]:
+                      disasm_range(va_bin, raw, segs, stubs, max(0x2408, pc - 0x60), pc + 0xc0, f'mDeviceFilter xref @ {hex(pc)}')
+                  for pc, va, tag in [x for x in dxrefs if x[2] == 'Router_singleton'][:10]:
+                      disasm_range(va_bin, raw, segs, stubs, max(0x2408, pc - 0x40), pc + 0xa0, f'Router xref @ {hex(pc)}')
 
-                  # 3. Also check _New_VirtualAudio_PlugIn (0x39cb7c..0x39cd20) to locate VirtualAudio_PlugIn singleton pointer!
-                  print('\n=== 3. _New_VirtualAudio_PlugIn (0x39cb7c..0x39cd00) ===', flush=True)
-                  disasm_range(va_bin, raw, segs, stubs, 0x39cb7c, 0x39cd00, '_New_VirtualAudio_PlugIn')
+                  # 3. Strings & xrefs for SerializationContext / PortManager active/pickable lists / SetActiveRoute / Activate
+                  print('\n=== 3. Key VirtualAudio strings & xrefs ===', flush=True)
+                  svas = find_str_vas(raw, segs, [
+                      rb'Serialization[A-Za-z0-9_.:/\- ]*',
+                      rb'srzl[A-Za-z0-9_.:/\- ]*',
+                      rb'Pickable[A-Za-z0-9_.:/\- ]*',
+                      rb'PortManager::[A-Za-z0-9_~(): ]*',
+                      rb'ActiveRoute[A-Za-z0-9_.:/\- ]*',
+                      rb'RoutingManager::[A-Za-z0-9_~(): ]*',
+                      rb'SetDeviceFilter[A-Za-z0-9_.:/\- ]*',
+                  ])
+                  for va, s in sorted(svas.items())[:80]:
+                      if len(s) < 160:
+                          print(f'  {hex(va)}: {s}', flush=True)
+                  key_svas = {va: s for va, s in svas.items()
+                              if any(k in s for k in ('Serialization', 'srzl', 'SetDeviceFilter', 'Pickable', 'PortManager::Update', 'PortManager::Add', 'PortManager::Get'))}
+                  sxrefs = scan_adrp_xrefs(raw, segs, key_svas)
+                  print(f'  Found {len(sxrefs)} string xrefs:', flush=True)
+                  for pc, va, s in sxrefs[:40]:
+                      print(f'    {hex(pc)} -> "{s[:120]}"', flush=True)
+                  seen_win = []
+                  for pc, va, s in sxrefs:
+                      if any(abs(pc - w) < 0x140 for w in seen_win):
+                          continue
+                      if any(k in s for k in ('Serialization', 'srzl', 'SetDeviceFilter', 'Pickable')):
+                          seen_win.append(pc)
+                          disasm_range(va_bin, raw, segs, stubs, max(0x2408, pc - 0x80), pc + 0x100, f'{s[:50]} @ {hex(pc)}')
+                          if len(seen_win) >= 10:
+                              break
+
+                  # 4. Also check GetDeviceClass (0x31cfcc) & legacy GetProductType (0x74190) & MediaExperience plists on OS dmg
+                  print('\n=== 4. GetDeviceClass 0x31cfcc & legacy GetProductType 0x74190 ===', flush=True)
+                  disasm_range(va_bin, raw, segs, stubs, 0x31cfcc, 0x31d100, 'GetDeviceClass 0x31cfcc')
+                  disasm_range(va_bin, raw, segs, stubs, 0x74190, 0x742d0, 'legacy GetProductType 0x74190')
+
+                  print('\n=== 5. MediaExperience & Audio config directories on OS dmg ===', flush=True)
+                  for rel in (
+                      'System/Library/PrivateFrameworks/MediaExperience.framework',
+                      'System/Library/Audio/Tunings',
+                      'System/Library/Audio/Plug-Ins/HAL',
+                      'Library/Audio/Plug-Ins/HAL',
+                  ):
+                      d = os_mp / rel
+                      if d.is_dir():
+                          kids = sorted(p.name for p in d.iterdir())
+                          print(f'  /{rel}: {kids[:80]}', flush=True)
+                          for sub in sorted(d.iterdir()):
+                              if sub.is_dir() and ('V57' in sub.name or 'N' == sub.name[:1] or 'AID' in sub.name or 'Default' in sub.name):
+                                  sk = sorted(p.name for p in sub.iterdir())
+                                  print(f'    /{rel}/{sub.name}: {sk[:40]}', flush=True)
               finally:
                   subprocess.run(['hdiutil', 'detach', os_dev], capture_output=True)
                   if os_dmg.is_file():
