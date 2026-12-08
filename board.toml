@@ -139,6 +139,12 @@ text_fixups = [
   # (allow all devices) instead of 1 (whitelist only 6 Apple built-in UIDs until 'srzl' arrives),
   # allowing HALDeviceManager::UpdateDeviceList (0x10756c) to accept ShengAudioDevice immediately.
   "VirtualAudio,2e5bb0,28008052,08008052",
+  # V57AP (iPhone 17) VirtualAudio DeferredInitialization() (VA/fileoff 0x3b14dc):
+  # replace cbz w0, 0x3b1c38 (e03a0034) after MGGetBoolAnswer(hasActuator) with unconditional
+  # b 0x3b1c38 (d7010014) to skip the iPhone-only 8-second wait for Apple's Taptic Engine
+  # actuator port ('pact'), matching actuator-less iPads so mDeferredInitializationState reaches
+  # Initialized (2) before MediaExperience _FigVAEndpointManagerCreate sends 'srzl'.
+  "VirtualAudio,3b14dc,e03a0034,d7010014",
 ]
 kernel_args = [
   "debug=0x14e",

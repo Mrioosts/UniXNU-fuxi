@@ -164,6 +164,28 @@ static void sampleVirtualAudio(void) {
             const uint8_t *rtr = (const uint8_t *)(uintptr_t)rtr_ptr;
             if (*(const volatile uint64_t *)(rtr + 0x1d0u) != 0) flags |= 1u << 7;
         }
+        for (uint32_t mi = 0; mi < count; ++mi) {
+            const char *mname = _dyld_get_image_name(mi);
+            if (!mname || !strstr(mname, "/MediaExperience.framework/MediaExperience")) continue;
+            const struct mach_header_64 *mhdr = (const struct mach_header_64 *)(const void *)_dyld_get_image_header(mi);
+            if (!mhdr || mhdr->magic != MH_MAGIC_64) break;
+            const intptr_t mslide = _dyld_get_image_vmaddr_slide(mi);
+            const struct load_command *mlc = (const struct load_command *)(mhdr + 1);
+            for (uint32_t mc = 0; mc < mhdr->ncmds; ++mc, mlc = (const struct load_command *)((const uint8_t *)mlc + mlc->cmdsize)) {
+                if (mlc->cmd == LC_SEGMENT_64 && mlc->cmdsize >= sizeof(struct segment_command_64)) {
+                    const struct segment_command_64 *mseg = (const struct segment_command_64 *)mlc;
+                    if (!strcmp(mseg->segname, "__DATA")) {
+                        if (mseg->vmaddr <= 0x1e514e78cull && 0x1e514e790ull <= mseg->vmaddr + mseg->vmsize &&
+                            *(const volatile uint32_t *)(uintptr_t)(0x1e514e78cull + (uint64_t)mslide) != 0u)
+                            flags |= 1u << 10;
+                        if (mseg->vmaddr <= 0x1e514bc20ull && 0x1e514bc21ull <= mseg->vmaddr + mseg->vmsize &&
+                            *(const volatile uint8_t *)(uintptr_t)(0x1e514bc20ull + (uint64_t)mslide) != 0u)
+                            flags |= 1u << 11;
+                    }
+                }
+            }
+            break;
+        }
         uint32_t pm_ports = 0, pm_p0 = 0, pm_p1 = 0, pm_avail = 0, pm_lists = 0;
         if (pm_ptr >= 0x100000000ull && pm_ptr < 0x0001000000000000ull && (pm_ptr & 7ull) == 0) {
             const uint8_t *pm = (const uint8_t *)(uintptr_t)pm_ptr;
