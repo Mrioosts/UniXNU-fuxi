@@ -15,7 +15,7 @@ permissions:
 jobs:
   symbolicate:
     runs-on: macos-26
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,10 +27,10 @@ jobs:
       - name: tools
         run: |
           brew install blacktop/tap/ipsw
-      - name: disassemble VirtualAudio srzl, sPortManager lists, ptbo routing, and GetDeviceClass
+      - name: trace audiomxd srzl sender, VirtualAudio IsSerializationContextValid, and MediaExperience V57 vs J820
         working-directory: UniXNU-fuxi
         run: |
-          python3 - <<'PY' | tee /tmp/v57ap-va-init.txt
+          python3 - <<'PY' | tee /tmp/v57ap-va-srzl.txt
           import plistlib, re, struct, subprocess, sys, tempfile
           from pathlib import Path
 
@@ -109,86 +109,6 @@ jobs:
                           stubs[cur] = m2.group(1)
               return stubs
 
-          def disasm_range(binary, raw, segs, stubs, start_va, stop_va, title):
-              print(f'\n--- DISASM {title} ({hex(start_va)}..{hex(stop_va)}) ---', flush=True)
-              p = subprocess.run([
-                  'xcrun', 'objdump', '--disassemble',
-                  f'--start-address={hex(start_va)}', f'--stop-address={hex(stop_va)}',
-                  str(binary),
-              ], text=True, capture_output=True)
-              pages = {}
-              for line in (p.stdout or p.stderr).splitlines():
-                  m_adrp = re.search(r'adrp\s+(x\d+),\s+0x([0-9a-fA-F]+)', line)
-                  if m_adrp:
-                      pages[m_adrp.group(1)] = int(m_adrp.group(2), 16)
-                  note = ''
-                  m_ref = re.search(r'(?:add|ldr|str)\s+(?:[xw]\d+),\s+\[?(x\d+),\s+#0x([0-9a-fA-F]+)\]?', line)
-                  if m_ref and m_ref.group(1) in pages:
-                      va = pages[m_ref.group(1)] + int(m_ref.group(2), 16)
-                      cs = read_cstr_at_va(raw, segs, va)
-                      if cs and len(cs) >= 3:
-                          note = f'  ;; {hex(va)} "{cs[:120]}"'
-                      elif 0x750000 <= va < 0x770000:
-                          note = f'  ;; DATA {hex(va)}'
-                  m_bl = re.search(r'\bbl\s+0x([0-9a-fA-F]+)', line)
-                  if m_bl:
-                      tgt = int(m_bl.group(1), 16)
-                      if tgt in stubs:
-                          note += f'  ;; STUB {stubs[tgt]}'
-                  print(line + note, flush=True)
-
-          def find_str_vas(raw, segs, patterns):
-              out = {}
-              for pat in patterns:
-                  for m in re.finditer(pat, raw):
-                      idx = m.start()
-                      s0 = raw.rfind(b'\0', max(0, idx - 160), idx) + 1
-                      s1 = raw.find(b'\0', idx, min(len(raw), idx + 220))
-                      if s1 < 0:
-                          s1 = m.end()
-                      va = foff_to_va(segs, s0)
-                      if va is not None and va not in out:
-                          out[va] = raw[s0:s1].decode('utf-8', 'replace')
-              return out
-
-          def scan_adrp_xrefs(raw, segs, target_vas, lo_va=None, hi_va=None):
-              text_seg = next(s for s in segs if s[0] == '__TEXT')
-              _, vm0, _, fo0, fsz0 = text_seg
-              code_len = min(fsz0, len(raw) - fo0)
-              start_off = fo0 if lo_va is None else max(fo0, fo0 + (lo_va - vm0))
-              end_off = fo0 + code_len - 8 if hi_va is None else min(fo0 + code_len - 8, fo0 + (hi_va - vm0))
-              by_page = {}
-              for sva in target_vas:
-                  by_page.setdefault(sva & ~0xfff, []).append(sva)
-              xrefs = []
-              for off in range(start_off, end_off, 4):
-                  w = struct.unpack_from('<I', raw, off)[0]
-                  if (w & 0x9f000000) != 0x90000000:
-                      continue
-                  pc = vm0 + (off - fo0)
-                  imm = (((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 0x3)
-                  if imm & (1 << 20):
-                      imm -= (1 << 21)
-                  page = (pc & ~0xfff) + (imm << 12)
-                  if page not in by_page:
-                      continue
-                  rd = w & 0x1f
-                  for k in range(1, 6):
-                      if off + k * 4 + 4 > fo0 + code_len:
-                          break
-                      w2 = struct.unpack_from('<I', raw, off + k * 4)[0]
-                      va = None
-                      if (w2 & 0xffc00000) == 0x91000000 and ((w2 >> 5) & 0x1f) == rd:
-                          va = page + ((w2 >> 10) & 0xfff)
-                      elif (w2 & 0xffc00000) in (0xf9400000, 0xf9000000) and ((w2 >> 5) & 0x1f) == rd:
-                          va = page + (((w2 >> 10) & 0xfff) * 8)
-                      elif (w2 & 0xffc00000) in (0xb9400000, 0xb9000000) and ((w2 >> 5) & 0x1f) == rd:
-                          va = page + (((w2 >> 10) & 0xfff) * 4)
-                      if va in target_vas:
-                          xrefs.append((pc, va, target_vas[va]))
-                          break
-              return xrefs
-
           def scan_fourccs(raw, segs, targets):
               text_seg = next(s for s in segs if s[0] == '__TEXT')
               _, vm0, _, fo0, fsz0 = text_seg
@@ -208,26 +128,193 @@ jobs:
                               if val in targets:
                                   hits.append((vm0 + (off - fo0), targets[val]))
                               break
+                  elif (w1 & 0xffe00000) == 0x52a00000:
+                      rd = w1 & 0x1f
+                      hi = (w1 >> 5) & 0xffff
+                      for k in range(1, 5):
+                          if off + k * 4 + 4 > fo0 + code_len:
+                              break
+                          w2 = struct.unpack_from('<I', raw, off + k * 4)[0]
+                          if (w2 & 0xffe00000) == 0x72800000 and (w2 & 0x1f) == rd:
+                              val = (hi << 16) | ((w2 >> 5) & 0xffff)
+                              if val in targets:
+                                  hits.append((vm0 + (off - fo0), targets[val]))
+                              break
               return hits
 
-          def scan_bl_callers(raw, segs, target_va):
-              text_seg = next(s for s in segs if s[0] == '__TEXT')
-              _, vm0, _, fo0, fsz0 = text_seg
-              code_len = min(fsz0, len(raw) - fo0)
-              callers = []
-              for off in range(fo0, fo0 + code_len, 4):
-                  w = struct.unpack_from('<I', raw, off)[0]
-                  if (w & 0x7c000000) != 0x14000000:
-                      continue
-                  imm26 = w & 0x03ffffff
-                  if imm26 & (1 << 25):
-                      imm26 -= (1 << 26)
-                  pc = vm0 + (off - fo0)
-                  if pc + (imm26 << 2) == target_va:
-                      callers.append((pc, 'bl' if (w >> 31) else 'b'))
-              return callers
+          def disasm_range(binary, raw, segs, stubs, start_va, stop_va, title, extra_read_cstr=None):
+              print(f'\n--- DISASM {title} ({hex(start_va)}..{hex(stop_va)}) ---', flush=True)
+              p = subprocess.run([
+                  'xcrun', 'objdump', '--disassemble',
+                  f'--start-address={hex(start_va)}', f'--stop-address={hex(stop_va)}',
+                  str(binary),
+              ], text=True, capture_output=True)
+              pages = {}
+              for line in (p.stdout or p.stderr).splitlines():
+                  m_adrp = re.search(r'adrp\s+(x\d+),\s+0x([0-9a-fA-F]+)', line)
+                  if m_adrp:
+                      pages[m_adrp.group(1)] = int(m_adrp.group(2), 16)
+                  note = ''
+                  m_ref = re.search(r'(?:add|ldr|str)\s+(?:[xw]\d+),\s+\[?(x\d+),\s+#0x([0-9a-fA-F]+)\]?', line)
+                  if m_ref and m_ref.group(1) in pages:
+                      va = pages[m_ref.group(1)] + int(m_ref.group(2), 16)
+                      cs = read_cstr_at_va(raw, segs, va)
+                      if not cs and extra_read_cstr:
+                          cs = extra_read_cstr(va)
+                      if cs and len(cs) >= 3:
+                          note = f'  ;; {hex(va)} "{cs[:120]}"'
+                      elif 0x750000 <= va < 0x770000:
+                          note = f'  ;; DATA {hex(va)}'
+                  m_bl = re.search(r'\bbl\s+0x([0-9a-fA-F]+)', line)
+                  if m_bl:
+                      tgt = int(m_bl.group(1), 16)
+                      if tgt in stubs:
+                          note += f'  ;; STUB {stubs[tgt]}'
+                  print(line + note, flush=True)
 
-          with tempfile.TemporaryDirectory(prefix='fuxi-va-init-') as td:
+          def a2s(dsc, va):
+              p = subprocess.run(['ipsw', 'dyld', 'a2s', dsc, hex(va)], text=True, capture_output=True)
+              out = (p.stdout or p.stderr).strip().splitlines()
+              return ' | '.join(out[:3])
+
+          # =====================================================================
+          # PART A: Cryptex1,SystemOS -> dyld_shared_cache_arm64e
+          # =====================================================================
+          print('=== PART A: SystemOS dyld_shared_cache_arm64e ===', flush=True)
+          with tempfile.TemporaryDirectory(prefix='fuxi-sysos-') as td:
+              td = Path(td)
+              sysos_dmg = src.disk_image('Cryptex1,SystemOS')
+              aea = sysos_dmg.with_suffix(sysos_dmg.suffix + '.aea')
+              if aea.is_file() and aea.with_suffix(aea.suffix + '.json').is_file():
+                  aea.unlink()
+              sysos_mp = td / 'sysos'
+              sysos_dev = attach_dmg(sysos_dmg, sysos_mp)
+              try:
+                  dsc_dir = sysos_mp / 'System/Library/Caches/com.apple.dyld'
+                  if not (dsc_dir / 'dyld_shared_cache_arm64e').is_file():
+                      dsc_dir = next(sysos_mp.rglob('dyld_shared_cache_arm64e')).parent
+                  dsc = str(dsc_dir / 'dyld_shared_cache_arm64e')
+
+                  maps = []
+                  for f in sorted(dsc_dir.glob('dyld_shared_cache_arm64e*')):
+                      if not f.is_file():
+                          continue
+                      with f.open('rb') as fp:
+                          hdr = fp.read(64)
+                          if len(hdr) < 24 or not hdr.startswith(b'dyld_v1'):
+                              continue
+                          moff, mcnt = struct.unpack_from('<II', hdr, 16)
+                          fp.seek(moff)
+                          for _ in range(mcnt):
+                              m = fp.read(32)
+                              if len(m) < 32:
+                                  break
+                              addr, sz, foff, _, _ = struct.unpack('<QQQII', m)
+                              maps.append((addr, addr + sz, f, foff))
+
+                  def dsc_read_cstr(va, maxlen=160):
+                      for a0, a1, f, fo in maps:
+                          if a0 <= va and va + 4 <= a1:
+                              with f.open('rb') as fp:
+                                  fp.seek(fo + (va - a0))
+                                  b = fp.read(min(maxlen, a1 - va))
+                              end = b.find(b'\0')
+                              if end > 0:
+                                  s = b[:end]
+                                  if all(32 <= c < 127 for c in s):
+                                      return s.decode('ascii')
+                              return None
+                      return None
+
+                  print('\n--- A1. Symbolicate audiomxd[111] frames from 04d947b ---', flush=True)
+                  for label, va in [
+                      ('hot tid=657 pc (t=55s 365ms)', 0x289a39e40),
+                      ('hot tid=657 lr (t=55s 365ms)', 0x2899fbd78),
+                      ('main t=35s pc', 0x237ef8a54),
+                      ('main t=35s lr', 0x1aeb166c4),
+                      ('main t=45s pc', 0x237ef8cd4),
+                      ('main t=45s lr', 0x237efc308),
+                      ('main stack[2]', 0x18063646c),
+                      ('main stack[5]', 0x180affda8),
+                      ('main stack[7]', 0x1804875b8),
+                  ]:
+                      print(f'  {label} ({hex(va)}): {a2s(dsc, va)}', flush=True)
+
+                  print('\n--- A2. Audio/Media frameworks in dyld_shared_cache ---', flush=True)
+                  p_info = subprocess.run(['ipsw', 'dyld', 'info', '-l', dsc], text=True, capture_output=True)
+                  audio_dylibs = []
+                  for line in p_info.stdout.splitlines():
+                      if re.search(r'(MediaExperience|AudioSession|AudioToolbox|CoreAudio|VirtualAudio|MXCore|SystemSound|SoundServer)', line, re.I):
+                          print(f'  {line}', flush=True)
+                          m_path = re.search(r'(/\S+)', line)
+                          if m_path:
+                              audio_dylibs.append(m_path.group(1))
+
+                  print('\n--- A3. Scan Audio/Media dylibs for FourCC srzl (0x73727a6c) & SerializationContext ---', flush=True)
+                  ext_dir = td / 'ext'
+                  ext_dir.mkdir()
+                  target_names = [
+                      'MediaExperience',
+                      'AudioSessionServer',
+                      'AudioSession',
+                      'CoreAudio',
+                      'AudioToolbox',
+                      'AudioToolboxCore',
+                      'libAudioDSP',
+                      'EmbeddedAcousticRecognition',
+                  ]
+                  picked = []
+                  for dpath in audio_dylibs:
+                      base = Path(dpath).name
+                      if any(base == t or base.startswith(t + '.') for t in target_names):
+                          if dpath not in picked:
+                              picked.append(dpath)
+                  for dpath in picked[:10]:
+                      base = Path(dpath).name
+                      out_bin = ext_dir / base
+                      r = subprocess.run(['ipsw', 'dyld', 'extract', dsc, base, '-o', str(ext_dir)], text=True, capture_output=True)
+                      cands = list(ext_dir.glob(f'{base}*'))
+                      if not cands:
+                          print(f'  [extract failed] {base}: {(r.stderr or r.stdout)[:160]}', flush=True)
+                          continue
+                      bin_path = cands[0]
+                      raw = bin_path.read_bytes()
+                      try:
+                          segs = parse_macho_segments(raw)
+                      except Exception as e:
+                          print(f'  [parse failed] {base}: {e}', flush=True)
+                          continue
+                      hits = scan_fourccs(raw, segs, {0x73727a6c: 'srzl'})
+                      str_hits = []
+                      for pat in (b'SerializationContext', b'srzl', b'VirtualAudio', b'Allowing all devices', b'IsSerializationContextValid'):
+                          for m in re.finditer(pat, raw):
+                              s0 = raw.rfind(b'\0', max(0, m.start() - 100), m.start()) + 1
+                              s1 = raw.find(b'\0', m.start(), min(len(raw), m.start() + 140))
+                              if s1 < 0:
+                                  s1 = m.end()
+                              s = raw[s0:s1].decode('utf-8', 'replace')
+                              if s not in str_hits:
+                                  str_hits.append(s)
+                      print(f'  [{base}] size={len(raw)} srzl_imm_hits={len(hits)} str_hits={len(str_hits)}', flush=True)
+                      for pc, tag in hits[:12]:
+                          print(f'    FOURCC srzl @ {hex(pc)} -> {a2s(dsc, pc)}', flush=True)
+                      for s in str_hits[:20]:
+                          print(f'    STR: {s[:140]}', flush=True)
+                      if hits:
+                          stubs = parse_stubs(bin_path)
+                          for pc, tag in hits[:6]:
+                              disasm_range(bin_path, raw, segs, stubs, pc - 0x100, pc + 0x100,
+                                           f'{base} srzl @ {hex(pc)} ({a2s(dsc, pc)})', extra_read_cstr=dsc_read_cstr)
+              finally:
+                  subprocess.run(['hdiutil', 'detach', sysos_dev], capture_output=True)
+                  if sysos_dmg.is_file():
+                      sysos_dmg.unlink()
+
+          # =====================================================================
+          # PART B: OS dmg -> audiomxd, VirtualAudio, MediaExperience V57 vs J820
+          # =====================================================================
+          print('\n=== PART B: OS dmg (audiomxd, VirtualAudio, MediaExperience V57 vs J820) ===', flush=True)
+          with tempfile.TemporaryDirectory(prefix='fuxi-os-') as td:
               td = Path(td)
               os_dmg = src.disk_image('OS')
               aea = os_dmg.with_suffix(os_dmg.suffix + '.aea')
@@ -236,90 +323,54 @@ jobs:
               os_mp = td / 'os'
               os_dev = attach_dmg(os_dmg, os_mp)
               try:
+                  print('\n--- B1. /usr/sbin/audiomxd ---', flush=True)
+                  amx = os_mp / 'usr/sbin/audiomxd'
+                  if amx.is_file():
+                      print(subprocess.run(['xcrun', 'otool', '-L', str(amx)], text=True, capture_output=True).stdout, flush=True)
+                      amx_raw = amx.read_bytes()
+                      amx_segs = parse_macho_segments(amx_raw)
+                      amx_hits = scan_fourccs(amx_raw, amx_segs, {0x73727a6c: 'srzl'})
+                      print(f'  audiomxd size={len(amx_raw)} srzl_hits={amx_hits}', flush=True)
+                      for pat in (b'Serialization', b'VirtualAudio', b'MediaExperience', b'AudioSession', b'srzl', b'MX'):
+                          for m in re.finditer(pat, amx_raw):
+                              s0 = amx_raw.rfind(b'\0', max(0, m.start() - 60), m.start()) + 1
+                              s1 = amx_raw.find(b'\0', m.start(), min(len(amx_raw), m.start() + 120))
+                              print(f'    amx str: {amx_raw[s0:s1].decode("utf-8", "replace")[:140]}', flush=True)
+                      p_nm = subprocess.run(['xcrun', 'nm', '-m', str(amx)], text=True, capture_output=True)
+                      print('  audiomxd nm (first 40):', flush=True)
+                      for l in p_nm.stdout.splitlines()[:40]:
+                          print(f'    {l}', flush=True)
+
+                  print('\n--- B2. VirtualAudio srzl callers, IsSerializationContextValid gates, sPortManager writers ---', flush=True)
                   va_bin = os_mp / 'Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio'
                   raw = va_bin.read_bytes()
                   segs = parse_macho_segments(raw)
                   stubs = parse_stubs(va_bin)
+                  disasm_range(va_bin, raw, segs, stubs, 0x5920, 0x5988, 'VA SetPropertyData srzl dispatch 0x594c')
+                  disasm_range(va_bin, raw, segs, stubs, 0x6950, 0x6a90, 'VA SetPropertyData srzl body 0x6950..0x6a90')
+                  disasm_range(va_bin, raw, segs, stubs, 0x9eea0, 0x9f280, 'VA VirtualAudio_PlugIn.mm:2953 IsSerializationContextValid')
+                  disasm_range(va_bin, raw, segs, stubs, 0x389fc0, 0x38a120, 'VA SystemSettingsManager_Aspen.cpp:2148 IsSerializationContextValid')
+                  disasm_range(va_bin, raw, segs, stubs, 0x73dc0, 0x73e70, 'VA sPortManager xref 0x73df0')
+                  disasm_range(va_bin, raw, segs, stubs, 0x2da8d0, 0x2da9b0, 'VA sPortManager xref 0x2da90c')
+                  disasm_range(va_bin, raw, segs, stubs, 0x2e6c04, 0x2e6cc0, 'VA HALDeviceManager post-srzl callback 0x2e6c04')
 
-                  # 1. FourCC hits for 'srzl', 'ptbo', 'ptbi', 'pap ', 'fltr' in VirtualAudio __TEXT
-                  print('=== 1. FourCC hits (srzl, ptbo, ptbi, pap ) in VirtualAudio ===', flush=True)
-                  f_hits = scan_fourccs(raw, segs, {
-                      0x73727a6c: 'srzl',
-                      0x7074626f: 'ptbo',
-                      0x70746269: 'ptbi',
-                      0x70617020: 'pap ',
-                  })
-                  for pc, tag in f_hits:
-                      print(f'  {hex(pc)}: {tag}', flush=True)
-                  for pc, tag in [h for h in f_hits if h[1] == 'srzl'][:8]:
-                      disasm_range(va_bin, raw, segs, stubs, max(0x2408, pc - 0x40), pc + 0x120, f'FourCC srzl @ {hex(pc)}')
-                  for pc, tag in [h for h in f_hits if h[1] == 'ptbo'][:8]:
-                      disasm_range(va_bin, raw, segs, stubs, max(0x2408, pc - 0x60), pc + 0x100, f'FourCC ptbo @ {hex(pc)}')
-
-                  # 2. Xrefs to Router singleton (0x755ec8), sPortManager (0x7534b8), and HALDeviceManager::mDeviceFilter (0x752d28)
-                  print('\n=== 2. Xrefs to Router (0x755ec8), sPortManager (0x7534b8), mDeviceFilter (0x752d28) ===', flush=True)
-                  dxrefs = scan_adrp_xrefs(raw, segs, {
-                      0x755ec8: 'Router_singleton',
-                      0x7534b8: 'sPortManager',
-                      0x752d28: 'mDeviceFilter',
-                  })
-                  for pc, va, tag in dxrefs:
-                      print(f'  {hex(pc)} -> {tag} ({hex(va)})', flush=True)
-                  for pc, va, tag in [x for x in dxrefs if x[2] == 'mDeviceFilter'][:8]:
-                      disasm_range(va_bin, raw, segs, stubs, max(0x2408, pc - 0x60), pc + 0xc0, f'mDeviceFilter xref @ {hex(pc)}')
-                  for pc, va, tag in [x for x in dxrefs if x[2] == 'Router_singleton'][:10]:
-                      disasm_range(va_bin, raw, segs, stubs, max(0x2408, pc - 0x40), pc + 0xa0, f'Router xref @ {hex(pc)}')
-
-                  # 3. Strings & xrefs for SerializationContext / PortManager active/pickable lists / SetActiveRoute / Activate
-                  print('\n=== 3. Key VirtualAudio strings & xrefs ===', flush=True)
-                  svas = find_str_vas(raw, segs, [
-                      rb'Serialization[A-Za-z0-9_.:/\- ]*',
-                      rb'srzl[A-Za-z0-9_.:/\- ]*',
-                      rb'Pickable[A-Za-z0-9_.:/\- ]*',
-                      rb'PortManager::[A-Za-z0-9_~(): ]*',
-                      rb'ActiveRoute[A-Za-z0-9_.:/\- ]*',
-                      rb'RoutingManager::[A-Za-z0-9_~(): ]*',
-                      rb'SetDeviceFilter[A-Za-z0-9_.:/\- ]*',
-                  ])
-                  for va, s in sorted(svas.items())[:80]:
-                      if len(s) < 160:
-                          print(f'  {hex(va)}: {s}', flush=True)
-                  key_svas = {va: s for va, s in svas.items()
-                              if any(k in s for k in ('Serialization', 'srzl', 'SetDeviceFilter', 'Pickable', 'PortManager::Update', 'PortManager::Add', 'PortManager::Get'))}
-                  sxrefs = scan_adrp_xrefs(raw, segs, key_svas)
-                  print(f'  Found {len(sxrefs)} string xrefs:', flush=True)
-                  for pc, va, s in sxrefs[:40]:
-                      print(f'    {hex(pc)} -> "{s[:120]}"', flush=True)
-                  seen_win = []
-                  for pc, va, s in sxrefs:
-                      if any(abs(pc - w) < 0x140 for w in seen_win):
-                          continue
-                      if any(k in s for k in ('Serialization', 'srzl', 'SetDeviceFilter', 'Pickable')):
-                          seen_win.append(pc)
-                          disasm_range(va_bin, raw, segs, stubs, max(0x2408, pc - 0x80), pc + 0x100, f'{s[:50]} @ {hex(pc)}')
-                          if len(seen_win) >= 10:
-                              break
-
-                  # 4. Also check GetDeviceClass (0x31cfcc) & legacy GetProductType (0x74190) & MediaExperience plists on OS dmg
-                  print('\n=== 4. GetDeviceClass 0x31cfcc & legacy GetProductType 0x74190 ===', flush=True)
-                  disasm_range(va_bin, raw, segs, stubs, 0x31cfcc, 0x31d100, 'GetDeviceClass 0x31cfcc')
-                  disasm_range(va_bin, raw, segs, stubs, 0x74190, 0x742d0, 'legacy GetProductType 0x74190')
-
-                  print('\n=== 5. MediaExperience & Audio config directories on OS dmg ===', flush=True)
-                  for rel in (
-                      'System/Library/PrivateFrameworks/MediaExperience.framework',
-                      'System/Library/Audio/Tunings',
-                      'System/Library/Audio/Plug-Ins/HAL',
-                      'Library/Audio/Plug-Ins/HAL',
-                  ):
-                      d = os_mp / rel
-                      if d.is_dir():
-                          kids = sorted(p.name for p in d.iterdir())
-                          print(f'  /{rel}: {kids[:80]}', flush=True)
-                          for sub in sorted(d.iterdir()):
-                              if sub.is_dir() and ('V57' in sub.name or 'N' == sub.name[:1] or 'AID' in sub.name or 'Default' in sub.name):
-                                  sk = sorted(p.name for p in sub.iterdir())
-                                  print(f'    /{rel}/{sub.name}: {sk[:40]}', flush=True)
+                  print('\n--- B3. MediaExperience V57 vs J820 vs Default plists ---', flush=True)
+                  mx_root = os_mp / 'System/Library/PrivateFrameworks/MediaExperience.framework'
+                  for fname in ('CMSessionPresets.plist', 'ResourceList.plist', 'RoutesThatShareVolumes.plist', 'DefaultVolumeCategory.plist', 'VolumeButtonsDefaultBehaviour.plist'):
+                      print(f'\n  >> {fname}:', flush=True)
+                      for model in ('V57', 'J820', 'Default'):
+                          p = mx_root / model / fname
+                          if not p.is_file():
+                              print(f'    {model}: MISSING', flush=True)
+                              continue
+                          data = plistlib.loads(p.read_bytes())
+                          if fname == 'CMSessionPresets.plist' and isinstance(data, dict):
+                              # Check for Thunderbolt / Speaker / Virtual / Port keys
+                              txt = repr(data)
+                              tb = [k for k in data if 'Thunderbolt' in str(k) or 'Speaker' in str(k)]
+                              print(f'    {model}: top_keys={list(data.keys())[:15]} has_Thunderbolt={"Thunderbolt" in txt} has_DisplayPort={"DisplayPort" in txt} has_USB={"USB" in txt} size={len(txt)}', flush=True)
+                          else:
+                              print(f'    {model}: {repr(data)[:600]}', flush=True)
               finally:
                   subprocess.run(['hdiutil', 'detach', os_dev], capture_output=True)
                   if os_dmg.is_file():
@@ -329,5 +380,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: v57ap-va-init
-          path: /tmp/v57ap-va-init.txt
+          name: v57ap-va-srzl
+          path: /tmp/v57ap-va-srzl.txt
