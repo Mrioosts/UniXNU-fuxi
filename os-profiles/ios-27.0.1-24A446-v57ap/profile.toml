@@ -74,11 +74,19 @@ amfi-only-platform-code = 1
 [adt.product.bytes]
 "product-id" = "17af4e7fd5db10aeff272d7e6f43e9e8cb96c1ad"
 
-# Do NOT set [adt.product.audio.u32] "acoustic-id": matching UniXNU-sheng
-# (ipados-27.0.1-24A446), leaving AcousticID = 0 while board.toml's VirtualAudio
-# text_fixup at 0x31b860 selects Virtual iPad ProductID 196 (0xc4) lets
-# VirtualAudio route ShengAudioDevice (Thunderbolt 'thun') with 1 output + 1 input
-# port instead of requiring iPhone 17 AID8023 built-in Speaker/HPMic/AOP/Exclave hardware.
+# /product/audio acoustic-id (MobileGestalt AcousticID): V57AP 24A446 OS carries only
+# /System/Library/Audio/Tunings/AID8023/VAD/graph_configurations.plist; without it,
+# AcousticID=0 causes VirtualAudio DeferredInitialization -> RoutingManager to fail
+# loading AID0 and remain stuck at mDeferredInitializationState=1 ("No Audio Device Available").
+[adt.product.audio.u32]
+"acoustic-id" = 8023
+
+# /product/haptics so MobileGestalt answers DeviceSupportsHaptics=true and
+# CoreHaptics/VirtualAudio routes ringtones, UI feedback, and haptics to Actuator.
+[adt.product.haptics.u32]
+"closed-loop" = 1
+"supports-3rd-party-haptics" = 1
+"power-control-features" = 2
 
 [payload.adt]
 "chip_id" = "8150"

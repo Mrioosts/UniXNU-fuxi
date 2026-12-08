@@ -89,8 +89,10 @@ def check_configs():
             if not re.fullmatch(r'[0-9a-f]{64}', entry.get('sha256', '')) or entry.get('bytes', 0) <= 0:
                 raise CheckFailure(f'Invalid manifest entry {name} in {mf}')
 
-    if 'acoustic-id' in profile.get('adt', {}).get('product', {}).get('audio', {}).get('u32', {}):
-        raise CheckFailure('profile.toml must NOT set [adt.product.audio.u32] acoustic-id (breaks VirtualAudio Thunderbolt routing on ShengAudioDevice)')
+    if profile.get('adt', {}).get('product', {}).get('audio', {}).get('u32', {}).get('acoustic-id') != 8023:
+        raise CheckFailure('profile.toml must set [adt.product.audio.u32] acoustic-id = 8023 (only AID8023 exists in V57AP 24A446 Tunings)')
+    if profile.get('adt', {}).get('product', {}).get('haptics', {}).get('u32', {}).get('closed-loop') != 1:
+        raise CheckFailure('profile.toml must set [adt.product.haptics.u32] closed-loop = 1 for CoreHaptics/Actuator support')
 
     hal_plist_path = DEVICE / 'hal/Info.plist'
     hal_src_path = DEVICE / 'hal/ShengAudioPlugIn.c'
@@ -108,8 +110,8 @@ def check_configs():
         raise CheckFailure(f'hal/ShengAudioPlugIn.c missing factory function {fac_sym}')
     if '#include <CoreAudio/AudioServerPlugIn.h>' not in hal_src:
         raise CheckFailure('hal/ShengAudioPlugIn.c must include official <CoreAudio/AudioServerPlugIn.h> (no hand-written ABI constants)')
-    if 'kAudioDeviceTransportTypeThunderbolt' not in hal_src:
-        raise CheckFailure('hal/ShengAudioPlugIn.c must expose kAudioDeviceTransportTypeThunderbolt for VirtualAudio driver-device routing')
+    if 'kAudioDeviceTransportTypeBuiltIn' not in hal_src or '"Speaker"' not in hal_src or '"Actuator"' not in hal_src:
+        raise CheckFailure('hal/ShengAudioPlugIn.c must expose BuiltIn Speaker and Actuator devices for V57AP VirtualAudio routing')
 
     print(f'  OK: kernel_args={len(cmdline)}/1000 B, {len(board["payload"].get("text_fixups", []))} text_fixups, manifests & HAL plist valid')
 

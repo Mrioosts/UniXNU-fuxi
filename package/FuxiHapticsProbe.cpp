@@ -142,11 +142,11 @@ void workerThread(void *, wait_result_t) {
            gApid[0], gApid[1], gApid[2], gDev.cfg_rev2, gDev.cfg_rev1, gDev.ptn_rev2,
            gDev.hbst_rev, gDev.is_hv, gDev.clamp_5v, gDev.last_fault);
 
-    // Boot confirmation test: 300 ms 2400 mV DIRECT_PLAY pulse (with live mid-pulse coil-impedance & MOD_STATUS audit) + 3600 mV factory effect_0 tap.
+    // Boot confirmation test: crisp 80 ms 2400 mV DIRECT_PLAY pulse + 3600 mV factory effect_0 tap.
     if (gMode >= 1) {
         fuxi_hap_diag_t pre = {}, mid = {};
         fuxi_hap_read_diag(&gDev, &pre);
-        const int rc_dir = fuxi_hap_play_direct_diag(&gDev, 1000u, 300u, &mid);
+        const int rc_dir = fuxi_hap_play_direct_diag(&gDev, 1000u, 80u, &mid);
         syncStats(rc_dir);
         int rc_tap = 0;
         if (rc_dir == 0) {
@@ -240,4 +240,21 @@ extern "C" int fuxi_haptics_pulse(uint32_t strength_milli, uint32_t duration_ms)
     __atomic_fetch_add(&gWakeSeq, 1u, __ATOMIC_RELEASE);
     thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gWakeSeq)));
     return 0;
+}
+
+extern "C" int fuxi_haptics_set(uint32_t amp, uint32_t duration_ms) {
+    if (native_haptics_stats[0] < 3 || !gLock) return -19;
+    if (amp == 0u || duration_ms == 0u) return 0;
+    if (amp > 255u) amp = 255u;
+    uint32_t strength_milli = (amp * 1000u + 127u) / 255u;
+    if (strength_milli < 250u) strength_milli = 250u;
+    if (duration_ms < 15u) duration_ms = 15u;
+    if (duration_ms > 500u) duration_ms = 500u;
+    static volatile uint32_t gSetCalls = 0;
+    const uint32_t n = __atomic_fetch_add(&gSetCalls, 1u, __ATOMIC_RELAXED);
+    if (n < 16u) {
+        printf("[fuxi-haptics] set #%u amp=%u str=%u dur=%ums\n", n, amp, strength_milli, duration_ms);
+    }
+    return (duration_ms <= 35u) ? fuxi_haptics_tap(strength_milli)
+                                : fuxi_haptics_pulse(strength_milli, duration_ms);
 }

@@ -129,19 +129,17 @@ text_fixups = [
   # to tbnz w0, #0, +0x260 (00130037) so UIKeyboardDictationAvailabilityDidChangeNotification
   # returns cleanly instead of re-entering UISystemKeyboardDockController/_UISearchBarVisualProviderIOS.
   "dyld_shared_cache_arm64e.01,4c191dc,40030037,00130037",
-  # V57AP (iPhone 17) VirtualAudio PlatformUtilities_Aspen::GetProductTypeCached()
-  # (VA/fileoff 0x16970, sole caller of GetProductType 0x31b728): replace bl 0x31b728 (6e130c94)
-  # with mov w0, #0xc4 (80188052) so gProductType unconditionally caches 196 (Virtual iPad) rather
-  # than falling back to 0 (unknown) or 195 (Virtual iPhone) regardless of IsVirtualDevice/AcousticID.
-  "VirtualAudio,16970,6e130c94,80188052",
-  # V57AP (iPhone 17) VirtualAudio DeferredInitialization() (VA/fileoff 0x3b14dc):
-  # replace cbz w0, 0x3b1c38 (e03a0034) after MGGetBoolAnswer(hasActuator) with unconditional
-  # b 0x3b1c38 (d7010014) to skip the iPhone-only 8-second wait for Apple's Taptic Engine
-  # actuator port ('pact'), matching actuator-less iPads so mDeferredInitializationState reaches
-  # Initialized (2) before MediaExperience _FigVAEndpointManagerCreate sends 'srzl'.
-  # Note: HALDeviceManager::mDeviceFilter is left at Apple's default 1 (matching working UniXNU-sheng)
-  # so DeferredInitialization runs its initial route on Null_Device before 'srzl' clears the filter.
-  "VirtualAudio,3b14dc,e03a0034,d7010014",
+  # V57AP (iPhone 17, 24A446, AID8023) VirtualAudio built-in speaker route bypasses:
+  # Xiaomi 13 has no Apple closed-loop AOP/Thiele-Small speaker protection, so skip the
+  # "HAL Speaker Protection is missing" failures in Playback (0x1460b4 tbz w19 -> nop),
+  # PlaybackAndRecord (0x10e6e4 tbnz x0,#32 -> b +0xc0), and Broadcast (0x35ae74 tbz w0 -> nop),
+  # plus the Device_Speaker_Aspen speaker-protection audit terminate guard (0x173350 cbnz -> nop)
+  # and Playback's kHardwareOnlyReadOnly volume-mode precondition check (0x1464e0 b.ne -> nop).
+  "VirtualAudio,1460b4,73170036,1f2003d5",
+  "VirtualAudio,10e6e4,000600b7,30000014",
+  "VirtualAudio,35ae74,c0010036,1f2003d5",
+  "VirtualAudio,173350,801d0035,1f2003d5",
+  "VirtualAudio,1464e0,81870054,1f2003d5",
 ]
 kernel_args = [
   "debug=0x14e",

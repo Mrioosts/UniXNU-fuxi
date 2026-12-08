@@ -207,16 +207,6 @@ int main(void)
         printf("FXLOG stream %s\n", stream ? "open" : "failed");
         if (!stream) {sleep(3600); return 1;}
         resume(stream);
-        // One-shot audiomxd respawn (usb_debug=1 only): launchd immediately restarts audiomxd
-        // while FXLOG is already attached, capturing VirtualAudio::DeferredInitialization() from line 1.
-        for (int wait_s = 0; wait_s < 15 && gAudiomxdPid <= 1; ++wait_s) sleep(1);
-        if (gAudiomxdPid > 1) {
-            sleep(2);
-            pid_t target = gAudiomxdPid;
-            gRespawnAt = now();
-            int krc = kill(target, SIGKILL);
-            printf("FXLOG respawn: kill(audiomxd[%d], SIGKILL) rc=%d errno=%d\n", (int)target, krc, krc ? errno : 0);
-        }
         for (;;) {
             sleep(60);
             printf("FXLOG status: seen %u kept %u layout %u/%u file %zu bytes\n", seen, kept, layoutA, layoutB, gFileBytes);

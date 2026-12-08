@@ -24,8 +24,8 @@
 enum {ShengAudioMemoryControl = 0, ShengAudioMemoryOutput = 1, ShengAudioMemoryInput = 2};
 enum {ShengAudioStartOutput = 0, ShengAudioStopOutput = 1, ShengAudioStartInput = 2, ShengAudioStopInput = 3};
 /* Scalar input: the address of CoreAudio's host clock frequency constant in the caller (24 MHz, the timer of Apple's chips); the service
- * sets it to this board's timer frequency. */
-enum {ShengAudioSetHostClock = 4};
+ * sets it to this board's timer frequency. Selector 5 triggers PM8550B haptics: (amp 0..255, duration_ms). */
+enum {ShengAudioSetHostClock = 4, ShengAudioSetHaptic = 5};
 enum {ShengAudioOutputRunning = 1u << 0, ShengAudioInputRunning = 1u << 1, ShengAudioOutputReady = 1u << 2, ShengAudioInputReady = 1u << 3};
 
 typedef struct {
