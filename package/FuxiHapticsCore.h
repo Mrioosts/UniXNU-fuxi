@@ -27,13 +27,18 @@ enum {
     FUXI_HAP_CFG_REV2 = 0x01u,
     FUXI_HAP_CFG_TYPE = 0x04u,
     FUXI_HAP_CFG_SUBTYPE = 0x05u,
+    FUXI_HAP_CFG_STATUS_DATA_MSB = 0x09u,
+    FUXI_HAP_CFG_STATUS_DATA_LSB = 0x0Au,
     FUXI_HAP_CFG_HPWR_INTF = 0x0Bu,
     FUXI_HAP_CFG_FAULT_STATUS = 0x0Cu,
     FUXI_HAP_CFG_HW_CONFIG = 0x0Du,
+    FUXI_HAP_CFG_LRA_IMPEDANCE = 0x0Eu,
     FUXI_HAP_CFG_EN_CTL = 0x46u,
     FUXI_HAP_CFG_VMAX = 0x48u,
     FUXI_HAP_CFG_DRV_WF_SEL = 0x49u,
+    FUXI_HAP_CFG_TRIG_PRIORITY = 0x4Bu,
     FUXI_HAP_CFG_SPMI_PLAY = 0x4Cu,
+    FUXI_HAP_CFG_SWR_ACCESS = 0x4Eu,
     FUXI_HAP_CFG_BRAKE_MODE_CFG = 0x50u,
     FUXI_HAP_CFG_TLRA_OL_HIGH = 0x5Cu,
     FUXI_HAP_CFG_TLRA_OL_LOW = 0x5Du,
@@ -42,7 +47,10 @@ enum {
     FUXI_HAP_CFG_FAULT_CLR = 0x66u,
     FUXI_HAP_CFG_VMAX_HDRM = 0x67u,
     FUXI_HAP_CFG_VSET_CFG = 0x68u,
+    FUXI_HAP_CFG_MOD_STATUS_SEL = 0x70u,
+    FUXI_HAP_CFG_MOD_STATUS_XT = 0x71u,
     FUXI_HAP_CFG_CAL_EN = 0x72u,
+    FUXI_HAP_CFG_HPWR_INTF_CTL = 0x80u,
 
     /* HAPTICS_PATTERN (0xf100) registers. */
     FUXI_HAP_PTN_REV2 = 0x01u,
@@ -69,6 +77,7 @@ enum {
     FUXI_HAP_HPWR_DISABLED = 0x00u,
     FUXI_HAP_HPWR_READY = 0x03u,
     FUXI_HAP_HV_DRIVER_BIT = 1u << 1,
+    FUXI_HAP_SWR_IGNORE_BIT = 1u << 4,
     FUXI_HAP_EN_BIT = 1u << 7,
     FUXI_HAP_PLAY_EN_BIT = 1u << 7,
     FUXI_HAP_BRAKE_EN_BIT = 1u << 3,
@@ -91,8 +100,8 @@ enum {
     FUXI_HAP_TLRA_MAX_US = 20475u,
     FUXI_HAP_LRA_PERIOD_US = 5882u,    /* 0x16fa (~170.0 Hz) */
     FUXI_HAP_TAP_PERIOD_US = 6667u,    /* 0x1a0b (effect_0) */
-    FUXI_HAP_MAX_DIRECT_VMAX_MV = 1200u, /* hard cap for continuous direct-play (qcom,vmax-mv) */
-    FUXI_HAP_MAX_TAP_VMAX_MV = 2400u,    /* conservative tap cap (below factory 3600 mV effect_0) */
+    FUXI_HAP_MAX_DIRECT_VMAX_MV = 2400u, /* continuous direct-play cap (well below 5 V clamp) */
+    FUXI_HAP_MAX_TAP_VMAX_MV = 3600u,    /* Xiaomi 13 factory effect_0 qcom,wf-vmax-mv = 0xe10 */
     FUXI_HAP_MIN_DURATION_MS = 10u,
     FUXI_HAP_MAX_DURATION_MS = 2000u,
     FUXI_HAP_HPWR_SETTLE_POLLS = 10u,
@@ -246,8 +255,13 @@ static inline int fuxi_hap_probe_and_init(fuxi_hap_dev_t *d) {
     if (rc) return -107;
     d->is_hv = (hw_cfg & FUXI_HAP_HV_DRIVER_BIT) ? 1u : 0u;
 
-    /* Ensure stopped before modifying configuration. */
+    /* Ensure stopped before modifying configuration, and prevent SoundWire slave from masking SPMI play. */
     rc = d->bus.write8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_SPMI_PLAY, 0u);
+    if (rc) return -108;
+    rc = d->bus.write8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_SWR_ACCESS, 0u);
+    if (rc) return -108;
+    rc = fuxi_hap_masked_write(d, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_TRIG_PRIORITY,
+                               FUXI_HAP_SWR_IGNORE_BIT, FUXI_HAP_SWR_IGNORE_BIT);
     if (rc) return -108;
     rc = fuxi_hap_module_enable(d, 0u);
     if (rc) return -109;
@@ -360,6 +374,13 @@ typedef struct {
     uint8_t hbst_status4;
     uint8_t hbst_follow;
     uint8_t hbst_vreg_en;
+    uint8_t lra_imp;
+    uint8_t mod_src;
+    uint8_t trig_prio;
+    uint8_t swr_acc;
+    uint8_t drv_wf;
+    uint8_t ptn_direct;
+    uint8_t hpwr_ctl;
 } fuxi_hap_diag_t;
 
 static inline void fuxi_hap_read_diag(fuxi_hap_dev_t *d, fuxi_hap_diag_t *out) {
@@ -367,6 +388,8 @@ static inline void fuxi_hap_read_diag(fuxi_hap_dev_t *d, fuxi_hap_diag_t *out) {
     out->hpwr_intf = 0u; out->fault_status = 0u; out->en_ctl = 0u; out->vmax = 0u;
     out->spmi_play = 0u; out->drv_duty = 0u; out->vmax_hdrm = 0u; out->vset_cfg = 0u;
     out->hbst_status4 = 0u; out->hbst_follow = 0u; out->hbst_vreg_en = 0u;
+    out->lra_imp = 0u; out->mod_src = 0u; out->trig_prio = 0u; out->swr_acc = 0u;
+    out->drv_wf = 0u; out->ptn_direct = 0u; out->hpwr_ctl = 0u;
     (void)d->bus.read8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_HPWR_INTF, &out->hpwr_intf);
     (void)d->bus.read8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_FAULT_STATUS, &out->fault_status);
     (void)d->bus.read8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_EN_CTL, &out->en_ctl);
@@ -375,6 +398,17 @@ static inline void fuxi_hap_read_diag(fuxi_hap_dev_t *d, fuxi_hap_diag_t *out) {
     (void)d->bus.read8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_DRV_DUTY_CFG, &out->drv_duty);
     (void)d->bus.read8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_VMAX_HDRM, &out->vmax_hdrm);
     (void)d->bus.read8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_VSET_CFG, &out->vset_cfg);
+    (void)d->bus.read8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_LRA_IMPEDANCE, &out->lra_imp);
+    (void)d->bus.read8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_TRIG_PRIORITY, &out->trig_prio);
+    (void)d->bus.read8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_SWR_ACCESS, &out->swr_acc);
+    (void)d->bus.read8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_DRV_WF_SEL, &out->drv_wf);
+    (void)d->bus.read8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_HPWR_INTF_CTL, &out->hpwr_ctl);
+    (void)d->bus.read8(d->bus.ctx, FUXI_HAP_BLK_PTN, FUXI_HAP_PTN_DIRECT_PLAY, &out->ptn_direct);
+    if (d->bus.write8) {
+        (void)d->bus.write8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_MOD_STATUS_XT, 0u);
+        (void)d->bus.write8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_MOD_STATUS_SEL, 5u);
+        (void)d->bus.read8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_STATUS_DATA_LSB, &out->mod_src);
+    }
     if (d->has_hbst) {
         (void)d->bus.read8(d->bus.ctx, FUXI_HAP_BLK_HBST, FUXI_HAP_HBST_STATUS4, &out->hbst_status4);
         (void)d->bus.read8(d->bus.ctx, FUXI_HAP_BLK_HBST, FUXI_HAP_HBST_HW_CTRL_FOLLOW, &out->hbst_follow);

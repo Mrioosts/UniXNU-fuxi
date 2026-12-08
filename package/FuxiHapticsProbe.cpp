@@ -101,8 +101,8 @@ void fail(int step, int rc) {
 
 void workerThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "fuxi-haptics");
-    // Wait briefly so ADSP/buttons/display have settled before the boot confirmation test.
-    IOSleep(6000);
+    // Wait until ADSP/display/PMIC rails settle and user is watching the boot (~18 s).
+    IOSleep(18000);
 
     gArb.ee = 0;
     if (!mapWindow(gCore, kCore, 0x3000) || !mapWindow(gCnfg, kCnfg, 0x4000)) { fail(1, -12); return; }
@@ -142,23 +142,26 @@ void workerThread(void *, wait_result_t) {
            gApid[0], gApid[1], gApid[2], gDev.cfg_rev2, gDev.cfg_rev1, gDev.ptn_rev2,
            gDev.hbst_rev, gDev.is_hv, gDev.clamp_5v, gDev.last_fault);
 
-    // Boot confirmation test: 180 ms 1200 mV DIRECT_PLAY pulse (with live mid-pulse register audit) + 2400 mV tap.
+    // Boot confirmation test: 300 ms 2400 mV DIRECT_PLAY pulse (with live mid-pulse coil-impedance & MOD_STATUS audit) + 3600 mV factory effect_0 tap.
     if (gMode >= 1) {
         fuxi_hap_diag_t pre = {}, mid = {};
         fuxi_hap_read_diag(&gDev, &pre);
-        const int rc_dir = fuxi_hap_play_direct_diag(&gDev, 1000u, 180u, &mid);
+        const int rc_dir = fuxi_hap_play_direct_diag(&gDev, 1000u, 300u, &mid);
         syncStats(rc_dir);
         int rc_tap = 0;
         if (rc_dir == 0) {
-            IOSleep(150);
+            IOSleep(200);
             rc_tap = fuxi_hap_play_tap(&gDev, 1000u);
             syncStats(rc_tap);
         }
-        printf("[fuxi-haptics] boot test rc=%d/%d hpwr=%#x->%#x hbst=(fol=%#x en=%#x st4=%#x) cfg=(en=%#x play=%#x vmax=%#x hdrm=%#x vset=%#x duty=%#x) fault=%#x\n",
+        printf("[fuxi-haptics] boot test rc=%d/%d hpwr=%#x->%#x hbst=(fol=%#x en=%#x st4=%#x) cfg=(en=%#x play=%#x vmax=%#x wf=%#x amp=%#x) fault=%#x\n",
                rc_dir, rc_tap, pre.hpwr_intf, mid.hpwr_intf,
                mid.hbst_follow, mid.hbst_vreg_en, mid.hbst_status4,
-               mid.en_ctl, mid.spmi_play, mid.vmax, mid.vmax_hdrm, mid.vset_cfg, mid.drv_duty,
+               mid.en_ctl, mid.spmi_play, mid.vmax, mid.drv_wf, mid.ptn_direct,
                gDev.last_fault);
+        printf("[fuxi-haptics] coil audit imp=%u(%umOhm) mod_src=%#x prio=%#x swr=%#x hpwr_ctl=%#x vset=%#x hdrm=%#x duty=%#x\n",
+               mid.lra_imp, (unsigned)mid.lra_imp * 250u, mid.mod_src,
+               mid.trig_prio, mid.swr_acc, mid.hpwr_ctl, mid.vset_cfg, mid.vmax_hdrm, mid.drv_duty);
     }
 
     // Event-driven request loop (zero polling when idle).

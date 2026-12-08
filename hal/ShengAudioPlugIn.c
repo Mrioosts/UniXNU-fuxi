@@ -208,7 +208,11 @@ static uint32_t sampleVirtualAudio(ShengAudioDiag **out_diag) {
         if (pm_ptr >= 0x100000000ull && pm_ptr < 0x0001000000000000ull && (pm_ptr & 7ull) == 0) {
             const uint8_t *pm = (const uint8_t *)(uintptr_t)pm_ptr;
             if (*(const volatile uint64_t *)(pm + 0x138u) != 0) flags |= 1u << 8;
-            const uint64_t plug_ptr = *(const volatile uint64_t *)(pm + 0x140u);
+            const uint64_t wrap_ptr = *(const volatile uint64_t *)(pm + 0x140u);
+            uint64_t plug_ptr = 0;
+            if (wrap_ptr >= 0x100000000ull && wrap_ptr < 0x0001000000000000ull && (wrap_ptr & 7ull) == 0) {
+                plug_ptr = *(const volatile uint64_t *)(uintptr_t)(wrap_ptr + 0x20u);
+            }
             if (plug_ptr >= 0x100000000ull && plug_ptr < 0x0001000000000000ull && (plug_ptr & 7ull) == 0) {
                 const uint8_t *plug = (const uint8_t *)(uintptr_t)plug_ptr;
                 flags |= 1u << 16;

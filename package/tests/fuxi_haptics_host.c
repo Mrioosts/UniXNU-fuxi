@@ -117,7 +117,9 @@ int main(void) {
     CHECK(d.initialized == 1u && d.is_hv == 1u && d.clamp_5v == 1u, "flags parsed");
     CHECK(d.hbst_rev == 0x0002u, "hBoost revision parsed");
     CHECK(m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_EN_CTL] == 0u, "idle HAPTICS_EN == 0 after init");
-    CHECK(m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_VMAX] == 24u, "init VMAX == 1200 mV");
+    CHECK(m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_SWR_ACCESS] == 0u, "SWR_ACCESS cleared on init");
+    CHECK((m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_TRIG_PRIORITY] & FUXI_HAP_SWR_IGNORE_BIT) != 0u, "SWR_IGNORE enabled on init");
+    CHECK(m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_VMAX] == 48u, "init VMAX == 2400 mV");
     CHECK((m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_DRV_WF_SEL] & FUXI_HAP_DRV_WF_MASK) == FUXI_HAP_WF_SINE, "WF_SINE");
     CHECK(m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_BRAKE_MODE_CFG] == (FUXI_HAP_BRAKE_CL | FUXI_HAP_WF_SINE), "CL_BRAKE + SINE");
     CHECK(m.regs[FUXI_HAP_BLK_PTN][FUXI_HAP_PTN_BRAKE_AMP] == 0xFFu &&
@@ -136,7 +138,7 @@ int main(void) {
     CHECK(fuxi_hap_play_tap(&d, 750u) == 0, "PATTERN1 tap succeeds");
     CHECK(m.fault_clr_seen == 1u, "faults cleared before tap");
     CHECK(m.play_seen_en == 1u && m.play_last_on == (FUXI_HAP_PLAY_EN_BIT | FUXI_HAP_PAT_SRC_PATTERN1), "SPMI_PLAY PATTERN1 triggered");
-    CHECK(m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_VMAX] == 36u, "750/1000 * 2400 = 1800 mV -> 36 * 50 mV");
+    CHECK(m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_VMAX] == 54u, "750/1000 * 3600 = 2700 mV -> 54 * 50 mV");
     CHECK((m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_AUTORES_CFG] & FUXI_HAP_AUTORES_EN_BIT) == 0u, "autores disabled for effect_0");
     CHECK(m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_SPMI_PLAY] == FUXI_HAP_PAT_SRC_PATTERN1, "PLAY_EN cleared after tap");
     CHECK(m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_EN_CTL] == 0u, "HAPTICS_EN == 0 after tap");
@@ -147,7 +149,7 @@ int main(void) {
     CHECK(fuxi_hap_play_direct(&d, 800u, 5000u) == 0, "DIRECT_PLAY succeeds with clamped duration");
     CHECK(m.play_seen_en == 1u && m.play_last_on == (FUXI_HAP_PLAY_EN_BIT | FUXI_HAP_BRAKE_EN_BIT | FUXI_HAP_PAT_SRC_DIRECT),
           "SPMI_PLAY DIRECT_PLAY + BRAKE triggered");
-    CHECK(m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_VMAX] == 24u, "DIRECT_PLAY VMAX <= 1200 mV");
+    CHECK(m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_VMAX] == 48u, "DIRECT_PLAY VMAX <= 2400 mV");
     CHECK(m.regs[FUXI_HAP_BLK_PTN][FUXI_HAP_PTN_DIRECT_PLAY] == 204u, "800/1000 -> amp 204");
     CHECK((m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_AUTORES_CFG] & FUXI_HAP_AUTORES_EN_BIT) != 0u, "autores enabled for DIRECT_PLAY");
     CHECK(m.total_sleep_us >= 2000000u && m.total_sleep_us < 2050000u, "duration clamped to 2000 ms + brake poll");
@@ -165,15 +167,19 @@ int main(void) {
     m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_DRV_DUTY_CFG] = 0x10u;
     m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_VMAX_HDRM] = 0x14u;
     m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_VSET_CFG] = 0x01u;
+    m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_LRA_IMPEDANCE] = 0x24u;
+    m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_STATUS_DATA_LSB] = 0x01u;
+    m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_HPWR_INTF_CTL] = 0x00u;
     m.regs[FUXI_HAP_BLK_HBST][FUXI_HAP_HBST_HW_CTRL_FOLLOW] = 0xE0u;
     m.regs[FUXI_HAP_BLK_HBST][FUXI_HAP_HBST_VREG_EN] = 0x80u;
     m.regs[FUXI_HAP_BLK_HBST][FUXI_HAP_HBST_STATUS4] = 0x01u;
     fuxi_hap_diag_t diag = {};
-    CHECK(fuxi_hap_play_direct_diag(&d, 1000u, 180u, &diag) == 0, "DIRECT_PLAY with mid-pulse diag succeeds");
+    CHECK(fuxi_hap_play_direct_diag(&d, 1000u, 300u, &diag) == 0, "DIRECT_PLAY with mid-pulse diag succeeds");
     CHECK(diag.hpwr_intf == FUXI_HAP_HPWR_READY && diag.en_ctl == FUXI_HAP_EN_BIT, "mid-pulse HPWR ready and EN=1");
     CHECK(diag.spmi_play == (FUXI_HAP_PLAY_EN_BIT | FUXI_HAP_BRAKE_EN_BIT | FUXI_HAP_PAT_SRC_DIRECT), "mid-pulse SPMI_PLAY active");
     CHECK(diag.hbst_follow == 0xE0u && diag.hbst_vreg_en == 0x80u && diag.hbst_status4 == 0x01u, "mid-pulse HBOOST snapshot");
     CHECK(diag.drv_duty == 0x10u && diag.vmax_hdrm == 0x14u && diag.vset_cfg == 0x01u, "mid-pulse CFG snapshot");
+    CHECK(diag.lra_imp == 0x24u && diag.mod_src == 0x01u && diag.ptn_direct == 0xFFu, "mid-pulse coil impedance, mod_src, and direct amplitude");
 
     /* 8. Zero-strength no-op. */
     CHECK(fuxi_hap_play_tap(&d, 0u) == 0 && fuxi_hap_play_direct(&d, 0u, 100u) == 0, "strength 0 is no-op");

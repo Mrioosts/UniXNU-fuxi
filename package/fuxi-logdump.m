@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 #include <time.h>
 
@@ -33,12 +34,7 @@ typedef struct fx_stream_entry {
 typedef bool (^fx_stream_block)(fx_stream_entry *entry, int error);
 
 static const char *const kDefaultProcesses[] = {
-    "wifid", "WiFiPolicy", "wifianalyticsd", "wifip2pd", "configd", "ipconfig", "Preferences", "symptomsd",
-    "appstored", "AppStore", "storekitd", "itunesstored", "akd", "adid", "fairplayd", "fairplayd.H2", "fairplaydeviceidentityd", "MobileGestaltHelper", "mobilegestalt-helper", "mobileactivationd", "apsd",
-    "identityservicesd", "accountsd", "appattestd", "devicecheckd", "DeviceCheck", "trustd", "weatherd", "Weather",
-    "WeatherKit", "locationd", "nsurlsessiond", "CommCenter", "networkserviceproxy", "AuthKit", "AppleIDAuth",
-    "gamed", "cloudd", "itunescloudd", "searchpartyd", "softwareupdated", "mobileassetd", "nehelper", "nesessionmanager",
-    "dmd", "remotemanagementd", "Setup", "lockdownd", "absd", "keybagd", "securityd", "coreauthd",
+    "audiomxd", "VirtualAudio", "mediaserverd",
 };
 static char gProcesses[64][48];
 static unsigned gProcessCount;
@@ -94,7 +90,8 @@ static bool wanted(const char *path)
 static bool urgent(const char *text)
 {
     static const char *const words[] = {"rror", "ail", "fault", "ault", "denied", "Denied", "nvalid", "nable to", "annot",
-                                        "imeout", "imed out", "rejected", "not allowed", "unsupported", "nsupported", "-1"};
+                                        "imeout", "imed out", "rejected", "not allowed", "unsupported", "nsupported", "-1",
+                                        "EXCEPTION", "ASSERTION", "CAException", "VirtualAudio", "Deferred", "Initial route", "srzl", "ShengAudio"};
     for (unsigned i = 0; i < sizeof words / sizeof words[0]; ++i) if (strstr(text, words[i])) return true;
     return false;
 }
@@ -109,6 +106,13 @@ static double now(void)
 int main(void)
 {
     @autoreleasepool {
+        // Only run live console os_log streaming on usb_debug=true diagnostic builds.
+        char bootargs[1024] = {0};
+        size_t bootargs_len = sizeof(bootargs) - 1;
+        if (sysctlbyname("kern.bootargs", bootargs, &bootargs_len, NULL, 0) != 0 ||
+            !strstr(bootargs, "qcom-usb-debug=1")) {
+            return 0;
+        }
         // fuxi round 19: launchd did not start the job with StandardOutPath /dev/console (no AMFI exec line in round 18);
         // the console is opened here instead.
         const int console = open("/dev/console", O_WRONLY | O_NOCTTY);
