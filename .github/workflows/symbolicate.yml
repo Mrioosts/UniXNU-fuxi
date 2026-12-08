@@ -27,11 +27,11 @@ jobs:
       - name: tools
         run: |
           brew install blacktop/tap/ipsw
-      - name: inspect AQMESetAudioObjectPropertyData body (0x1b1dc53f4) and AQIONodeManager::systemMixEngine
+      - name: inspect _os_variant_is_darwinos and CoreAudio _AudioObjectSetPropertyData (srzl)
         working-directory: UniXNU-fuxi
         run: |
           set -o pipefail
-          python3 -u - <<'PY' 2>&1 | tee /tmp/v57ap-aqme-setprop.txt
+          python3 -u - <<'PY' 2>&1 | tee /tmp/v57ap-ca-darwinos.txt
           import plistlib, re, struct, subprocess, sys, tempfile
           from pathlib import Path
 
@@ -89,8 +89,27 @@ jobs:
                   return s.decode('ascii')
               return None
 
+          def load_nm_syms(binary):
+              nm = subprocess.run(['xcrun', 'nm', '-n', str(binary)], text=True, capture_output=True).stdout
+              syms = {}
+              for line in nm.splitlines():
+                  parts = line.split()
+                  if len(parts) >= 3:
+                      try:
+                          syms[int(parts[0], 16)] = parts[2]
+                      except ValueError:
+                          pass
+              return syms
+
+          def text_bounds(segs):
+              for name, vmaddr, vmsize, _, _ in segs:
+                  if name == '__TEXT':
+                      return vmaddr, vmaddr + vmsize
+              return 0, 0
+
           def disasm_range(binary, raw, segs, start_va, stop_va, title,
                            extra_read_cstr=None, local_syms=None, resolve_stub=None):
+              t0, t1 = text_bounds(segs)
               print(f'\n--- DISASM {title} ({hex(start_va)}..{hex(stop_va)}) ---', flush=True)
               p = subprocess.run([
                   'xcrun', 'objdump', '--disassemble',
@@ -116,11 +135,40 @@ jobs:
                       tgt = int(m_bl.group(1), 16)
                       if local_syms and tgt in local_syms:
                           note += f'  ;; LOCAL {local_syms[tgt]}'
-                      elif resolve_stub and (tgt >= 0x1b8000000 or tgt < 0x1b1d00000):
+                      elif resolve_stub and not (t0 <= tgt < t1):
                           sym = resolve_stub(tgt)
                           if sym:
                               note += f'  ;; {sym}'
                   print(line + note, flush=True)
+
+          def find_fourcc_movs(raw, segs, fourcc):
+              lo = fourcc & 0xffff
+              hi = (fourcc >> 16) & 0xffff
+              hits = []
+              for name, vmaddr, vmsize, fileoff, filesize in segs:
+                  if name != '__TEXT':
+                      continue
+                  data = raw[fileoff:fileoff + min(vmsize, filesize)]
+                  # Match movz/movk pairs within 6 instructions setting wN to fourcc
+                  for i in range(0, len(data) - 8, 4):
+                      ins = struct.unpack_from('<I', data, i)[0]
+                      # movz wRd, #lo (0x52800000 | (lo << 5) | rd)
+                      if (ins & 0xffe00000) == 0x52800000 and ((ins >> 5) & 0xffff) == lo:
+                          rd = ins & 0x1f
+                          want_k = 0x72a00000 | (hi << 5) | rd
+                          for j in range(4, 28, 4):
+                              if i + j + 4 <= len(data) and struct.unpack_from('<I', data, i + j)[0] == want_k:
+                                  hits.append(vmaddr + i)
+                                  break
+                      # or movz wRd, #hi, lsl #16 followed by movk wRd, #lo
+                      if (ins & 0xffe00000) == 0x52a00000 and ((ins >> 5) & 0xffff) == hi:
+                          rd = ins & 0x1f
+                          want_k = 0x72800000 | (lo << 5) | rd
+                          for j in range(4, 28, 4):
+                              if i + j + 4 <= len(data) and struct.unpack_from('<I', data, i + j)[0] == want_k:
+                                  hits.append(vmaddr + i)
+                                  break
+              return hits
 
           with tempfile.TemporaryDirectory(prefix='fuxi-sysos-') as td:
               td = Path(td)
@@ -219,48 +267,79 @@ jobs:
                       else:
                           p = subprocess.run(['ipsw', 'dyld', 'a2s', dsc, hex(va)], text=True, capture_output=True)
                           sym = (p.stdout or '').strip().splitlines()
-                          res = f'DSC {sym[0] if sym else "?"}'
+                          res = f'DSC {hex(va)}: {sym[0] if sym else "?"}'
                       stub_cache[va] = res
                       return res
 
-                  ext_dir = td / 'ext'
-                  ext_dir.mkdir()
-                  subprocess.run(['ipsw', 'dyld', 'extract', dsc, 'AudioToolbox', '-o', str(ext_dir)], check=True)
-                  at_bin = next(ext_dir.glob('AudioToolbox*'))
-                  at_raw = at_bin.read_bytes()
-                  at_segs = parse_macho_segments(at_raw)
+                  ext = td / 'ext'
+                  ext.mkdir(exist_ok=True)
 
-                  p_nm = subprocess.run(['xcrun', 'nm', '-n', str(at_bin)], text=True, capture_output=True)
-                  at_syms = {}
-                  for line in p_nm.stdout.splitlines():
-                      parts = line.split()
-                      if len(parts) >= 3 and re.fullmatch(r'[0-9a-fA-F]+', parts[0]):
-                          at_syms[int(parts[0], 16)] = parts[2]
+                  print('=== PART 1: libsystem_darwin.dylib (_os_variant_is_darwinos) ===', flush=True)
+                  for a in (0x237eef830, 0x22994a81c):
+                      p = subprocess.run(['ipsw', 'dyld', 'a2s', '--image', dsc, hex(a)], text=True, capture_output=True)
+                      print(f'a2s {hex(a)}: {(p.stdout or p.stderr).strip()}', flush=True)
 
-                  # 1. AQMESetAudioObjectPropertyData body (0x1b1dc53f4..0x1b1dc5830)
-                  disasm_range(at_bin, at_raw, at_segs, 0x1b1dc53f4, 0x1b1dc5660,
-                               'AQMESetAudioObjectPropertyData body (0x1b1dc53f4..0x1b1dc5660)',
-                               dsc_read_cstr, at_syms, resolve_stub)
+                  subprocess.run(['ipsw', 'dyld', 'extract', '--output', str(ext), dsc, 'libsystem_darwin.dylib'], check=True)
+                  darwin_bin = next(ext.rglob('libsystem_darwin.dylib'))
+                  darwin_raw = darwin_bin.read_bytes()
+                  darwin_segs = parse_macho_segments(darwin_raw)
+                  darwin_syms = load_nm_syms(darwin_bin)
+                  print('\n--- os_variant symbols in libsystem_darwin.dylib ---', flush=True)
+                  for va, nm in sorted(darwin_syms.items()):
+                      if 'variant' in nm.lower() or 'darwinos' in nm.lower():
+                          print(f'  {hex(va)} {nm}', flush=True)
+                  disasm_range(darwin_bin, darwin_raw, darwin_segs, 0x237eef830, 0x237eef980,
+                               '_os_variant_is_darwinos',
+                               extra_read_cstr=dsc_read_cstr, local_syms=darwin_syms, resolve_stub=resolve_stub)
+                  for nm_key in ('_os_variant_check', '__os_variant_check_status', '_os_variant_init_4launchd', '_os_variant_get_status'):
+                      for va, nm in sorted(darwin_syms.items()):
+                          if nm_key in nm:
+                              disasm_range(darwin_bin, darwin_raw, darwin_segs, va, va + 0x280,
+                                           nm, extra_read_cstr=dsc_read_cstr, local_syms=darwin_syms, resolve_stub=resolve_stub)
 
-                  # 2. AQIONodeManager::systemMixEngine() (0x1b1dc5838..0x1b1dc5a38)
-                  disasm_range(at_bin, at_raw, at_segs, 0x1b1dc5838, 0x1b1dc5a38,
-                               'AQIONodeManager::systemMixEngine() (0x1b1dc5838..0x1b1dc5a38)',
-                               dsc_read_cstr, at_syms, resolve_stub)
+                  print('\n=== PART 2: CoreAudio (_AudioObjectSetPropertyData & srzl) ===', flush=True)
+                  subprocess.run(['ipsw', 'dyld', 'extract', '--output', str(ext), dsc, 'CoreAudio'], check=True)
+                  ca_bin = next(ext.rglob('CoreAudio'))
+                  ca_raw = ca_bin.read_bytes()
+                  ca_segs = parse_macho_segments(ca_raw)
+                  ca_syms = load_nm_syms(ca_bin)
 
-                  # 3. Also check AQMixEngine::SetAudioObjectPropertyData or similar symbols in AudioToolbox
-                  print('\n=== 3. MixEngine / SetAudioObjectPropertyData symbols in AudioToolbox ===', flush=True)
-                  for a, n in sorted(at_syms.items()):
-                      if any(k in n for k in ('SetAudioObjectProperty', 'systemMixEngine', 'AQMESetAudio', 'MixEngine', 'SetPropertyData')):
-                          if len(n) < 140:
-                              print(f'  {hex(a)} {n}', flush=True)
+                  disasm_range(ca_bin, ca_raw, ca_segs, 0x22994a81c, 0x22994ab40,
+                               '_AudioObjectSetPropertyData',
+                               extra_read_cstr=dsc_read_cstr, local_syms=ca_syms, resolve_stub=resolve_stub)
+
+                  srzl_hits = find_fourcc_movs(ca_raw, ca_segs, 0x73727a6c)
+                  print(f'\n--- CoreAudio movz/movk srzl (0x73727a6c) hits ({len(srzl_hits)}) ---', flush=True)
+                  for h in srzl_hits[:12]:
+                      print(f'  {hex(h)}', flush=True)
+                      disasm_range(ca_bin, ca_raw, ca_segs, h - 0x40, h + 0x100,
+                                   f'CoreAudio srzl @ {hex(h)}',
+                                   extra_read_cstr=dsc_read_cstr, local_syms=ca_syms, resolve_stub=resolve_stub)
+
+                  print('\n--- CoreAudio symbols matching SetPropertyData / PlugIn / AudioServer / InProcess ---', flush=True)
+                  matched = []
+                  for va, nm in sorted(ca_syms.items()):
+                      if any(k in nm for k in ('SetPropertyData', 'HALPlugIn', 'HALC_ShellPlugIn', 'HALS_PlugIn', 'HAL_Server', 'InProcess', 'AudioServerPlugIn')):
+                          if len(matched) < 120:
+                              matched.append((va, nm))
+                          print(f'  {hex(va)} {nm}', flush=True)
+
+                  # Disassemble key SetPropertyData targets in CoreAudio (HALC_ProxyObject / HALPlugIn / HALS_Object / HALB)
+                  dis_count = 0
+                  for va, nm in sorted(ca_syms.items()):
+                      if 'SetPropertyData' in nm and any(k in nm for k in ('HALObject', 'HALPlugIn', 'HALC_ProxyObject', 'HALC_ShellPlugIn', 'HALS_PlugIn', 'HALS_Object')):
+                          if dis_count >= 6:
+                              break
+                          disasm_range(ca_bin, ca_raw, ca_segs, va, va + 0x240,
+                                       nm, extra_read_cstr=dsc_read_cstr, local_syms=ca_syms, resolve_stub=resolve_stub)
+                          dis_count += 1
+
               finally:
-                  subprocess.run(['hdiutil', 'detach', sysos_dev], capture_output=True)
-                  if sysos_dmg.is_file():
-                      sysos_dmg.unlink()
+                  subprocess.run(['hdiutil', 'detach', '-force', sysos_dev], check=False)
           PY
-      - name: upload inspection output
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
         with:
-          name: v57ap-aqme-setprop
-          path: /tmp/v57ap-aqme-setprop.txt
+          name: v57ap-ca-darwinos
+          path: /tmp/v57ap-ca-darwinos.txt
+          retention-days: 3
