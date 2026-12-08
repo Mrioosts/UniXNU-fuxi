@@ -37,8 +37,11 @@ enum {
     FUXI_HAP_CFG_BRAKE_MODE_CFG = 0x50u,
     FUXI_HAP_CFG_TLRA_OL_HIGH = 0x5Cu,
     FUXI_HAP_CFG_TLRA_OL_LOW = 0x5Du,
+    FUXI_HAP_CFG_DRV_DUTY_CFG = 0x60u,
     FUXI_HAP_CFG_AUTORES_CFG = 0x63u,
     FUXI_HAP_CFG_FAULT_CLR = 0x66u,
+    FUXI_HAP_CFG_VMAX_HDRM = 0x67u,
+    FUXI_HAP_CFG_VSET_CFG = 0x68u,
     FUXI_HAP_CFG_CAL_EN = 0x72u,
 
     /* HAPTICS_PATTERN (0xf100) registers. */
@@ -52,6 +55,9 @@ enum {
     /* HAPTICS_HBOOST (0xf200) registers (read-only audit). */
     FUXI_HAP_HBST_REV1 = 0x00u,
     FUXI_HAP_HBST_REV2 = 0x01u,
+    FUXI_HAP_HBST_STATUS4 = 0x0Bu,
+    FUXI_HAP_HBST_HW_CTRL_FOLLOW = 0x41u,
+    FUXI_HAP_HBST_VREG_EN = 0x46u,
     FUXI_HAP_HBST_CLAMP = 0x70u,
 
     /* Hardware revisions (HAP525_HV = PM8550B). */
@@ -163,7 +169,7 @@ static inline int fuxi_hap_masked_write(fuxi_hap_dev_t *d, fuxi_hap_block_t blk,
 }
 
 static inline int fuxi_hap_module_enable(fuxi_hap_dev_t *d, uint8_t en) {
-    return d->bus.write8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_EN_CTL, en ? FUXI_HAP_EN_BIT : 0u);
+    return d->bus.write8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_EN_CTL, en ? (uint8_t)FUXI_HAP_EN_BIT : (uint8_t)0u);
 }
 
 static inline int fuxi_hap_toggle_enable(fuxi_hap_dev_t *d) {
@@ -342,8 +348,42 @@ static inline int fuxi_hap_play_tap(fuxi_hap_dev_t *d, uint32_t strength_milli) 
     return 0;
 }
 
+typedef struct {
+    uint8_t hpwr_intf;
+    uint8_t fault_status;
+    uint8_t en_ctl;
+    uint8_t vmax;
+    uint8_t spmi_play;
+    uint8_t drv_duty;
+    uint8_t vmax_hdrm;
+    uint8_t vset_cfg;
+    uint8_t hbst_status4;
+    uint8_t hbst_follow;
+    uint8_t hbst_vreg_en;
+} fuxi_hap_diag_t;
+
+static inline void fuxi_hap_read_diag(fuxi_hap_dev_t *d, fuxi_hap_diag_t *out) {
+    if (!d || !out || !d->bus.read8) return;
+    out->hpwr_intf = 0u; out->fault_status = 0u; out->en_ctl = 0u; out->vmax = 0u;
+    out->spmi_play = 0u; out->drv_duty = 0u; out->vmax_hdrm = 0u; out->vset_cfg = 0u;
+    out->hbst_status4 = 0u; out->hbst_follow = 0u; out->hbst_vreg_en = 0u;
+    (void)d->bus.read8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_HPWR_INTF, &out->hpwr_intf);
+    (void)d->bus.read8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_FAULT_STATUS, &out->fault_status);
+    (void)d->bus.read8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_EN_CTL, &out->en_ctl);
+    (void)d->bus.read8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_VMAX, &out->vmax);
+    (void)d->bus.read8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_SPMI_PLAY, &out->spmi_play);
+    (void)d->bus.read8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_DRV_DUTY_CFG, &out->drv_duty);
+    (void)d->bus.read8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_VMAX_HDRM, &out->vmax_hdrm);
+    (void)d->bus.read8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_VSET_CFG, &out->vset_cfg);
+    if (d->has_hbst) {
+        (void)d->bus.read8(d->bus.ctx, FUXI_HAP_BLK_HBST, FUXI_HAP_HBST_STATUS4, &out->hbst_status4);
+        (void)d->bus.read8(d->bus.ctx, FUXI_HAP_BLK_HBST, FUXI_HAP_HBST_HW_CTRL_FOLLOW, &out->hbst_follow);
+        (void)d->bus.read8(d->bus.ctx, FUXI_HAP_BLK_HBST, FUXI_HAP_HBST_VREG_EN, &out->hbst_vreg_en);
+    }
+}
+
 /* Arbitrary duration DIRECT_PLAY buzz (strength_milli: 1..1000, duration_ms clamped to 10..2000 ms, hard VMAX <= 1200 mV). */
-static inline int fuxi_hap_play_direct(fuxi_hap_dev_t *d, uint32_t strength_milli, uint32_t duration_ms) {
+static inline int fuxi_hap_play_direct_diag(fuxi_hap_dev_t *d, uint32_t strength_milli, uint32_t duration_ms, fuxi_hap_diag_t *mid_diag) {
     if (!d || !d->initialized) return -19;
     if (strength_milli == 0u) return 0;
 
@@ -364,7 +404,14 @@ static inline int fuxi_hap_play_direct(fuxi_hap_dev_t *d, uint32_t strength_mill
         return rc;
     }
 
-    d->bus.sleep_us(d->bus.ctx, ms * 1000u);
+    if (mid_diag && ms >= 20u) {
+        d->bus.sleep_us(d->bus.ctx, 20000u);
+        fuxi_hap_read_diag(d, mid_diag);
+        if (ms > 20u) d->bus.sleep_us(d->bus.ctx, (ms - 20u) * 1000u);
+    } else {
+        d->bus.sleep_us(d->bus.ctx, ms * 1000u);
+        if (mid_diag) fuxi_hap_read_diag(d, mid_diag);
+    }
 
     rc = d->bus.write8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_SPMI_PLAY,
                        (uint8_t)(FUXI_HAP_BRAKE_EN_BIT | FUXI_HAP_PAT_SRC_DIRECT));
@@ -377,6 +424,10 @@ static inline int fuxi_hap_play_direct(fuxi_hap_dev_t *d, uint32_t strength_mill
     }
     d->pulses_ok += 1u;
     return 0;
+}
+
+static inline int fuxi_hap_play_direct(fuxi_hap_dev_t *d, uint32_t strength_milli, uint32_t duration_ms) {
+    return fuxi_hap_play_direct_diag(d, strength_milli, duration_ms, NULL);
 }
 
 #ifdef __cplusplus

@@ -153,6 +153,7 @@ static uint32_t sampleVirtualAudio(ShengAudioDiag **out_diag) {
         const uint64_t rtr_ptr = *(const volatile uint64_t *)(va_data + 0x5ec8u);
         const uint64_t def_once = *(const volatile uint64_t *)(va_data + 0xe900u);
         const uint64_t va_sighup = *(const volatile uint64_t *)(va_data + 0xe928u);
+        const uint32_t va_saved_pid = *(const volatile uint32_t *)(va_data + 0xe930u);
         uint32_t flags = 0;
         uint32_t va_plugin_id = 0;
         if (virt) flags |= 1u << 0;
@@ -164,6 +165,7 @@ static uint32_t sampleVirtualAudio(ShengAudioDiag **out_diag) {
         if (rtr_ptr) flags |= 1u << 6;
         if (usb_sup) flags |= 1u << 9;
         if (va_sighup) flags |= 1u << 14;
+        if (va_saved_pid) flags |= 1u << 19;
         if (rtr_ptr >= 0x100000000ull && rtr_ptr < 0x0001000000000000ull && (rtr_ptr & 7ull) == 0) {
             const uint8_t *rtr = (const uint8_t *)(uintptr_t)rtr_ptr;
             if (*(const volatile uint64_t *)(rtr + 0x1d0u) != 0) flags |= 1u << 7;
@@ -206,6 +208,22 @@ static uint32_t sampleVirtualAudio(ShengAudioDiag **out_diag) {
         if (pm_ptr >= 0x100000000ull && pm_ptr < 0x0001000000000000ull && (pm_ptr & 7ull) == 0) {
             const uint8_t *pm = (const uint8_t *)(uintptr_t)pm_ptr;
             if (*(const volatile uint64_t *)(pm + 0x138u) != 0) flags |= 1u << 8;
+            const uint64_t plug_ptr = *(const volatile uint64_t *)(pm + 0x140u);
+            if (plug_ptr >= 0x100000000ull && plug_ptr < 0x0001000000000000ull && (plug_ptr & 7ull) == 0) {
+                const uint8_t *plug = (const uint8_t *)(uintptr_t)plug_ptr;
+                flags |= 1u << 16;
+                if (*(const volatile uint64_t *)(plug + 0x88u) != 0) flags |= 1u << 17; /* mIONotificationManager */
+                if (*(const volatile uint64_t *)(plug + 0x70u) != 0) flags |= 1u << 18; /* mRoutingManager */
+                const uint32_t dinit = *(const volatile uint32_t *)(plug + 0x6cu);      /* mDeferredInitializationState */
+                flags |= (dinit & 3u) << 20;
+                const uint64_t dbeg = *(const volatile uint64_t *)(plug + 0x90u);
+                const uint64_t dend = *(const volatile uint64_t *)(plug + 0x98u);
+                if (dbeg >= 0x100000000ull && dend >= dbeg && (dend - dbeg) <= 64ull * 8ull && (dbeg & 7ull) == 0) {
+                    uint32_t ndevs = (uint32_t)((dend - dbeg) >> 3);
+                    if (ndevs > 15u) ndevs = 15u;
+                    flags |= ndevs << 24;
+                }
+            }
             const uint64_t beg = *(const volatile uint64_t *)(pm + 0x120u);
             const uint64_t end = *(const volatile uint64_t *)(pm + 0x128u);
             if (beg >= 0x100000000ull && end >= beg && (end - beg) <= 64ull * 16ull && (beg & 7ull) == 0) {

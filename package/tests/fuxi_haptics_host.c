@@ -160,7 +160,22 @@ int main(void) {
     CHECK(d.errors == 1u, "error counter incremented");
     CHECK(m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_EN_CTL] == 0u, "safe EN=0 after error recovery");
 
-    /* 7. Zero-strength no-op. */
+    /* 7. Mid-pulse diagnostic snapshot captures live HPWR/HBOOST/CFG registers. */
+    m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_HPWR_INTF] = FUXI_HAP_HPWR_READY;
+    m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_DRV_DUTY_CFG] = 0x10u;
+    m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_VMAX_HDRM] = 0x14u;
+    m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_VSET_CFG] = 0x01u;
+    m.regs[FUXI_HAP_BLK_HBST][FUXI_HAP_HBST_HW_CTRL_FOLLOW] = 0xE0u;
+    m.regs[FUXI_HAP_BLK_HBST][FUXI_HAP_HBST_VREG_EN] = 0x80u;
+    m.regs[FUXI_HAP_BLK_HBST][FUXI_HAP_HBST_STATUS4] = 0x01u;
+    fuxi_hap_diag_t diag = {};
+    CHECK(fuxi_hap_play_direct_diag(&d, 1000u, 180u, &diag) == 0, "DIRECT_PLAY with mid-pulse diag succeeds");
+    CHECK(diag.hpwr_intf == FUXI_HAP_HPWR_READY && diag.en_ctl == FUXI_HAP_EN_BIT, "mid-pulse HPWR ready and EN=1");
+    CHECK(diag.spmi_play == (FUXI_HAP_PLAY_EN_BIT | FUXI_HAP_BRAKE_EN_BIT | FUXI_HAP_PAT_SRC_DIRECT), "mid-pulse SPMI_PLAY active");
+    CHECK(diag.hbst_follow == 0xE0u && diag.hbst_vreg_en == 0x80u && diag.hbst_status4 == 0x01u, "mid-pulse HBOOST snapshot");
+    CHECK(diag.drv_duty == 0x10u && diag.vmax_hdrm == 0x14u && diag.vset_cfg == 0x01u, "mid-pulse CFG snapshot");
+
+    /* 8. Zero-strength no-op. */
     CHECK(fuxi_hap_play_tap(&d, 0u) == 0 && fuxi_hap_play_direct(&d, 0u, 100u) == 0, "strength 0 is no-op");
 
     if (g_fails) {

@@ -134,16 +134,13 @@ text_fixups = [
   # with mov w0, #0xc4 (80188052) so gProductType unconditionally caches 196 (Virtual iPad) rather
   # than falling back to 0 (unknown) or 195 (Virtual iPhone) regardless of IsVirtualDevice/AcousticID.
   "VirtualAudio,16970,6e130c94,80188052",
-  # V57AP (iPhone 17) VirtualAudio HALDeviceManager::HALDeviceManager() (VA/fileoff 0x2e5bb0):
-  # replace mov w8, #0x1 (28008052) with mov w8, #0x0 (08008052) so mDeviceFilter starts at 0
-  # (allow all devices) instead of 1 (whitelist only 6 Apple built-in UIDs until 'srzl' arrives),
-  # allowing HALDeviceManager::UpdateDeviceList (0x10756c) to accept ShengAudioDevice immediately.
-  "VirtualAudio,2e5bb0,28008052,08008052",
   # V57AP (iPhone 17) VirtualAudio DeferredInitialization() (VA/fileoff 0x3b14dc):
   # replace cbz w0, 0x3b1c38 (e03a0034) after MGGetBoolAnswer(hasActuator) with unconditional
   # b 0x3b1c38 (d7010014) to skip the iPhone-only 8-second wait for Apple's Taptic Engine
   # actuator port ('pact'), matching actuator-less iPads so mDeferredInitializationState reaches
   # Initialized (2) before MediaExperience _FigVAEndpointManagerCreate sends 'srzl'.
+  # Note: HALDeviceManager::mDeviceFilter is left at Apple's default 1 (matching working UniXNU-sheng)
+  # so DeferredInitialization runs its initial route on Null_Device before 'srzl' clears the filter.
   "VirtualAudio,3b14dc,e03a0034,d7010014",
 ]
 kernel_args = [
