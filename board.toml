@@ -243,6 +243,7 @@ lba_bytes = 4096
 
 [adt.root.string]
 "serial-number" = "HPXHP9DMWR"
+"mlb-serial-number" = "HPX244600QXFUXI17"
 "model-number" = "MG6X4"
 "region-info" = "CH/A"
 "regulatory-model-number" = "A3521"

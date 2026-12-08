@@ -916,6 +916,10 @@ def main():
     parser.add_argument('--audio', action='store_true', help='Bundle signed ShengAudio.driver (+ system BTAudioHALPlugin.driver) under audio/')
     parser.add_argument('--bluetooth', action='store_true', help='Bundle signed BlueTool, patched bluetoothd, QcaBTType0.dylib, and WCN7850 BT firmware')
     parser.add_argument('--appsync', action='store_true', help='Bundle UniXNU AppSync (UniXNUAppSync.dylib, libunixnu-ldid.dylib, patched installd/helper/SpringBoard)')
+    parser.add_argument('--appleid', action='store_true', help='Bundle signed libFuxiAppleID.dylib (+ optional Absinthe relay config / fuxi-fpengine)')
+    parser.add_argument('--absinthe-relay', default='', help='Optional Mac Absinthe relay host[:port] for libFuxiAppleID.dylib')
+    parser.add_argument('--fpengine-bin', type=Path, default=None, help='Optional prebuilt arm64 fuxi-fpengine binary')
+    parser.add_argument('--fp-engines-dir', type=Path, default=None, help='Optional directory containing libCoreADI.so / libstoreapi.so')
     parser.add_argument('--os', default='ios-27.0.1-24A446-v57ap', help='OS profile name for OS asset extraction')
     parser.add_argument('--os-launchd-plist', type=Path, default=None, help='Cached original System/Library/xpc/launchd.plist path')
     parser.add_argument('--os-bluetoothd', type=Path, default=None, help='Cached original usr/sbin/bluetoothd path')
@@ -989,6 +993,7 @@ def main():
     audio_report = None
     bluetooth_report = None
     appsync_report = None
+    appleid_report = None
     system_bundles = ()
     system_executables = {}
     with tempfile.TemporaryDirectory(prefix='fuxi-gpu-addon-', dir=out_addon.parent) as td:
@@ -1056,6 +1061,35 @@ def main():
             )
             candidate_addon = bt_addon
         bt_job_overrides = bluetooth_report.get('launchd_job_overrides') if bluetooth_report else None
+        appleid_daemons_dir = None
+        if args.appleid and args.target != 'macos27':
+            appleid_dir = work / 'appleid'
+            appleid_cmd = [
+                sys.executable, str(device / 'scripts/build-appleid-userspace.py'),
+                str(appleid_dir), args.target,
+            ]
+            if args.absinthe_relay:
+                appleid_cmd += ['--absinthe-relay', args.absinthe_relay]
+            if args.fpengine_bin is not None:
+                appleid_cmd += ['--fpengine-bin', str(args.fpengine_bin)]
+            if args.fp_engines_dir is not None:
+                appleid_cmd += ['--fp-engines-dir', str(args.fp_engines_dir)]
+            subprocess.run(appleid_cmd, cwd=device, check=True)
+            appleid_report = json.loads((appleid_dir / 'report.json').read_text())
+            appleid_dirs = []
+            for prefix, relative in appleid_report.get('directories', {}).items():
+                appleid_dirs += [prefix, str(appleid_dir / relative)]
+            if appleid_dirs:
+                appleid_addon = work / 'gpuaddon-appleid.bin'
+                subprocess.run(
+                    [sys.executable, str(unixnu / 'scripts/addon-add-dir.py'),
+                     str(candidate_addon), str(appleid_addon), *appleid_dirs],
+                    cwd=unixnu,
+                    check=True,
+                )
+                candidate_addon = appleid_addon
+            if (appleid_dir / 'daemons').is_dir():
+                appleid_daemons_dir = appleid_dir / 'daemons'
         if args.wifi:
             wifi_dir = work / 'wifi'
             subprocess.run(
@@ -1065,6 +1099,9 @@ def main():
                 check=True,
             )
             wifi_report = json.loads((wifi_dir / 'report.json').read_text())
+            if appleid_daemons_dir is not None:
+                for plist_file in sorted(appleid_daemons_dir.glob('*.plist')):
+                    shutil.copy2(plist_file, wifi_dir / 'daemons' / plist_file.name)
             extra = []
             if wifi_report.get('firmware_prefix'):
                 extra += [wifi_report['firmware_prefix'], str(wifi_dir / 'firmware')]
@@ -1157,6 +1194,8 @@ def main():
         report['bluetooth'] = bluetooth_report
     if appsync_report is not None:
         report['appsync'] = appsync_report
+    if appleid_report is not None:
+        report['appleid'] = appleid_report
     out_addon.with_suffix('.json').write_text(json.dumps(report, indent=2) + '\n')
     print(f'PASS: fuxi GPU+WiFi+Audio+BT+AppSync addon ({out_addon.stat().st_size} bytes) + owner trust ({len(hashes)} CDHashes)')
 

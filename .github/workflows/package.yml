@@ -25,6 +25,10 @@ on:
         description: "Use USB CDC-ACM serial debug log (qcom-usb-debug=1) instead of native Apple USB Device mode (usb=1)"
         type: boolean
         default: false
+      absinthe_relay:
+        description: "Optional Mac LAN Absinthe relay host[:port] for Apple ID / iCloud login (e.g. 192.168.1.25:16969)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -182,6 +186,9 @@ jobs:
           if [ "${{ inputs.root_image }}" = "true" ]; then
             extra+=(--keep-dmg)
           fi
+          if [ -n "${{ inputs.absinthe_relay }}" ]; then
+            extra+=(--absinthe-relay "${{ inputs.absinthe_relay }}")
+          fi
           assets="../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-assets"
           python3 scripts/build-fuxi-gpu-addon.py \
             --unixnu ../UniXNU \
@@ -193,6 +200,7 @@ jobs:
             --audio \
             --bluetooth \
             --appsync \
+            --appleid \
             --os "${{ inputs.os }}" \
             --os-launchd-plist "$assets/os-launchd.plist" \
             --os-bluetoothd "$assets/bluetoothd" \
