@@ -15,7 +15,7 @@ permissions:
 jobs:
   symbolicate:
     runs-on: macos-26
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,11 +27,11 @@ jobs:
       - name: tools
         run: |
           brew install blacktop/tap/ipsw
-      - name: inspect VA stubs, actuator wait gate, initial route error branches, SetPropertyData prologue, and mRoutingManager
+      - name: inspect _CMSMVAUtility_AudioObjectSetPropertyData, VA srzl Has/Settable/Size/Set gates, and default VAD UID
         working-directory: UniXNU-fuxi
         run: |
           set -o pipefail
-          python3 -u - <<'PY' 2>&1 | tee /tmp/v57ap-va-definit-detail.txt
+          python3 -u - <<'PY' 2>&1 | tee /tmp/v57ap-srzl-reject.txt
           import plistlib, re, struct, subprocess, sys, tempfile
           from pathlib import Path
 
@@ -70,6 +70,25 @@ jobs:
                   off += cmdsize
               return segs
 
+          def parse_macho_sections(raw):
+              magic, _, _, _, ncmds, _, _, _ = struct.unpack_from('<IIIIIIII', raw, 0)
+              assert magic == 0xfeedfacf
+              secs = []
+              off = 32
+              for _ in range(ncmds):
+                  cmd, cmdsize = struct.unpack_from('<II', raw, off)
+                  if cmd == 0x19:
+                      nsects = struct.unpack_from('<I', raw, off + 64)[0]
+                      soff = off + 72
+                      for _ in range(nsects):
+                          sectname = raw[soff:soff+16].split(b'\0', 1)[0].decode('ascii', 'replace')
+                          segname = raw[soff+16:soff+32].split(b'\0', 1)[0].decode('ascii', 'replace')
+                          addr, size, foff = struct.unpack_from('<QQI', raw, soff + 32)
+                          secs.append((segname, sectname, addr, size, foff))
+                          soff += 80
+                  off += cmdsize
+              return secs
+
           def va_to_foff(segs, va):
               for _, vmaddr, vmsize, fileoff, filesize in segs:
                   if vmaddr <= va < vmaddr + min(vmsize, filesize):
@@ -96,7 +115,6 @@ jobs:
                   m = re.match(r'^0x([0-9a-fA-F]+)\s+\d+\s+(\S+)', line.strip())
                   if m:
                       stubs[int(m.group(1), 16)] = m.group(2)
-              # Also check objdump --macho --indirect-symbols or otool -tvV __auth_stubs where header precedes addr
               for sec in ('__auth_stubs', '__stubs'):
                   p2 = subprocess.run(['xcrun', 'otool', '-tvV', '-s', '__TEXT', sec, str(binary)],
                                       text=True, capture_output=True)
@@ -111,7 +129,8 @@ jobs:
                           pending_sym = None
               return stubs
 
-          def disasm_range(binary, raw, segs, stubs, start_va, stop_va, title):
+          def disasm_range(binary, raw, segs, stubs, start_va, stop_va, title,
+                           extra_read_cstr=None, local_syms=None, resolve_bl=None, max_a2s=20):
               print(f'\n--- DISASM {title} ({hex(start_va)}..{hex(stop_va)}) ---', flush=True)
               p = subprocess.run([
                   'xcrun', 'objdump', '--disassemble',
@@ -119,6 +138,8 @@ jobs:
                   str(binary),
               ], text=True, capture_output=True)
               pages = {}
+              bl_cache = {}
+              a2s_left = [max_a2s]
               for line in (p.stdout or p.stderr).splitlines():
                   m_adrp = re.search(r'adrp\s+(x\d+),\s+0x([0-9a-fA-F]+)', line)
                   if m_adrp:
@@ -128,6 +149,8 @@ jobs:
                   if m_ref and m_ref.group(1) in pages:
                       va = pages[m_ref.group(1)] + int(m_ref.group(2), 16)
                       cs = read_cstr_at_va(raw, segs, va)
+                      if not cs and extra_read_cstr:
+                          cs = extra_read_cstr(va)
                       if cs and len(cs) >= 3:
                           note = f'  ;; {hex(va)} "{cs[:120]}"'
                       elif 0x750000 <= va < 0x770000:
@@ -137,8 +160,127 @@ jobs:
                       tgt = int(m_bl.group(1), 16)
                       if tgt in stubs:
                           note += f'  ;; STUB {stubs[tgt]}'
+                      elif local_syms and tgt in local_syms:
+                          note += f'  ;; LOCAL {local_syms[tgt]}'
+                      elif resolve_bl and (tgt < 0x1ae7d0000 or tgt >= 0x1aec00000 or '<_xpc_' in line):
+                          if tgt not in bl_cache and a2s_left[0] > 0:
+                              a2s_left[0] -= 1
+                              bl_cache[tgt] = resolve_bl(tgt)
+                          if bl_cache.get(tgt):
+                              note += f'  ;; SYM {bl_cache[tgt]}'
                   print(line + note, flush=True)
 
+          # =====================================================================
+          # PART A: SystemOS -> MediaExperience _CMSMVAUtility_AudioObjectSetPropertyData & default VAD UID
+          # =====================================================================
+          print('=== PART A: MediaExperience _CMSMVAUtility_AudioObjectSetPropertyData & VAD UIDs ===', flush=True)
+          with tempfile.TemporaryDirectory(prefix='fuxi-sysos-') as td:
+              td = Path(td)
+              sysos_dmg = src.disk_image('Cryptex1,SystemOS')
+              aea = sysos_dmg.with_suffix(sysos_dmg.suffix + '.aea')
+              if aea.is_file() and aea.with_suffix(aea.suffix + '.json').is_file():
+                  aea.unlink()
+              sysos_mp = td / 'sysos'
+              sysos_dev = attach_dmg(sysos_dmg, sysos_mp)
+              try:
+                  dsc_dir = sysos_mp / 'System/Library/Caches/com.apple.dyld'
+                  if not (dsc_dir / 'dyld_shared_cache_arm64e').is_file():
+                      dsc_dir = next(sysos_mp.rglob('dyld_shared_cache_arm64e')).parent
+                  dsc = str(dsc_dir / 'dyld_shared_cache_arm64e')
+
+                  maps = []
+                  for f in sorted(dsc_dir.glob('dyld_shared_cache_arm64e*')):
+                      if not f.is_file() or f.name.endswith('.symbols') or f.name.endswith('.map'):
+                          continue
+                      with f.open('rb') as fp:
+                          hdr = fp.read(64)
+                          if len(hdr) < 24 or not hdr.startswith(b'dyld_v1'):
+                              continue
+                          moff, mcnt = struct.unpack_from('<II', hdr, 16)
+                          fp.seek(moff)
+                          for _ in range(mcnt):
+                              m = fp.read(32)
+                              if len(m) < 32:
+                                  break
+                              addr, sz, foff, _, _ = struct.unpack('<QQQII', m)
+                              maps.append((addr, addr + sz, f, foff))
+
+                  def dsc_read_bytes(va, n):
+                      for a0, a1, f, fo in maps:
+                          if a0 <= va and va + n <= a1:
+                              with f.open('rb') as fp:
+                                  fp.seek(fo + (va - a0))
+                                  return fp.read(n)
+                      return None
+
+                  def dsc_read_cstr(va, maxlen=160):
+                      b = dsc_read_bytes(va, maxlen)
+                      if not b:
+                          return None
+                      end = b.find(b'\0')
+                      if end > 0:
+                          s = b[:end]
+                          if all(32 <= c < 127 for c in s):
+                              return s.decode('ascii')
+                      return None
+
+                  def resolve_bl(va):
+                      p = subprocess.run(['ipsw', 'dyld', 'a2s', dsc, hex(va)], text=True, capture_output=True)
+                      out = (p.stdout or '').strip().splitlines()
+                      return out[0].split(':', 1)[-1].strip() if out else ''
+
+                  ext_dir = td / 'ext'
+                  ext_dir.mkdir()
+                  subprocess.run(['ipsw', 'dyld', 'extract', dsc, 'MediaExperience', '-o', str(ext_dir)], check=True)
+                  mx_bin = next(ext_dir.glob('MediaExperience*'))
+                  mx_raw = mx_bin.read_bytes()
+                  mx_segs = parse_macho_segments(mx_raw)
+                  mx_stubs = parse_stubs_fixed(mx_bin)
+
+                  p_nm = subprocess.run(['xcrun', 'nm', '-n', str(mx_bin)], text=True, capture_output=True)
+                  sym_by_addr = {}
+                  for line in p_nm.stdout.splitlines():
+                      parts = line.split()
+                      if len(parts) >= 3 and re.fullmatch(r'[0-9a-fA-F]+', parts[0]):
+                          sym_by_addr[int(parts[0], 16)] = parts[2]
+
+                  # 1. _CMSMVAUtility_AudioObjectSetPropertyData (0x1ae80ca5c)
+                  disasm_range(mx_bin, mx_raw, mx_segs, mx_stubs, 0x1ae80ca5c, 0x1ae80cd40,
+                               '_CMSMVAUtility_AudioObjectSetPropertyData',
+                               dsc_read_cstr, sym_by_addr, resolve_bl, max_a2s=15)
+
+                  # 2. _vaemAddAudioDevicesChangedListener (0x1ae8ed8a8) and its callback (0x1ae8ed3f0)
+                  disasm_range(mx_bin, mx_raw, mx_segs, mx_stubs, 0x1ae8ed8a8, 0x1ae8ed9a0,
+                               '_vaemAddAudioDevicesChangedListener',
+                               dsc_read_cstr, sym_by_addr, resolve_bl, max_a2s=10)
+                  disasm_range(mx_bin, mx_raw, mx_segs, mx_stubs, 0x1ae8ed3f0, 0x1ae8ed540,
+                               'devices changed callback 0x1ae8ed3f0',
+                               dsc_read_cstr, sym_by_addr, resolve_bl, max_a2s=10)
+
+                  # 3. Inspect default VAD UID CFStrings / pointers at 0x1e1148b08..0x1e1148b40
+                  print('\n--- A3. VAD UID CFStrings at 0x1e1148b08..0x1e1148b40 ---', flush=True)
+                  for pva in (0x1e1148b08, 0x1e1148b10, 0x1e1148b18, 0x1e1148b20):
+                      b = dsc_read_bytes(pva, 32)
+                      if not b:
+                          continue
+                      q0, q1, q2, q3 = struct.unpack('<QQQQ', b)
+                      s_direct = dsc_read_cstr(0x180000000 + (q2 & 0xffffffff))
+                      cf_va = 0x180000000 + (q0 & 0xffffffff)
+                      cf_b = dsc_read_bytes(cf_va, 32)
+                      s_indir = None
+                      if cf_b:
+                          _, _, sptr, _ = struct.unpack('<QQQQ', cf_b)
+                          s_indir = dsc_read_cstr(0x180000000 + (sptr & 0xffffffff))
+                      print(f'  [{hex(pva)}] q0={hex(q0)} q2={hex(q2)} direct="{s_direct}" indir="{s_indir}"', flush=True)
+              finally:
+                  subprocess.run(['hdiutil', 'detach', sysos_dev], capture_output=True)
+                  if sysos_dmg.is_file():
+                      sysos_dmg.unlink()
+
+          # =====================================================================
+          # PART B: OS dmg -> VirtualAudio srzl Has/Settable/Size/Set & VAD creation
+          # =====================================================================
+          print('\n=== PART B: VirtualAudio srzl Has/Settable/Size/Set & VAD creation ===', flush=True)
           with tempfile.TemporaryDirectory(prefix='fuxi-os-') as td:
               td = Path(td)
               os_dmg = src.disk_image('OS')
@@ -151,29 +293,54 @@ jobs:
                   va_bin = os_mp / 'Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio'
                   raw = va_bin.read_bytes()
                   segs = parse_macho_segments(raw)
+                  secs = parse_macho_sections(raw)
                   stubs = parse_stubs_fixed(va_bin)
-                  print(f'=== Parsed {len(stubs)} stubs ===', flush=True)
-                  for a in (0x55f6ac, 0x55f6cc, 0x55f95c, 0x55f96c, 0x56023c, 0x561080):
-                      print(f'  stub {hex(a)} -> {stubs.get(a, "?")}', flush=True)
 
-                  # 1. Actuator wait gate (0x3b14b0..0x3b1520)
-                  disasm_range(va_bin, raw, segs, stubs, 0x3b14b0, 0x3b1520, 'VA DeferredInit actuator wait gate')
+                  # B1. Scan ALL 'srzl' (0x73727a6c) movz/movk sites in VirtualAudio!
+                  print('\n--- B1. All movz/movk srzl (0x73727a6c) sites in VirtualAudio ---', flush=True)
+                  srzl_pcs = []
+                  for seg, sect, addr, size, foff in secs:
+                      if seg == '__TEXT' and sect == '__text':
+                          data = raw[foff:foff+size]
+                          for off in range(0, len(data) - 7, 4):
+                              i0 = struct.unpack_from('<I', data, off)[0]
+                              if (i0 & 0xffe00000) == 0x52800000 and ((i0 >> 5) & 0xffff) == 0x7a6c:
+                                  rd = i0 & 0x1f
+                                  for d in (4, 8, 12, 16):
+                                      if off + d + 4 <= len(data):
+                                          i1 = struct.unpack_from('<I', data, off + d)[0]
+                                          if (i1 & 0xffe0001f) == (0x72a00000 | rd) and ((i1 >> 5) & 0xffff) == 0x7372:
+                                              srzl_pcs.append(addr + off)
+                                              break
+                  print(f'  srzl hits ({len(srzl_pcs)}): {[hex(p) for p in srzl_pcs]}', flush=True)
+                  for pc in srzl_pcs:
+                      disasm_range(va_bin, raw, segs, stubs, pc - 0x20, pc + 0x50, f'VA srzl site @ {hex(pc)}')
 
-                  # 2. Initial route configuration & branch checks (0x3b1d30..0x3b1e60)
-                  disasm_range(va_bin, raw, segs, stubs, 0x3b1d30, 0x3b1e60, 'VA DeferredInit initial route config')
+                  # B2. GetPropertyDataSize('srzl') target 0x116b8..0x11740 AND HasProperty/IsPropertySettable targets
+                  disasm_range(va_bin, raw, segs, stubs, 0x116a0, 0x11760, 'VA GetPropertyDataSize srzl target 0x116b8')
+                  # B3. Full SetPropertyData('srzl') handler 0x6990..0x6ae0 + dispatch/pre-check 0x51a0..0x5260 & 0x5900..0x5990
+                  disasm_range(va_bin, raw, segs, stubs, 0x6990, 0x6ae0, 'VA SetPropertyData srzl 0x6990..0x6ae0')
+                  disasm_range(va_bin, raw, segs, stubs, 0x51a0, 0x5260, 'VA SetPropertyData pre-check 0x51a0..0x5260')
+                  disasm_range(va_bin, raw, segs, stubs, 0x5900, 0x5990, 'VA SetPropertyData srzl switch 0x5900..0x5990')
+                  disasm_range(va_bin, raw, segs, stubs, 0x4ee0, 0x4f60, 'VA IsPropertySettable tail 0x4ee0..0x4f60')
+                  disasm_range(va_bin, raw, segs, stubs, 0x3470, 0x3500, 'VA HasProperty tail 0x3470..0x3500')
 
-                  # 3. Error / cold tails after retab (0x3b2b08..0x3b2f60)
-                  disasm_range(va_bin, raw, segs, stubs, 0x3b2b08, 0x3b2f60, 'VA DeferredInit cold/error tails')
-
-                  # 4. SetPropertyData prologue (find function start before 0x5380 -> 0x4f80..0x5180)
-                  disasm_range(va_bin, raw, segs, stubs, 0x4f80, 0x51a0, 'VA SetPropertyData prologue (0x4f80..0x51a0)')
-
-                  # 5. mRoutingManager creation in DeferredInit (0x3b1320..0x3b1460) and helper 0x3adb44
-                  disasm_range(va_bin, raw, segs, stubs, 0x3b1320, 0x3b1460, 'VA DeferredInit RoutingManager creation')
-                  disasm_range(va_bin, raw, segs, stubs, 0x3adb44, 0x3adbd0, 'VA 0x3adb44 helper')
-
-                  # 6. Also check 0x39ce20..0x39d020 (rest of _New_VirtualAudio_PlugIn) for singleton global
-                  disasm_range(va_bin, raw, segs, stubs, 0x39ce20, 0x39d020, 'VA _New_VirtualAudio_PlugIn tail')
+                  # B4. Check VirtualAudio strings for Default VAD UID ("VirtualAudioDevice_Default" etc)
+                  print('\n--- B4. VirtualAudio VAD UID strings ---', flush=True)
+                  for seg, sect, addr, size, foff in secs:
+                      if sect == '__cstring':
+                          blob = raw[foff:foff+size]
+                          for pat in (b'VirtualAudioDevice', b'vad_', b'DefaultVAD', b'default_vad'):
+                              p0 = 0
+                              while True:
+                                  k = blob.find(pat, p0)
+                                  if k < 0:
+                                      break
+                                  s0 = blob.rfind(b'\0', 0, k) + 1
+                                  s1 = blob.find(b'\0', k)
+                                  s = blob[s0:s1].decode('ascii', 'replace')
+                                  print(f'  STR {hex(addr+s0)}: "{s[:120]}"', flush=True)
+                                  p0 = k + len(pat)
               finally:
                   subprocess.run(['hdiutil', 'detach', os_dev], capture_output=True)
                   if os_dmg.is_file():
@@ -183,5 +350,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: v57ap-va-definit-detail
-          path: /tmp/v57ap-va-definit-detail.txt
+          name: v57ap-srzl-reject
+          path: /tmp/v57ap-srzl-reject.txt
