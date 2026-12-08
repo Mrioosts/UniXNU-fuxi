@@ -241,6 +241,9 @@ first_lba = 87630592
 last_lba = 124331002
 lba_bytes = 4096
 
+[adt.root.string]
+"serial-number" = "HPXHP9DMWR"
+
 [adt.chosen.u32]
 # SM8550 has no Apple CTRR.
 kernel-ctrr-to-be-enabled = 0
