@@ -15,7 +15,7 @@ permissions:
 jobs:
   symbolicate:
     runs-on: macos-26
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,12 +27,12 @@ jobs:
       - name: tools
         run: |
           brew install blacktop/tap/ipsw
-      - name: trace FigVAEndpointManagerCreate callers, VA vain/DeferredInitialization/mRoutingManager, and pm+0x138
+      - name: inspect VA DeferredInitialization tail, mRoutingManager, vain block, def_once block, New_VirtualAudio_PlugIn, and MediaExperience FeatureFlags
         working-directory: UniXNU-fuxi
         run: |
           set -o pipefail
-          python3 -u - <<'PY' 2>&1 | tee /tmp/v57ap-vain-callers.txt
-          import bisect, plistlib, re, struct, subprocess, sys, tempfile
+          python3 -u - <<'PY' 2>&1 | tee /tmp/v57ap-va-definit.txt
+          import plistlib, re, struct, subprocess, sys, tempfile
           from pathlib import Path
 
           root = Path.cwd()
@@ -70,25 +70,6 @@ jobs:
                   off += cmdsize
               return segs
 
-          def parse_macho_sections(raw):
-              magic, _, _, _, ncmds, _, _, _ = struct.unpack_from('<IIIIIIII', raw, 0)
-              assert magic == 0xfeedfacf
-              secs = []
-              off = 32
-              for _ in range(ncmds):
-                  cmd, cmdsize = struct.unpack_from('<II', raw, off)
-                  if cmd == 0x19:
-                      nsects = struct.unpack_from('<I', raw, off + 64)[0]
-                      soff = off + 72
-                      for _ in range(nsects):
-                          sectname = raw[soff:soff+16].split(b'\0', 1)[0].decode('ascii', 'replace')
-                          segname = raw[soff+16:soff+32].split(b'\0', 1)[0].decode('ascii', 'replace')
-                          addr, size, foff = struct.unpack_from('<QQI', raw, soff + 32)
-                          secs.append((segname, sectname, addr, size, foff))
-                          soff += 80
-                  off += cmdsize
-              return secs
-
           def va_to_foff(segs, va):
               for _, vmaddr, vmsize, fileoff, filesize in segs:
                   if vmaddr <= va < vmaddr + min(vmsize, filesize):
@@ -123,8 +104,7 @@ jobs:
                           stubs[cur] = m2.group(1)
               return stubs
 
-          def disasm_range(binary, raw, segs, stubs, start_va, stop_va, title,
-                           extra_read_cstr=None, local_syms=None, resolve_bl=None, max_a2s=30):
+          def disasm_range(binary, raw, segs, stubs, start_va, stop_va, title, summary_only=False):
               print(f'\n--- DISASM {title} ({hex(start_va)}..{hex(stop_va)}) ---', flush=True)
               p = subprocess.run([
                   'xcrun', 'objdump', '--disassemble',
@@ -132,8 +112,6 @@ jobs:
                   str(binary),
               ], text=True, capture_output=True)
               pages = {}
-              bl_cache = {}
-              a2s_left = [max_a2s]
               for line in (p.stdout or p.stderr).splitlines():
                   m_adrp = re.search(r'adrp\s+(x\d+),\s+0x([0-9a-fA-F]+)', line)
                   if m_adrp:
@@ -143,246 +121,24 @@ jobs:
                   if m_ref and m_ref.group(1) in pages:
                       va = pages[m_ref.group(1)] + int(m_ref.group(2), 16)
                       cs = read_cstr_at_va(raw, segs, va)
-                      if not cs and extra_read_cstr:
-                          cs = extra_read_cstr(va)
                       if cs and len(cs) >= 3:
                           note = f'  ;; {hex(va)} "{cs[:120]}"'
                       elif 0x750000 <= va < 0x770000:
                           note = f'  ;; DATA {hex(va)}'
-                  m_bl = re.search(r'\b(?:bl|b)\s+0x([0-9a-fA-F]+)', line)
+                  m_bl = re.search(r'\bbl\s+0x([0-9a-fA-F]+)', line)
                   if m_bl:
                       tgt = int(m_bl.group(1), 16)
                       if tgt in stubs:
                           note += f'  ;; STUB {stubs[tgt]}'
-                      elif local_syms and tgt in local_syms:
-                          note += f'  ;; LOCAL {local_syms[tgt]}'
-                      elif resolve_bl and '<_xpc_set_event_stream_handler' in line:
-                          if tgt not in bl_cache and a2s_left[0] > 0:
-                              a2s_left[0] -= 1
-                              bl_cache[tgt] = resolve_bl(tgt)
-                          if bl_cache.get(tgt):
-                              note += f'  ;; SYM {bl_cache[tgt]}'
-                  print(line + note, flush=True)
+                  out = line + note
+                  if not summary_only:
+                      print(out, flush=True)
+                  else:
+                      if ('  ;; ' in out or '#0x6c]' in out or '#0x70]' in out or '#0x68]' in out
+                              or '\tbl\t' in out or '\tblraa\t' in out or '\tretab' in out
+                              or 'cbz\t' in out or 'cbnz\t' in out or 'b.ne\t' in out or 'b.eq\t' in out):
+                          print(out, flush=True)
 
-          def scan_text_branches_to(raw, secs, target_va):
-              hits = []
-              for seg, sect, addr, size, foff in secs:
-                  if seg == '__TEXT' and sect == '__text':
-                      data = raw[foff:foff+size]
-                      for off in range(0, len(data) - 3, 4):
-                          insn = struct.unpack_from('<I', data, off)[0]
-                          op = insn & 0xfc000000
-                          if op in (0x94000000, 0x14000000):
-                              imm26 = insn & 0x03ffffff
-                              if imm26 & 0x02000000:
-                                  imm26 -= 0x04000000
-                              pc = addr + off
-                              if pc + imm26 * 4 == target_va:
-                                  hits.append((pc, 'bl' if op == 0x94000000 else 'b'))
-              return hits
-
-          def scan_adrp_refs(raw, secs, target_vas):
-              target_set = set(target_vas)
-              target_pages = {va & ~0xfff for va in target_vas}
-              hits = {va: [] for va in target_vas}
-              for seg, sect, addr, size, foff in secs:
-                  if seg == '__TEXT' and sect == '__text':
-                      data = raw[foff:foff+size]
-                      pages = {}
-                      for off in range(0, len(data) - 3, 4):
-                          insn = struct.unpack_from('<I', data, off)[0]
-                          pc = addr + off
-                          # ADRP: (insn & 0x9f000000) == 0x90000000
-                          if (insn & 0x9f000000) == 0x90000000:
-                              rd = insn & 0x1f
-                              immlo = (insn >> 29) & 3
-                              immhi = (insn >> 5) & 0x7ffff
-                              imm = (immhi << 2) | immlo
-                              if imm & (1 << 20):
-                                  imm -= (1 << 21)
-                              page = (pc & ~0xfff) + (imm << 12)
-                              if page in target_pages:
-                                  pages[rd] = (page, pc)
-                              elif rd in pages:
-                                  del pages[rd]
-                              continue
-                          # ADD imm12: (insn & 0xffc00000) == 0x91000000
-                          if (insn & 0xffc00000) == 0x91000000:
-                              rn = (insn >> 5) & 0x1f
-                              if rn in pages:
-                                  page, apc = pages[rn]
-                                  if pc - apc <= 0x40:
-                                      imm12 = (insn >> 10) & 0xfff
-                                      va = page + imm12
-                                      if va in target_set:
-                                          hits[va].append((pc, 'add'))
-                          # LDR/STR 64-bit unsigned offset: (insn & 0xffc00000) in (0xf9400000, 0xf9000000)
-                          elif (insn & 0xffc00000) in (0xf9400000, 0xf9000000):
-                              rn = (insn >> 5) & 0x1f
-                              if rn in pages:
-                                  page, apc = pages[rn]
-                                  if pc - apc <= 0x40:
-                                      imm12 = ((insn >> 10) & 0xfff) * 8
-                                      va = page + imm12
-                                      if va in target_set:
-                                          op = 'ldr64' if (insn & 0xffc00000) == 0xf9400000 else 'str64'
-                                          hits[va].append((pc, op))
-                          # LDR/STR 32-bit unsigned offset: (insn & 0xffc00000) in (0xb9400000, 0xb9000000)
-                          elif (insn & 0xffc00000) in (0xb9400000, 0xb9000000):
-                              rn = (insn >> 5) & 0x1f
-                              if rn in pages:
-                                  page, apc = pages[rn]
-                                  if pc - apc <= 0x40:
-                                      imm12 = ((insn >> 10) & 0xfff) * 4
-                                      va = page + imm12
-                                      if va in target_set:
-                                          op = 'ldr32' if (insn & 0xffc00000) == 0xb9400000 else 'str32'
-                                          hits[va].append((pc, op))
-              return hits
-
-          # =====================================================================
-          # PART A: SystemOS -> MediaExperience callers of FigVAEndpointManagerCreate
-          # =====================================================================
-          print('=== PART A: MediaExperience FigVAEndpointManagerCreate callers & StartupSequenceChange ===', flush=True)
-          with tempfile.TemporaryDirectory(prefix='fuxi-sysos-') as td:
-              td = Path(td)
-              sysos_dmg = src.disk_image('Cryptex1,SystemOS')
-              aea = sysos_dmg.with_suffix(sysos_dmg.suffix + '.aea')
-              if aea.is_file() and aea.with_suffix(aea.suffix + '.json').is_file():
-                  aea.unlink()
-              sysos_mp = td / 'sysos'
-              sysos_dev = attach_dmg(sysos_dmg, sysos_mp)
-              try:
-                  dsc_dir = sysos_mp / 'System/Library/Caches/com.apple.dyld'
-                  if not (dsc_dir / 'dyld_shared_cache_arm64e').is_file():
-                      dsc_dir = next(sysos_mp.rglob('dyld_shared_cache_arm64e')).parent
-                  dsc = str(dsc_dir / 'dyld_shared_cache_arm64e')
-
-                  maps = []
-                  for f in sorted(dsc_dir.glob('dyld_shared_cache_arm64e*')):
-                      if not f.is_file() or f.name.endswith('.symbols') or f.name.endswith('.map'):
-                          continue
-                      with f.open('rb') as fp:
-                          hdr = fp.read(64)
-                          if len(hdr) < 24 or not hdr.startswith(b'dyld_v1'):
-                              continue
-                          moff, mcnt = struct.unpack_from('<II', hdr, 16)
-                          fp.seek(moff)
-                          for _ in range(mcnt):
-                              m = fp.read(32)
-                              if len(m) < 32:
-                                  break
-                              addr, sz, foff, _, _ = struct.unpack('<QQQII', m)
-                              maps.append((addr, addr + sz, f, foff))
-
-                  def dsc_read_bytes(va, n):
-                      for a0, a1, f, fo in maps:
-                          if a0 <= va and va + n <= a1:
-                              with f.open('rb') as fp:
-                                  fp.seek(fo + (va - a0))
-                                  return fp.read(n)
-                      return None
-
-                  def dsc_read_cstr(va, maxlen=160):
-                      b = dsc_read_bytes(va, maxlen)
-                      if not b:
-                          return None
-                      end = b.find(b'\0')
-                      if end > 0:
-                          s = b[:end]
-                          if all(32 <= c < 127 for c in s):
-                              return s.decode('ascii')
-                      return None
-
-                  def resolve_bl(va):
-                      p = subprocess.run(['ipsw', 'dyld', 'a2s', dsc, hex(va)], text=True, capture_output=True)
-                      out = (p.stdout or '').strip().splitlines()
-                      return out[0].split(':', 1)[-1].strip() if out else ''
-
-                  ext_dir = td / 'ext'
-                  ext_dir.mkdir()
-                  subprocess.run(['ipsw', 'dyld', 'extract', dsc, 'MediaExperience', '-o', str(ext_dir)], check=True)
-                  mx_bin = next(ext_dir.glob('MediaExperience*'))
-                  mx_raw = mx_bin.read_bytes()
-                  mx_segs = parse_macho_segments(mx_raw)
-                  mx_secs = parse_macho_sections(mx_raw)
-                  mx_stubs = parse_stubs(mx_bin)
-
-                  # Build sorted local symbol table from nm -n
-                  p_nm = subprocess.run(['xcrun', 'nm', '-n', str(mx_bin)], text=True, capture_output=True)
-                  sym_addrs = []
-                  sym_names = []
-                  sym_by_addr = {}
-                  sym_by_name = {}
-                  for line in p_nm.stdout.splitlines():
-                      parts = line.split()
-                      if len(parts) >= 3 and re.fullmatch(r'[0-9a-fA-F]+', parts[0]):
-                          a = int(parts[0], 16)
-                          n = parts[2]
-                          sym_addrs.append(a)
-                          sym_names.append(n)
-                          sym_by_addr[a] = n
-                          sym_by_name[n] = a
-
-                  def enclosing_sym(va):
-                      idx = bisect.bisect_right(sym_addrs, va) - 1
-                      if idx >= 0:
-                          return sym_addrs[idx], sym_names[idx]
-                      return 0, '?'
-
-                  # 1. Inspect CFString at 0x1ec0e8908 (loaded in _vaemGetVirtualAudioPlugin)
-                  print('\n--- A1. CFString at 0x1ec0e8908 (_vaemGetVirtualAudioPlugin bundle ID) ---', flush=True)
-                  cfs = dsc_read_bytes(0x1ec0e8908, 32)
-                  if cfs:
-                      q0, q1, q2, q3 = struct.unpack('<QQQQ', cfs)
-                      print(f'  raw qwords: {hex(q0)} {hex(q1)} {hex(q2)} {hex(q3)}', flush=True)
-                      for cand in (q2, q2 & 0x00007fffffffffff, (q2 & 0xffffffff) | 0x100000000):
-                          cs = dsc_read_cstr(cand)
-                          if cs:
-                              print(f'  cstr({hex(cand)}) = "{cs}"', flush=True)
-                              break
-
-                  # 2. Find ALL callers of _FigVAEndpointManagerCreate (0x1ae8f2a8c)
-                  print('\n--- A2. Callers of _FigVAEndpointManagerCreate (0x1ae8f2a8c) ---', flush=True)
-                  callers = scan_text_branches_to(mx_raw, mx_secs, 0x1ae8f2a8c)
-                  print(f'  found {len(callers)} direct branch caller(s): {[(hex(pc), op, enclosing_sym(pc)) for pc, op in callers]}', flush=True)
-                  for pc, op in callers[:6]:
-                      fa, fn = enclosing_sym(pc)
-                      s0 = max(fa, pc - 0x140)
-                      s1 = pc + 0x100
-                      disasm_range(mx_bin, mx_raw, mx_segs, mx_stubs, s0, s1,
-                                   f'caller {fn} around {hex(pc)}', dsc_read_cstr, sym_by_addr, resolve_bl, max_a2s=12)
-
-                  # Also check any symbol containing VAEndpointManager or CreateVAEndpointManager or cmsmInitializeCMSessionManager
-                  print('\n--- A3. Key symbols matching cmsmInitialize / VAEndpointManager / StartupSequenceChange ---', flush=True)
-                  for n, a in sorted(sym_by_name.items(), key=lambda kv: kv[1]):
-                      if re.search(r'(cmsmInitializeCMSessionManager|VAEndpointManager|StartupSequenceChange|vaem.*Create|FigRoutingManager.*VA)', n):
-                          print(f'  {hex(a)} {n}', flush=True)
-
-                  # 4. Disassemble ___MX_FeatureFlags_IsStartupSequenceChangeEnabled_block_invoke
-                  disasm_range(mx_bin, mx_raw, mx_segs, mx_stubs, 0x1ae9ea788, 0x1ae9ea7f4,
-                               '___MX_FeatureFlags_IsStartupSequenceChangeEnabled_block_invoke',
-                               dsc_read_cstr, sym_by_addr, resolve_bl, max_a2s=8)
-
-                  # 5. Disassemble _cmsmInitializeCMSessionManager
-                  if '_cmsmInitializeCMSessionManager' in sym_by_name:
-                      a = sym_by_name['_cmsmInitializeCMSessionManager']
-                      disasm_range(mx_bin, mx_raw, mx_segs, mx_stubs, a, a + 0x420,
-                                   '_cmsmInitializeCMSessionManager', dsc_read_cstr, sym_by_addr, resolve_bl, max_a2s=20)
-
-                  # 6. Disassemble middle of _FigVAEndpointManagerCreate (0x1ae8f2e20..0x1ae8f3480)
-                  disasm_range(mx_bin, mx_raw, mx_segs, mx_stubs, 0x1ae8f2e20, 0x1ae8f3480,
-                               '_FigVAEndpointManagerCreate middle (StartupSequenceChange==0 & setup)',
-                               dsc_read_cstr, sym_by_addr, resolve_bl, max_a2s=16)
-              finally:
-                  subprocess.run(['hdiutil', 'detach', sysos_dev], capture_output=True)
-                  if sysos_dmg.is_file():
-                      sysos_dmg.unlink()
-
-          # =====================================================================
-          # PART B: OS dmg -> VirtualAudio 'vain', DeferredInitialization, mRoutingManager, pm+0x138
-          # =====================================================================
-          print('\n=== PART B: VirtualAudio vain, DeferredInitialization, mRoutingManager, pm+0x138 ===', flush=True)
           with tempfile.TemporaryDirectory(prefix='fuxi-os-') as td:
               td = Path(td)
               os_dmg = src.disk_image('OS')
@@ -392,113 +148,71 @@ jobs:
               os_mp = td / 'os'
               os_dev = attach_dmg(os_dmg, os_mp)
               try:
+                  # 1. Check MediaExperience FeatureFlags (startup_sequence_change)
+                  print('=== 1. FeatureFlags for startup_sequence_change ===', flush=True)
+                  ff_dir = os_mp / 'System/Library/FeatureFlags/Domain'
+                  if ff_dir.is_dir():
+                      for fp in sorted(ff_dir.glob('*')):
+                          try:
+                              b = fp.read_bytes()
+                              if b'startup_sequence_change' in b or 'MediaExperience' in fp.name:
+                                  print(f'  FILE: {fp.name}', flush=True)
+                                  pl = plistlib.loads(b)
+                                  for k, v in pl.items():
+                                      if 'startup' in k.lower() or 'audio' in k.lower() or 'va' in k.lower():
+                                          print(f'    {k}: {v}', flush=True)
+                          except Exception as e:
+                              print(f'  ERR {fp.name}: {e}', flush=True)
+
+                  # 2. Check VirtualAudio.plugin Info.plist
+                  print('\n=== 2. VirtualAudio.plugin Info.plist ===', flush=True)
+                  va_plist = os_mp / 'Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/Info.plist'
+                  if va_plist.is_file():
+                      pl = plistlib.loads(va_plist.read_bytes())
+                      for k in ('CFBundleIdentifier', 'CFBundleName', 'CFPlugInFactories'):
+                          print(f'  {k}: {pl.get(k)!r}', flush=True)
+
                   va_bin = os_mp / 'Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio'
                   raw = va_bin.read_bytes()
                   segs = parse_macho_segments(raw)
-                  secs = parse_macho_sections(raw)
                   stubs = parse_stubs(va_bin)
 
-                  # B1. Disassemble GetPropertyDataSize('srzl') around 0x11408
-                  disasm_range(va_bin, raw, segs, stubs, 0x113a0, 0x11480, 'VA GetPropertyDataSize srzl @ 0x11408')
+                  # 3. _New_VirtualAudio_PlugIn head (find plugin singleton global in __DATA!)
+                  disasm_range(va_bin, raw, segs, stubs, 0x39cb7c, 0x39ce20, 'VA _New_VirtualAudio_PlugIn')
 
-                  # B2. Scan VirtualAudio for FourCC 'vain' (0x7661696e) in __text (movz/movk 0x696e + 0x7661) and literal bytes
-                  print('\n--- B2. Scan VirtualAudio for FourCC vain (0x7661696e) ---', flush=True)
-                  for needle in (b'niav', b'vain'):
-                      pos = 0
-                      while True:
-                          idx = raw.find(needle, pos)
-                          if idx < 0:
-                              break
-                          print(f'  raw bytes {needle!r} at fileoff {hex(idx)}', flush=True)
-                          pos = idx + 1
-                  vain_pcs = []
-                  for seg, sect, addr, size, foff in secs:
-                      if seg == '__TEXT' and sect == '__text':
-                          data = raw[foff:foff+size]
-                          for off in range(0, len(data) - 7, 4):
-                              i0 = struct.unpack_from('<I', data, off)[0]
-                              # movz w?, #0x696e -> (i0 & 0xffe00000) == 0x52800000 and ((i0>>5)&0xffff) == 0x696e
-                              if (i0 & 0xffe00000) == 0x52800000 and ((i0 >> 5) & 0xffff) == 0x696e:
-                                  rd = i0 & 0x1f
-                                  for d in (4, 8, 12, 16):
-                                      if off + d + 4 <= len(data):
-                                          i1 = struct.unpack_from('<I', data, off + d)[0]
-                                          if (i1 & 0xffe0001f) == (0x72a00000 | rd) and ((i1 >> 5) & 0xffff) == 0x7661:
-                                              vain_pcs.append(addr + off)
-                                              break
-                  print(f'  movz/movk 0x7661696e hits: {[hex(p) for p in vain_pcs]}', flush=True)
-                  for pc in vain_pcs[:6]:
-                      disasm_range(va_bin, raw, segs, stubs, pc - 0x20, pc + 0x160, f'VA vain hit @ {hex(pc)}')
+                  # 4. vain queue block (0x3a81b0) and def_once callback (0x3b43c4)
+                  disasm_range(va_bin, raw, segs, stubs, 0x3a81b0, 0x3a8260, 'VA vain queue block (0x3a81b0)')
+                  disasm_range(va_bin, raw, segs, stubs, 0x3b43c4, 0x3b4520, 'VA def_once callback (0x3b43c4)')
 
-                  # B3. Find all code references to 0x75e900 (def_once), 0x7534b8 (sPortManager), 0x755ec8 (sSystemSettingsManager)
-                  print('\n--- B3. ADRP refs to 0x75e900 (def_once), 0x7534b8 (sPortManager), 0x755ec8 (sSystemSettingsManager) ---', flush=True)
-                  refs = scan_adrp_refs(raw, secs, [0x75e900, 0x7534b8, 0x755ec8])
-                  for va, lst in refs.items():
-                      print(f'  refs to {hex(va)} ({len(lst)}): {[(hex(p), op) for p, op in lst[:30]]}', flush=True)
+                  # 5. Summary of entire DeferredInitialization (0x3b0f40..0x3b2c00)
+                  disasm_range(va_bin, raw, segs, stubs, 0x3b0f40, 0x3b2c00,
+                               'VA DeferredInitialization summary (0x3b0f40..0x3b2c00)', summary_only=True)
 
-                  # Disassemble around 0x75e900 refs (DeferredInitialization caller & body!)
-                  for pc, op in refs[0x75e900][:4]:
-                      disasm_range(va_bin, raw, segs, stubs, pc - 0x40, pc + 0x120, f'VA def_once (0x75e900) ref @ {hex(pc)}')
+                  # 6. Exact full disassembly around DeferredInitialization end & mDeferredInitializationState=2 / mRoutingManager
+                  # Find every store to #0x6c or #0x70 in 0x3b0988..0x3b2c00 and disassemble +/-0x80 around each!
+                  p_all = subprocess.run([
+                      'xcrun', 'objdump', '--disassemble',
+                      '--start-address=0x3b0f40', '--stop-address=0x3b2c00',
+                      str(va_bin),
+                  ], text=True, capture_output=True)
+                  interesting = []
+                  for line in p_all.stdout.splitlines():
+                      if re.search(r'\b(?:str|stur|stp)\b.*#0x(?:68|6c|70)\]', line):
+                          m = re.match(r'\s*([0-9a-fA-F]+):', line)
+                          if m:
+                              interesting.append((int(m.group(1), 16), line.strip()))
+                  print(f'\n=== 6. Stores to +0x68/+0x6c/+0x70 in DeferredInitialization ({len(interesting)}) ===', flush=True)
+                  for pc, txt in interesting:
+                      print(f'  {hex(pc)}: {txt}', flush=True)
+                  for pc, _ in interesting[:8]:
+                      disasm_range(va_bin, raw, segs, stubs, pc - 0x60, pc + 0xa0, f'VA DeferredInit store @ {hex(pc)}')
 
-                  # B4. Search VirtualAudio strings for mRoutingManager / DeferredInitialization / ClientListener
-                  print('\n--- B4. Strings & code xrefs for mRoutingManager / DeferredInitialization / ClientListener ---', flush=True)
-                  str_vas = []
-                  for seg, sect, addr, size, foff in secs:
-                      if sect == '__cstring':
-                          blob = raw[foff:foff+size]
-                          for pat in (b'mRoutingManager', b'DeferredInitialization', b'mClientListener', b'RoutingManager', b'vain'):
-                              p0 = 0
-                              while True:
-                                  k = blob.find(pat, p0)
-                                  if k < 0:
-                                      break
-                                  s0 = blob.rfind(b'\0', 0, k) + 1
-                                  s1 = blob.find(b'\0', k)
-                                  s = blob[s0:s1].decode('ascii', 'replace')
-                                  sva = addr + s0
-                                  if len(str_vas) < 40 and (sva, s) not in str_vas:
-                                      str_vas.append((sva, s))
-                                  p0 = k + len(pat)
-                  for sva, s in str_vas:
-                      print(f'  STR {hex(sva)}: "{s[:120]}"', flush=True)
+                  # 7. Also check 0x3b1560..0x3b1700 (branch target of 0x3b0a7c!) and 0x3b2900..0x3b2b50 (function epilogue)
+                  disasm_range(va_bin, raw, segs, stubs, 0x3b1560, 0x3b16c0, 'VA DeferredInit 0x3b156c branch')
+                  disasm_range(va_bin, raw, segs, stubs, 0x3b2900, 0x3b2b50, 'VA DeferredInit epilogue 0x3b2900..0x3b2b50')
 
-                  # B5. Disassemble DeferredInitialization (0x3b0988..0x3b0f40)
-                  disasm_range(va_bin, raw, segs, stubs, 0x3b0988, 0x3b0f40, 'VA DeferredInitialization (0x3b0988..0x3b0f40)')
-
-                  # B6. Find every 'str x?, [x?, #0x138]' in functions referencing sPortManager (0x7534b8)
-                  print('\n--- B6. Writes to [x?, #0x138] near sPortManager (0x7534b8) refs ---', flush=True)
-                  pm_str138 = []
-                  for seg, sect, addr, size, foff in secs:
-                      if seg == '__TEXT' and sect == '__text':
-                          data = raw[foff:foff+size]
-                          for pc, _ in refs[0x7534b8]:
-                              lo = max(addr, pc - 0x40)
-                              hi = min(addr + size, pc + 0x180)
-                              for cur in range(lo, hi, 4):
-                                  insn = struct.unpack_from('<I', data, cur - addr)[0]
-                                  # str x?, [x?, #0x138] -> imm12 = 0x138/8 = 0x27 -> (insn & 0xffc00000)==0xf9000000 and ((insn>>10)&0xfff)==0x27
-                                  if (insn & 0xffc00000) == 0xf9000000 and ((insn >> 10) & 0xfff) == 0x27:
-                                      pm_str138.append(cur)
-                  pm_str138 = sorted(set(pm_str138))
-                  print(f'  str [x?, #0x138] near sPortManager: {[hex(p) for p in pm_str138]}', flush=True)
-                  for pc in pm_str138[:4]:
-                      disasm_range(va_bin, raw, segs, stubs, pc - 0x80, pc + 0x60, f'VA pm+0x138 writer @ {hex(pc)}')
-
-                  # Also check VirtualAudio_PlugIn::VirtualAudio_PlugIn or Initialize where [x?, #0x70] is written near 0x7534b8 / 0x755ec8 / 0x3b0988
-                  print('\n--- B7. Find writes to [x?, #0x70] near VirtualAudio_PlugIn (0x2408..0x14000 and 0x3af000..0x3b4000) ---', flush=True)
-                  str70 = []
-                  for seg, sect, addr, size, foff in secs:
-                      if seg == '__TEXT' and sect == '__text':
-                          data = raw[foff:foff+size]
-                          for r0, r1 in ((0x2408, 0x14000), (0x3af000, 0x3b4000)):
-                              lo = max(addr, r0)
-                              hi = min(addr + size, r1)
-                              for cur in range(lo, hi, 4):
-                                  insn = struct.unpack_from('<I', data, cur - addr)[0]
-                                  # str x?, [x?, #0x70] -> imm12 = 0x70/8 = 0xe
-                                  if (insn & 0xffc00000) == 0xf9000000 and ((insn >> 10) & 0xfff) == 0xe:
-                                      str70.append(cur)
-                  print(f'  str [x?, #0x70] hits ({len(str70)}): {[hex(p) for p in str70[:25]]}', flush=True)
+                  # 8. Also check SetPropertyData prologue (find start before 0x594c -> 0x5200..0x5580)
+                  disasm_range(va_bin, raw, segs, stubs, 0x5380, 0x5520, 'VA SetPropertyData prologue')
               finally:
                   subprocess.run(['hdiutil', 'detach', os_dev], capture_output=True)
                   if os_dmg.is_file():
@@ -508,5 +222,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: v57ap-vain-callers
-          path: /tmp/v57ap-vain-callers.txt
+          name: v57ap-va-definit
+          path: /tmp/v57ap-va-definit.txt
