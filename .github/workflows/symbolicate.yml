@@ -27,10 +27,10 @@ jobs:
       - name: tools
         run: |
           brew install blacktop/tap/ipsw
-      - name: trace audiomxd srzl sender, VirtualAudio IsSerializationContextValid, and MediaExperience V57 vs J820
+      - name: find raw srzl (0x73727a6c) sender across dyld_shared_cache + audiomxd and inspect VA SetSerializationContext
         working-directory: UniXNU-fuxi
         run: |
-          python3 - <<'PY' | tee /tmp/v57ap-va-srzl.txt
+          python3 - <<'PY' | tee /tmp/v57ap-srzl-caller.txt
           import plistlib, re, struct, subprocess, sys, tempfile
           from pathlib import Path
 
@@ -109,38 +109,44 @@ jobs:
                           stubs[cur] = m2.group(1)
               return stubs
 
-          def scan_fourccs(raw, segs, targets):
+          def scan_adrp_xrefs(raw, segs, target_vas):
               text_seg = next(s for s in segs if s[0] == '__TEXT')
               _, vm0, _, fo0, fsz0 = text_seg
               code_len = min(fsz0, len(raw) - fo0)
-              hits = []
+              by_page = {}
+              for sva in target_vas:
+                  by_page.setdefault(sva & ~0xfff, []).append(sva)
+              xrefs = []
               for off in range(fo0, fo0 + code_len - 8, 4):
-                  w1 = struct.unpack_from('<I', raw, off)[0]
-                  if (w1 & 0xffe00000) == 0x52800000:
-                      rd = w1 & 0x1f
-                      lo = (w1 >> 5) & 0xffff
-                      for k in range(1, 5):
-                          if off + k * 4 + 4 > fo0 + code_len:
-                              break
-                          w2 = struct.unpack_from('<I', raw, off + k * 4)[0]
-                          if (w2 & 0xffe00000) == 0x72a00000 and (w2 & 0x1f) == rd:
-                              val = (((w2 >> 5) & 0xffff) << 16) | lo
-                              if val in targets:
-                                  hits.append((vm0 + (off - fo0), targets[val]))
-                              break
-                  elif (w1 & 0xffe00000) == 0x52a00000:
-                      rd = w1 & 0x1f
-                      hi = (w1 >> 5) & 0xffff
-                      for k in range(1, 5):
-                          if off + k * 4 + 4 > fo0 + code_len:
-                              break
-                          w2 = struct.unpack_from('<I', raw, off + k * 4)[0]
-                          if (w2 & 0xffe00000) == 0x72800000 and (w2 & 0x1f) == rd:
-                              val = (hi << 16) | ((w2 >> 5) & 0xffff)
-                              if val in targets:
-                                  hits.append((vm0 + (off - fo0), targets[val]))
-                              break
-              return hits
+                  w = struct.unpack_from('<I', raw, off)[0]
+                  if (w & 0x9f000000) != 0x90000000:
+                      continue
+                  pc = vm0 + (off - fo0)
+                  imm = (((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 0x3)
+                  if imm & (1 << 20):
+                      imm -= (1 << 21)
+                  page = (pc & ~0xfff) + (imm << 12)
+                  if page not in by_page:
+                      continue
+                  rd = w & 0x1f
+                  for k in range(1, 6):
+                      if off + k * 4 + 4 > fo0 + code_len:
+                          break
+                      w2 = struct.unpack_from('<I', raw, off + k * 4)[0]
+                      va = None
+                      if (w2 & 0xffc00000) == 0x91000000 and ((w2 >> 5) & 0x1f) == rd:
+                          va = page + ((w2 >> 10) & 0xfff)
+                      elif (w2 & 0xffc00000) in (0xf9400000, 0xf9000000) and ((w2 >> 5) & 0x1f) == rd:
+                          va = page + (((w2 >> 10) & 0xfff) * 8)
+                      elif (w2 & 0xffc00000) in (0xb9400000, 0xb9000000) and ((w2 >> 5) & 0x1f) == rd:
+                          va = page + (((w2 >> 10) & 0xfff) * 4)
+                      elif (w2 & 0xffc00000) in (0x3dc00000, 0xfd400000, 0xbd400000) and ((w2 >> 5) & 0x1f) == rd:
+                          scale = 16 if (w2 & 0xffc00000) == 0x3dc00000 else (8 if (w2 & 0xffc00000) == 0xfd400000 else 4)
+                          va = page + (((w2 >> 10) & 0xfff) * scale)
+                      if va in target_vas:
+                          xrefs.append((pc, va, target_vas[va]))
+                          break
+              return xrefs
 
           def disasm_range(binary, raw, segs, stubs, start_va, stop_va, title, extra_read_cstr=None):
               print(f'\n--- DISASM {title} ({hex(start_va)}..{hex(stop_va)}) ---', flush=True)
@@ -155,7 +161,7 @@ jobs:
                   if m_adrp:
                       pages[m_adrp.group(1)] = int(m_adrp.group(2), 16)
                   note = ''
-                  m_ref = re.search(r'(?:add|ldr|str)\s+(?:[xw]\d+),\s+\[?(x\d+),\s+#0x([0-9a-fA-F]+)\]?', line)
+                  m_ref = re.search(r'(?:add|ldr|str)\s+(?:[xwqdsv]\d+),\s+\[?(x\d+),\s+#0x([0-9a-fA-F]+)\]?', line)
                   if m_ref and m_ref.group(1) in pages:
                       va = pages[m_ref.group(1)] + int(m_ref.group(2), 16)
                       cs = read_cstr_at_va(raw, segs, va)
@@ -175,12 +181,12 @@ jobs:
           def a2s(dsc, va):
               p = subprocess.run(['ipsw', 'dyld', 'a2s', dsc, hex(va)], text=True, capture_output=True)
               out = (p.stdout or p.stderr).strip().splitlines()
-              return ' | '.join(out[:3])
+              return ' | '.join(out[:2])
 
           # =====================================================================
-          # PART A: Cryptex1,SystemOS -> dyld_shared_cache_arm64e
+          # PART A: SystemOS dyld_shared_cache_arm64e raw byte scan for 'lzrs'
           # =====================================================================
-          print('=== PART A: SystemOS dyld_shared_cache_arm64e ===', flush=True)
+          print('=== PART A: Raw byte scan for 0x73727a6c (lzrs) across entire dyld_shared_cache ===', flush=True)
           with tempfile.TemporaryDirectory(prefix='fuxi-sysos-') as td:
               td = Path(td)
               sysos_dmg = src.disk_image('Cryptex1,SystemOS')
@@ -195,23 +201,65 @@ jobs:
                       dsc_dir = next(sysos_mp.rglob('dyld_shared_cache_arm64e')).parent
                   dsc = str(dsc_dir / 'dyld_shared_cache_arm64e')
 
+                  # Map all subcache files to VA ranges and scan for b'lzrs' (LE 0x73727a6c) AND b'SerializationContext'
                   maps = []
-                  for f in sorted(dsc_dir.glob('dyld_shared_cache_arm64e*')):
-                      if not f.is_file():
-                          continue
+                  subfiles = sorted(f for f in dsc_dir.glob('dyld_shared_cache_arm64e*') if f.is_file())
+                  lzrs_vas = []
+                  srz_str_vas = []
+                  for f in subfiles:
                       with f.open('rb') as fp:
                           hdr = fp.read(64)
                           if len(hdr) < 24 or not hdr.startswith(b'dyld_v1'):
                               continue
                           moff, mcnt = struct.unpack_from('<II', hdr, 16)
                           fp.seek(moff)
+                          fmaps = []
                           for _ in range(mcnt):
                               m = fp.read(32)
                               if len(m) < 32:
                                   break
                               addr, sz, foff, _, _ = struct.unpack('<QQQII', m)
                               maps.append((addr, addr + sz, f, foff))
+                              fmaps.append((foff, foff + sz, addr))
+                      data = f.read_bytes()
+                      # Find 4-byte aligned b'lzrs' (0x73727a6c) followed by 'glob' (b'bolg') or within AudioObjectPropertyAddress
+                      pos = 0
+                      while True:
+                          idx = data.find(b'lzrs', pos)
+                          if idx < 0:
+                              break
+                          pos = idx + 1
+                          if idx % 4 != 0:
+                              continue
+                          nxt = data[idx+4:idx+12]
+                          # Check if it's an AudioObjectPropertyAddress (mSelector='srzl', mScope='glob'/'inpt'/'outp' or 0x2a2a2a2a)
+                          if nxt[:4] in (b'bolg', b'tpni', b'ptuo', b'****', b'\x00\x00\x00\x00'):
+                              for fo0, fo1, va0 in fmaps:
+                                  if fo0 <= idx < fo1:
+                                      lzrs_vas.append((va0 + (idx - fo0), f.name, nxt.hex()))
+                                      break
+                      pos = 0
+                      while True:
+                          idx = data.find(b'SerializationContext', pos)
+                          if idx < 0:
+                              break
+                          pos = idx + 1
+                          s0 = data.rfind(b'\0', max(0, idx - 80), idx) + 1
+                          s1 = data.find(b'\0', idx, min(len(data), idx + 140))
+                          for fo0, fo1, va0 in fmaps:
+                              if fo0 <= s0 < fo1:
+                                  srz_str_vas.append((va0 + (s0 - fo0), f.name, data[s0:s1].decode('utf-8', 'replace')))
+                                  break
 
+                  print(f'  Found {len(lzrs_vas)} aligned lzrs+scope hits across entire DSC:', flush=True)
+                  for va, fn, nh in lzrs_vas[:40]:
+                      print(f'    {hex(va)} ({fn}) next8={nh} -> {a2s(dsc, va)}', flush=True)
+
+                  print(f'\n  Found {len(srz_str_vas)} SerializationContext strings across entire DSC:', flush=True)
+                  for va, fn, s in srz_str_vas[:40]:
+                      print(f'    {hex(va)} ({fn}): {s[:140]} -> {a2s(dsc, va)}', flush=True)
+
+                  # Also inspect MediaExperience & CoreAudioOrchestration specifically
                   def dsc_read_cstr(va, maxlen=160):
                       for a0, a1, f, fo in maps:
                           if a0 <= va and va + 4 <= a1:
@@ -226,94 +274,61 @@ jobs:
                               return None
                       return None
 
-                  print('\n--- A1. Symbolicate audiomxd[111] frames from 04d947b ---', flush=True)
-                  for label, va in [
-                      ('hot tid=657 pc (t=55s 365ms)', 0x289a39e40),
-                      ('hot tid=657 lr (t=55s 365ms)', 0x2899fbd78),
-                      ('main t=35s pc', 0x237ef8a54),
-                      ('main t=35s lr', 0x1aeb166c4),
-                      ('main t=45s pc', 0x237ef8cd4),
-                      ('main t=45s lr', 0x237efc308),
-                      ('main stack[2]', 0x18063646c),
-                      ('main stack[5]', 0x180affda8),
-                      ('main stack[7]', 0x1804875b8),
-                  ]:
-                      print(f'  {label} ({hex(va)}): {a2s(dsc, va)}', flush=True)
-
-                  print('\n--- A2. Audio/Media frameworks in dyld_shared_cache ---', flush=True)
-                  p_info = subprocess.run(['ipsw', 'dyld', 'info', '-l', dsc], text=True, capture_output=True)
-                  audio_dylibs = []
-                  for line in p_info.stdout.splitlines():
-                      if re.search(r'(MediaExperience|AudioSession|AudioToolbox|CoreAudio|VirtualAudio|MXCore|SystemSound|SoundServer)', line, re.I):
-                          print(f'  {line}', flush=True)
-                          m_path = re.search(r'(/\S+)', line)
-                          if m_path:
-                              audio_dylibs.append(m_path.group(1))
-
-                  print('\n--- A3. Scan Audio/Media dylibs for FourCC srzl (0x73727a6c) & SerializationContext ---', flush=True)
                   ext_dir = td / 'ext'
                   ext_dir.mkdir()
-                  target_names = [
-                      'MediaExperience',
-                      'AudioSessionServer',
-                      'AudioSession',
-                      'CoreAudio',
-                      'AudioToolbox',
-                      'AudioToolboxCore',
-                      'libAudioDSP',
-                      'EmbeddedAcousticRecognition',
-                  ]
-                  picked = []
-                  for dpath in audio_dylibs:
-                      base = Path(dpath).name
-                      if any(base == t or base.startswith(t + '.') for t in target_names):
-                          if dpath not in picked:
-                              picked.append(dpath)
-                  for dpath in picked[:10]:
-                      base = Path(dpath).name
-                      out_bin = ext_dir / base
-                      r = subprocess.run(['ipsw', 'dyld', 'extract', dsc, base, '-o', str(ext_dir)], text=True, capture_output=True)
+                  for base in ('MediaExperience', 'CoreAudio', 'AudioSessionServer', 'CoreAudioOrchestration'):
+                      subprocess.run(['ipsw', 'dyld', 'extract', dsc, base, '-o', str(ext_dir)], text=True, capture_output=True)
                       cands = list(ext_dir.glob(f'{base}*'))
                       if not cands:
-                          print(f'  [extract failed] {base}: {(r.stderr or r.stdout)[:160]}', flush=True)
                           continue
                       bin_path = cands[0]
                       raw = bin_path.read_bytes()
-                      try:
-                          segs = parse_macho_segments(raw)
-                      except Exception as e:
-                          print(f'  [parse failed] {base}: {e}', flush=True)
-                          continue
-                      hits = scan_fourccs(raw, segs, {0x73727a6c: 'srzl'})
-                      str_hits = []
-                      for pat in (b'SerializationContext', b'srzl', b'VirtualAudio', b'Allowing all devices', b'IsSerializationContextValid'):
+                      segs = parse_macho_segments(raw)
+                      # Find all aligned b'lzrs' inside this dylib
+                      tv = {}
+                      pos = 0
+                      while True:
+                          idx = raw.find(b'lzrs', pos)
+                          if idx < 0:
+                              break
+                          pos = idx + 1
+                          if idx % 4 == 0:
+                              va = foff_to_va(segs, idx)
+                              if va:
+                                  tv[va] = f'lzrs_const({raw[idx:idx+12].hex()})'
+                      # Also find key strings in MediaExperience/CoreAudio
+                      for pat in (b'SerializationContext', b'vaemGetVirtualAudioPlugin', b'vaemInitialize', b'Allowing all devices', b'SetPropertyData'):
                           for m in re.finditer(pat, raw):
-                              s0 = raw.rfind(b'\0', max(0, m.start() - 100), m.start()) + 1
-                              s1 = raw.find(b'\0', m.start(), min(len(raw), m.start() + 140))
-                              if s1 < 0:
-                                  s1 = m.end()
-                              s = raw[s0:s1].decode('utf-8', 'replace')
-                              if s not in str_hits:
-                                  str_hits.append(s)
-                      print(f'  [{base}] size={len(raw)} srzl_imm_hits={len(hits)} str_hits={len(str_hits)}', flush=True)
-                      for pc, tag in hits[:12]:
-                          print(f'    FOURCC srzl @ {hex(pc)} -> {a2s(dsc, pc)}', flush=True)
-                      for s in str_hits[:20]:
-                          print(f'    STR: {s[:140]}', flush=True)
-                      if hits:
-                          stubs = parse_stubs(bin_path)
-                          for pc, tag in hits[:6]:
-                              disasm_range(bin_path, raw, segs, stubs, pc - 0x100, pc + 0x100,
-                                           f'{base} srzl @ {hex(pc)} ({a2s(dsc, pc)})', extra_read_cstr=dsc_read_cstr)
+                              s0 = raw.rfind(b'\0', max(0, m.start() - 60), m.start()) + 1
+                              va = foff_to_va(segs, s0)
+                              if va:
+                                  s1 = raw.find(b'\0', m.start(), min(len(raw), m.start() + 120))
+                                  tv[va] = raw[s0:s1].decode('utf-8', 'replace')[:80]
+                      # Also scan for raw 0x73727a6c in any ldr literal or immediate
+                      xrefs = scan_adrp_xrefs(raw, segs, tv) if tv else []
+                      print(f'\n  [{base}] const/str targets={len(tv)} xrefs={len(xrefs)}', flush=True)
+                      for va, desc in list(tv.items())[:20]:
+                          print(f'    TARGET {hex(va)}: {desc}', flush=True)
+                      stubs = parse_stubs(bin_path) if xrefs else {}
+                      for pc, va, desc in xrefs[:15]:
+                          print(f'    XREF {hex(pc)} -> {hex(va)} ({desc}) | {a2s(dsc, pc)}', flush=True)
+                      seen = []
+                      for pc, va, desc in xrefs:
+                          if 'lzrs' in desc or 'Serialization' in desc:
+                              if any(abs(pc - w) < 0x160 for w in seen):
+                                  continue
+                              seen.append(pc)
+                              disasm_range(bin_path, raw, segs, stubs, pc - 0xe0, pc + 0xe0,
+                                           f'{base} {desc[:40]} @ {hex(pc)} ({a2s(dsc, pc)})', extra_read_cstr=dsc_read_cstr)
               finally:
                   subprocess.run(['hdiutil', 'detach', sysos_dev], capture_output=True)
                   if sysos_dmg.is_file():
                       sysos_dmg.unlink()
 
           # =====================================================================
-          # PART B: OS dmg -> audiomxd, VirtualAudio, MediaExperience V57 vs J820
+          # PART B: OS dmg -> locate audiomxd binary, VA SetSerializationContext & +0x70, MediaExperience diffs
           # =====================================================================
-          print('\n=== PART B: OS dmg (audiomxd, VirtualAudio, MediaExperience V57 vs J820) ===', flush=True)
+          print('\n=== PART B: OS dmg ===', flush=True)
           with tempfile.TemporaryDirectory(prefix='fuxi-os-') as td:
               td = Path(td)
               os_dmg = src.disk_image('OS')
@@ -323,54 +338,51 @@ jobs:
               os_mp = td / 'os'
               os_dev = attach_dmg(os_dmg, os_mp)
               try:
-                  print('\n--- B1. /usr/sbin/audiomxd ---', flush=True)
-                  amx = os_mp / 'usr/sbin/audiomxd'
-                  if amx.is_file():
+                  print('\n--- B1. Locate audiomxd & audio binaries on OS dmg ---', flush=True)
+                  for rel in ('usr/sbin', 'usr/libexec', 'System/Library/Frameworks/CoreAudio.framework', 'Library/Audio/Plug-Ins/HAL'):
+                      d = os_mp / rel
+                      if d.is_dir():
+                          for p in sorted(d.iterdir()):
+                              if any(k in p.name.lower() for k in ('audio', 'media', 'mx', 'sound')):
+                                  print(f'  /{rel}/{p.name} (file={p.is_file()})', flush=True)
+                  amx = os_mp / 'usr/libexec/audiomxd'
+                  if not amx.is_file():
+                      hits_amx = list(os_mp.rglob('audiomxd'))
+                      amx = hits_amx[0] if hits_amx else None
+                  if amx and amx.is_file():
+                      print(f'  Found audiomxd at {amx.relative_to(os_mp)} ({amx.stat().st_size} B)', flush=True)
                       print(subprocess.run(['xcrun', 'otool', '-L', str(amx)], text=True, capture_output=True).stdout, flush=True)
                       amx_raw = amx.read_bytes()
-                      amx_segs = parse_macho_segments(amx_raw)
-                      amx_hits = scan_fourccs(amx_raw, amx_segs, {0x73727a6c: 'srzl'})
-                      print(f'  audiomxd size={len(amx_raw)} srzl_hits={amx_hits}', flush=True)
-                      for pat in (b'Serialization', b'VirtualAudio', b'MediaExperience', b'AudioSession', b'srzl', b'MX'):
-                          for m in re.finditer(pat, amx_raw):
-                              s0 = amx_raw.rfind(b'\0', max(0, m.start() - 60), m.start()) + 1
-                              s1 = amx_raw.find(b'\0', m.start(), min(len(amx_raw), m.start() + 120))
-                              print(f'    amx str: {amx_raw[s0:s1].decode("utf-8", "replace")[:140]}', flush=True)
-                      p_nm = subprocess.run(['xcrun', 'nm', '-m', str(amx)], text=True, capture_output=True)
-                      print('  audiomxd nm (first 40):', flush=True)
-                      for l in p_nm.stdout.splitlines()[:40]:
-                          print(f'    {l}', flush=True)
+                      print(f'  audiomxd lzrs count={amx_raw.count(b"lzrs")} srzl count={amx_raw.count(b"srzl")} Serialization count={amx_raw.count(b"Serialization")}', flush=True)
+                      print(subprocess.run(['xcrun', 'nm', '-m', str(amx)], text=True, capture_output=True).stdout[:2000], flush=True)
 
-                  print('\n--- B2. VirtualAudio srzl callers, IsSerializationContextValid gates, sPortManager writers ---', flush=True)
+                  print('\n--- B2. VirtualAudio: +0x70 check (0xb720), SystemSettingsManager vtable (+0x150/+0x158/+0x160), and 0x389d38..0x389fc0 ---', flush=True)
                   va_bin = os_mp / 'Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio'
                   raw = va_bin.read_bytes()
                   segs = parse_macho_segments(raw)
                   stubs = parse_stubs(va_bin)
-                  disasm_range(va_bin, raw, segs, stubs, 0x5920, 0x5988, 'VA SetPropertyData srzl dispatch 0x594c')
-                  disasm_range(va_bin, raw, segs, stubs, 0x6950, 0x6a90, 'VA SetPropertyData srzl body 0x6950..0x6a90')
-                  disasm_range(va_bin, raw, segs, stubs, 0x9eea0, 0x9f280, 'VA VirtualAudio_PlugIn.mm:2953 IsSerializationContextValid')
-                  disasm_range(va_bin, raw, segs, stubs, 0x389fc0, 0x38a120, 'VA SystemSettingsManager_Aspen.cpp:2148 IsSerializationContextValid')
-                  disasm_range(va_bin, raw, segs, stubs, 0x73dc0, 0x73e70, 'VA sPortManager xref 0x73df0')
-                  disasm_range(va_bin, raw, segs, stubs, 0x2da8d0, 0x2da9b0, 'VA sPortManager xref 0x2da90c')
-                  disasm_range(va_bin, raw, segs, stubs, 0x2e6c04, 0x2e6cc0, 'VA HALDeviceManager post-srzl callback 0x2e6c04')
+                  disasm_range(va_bin, raw, segs, stubs, 0xb700, 0xb7b0, 'VA SetPropertyData srzl [x20+0x70]==0 branch 0xb720')
+                  disasm_range(va_bin, raw, segs, stubs, 0x380a08, 0x380ac0, 'VA SystemSettingsManager ctor 0x380a08 (get vtable!)')
+                  # Also disassemble 0x389e80..0x389ffc (caller of SystemSettingsManager_Aspen.cpp:2148)
+                  disasm_range(va_bin, raw, segs, stubs, 0x389e80, 0x389ffc, 'VA SystemSettingsManager 0x389e80..0x389ffc')
+                  # Find where [VirtualAudio_PlugIn + 0x70] is stored in VirtualAudio_PlugIn ctor/init
+                  disasm_range(va_bin, raw, segs, stubs, 0x39cb7c, 0x39cd20, 'VA _New_VirtualAudio_PlugIn 0x39cb7c')
 
-                  print('\n--- B3. MediaExperience V57 vs J820 vs Default plists ---', flush=True)
+                  print('\n--- B3. Full diff of MediaExperience.framework V57 vs J820 plists ---', flush=True)
                   mx_root = os_mp / 'System/Library/PrivateFrameworks/MediaExperience.framework'
-                  for fname in ('CMSessionPresets.plist', 'ResourceList.plist', 'RoutesThatShareVolumes.plist', 'DefaultVolumeCategory.plist', 'VolumeButtonsDefaultBehaviour.plist'):
-                      print(f'\n  >> {fname}:', flush=True)
-                      for model in ('V57', 'J820', 'Default'):
-                          p = mx_root / model / fname
-                          if not p.is_file():
-                              print(f'    {model}: MISSING', flush=True)
-                              continue
-                          data = plistlib.loads(p.read_bytes())
-                          if fname == 'CMSessionPresets.plist' and isinstance(data, dict):
-                              # Check for Thunderbolt / Speaker / Virtual / Port keys
-                              txt = repr(data)
-                              tb = [k for k in data if 'Thunderbolt' in str(k) or 'Speaker' in str(k)]
-                              print(f'    {model}: top_keys={list(data.keys())[:15]} has_Thunderbolt={"Thunderbolt" in txt} has_DisplayPort={"DisplayPort" in txt} has_USB={"USB" in txt} size={len(txt)}', flush=True)
-                          else:
-                              print(f'    {model}: {repr(data)[:600]}', flush=True)
+                  for p in sorted((mx_root / 'V57').iterdir()):
+                      j = mx_root / 'J820' / p.name
+                      if not j.is_file():
+                          print(f'  {p.name}: missing in J820', flush=True)
+                          continue
+                      dv = plistlib.loads(p.read_bytes())
+                      dj = plistlib.loads(j.read_bytes())
+                      if dv != dj:
+                          print(f'  DIFF {p.name}:', flush=True)
+                          print(f'    V57 : {repr(dv)[:400]}', flush=True)
+                          print(f'    J820: {repr(dj)[:400]}', flush=True)
+                      else:
+                          print(f'  SAME {p.name}', flush=True)
               finally:
                   subprocess.run(['hdiutil', 'detach', os_dev], capture_output=True)
                   if os_dmg.is_file():
@@ -380,5 +392,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: v57ap-va-srzl
-          path: /tmp/v57ap-va-srzl.txt
+          name: v57ap-srzl-caller
+          path: /tmp/v57ap-srzl-caller.txt
