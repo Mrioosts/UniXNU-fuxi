@@ -712,7 +712,7 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
             const char p1s[5] = {va_fc(p1, 24), va_fc(p1, 16), va_fc(p1, 8), va_fc(p1, 0), '\0'};
             // Keep each kernel printf well under XNU's 256-byte OS_LOG_BUFFER_MAX_SIZE (<= 240 B payload):
             // a single 49-arg printf hangs inside os_log_with_args() before _doprnt() reaches serial output.
-            char abuf[224], vbuf[224];
+            char abuf[224], vbuf[288];
             snprintf(abuf, sizeof abuf,
                      "[fuxi-audio t=%us] hal_mnt=%d/%d gestalt=%d fixup=%u/%u appsync=%d/%d,%d/%d | stage=%d dsp=%d amps=%#x svc=%d(o=%d m=%d mf=%d) | mic=%d(sl=%#x id=%#x cap=%d/%d pk=%d)",
                      sec, native_audio_hal_stage, native_audio_hal_status,
@@ -726,7 +726,7 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
                      (int)native_mic_capture[0], (int)native_mic_capture[3], (int)native_mic_capture[5]);
             printf("%s\n", abuf);
             snprintf(vbuf, sizeof vbuf,
-                     "[fuxi-audio-va t=%us] hal(ld=%u unk=%u tr=%u wr=%u fr=%u vol=%u/%u clk=%u/%d) | va(st=%u fl=%#x pid=%u aid=%u flt=%u dev=%u pm=%u:%s/%s av=%#x l=%#x)",
+                     "[fuxi-audio-va t=%us] hal(ld=%u unk=%u tr=%u wr=%u fr=%u vol=%u/%u clk=%u/%d) | va(st=%u fl=%#x pid=%u aid=%u flt=%u dev=%u pm=%u:%s/%s av=%#x l=%#x ca=%#x sz=%#x vn=%#x vd=%#x)",
                      sec,
                      dg ? (unsigned)dg->loads : 0u, dg ? (unsigned)dg->count : 0u,
                      tr ? (unsigned)tr->count : 0u, dg ? (unsigned)dg->writes : 0u,
@@ -737,7 +737,9 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
                      dg ? (unsigned)dg->va_pid : 0u, dg ? (unsigned)dg->va_aid : 0u,
                      dg ? (unsigned)dg->va_hdm_filter : 0u, dg ? (unsigned)dg->va_hdm_devs : 0u,
                      dg ? (unsigned)dg->va_pm_ports : 0u, p0s, p1s,
-                     dg ? (unsigned)dg->va_pm_avail : 0u, dg ? (unsigned)dg->va_pm_lists : 0u);
+                     dg ? (unsigned)dg->va_pm_avail : 0u, dg ? (unsigned)dg->va_pm_lists : 0u,
+                     dg ? (unsigned)dg->va_ca_info : 0u, dg ? (unsigned)dg->va_ca_srzl : 0u,
+                     dg ? (unsigned)dg->va_ca_vain : 0u, dg ? (unsigned)dg->va_ca_dev : 0u);
             printf("%s\n", vbuf);
             if (dg) {
                 auto fc = [](uint32_t x, unsigned sh) -> char {

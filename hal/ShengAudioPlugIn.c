@@ -111,9 +111,10 @@ static void setHostClock(void) {
     diag->host_clock = (uint32_t)frequency();
 }
 
-static void sampleVirtualAudio(void) {
-    if (!gControl) return;
+static uint32_t sampleVirtualAudio(ShengAudioDiag **out_diag) {
+    if (!gControl) return 0u;
     ShengAudioDiag *diag = (ShengAudioDiag *)((uint8_t *)gControl + SHENG_AUDIO_DIAG_OFFSET);
+    if (out_diag) *out_diag = diag;
     static const uint8_t kV57VaUuid[16] = {
         0x67, 0x76, 0xa3, 0xc8, 0x2b, 0xff, 0x39, 0x18,
         0x8f, 0xaa, 0x0a, 0x28, 0x40, 0x18, 0xeb, 0x88
@@ -123,7 +124,7 @@ static void sampleVirtualAudio(void) {
         const char *name = _dyld_get_image_name(i);
         if (!name || !strstr(name, "/VirtualAudio.plugin/VirtualAudio")) continue;
         const struct mach_header_64 *hdr = (const struct mach_header_64 *)(const void *)_dyld_get_image_header(i);
-        if (!hdr || hdr->magic != MH_MAGIC_64) {diag->va_state = 1u; return;}
+        if (!hdr || hdr->magic != MH_MAGIC_64) {diag->va_state = 1u; return 0u;}
         const intptr_t slide = _dyld_get_image_vmaddr_slide(i);
         const struct load_command *lc = (const struct load_command *)(hdr + 1);
         int uuid_ok = 0;
@@ -138,7 +139,7 @@ static void sampleVirtualAudio(void) {
                     va_data = (const uint8_t *)(uintptr_t)(seg->vmaddr + (uint64_t)slide);
             }
         }
-        if (!uuid_ok || !va_data) {diag->va_state = 1u; return;}
+        if (!uuid_ok || !va_data) {diag->va_state = 1u; return 0u;}
         const uint8_t virt = *(const volatile uint8_t *)(va_data + 0x4610u);
         const uint8_t virt_g = *(const volatile uint8_t *)(va_data + 0x4618u);
         const uint32_t pid = *(const volatile uint32_t *)(va_data + 0x44d0u);
@@ -151,7 +152,9 @@ static void sampleVirtualAudio(void) {
         const uint64_t pm_ptr = *(const volatile uint64_t *)(va_data + 0x34b8u);
         const uint64_t rtr_ptr = *(const volatile uint64_t *)(va_data + 0x5ec8u);
         const uint64_t def_once = *(const volatile uint64_t *)(va_data + 0xe900u);
+        const uint64_t va_sighup = *(const volatile uint64_t *)(va_data + 0xe928u);
         uint32_t flags = 0;
+        uint32_t va_plugin_id = 0;
         if (virt) flags |= 1u << 0;
         if (virt_g & 1u) flags |= 1u << 1;
         if (pid_g & 1u) flags |= 1u << 2;
@@ -160,31 +163,44 @@ static void sampleVirtualAudio(void) {
         if (def_once == ~(uint64_t)0) flags |= 1u << 5;
         if (rtr_ptr) flags |= 1u << 6;
         if (usb_sup) flags |= 1u << 9;
+        if (va_sighup) flags |= 1u << 14;
         if (rtr_ptr >= 0x100000000ull && rtr_ptr < 0x0001000000000000ull && (rtr_ptr & 7ull) == 0) {
             const uint8_t *rtr = (const uint8_t *)(uintptr_t)rtr_ptr;
             if (*(const volatile uint64_t *)(rtr + 0x1d0u) != 0) flags |= 1u << 7;
         }
         for (uint32_t mi = 0; mi < count; ++mi) {
             const char *mname = _dyld_get_image_name(mi);
-            if (!mname || !strstr(mname, "/MediaExperience.framework/MediaExperience")) continue;
+            if (!mname) continue;
+            const int is_mx = strstr(mname, "/MediaExperience.framework/MediaExperience") != NULL;
+            const int is_at = !is_mx && strstr(mname, "/AudioToolbox.framework/AudioToolbox") != NULL;
+            if (!is_mx && !is_at) continue;
             const struct mach_header_64 *mhdr = (const struct mach_header_64 *)(const void *)_dyld_get_image_header(mi);
-            if (!mhdr || mhdr->magic != MH_MAGIC_64) break;
+            if (!mhdr || mhdr->magic != MH_MAGIC_64) continue;
             const intptr_t mslide = _dyld_get_image_vmaddr_slide(mi);
             const struct load_command *mlc = (const struct load_command *)(mhdr + 1);
             for (uint32_t mc = 0; mc < mhdr->ncmds; ++mc, mlc = (const struct load_command *)((const uint8_t *)mlc + mlc->cmdsize)) {
-                if (mlc->cmd == LC_SEGMENT_64 && mlc->cmdsize >= sizeof(struct segment_command_64)) {
-                    const struct segment_command_64 *mseg = (const struct segment_command_64 *)mlc;
-                    if (!strcmp(mseg->segname, "__DATA")) {
-                        if (mseg->vmaddr <= 0x1e514e78cull && 0x1e514e790ull <= mseg->vmaddr + mseg->vmsize &&
-                            *(const volatile uint32_t *)(uintptr_t)(0x1e514e78cull + (uint64_t)mslide) != 0u)
-                            flags |= 1u << 10;
-                        if (mseg->vmaddr <= 0x1e514bc20ull && 0x1e514bc21ull <= mseg->vmaddr + mseg->vmsize &&
-                            *(const volatile uint8_t *)(uintptr_t)(0x1e514bc20ull + (uint64_t)mslide) != 0u)
-                            flags |= 1u << 11;
+                if (mlc->cmd != LC_SEGMENT_64 || mlc->cmdsize < sizeof(struct segment_command_64)) continue;
+                const struct segment_command_64 *mseg = (const struct segment_command_64 *)mlc;
+                if (is_mx && !strcmp(mseg->segname, "__DATA")) {
+                    if (mseg->vmaddr <= 0x1e514e78cull && 0x1e514e790ull <= mseg->vmaddr + mseg->vmsize) {
+                        va_plugin_id = *(const volatile uint32_t *)(uintptr_t)(0x1e514e78cull + (uint64_t)mslide);
+                        if (va_plugin_id != 0u) flags |= 1u << 10;
                     }
+                    if (mseg->vmaddr <= 0x1e514bc20ull && 0x1e514bc21ull <= mseg->vmaddr + mseg->vmsize &&
+                        *(const volatile uint8_t *)(uintptr_t)(0x1e514bc20ull + (uint64_t)mslide) != 0u)
+                        flags |= 1u << 11;
+                    if (mseg->vmaddr <= 0x1e514e740ull && 0x1e514e748ull <= mseg->vmaddr + mseg->vmsize &&
+                        *(const volatile uint64_t *)(uintptr_t)(0x1e514e740ull + (uint64_t)mslide) != 0u)
+                        flags |= 1u << 12;
+                    if (mseg->vmaddr <= 0x1e514e720ull && 0x1e514e728ull <= mseg->vmaddr + mseg->vmsize &&
+                        *(const volatile uint64_t *)(uintptr_t)(0x1e514e720ull + (uint64_t)mslide) != 0u)
+                        flags |= 1u << 15;
+                } else if (is_at) {
+                    if (mseg->vmaddr <= 0x1e78e23d5ull && 0x1e78e23d6ull <= mseg->vmaddr + mseg->vmsize &&
+                        *(const volatile uint8_t *)(uintptr_t)(0x1e78e23d5ull + (uint64_t)mslide) != 0u)
+                        flags |= 1u << 13;
                 }
             }
-            break;
         }
         uint32_t pm_ports = 0, pm_p0 = 0, pm_p1 = 0, pm_avail = 0, pm_lists = 0;
         if (pm_ptr >= 0x100000000ull && pm_ptr < 0x0001000000000000ull && (pm_ptr & 7ull) == 0) {
@@ -242,17 +258,91 @@ static void sampleVirtualAudio(void) {
         diag->va_pm_avail = pm_avail;
         diag->va_pm_lists = pm_lists;
         diag->va_state = 2u;
-        return;
+        return va_plugin_id;
     }
+    return 0u;
+}
+
+static void probeCoreAudioSrzl(uint32_t va_plugin_id, ShengAudioDiag *diag) {
+    if (!va_plugin_id || !diag) return;
+    typedef Boolean (*HasPropFn)(AudioObjectID, const AudioObjectPropertyAddress *);
+    typedef OSStatus (*SettableFn)(AudioObjectID, const AudioObjectPropertyAddress *, Boolean *);
+    typedef OSStatus (*SizeFn)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32 *);
+    typedef OSStatus (*GetFn)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32 *, void *);
+    HasPropFn fnHas = (HasPropFn)dlsym(RTLD_DEFAULT, "AudioObjectHasProperty");
+    SettableFn fnSet = (SettableFn)dlsym(RTLD_DEFAULT, "AudioObjectIsPropertySettable");
+    SizeFn fnSize = (SizeFn)dlsym(RTLD_DEFAULT, "AudioObjectGetPropertyDataSize");
+    GetFn fnGet = (GetFn)dlsym(RTLD_DEFAULT, "AudioObjectGetPropertyData");
+    if (!fnHas || !fnSet || !fnSize || !fnGet) return;
+
+    uint32_t info = va_plugin_id & 0xffu;
+    const AudioObjectPropertyAddress aDevs = { 'dev#', kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    UInt32 sysDevsSz = 0;
+    if (fnSize(1u, &aDevs, 0, NULL, &sysDevsSz) == 0) info |= ((sysDevsSz / 4u) & 0xffu) << 8;
+
+    const AudioObjectPropertyAddress aCust = { 'cust', kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    if (fnHas(va_plugin_id, &aCust)) {
+        info |= 1u << 27;
+        UInt32 custSz = 0;
+        if (fnSize(va_plugin_id, &aCust, 0, NULL, &custSz) == 0) info |= ((custSz / 12u) & 0xffu) << 16;
+    }
+
+    const AudioObjectPropertyAddress aSrzl = { 'srzl', kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    uint32_t srzlRes = 0xdead0001u;
+    if (fnHas(va_plugin_id, &aSrzl)) {
+        info |= 1u << 24;
+        Boolean settable = 0;
+        OSStatus st = fnSet(va_plugin_id, &aSrzl, &settable);
+        if (st == 0 && settable) info |= 1u << 25;
+        UInt32 ssz = 0;
+        OSStatus szErr = fnSize(va_plugin_id, &aSrzl, 0, NULL, &ssz);
+        if (st != 0) srzlRes = (uint32_t)st;
+        else if (szErr != 0) srzlRes = (uint32_t)szErr;
+        else srzlRes = ssz;
+    }
+
+    const AudioObjectPropertyAddress aVain = { 'vain', kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    uint32_t vainRes = 0xdead0002u;
+    if (fnHas(va_plugin_id, &aVain)) {
+        info |= 1u << 26;
+        UInt32 vval = 0x55aa55aau, vsz = sizeof(vval);
+        OSStatus verr = fnGet(va_plugin_id, &aVain, 0, NULL, &vsz, &vval);
+        vainRes = (verr == 0) ? vval : (uint32_t)verr;
+    }
+
+    uint32_t vaDevsN = 0;
+    UInt32 vaDevsSz = 0;
+    if (fnSize(va_plugin_id, &aDevs, 0, NULL, &vaDevsSz) == 0) vaDevsN = vaDevsSz / 4u;
+
+    AudioObjectID defVad = 0;
+    CFStringRef defUid = CFSTR("VirtualAudioDevice_Default");
+    struct {
+        void *inData;
+        UInt32 inSize;
+        UInt32 pad0;
+        void *outData;
+        UInt32 outSize;
+        UInt32 pad1;
+    } xlat = { &defUid, (UInt32)sizeof(defUid), 0u, &defVad, (UInt32)sizeof(defVad), 0u };
+    UInt32 xsz = (UInt32)sizeof(xlat);
+    const AudioObjectPropertyAddress aDuid = { 'duid', kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    (void)fnGet(1u, &aDuid, 0, NULL, &xsz, &xlat);
+
+    diag->va_ca_info = info;
+    diag->va_ca_srzl = srzlRes;
+    diag->va_ca_vain = vainRes;
+    diag->va_ca_dev = (defVad & 0xffffu) | ((vaDevsN & 0xffffu) << 16);
 }
 
 static void *vaProbeThread(void *unused) {
     (void)unused;
     for (unsigned i = 0; i < 60u; ++i) {
         usleep(3000000);
+        ShengAudioDiag *diag = NULL;
         pthread_mutex_lock(&gLock);
-        sampleVirtualAudio();
+        const uint32_t va_plugin_id = sampleVirtualAudio(&diag);
         pthread_mutex_unlock(&gLock);
+        if (va_plugin_id && diag) probeCoreAudioSrzl(va_plugin_id, diag);
     }
     return NULL;
 }

@@ -87,6 +87,10 @@ typedef struct {
     volatile uint32_t va_pm_p1;                   /* second non-pnull (or second) port 4CC in sPortManager->mPorts */
     volatile uint32_t va_pm_avail;                /* [15:0]=port avail mask, [23:16]=dev0 mPorts, [31:24]=dev1 mPorts */
     volatile uint32_t va_pm_lists;                /* packed sPortManager list/map sizes: +168 | +208<<8 | +220<<16 | +258<<24 */
+    volatile uint32_t va_ca_info;                 /* [7:0]=vaPlugInID [15:8]=sysDevs [23:16]=custN [24]=hasSrzl [25]=setSrzl [26]=hasVain [27]=hasCust */
+    volatile uint32_t va_ca_srzl;                 /* 'srzl' size (16) or exact CoreAudio OSStatus error */
+    volatile uint32_t va_ca_vain;                 /* 'vain' value (0=Initialized, 1=NotInit) or exact CoreAudio OSStatus error */
+    volatile uint32_t va_ca_dev;                  /* [15:0]=defaultVADID ('duid') [31:16]=vaPlugIn 'dev#' count */
 } ShengAudioDiag;
 #if defined(__cplusplus)
 static_assert(sizeof(ShengAudioDiag) <= 512u, "ShengAudioDiag overlaps ShengAudioTrace");
