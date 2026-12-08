@@ -248,13 +248,11 @@ jobs:
                               hi = mid - 1
                       return f'{best[1]}+{hex(va - best[0])}'
 
-                  # A1. Find stub address(es) for _MediaServerCMSessionOneTimeInitialization and all BL callers!
-                  ot_stubs = [a for a, n in at_stubs.items() if 'MediaServerCMSessionOneTimeInitialization' in n]
-                  print(f'  AudioToolbox stubs for MediaServerCMSessionOneTimeInitialization: {[hex(a) for a in ot_stubs]}', flush=True)
-                  # Also check branch islands/direct calls to 0x1ae9cb3f8!
-                  targets = set(ot_stubs) | {0x1ae9cb3f8}
-                  # Scan AudioToolbox __text for BL/B to targets or to stubs that jump to 0x1ae9cb3f8
-                  callers = []
+                  # A1. Find callers of _MediaServerCMSessionOneTimeInitialization (0x1ae9cb3f8) in AudioToolbox
+                  # (decode direct BL, branch-island B, and shared-cache ADRP+ADD/LDR stub targets in pure Python — fast!)
+                  text_lo = min(a for seg, sect, a, sz, _ in at_secs if seg == '__TEXT' and sect == '__text')
+                  text_hi = max(a + sz for seg, sect, a, sz, _ in at_secs if seg == '__TEXT' and sect == '__text')
+                  ext_callers = {}
                   for seg, sect, addr, size, foff in at_secs:
                       if seg == '__TEXT' and sect == '__text':
                           data = at_raw[foff:foff+size]
@@ -266,15 +264,63 @@ jobs:
                                       imm -= (1 << 26)
                                   pc = addr + off
                                   tgt = pc + (imm << 2)
-                                  if tgt in targets:
-                                      callers.append((pc, tgt))
-                  print(f'  Direct callers in AudioToolbox ({len(callers)}): {[(hex(pc), func_for(pc), hex(t)) for pc, t in callers]}', flush=True)
+                                  if tgt < text_lo or tgt >= text_hi:
+                                      ext_callers.setdefault(tgt, []).append(pc)
 
-                  # Also check ipsw dyld xref on MediaServerCMSessionOneTimeInitialization in AudioToolbox
-                  p_xr = subprocess.run(['ipsw', 'dyld', 'xref', dsc, '0x1ae9cb3f8', '--image', 'AudioToolbox'],
-                                        text=True, capture_output=True)
-                  print('  ipsw dyld xref AudioToolbox -> 0x1ae9cb3f8:', flush=True)
-                  print((p_xr.stdout or p_xr.stderr)[:2000], flush=True)
+                  def resolve_dsc_stub(va):
+                      b = dsc_read_bytes(va, 16)
+                      if not b or len(b) < 12:
+                          return None
+                      i0, i1, i2 = struct.unpack_from('<III', b, 0)
+                      # Case 1: direct B rel26 branch island
+                      if (i0 & 0xfc000000) == 0x14000000:
+                          imm = i0 & 0x3ffffff
+                          if imm & (1 << 25):
+                              imm -= (1 << 26)
+                          return va + (imm << 2)
+                      # Case 2: ADRP x16/x17 + ADD/LDR x16/x17
+                      if (i0 & 0x9f000000) == 0x90000000:
+                          immlo = (i0 >> 29) & 3
+                          immhi = (i0 >> 5) & 0x7ffff
+                          imm = (immhi << 2) | immlo
+                          if imm & (1 << 20):
+                              imm -= (1 << 21)
+                          page = (va & ~0xfff) + (imm << 12)
+                          if (i1 & 0xff800000) == 0x91000000:  # add imm
+                              imm12 = (i1 >> 10) & 0xfff
+                              target = page + imm12
+                              # If i2 is ldr x16, [x16] -> deref pointer
+                              if (i2 & 0xffc00000) == 0xf9400000:
+                                  pb = dsc_read_bytes(target, 8)
+                                  if pb:
+                                      q = struct.unpack('<Q', pb)[0]
+                                      return 0x180000000 + (q & 0xffffffff)
+                              return target
+                          elif (i1 & 0xffc00000) == 0xf9400000:  # ldr x16, [x16, #imm]
+                              imm12 = ((i1 >> 10) & 0xfff) << 3
+                              pb = dsc_read_bytes(page + imm12, 8)
+                              if pb:
+                                  q = struct.unpack('<Q', pb)[0]
+                                  return 0x180000000 + (q & 0xffffffff)
+                      return None
+
+                  callers = []
+                  for tgt, pcs in ext_callers.items():
+                      final = tgt if tgt == 0x1ae9cb3f8 else resolve_dsc_stub(tgt)
+                      if final == 0x1ae9cb3f8 or (final and resolve_dsc_stub(final) == 0x1ae9cb3f8):
+                          for pc in pcs:
+                              callers.append((pc, tgt))
+                  print(f'  External targets scanned: {len(ext_callers)}, OneTimeInit callers ({len(callers)}): {[(hex(pc), func_for(pc), hex(t)) for pc, t in callers]}', flush=True)
+
+                  # Also check if any AudioToolbox stub jumps into MediaExperience (0x1ae7fb000..0x1aeb00000)
+                  mx_calls = []
+                  for tgt, pcs in ext_callers.items():
+                      final = tgt if 0x1ae7fb000 <= tgt < 0x1aeb00000 else resolve_dsc_stub(tgt)
+                      if final and 0x1ae7fb000 <= final < 0x1aeb00000:
+                          mx_calls.append((final, tgt, [(hex(pc), func_for(pc)) for pc in pcs[:3]]))
+                  print(f'  AudioToolbox -> MediaExperience calls ({len(mx_calls)}):', flush=True)
+                  for final, tgt, plist in sorted(mx_calls)[:30]:
+                      print(f'    MX {hex(final)} (via {hex(tgt)}): {plist}', flush=True)
 
                   for pc, _ in callers[:4]:
                       disasm_range(at_bin, at_raw, at_segs, at_stubs, pc - 0xe0, pc + 0x40,
