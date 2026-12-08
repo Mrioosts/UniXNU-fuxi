@@ -27,11 +27,11 @@ jobs:
       - name: tools
         run: |
           brew install blacktop/tap/ipsw
-      - name: inspect VA DeferredInitialization tail, mRoutingManager, vain block, def_once block, New_VirtualAudio_PlugIn, and MediaExperience FeatureFlags
+      - name: inspect VA stubs, actuator wait gate, initial route error branches, SetPropertyData prologue, and mRoutingManager
         working-directory: UniXNU-fuxi
         run: |
           set -o pipefail
-          python3 -u - <<'PY' 2>&1 | tee /tmp/v57ap-va-definit.txt
+          python3 -u - <<'PY' 2>&1 | tee /tmp/v57ap-va-definit-detail.txt
           import plistlib, re, struct, subprocess, sys, tempfile
           from pathlib import Path
 
@@ -89,22 +89,29 @@ jobs:
                   return s.decode('ascii')
               return None
 
-          def parse_stubs(binary):
+          def parse_stubs_fixed(binary):
               stubs = {}
+              p = subprocess.run(['xcrun', 'otool', '-Iv', str(binary)], text=True, capture_output=True)
+              for line in p.stdout.splitlines():
+                  m = re.match(r'^0x([0-9a-fA-F]+)\s+\d+\s+(\S+)', line.strip())
+                  if m:
+                      stubs[int(m.group(1), 16)] = m.group(2)
+              # Also check objdump --macho --indirect-symbols or otool -tvV __auth_stubs where header precedes addr
               for sec in ('__auth_stubs', '__stubs'):
-                  p = subprocess.run(['xcrun', 'otool', '-tvV', '-s', '__TEXT', sec, str(binary)],
-                                     text=True, capture_output=True)
-                  cur = None
-                  for line in p.stdout.splitlines():
-                      m1 = re.match(r'^([0-9a-fA-F]{16})\s', line)
-                      if m1:
-                          cur = int(m1.group(1), 16)
-                      m2 = re.search(r'symbol stub for:\s+(\S+)', line)
-                      if m2 and cur is not None:
-                          stubs[cur] = m2.group(1)
+                  p2 = subprocess.run(['xcrun', 'otool', '-tvV', '-s', '__TEXT', sec, str(binary)],
+                                      text=True, capture_output=True)
+                  pending_sym = None
+                  for line in p2.stdout.splitlines():
+                      ms = re.search(r'symbol stub for:\s+(\S+)', line)
+                      if ms:
+                          pending_sym = ms.group(1)
+                      ma = re.match(r'^([0-9a-fA-F]{16})\s', line)
+                      if ma and pending_sym:
+                          stubs[int(ma.group(1), 16)] = pending_sym
+                          pending_sym = None
               return stubs
 
-          def disasm_range(binary, raw, segs, stubs, start_va, stop_va, title, summary_only=False):
+          def disasm_range(binary, raw, segs, stubs, start_va, stop_va, title):
               print(f'\n--- DISASM {title} ({hex(start_va)}..{hex(stop_va)}) ---', flush=True)
               p = subprocess.run([
                   'xcrun', 'objdump', '--disassemble',
@@ -125,19 +132,12 @@ jobs:
                           note = f'  ;; {hex(va)} "{cs[:120]}"'
                       elif 0x750000 <= va < 0x770000:
                           note = f'  ;; DATA {hex(va)}'
-                  m_bl = re.search(r'\bbl\s+0x([0-9a-fA-F]+)', line)
+                  m_bl = re.search(r'\b(?:bl|b)\s+0x([0-9a-fA-F]+)', line)
                   if m_bl:
                       tgt = int(m_bl.group(1), 16)
                       if tgt in stubs:
                           note += f'  ;; STUB {stubs[tgt]}'
-                  out = line + note
-                  if not summary_only:
-                      print(out, flush=True)
-                  else:
-                      if ('  ;; ' in out or '#0x6c]' in out or '#0x70]' in out or '#0x68]' in out
-                              or '\tbl\t' in out or '\tblraa\t' in out or '\tretab' in out
-                              or 'cbz\t' in out or 'cbnz\t' in out or 'b.ne\t' in out or 'b.eq\t' in out):
-                          print(out, flush=True)
+                  print(line + note, flush=True)
 
           with tempfile.TemporaryDirectory(prefix='fuxi-os-') as td:
               td = Path(td)
@@ -148,71 +148,32 @@ jobs:
               os_mp = td / 'os'
               os_dev = attach_dmg(os_dmg, os_mp)
               try:
-                  # 1. Check MediaExperience FeatureFlags (startup_sequence_change)
-                  print('=== 1. FeatureFlags for startup_sequence_change ===', flush=True)
-                  ff_dir = os_mp / 'System/Library/FeatureFlags/Domain'
-                  if ff_dir.is_dir():
-                      for fp in sorted(ff_dir.glob('*')):
-                          try:
-                              b = fp.read_bytes()
-                              if b'startup_sequence_change' in b or 'MediaExperience' in fp.name:
-                                  print(f'  FILE: {fp.name}', flush=True)
-                                  pl = plistlib.loads(b)
-                                  for k, v in pl.items():
-                                      if 'startup' in k.lower() or 'audio' in k.lower() or 'va' in k.lower():
-                                          print(f'    {k}: {v}', flush=True)
-                          except Exception as e:
-                              print(f'  ERR {fp.name}: {e}', flush=True)
-
-                  # 2. Check VirtualAudio.plugin Info.plist
-                  print('\n=== 2. VirtualAudio.plugin Info.plist ===', flush=True)
-                  va_plist = os_mp / 'Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/Info.plist'
-                  if va_plist.is_file():
-                      pl = plistlib.loads(va_plist.read_bytes())
-                      for k in ('CFBundleIdentifier', 'CFBundleName', 'CFPlugInFactories'):
-                          print(f'  {k}: {pl.get(k)!r}', flush=True)
-
                   va_bin = os_mp / 'Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio'
                   raw = va_bin.read_bytes()
                   segs = parse_macho_segments(raw)
-                  stubs = parse_stubs(va_bin)
+                  stubs = parse_stubs_fixed(va_bin)
+                  print(f'=== Parsed {len(stubs)} stubs ===', flush=True)
+                  for a in (0x55f6ac, 0x55f6cc, 0x55f95c, 0x55f96c, 0x56023c, 0x561080):
+                      print(f'  stub {hex(a)} -> {stubs.get(a, "?")}', flush=True)
 
-                  # 3. _New_VirtualAudio_PlugIn head (find plugin singleton global in __DATA!)
-                  disasm_range(va_bin, raw, segs, stubs, 0x39cb7c, 0x39ce20, 'VA _New_VirtualAudio_PlugIn')
+                  # 1. Actuator wait gate (0x3b14b0..0x3b1520)
+                  disasm_range(va_bin, raw, segs, stubs, 0x3b14b0, 0x3b1520, 'VA DeferredInit actuator wait gate')
 
-                  # 4. vain queue block (0x3a81b0) and def_once callback (0x3b43c4)
-                  disasm_range(va_bin, raw, segs, stubs, 0x3a81b0, 0x3a8260, 'VA vain queue block (0x3a81b0)')
-                  disasm_range(va_bin, raw, segs, stubs, 0x3b43c4, 0x3b4520, 'VA def_once callback (0x3b43c4)')
+                  # 2. Initial route configuration & branch checks (0x3b1d30..0x3b1e60)
+                  disasm_range(va_bin, raw, segs, stubs, 0x3b1d30, 0x3b1e60, 'VA DeferredInit initial route config')
 
-                  # 5. Summary of entire DeferredInitialization (0x3b0f40..0x3b2c00)
-                  disasm_range(va_bin, raw, segs, stubs, 0x3b0f40, 0x3b2c00,
-                               'VA DeferredInitialization summary (0x3b0f40..0x3b2c00)', summary_only=True)
+                  # 3. Error / cold tails after retab (0x3b2b08..0x3b2f60)
+                  disasm_range(va_bin, raw, segs, stubs, 0x3b2b08, 0x3b2f60, 'VA DeferredInit cold/error tails')
 
-                  # 6. Exact full disassembly around DeferredInitialization end & mDeferredInitializationState=2 / mRoutingManager
-                  # Find every store to #0x6c or #0x70 in 0x3b0988..0x3b2c00 and disassemble +/-0x80 around each!
-                  p_all = subprocess.run([
-                      'xcrun', 'objdump', '--disassemble',
-                      '--start-address=0x3b0f40', '--stop-address=0x3b2c00',
-                      str(va_bin),
-                  ], text=True, capture_output=True)
-                  interesting = []
-                  for line in p_all.stdout.splitlines():
-                      if re.search(r'\b(?:str|stur|stp)\b.*#0x(?:68|6c|70)\]', line):
-                          m = re.match(r'\s*([0-9a-fA-F]+):', line)
-                          if m:
-                              interesting.append((int(m.group(1), 16), line.strip()))
-                  print(f'\n=== 6. Stores to +0x68/+0x6c/+0x70 in DeferredInitialization ({len(interesting)}) ===', flush=True)
-                  for pc, txt in interesting:
-                      print(f'  {hex(pc)}: {txt}', flush=True)
-                  for pc, _ in interesting[:8]:
-                      disasm_range(va_bin, raw, segs, stubs, pc - 0x60, pc + 0xa0, f'VA DeferredInit store @ {hex(pc)}')
+                  # 4. SetPropertyData prologue (find function start before 0x5380 -> 0x4f80..0x5180)
+                  disasm_range(va_bin, raw, segs, stubs, 0x4f80, 0x51a0, 'VA SetPropertyData prologue (0x4f80..0x51a0)')
 
-                  # 7. Also check 0x3b1560..0x3b1700 (branch target of 0x3b0a7c!) and 0x3b2900..0x3b2b50 (function epilogue)
-                  disasm_range(va_bin, raw, segs, stubs, 0x3b1560, 0x3b16c0, 'VA DeferredInit 0x3b156c branch')
-                  disasm_range(va_bin, raw, segs, stubs, 0x3b2900, 0x3b2b50, 'VA DeferredInit epilogue 0x3b2900..0x3b2b50')
+                  # 5. mRoutingManager creation in DeferredInit (0x3b1320..0x3b1460) and helper 0x3adb44
+                  disasm_range(va_bin, raw, segs, stubs, 0x3b1320, 0x3b1460, 'VA DeferredInit RoutingManager creation')
+                  disasm_range(va_bin, raw, segs, stubs, 0x3adb44, 0x3adbd0, 'VA 0x3adb44 helper')
 
-                  # 8. Also check SetPropertyData prologue (find start before 0x594c -> 0x5200..0x5580)
-                  disasm_range(va_bin, raw, segs, stubs, 0x5380, 0x5520, 'VA SetPropertyData prologue')
+                  # 6. Also check 0x39ce20..0x39d020 (rest of _New_VirtualAudio_PlugIn) for singleton global
+                  disasm_range(va_bin, raw, segs, stubs, 0x39ce20, 0x39d020, 'VA _New_VirtualAudio_PlugIn tail')
               finally:
                   subprocess.run(['hdiutil', 'detach', os_dev], capture_output=True)
                   if os_dmg.is_file():
@@ -222,5 +183,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: v57ap-va-definit
-          path: /tmp/v57ap-va-definit.txt
+          name: v57ap-va-definit-detail
+          path: /tmp/v57ap-va-definit-detail.txt
