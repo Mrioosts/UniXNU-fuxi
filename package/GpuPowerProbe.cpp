@@ -1928,8 +1928,8 @@ void gpuDcvsThread(void *, wait_result_t) {
     unsigned spanAt = 0, keptAt = 0, spanActive = 0;
     uint32_t seen = 0, seenBusy = 0, seenFaint = 0, seenRing = 0, longestUs = 0, longestMHz = 0;
     uint64_t boostAbs = 0, touchEnd = 0, wakeEnd = 0, wakeAbs = 0;
-    nanoseconds_to_absolutetime((uint64_t)bootArg("gpu-dcvs-boost-ms", 300) * 1000000, &boostAbs);
-    nanoseconds_to_absolutetime(50000000ull, &wakeAbs);
+    nanoseconds_to_absolutetime((uint64_t)bootArg("gpu-dcvs-boost-ms", 600) * 1000000, &boostAbs);
+    nanoseconds_to_absolutetime(150000000ull, &wakeAbs);
     uint32_t touches = &native_hid_input_events ? native_hid_input_events[6] : 0;
     bool idle = false, idlePoll = false;
     const bool tracePerf=bootArg("gpu-perf",0)==1;unsigned perfTick=0;
@@ -2001,10 +2001,10 @@ void gpuDcvsThread(void *, wait_result_t) {
         } else {
             uint64_t quiet = 0;
             absolutetime_to_nanoseconds(t - idleSince, &quiet);
-            if (quiet >= 80000000ull) {want = floor;reason = 4;rested = true;}
+            if (quiet >= 200000000ull) {want = floor;reason = 4;rested = true;}
         }
         if (active) idleSince = t;
-        // Idle only after those 80 ms: one empty window at the floor is the gap between two light frames, not a rest, and the wake boost
+        // Idle only after those 200 ms: one empty window at the floor is the gap between two light frames, not a rest, and the wake boost
         // after it took the level to the top about once a second with the GPU under 1 % busy (run54: 96 % of the time above the floor).
         if (rested && !idle) native_gpu_dcvs_windows[6] = native_gpu_dcvs_windows[6] + 1;
         if (rested) idle = true;

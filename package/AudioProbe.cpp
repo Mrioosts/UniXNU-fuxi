@@ -177,6 +177,7 @@ struct Audio {
     ShengAudioControl *ctl;
     int16_t *out;
     volatile uint32_t want;            // ShengAudioOutputRunning / ShengAudioInputRunning as the plug-in asks
+    volatile uint32_t reqSeq;          // incremented on every sheng_audio_request() to wake serve() immediately
     volatile uint32_t serving;         // the service accepts requests
     bool running, statusRead, tone;
     uint64_t next, done, first;        // playback periods: next to send, returned so far, the first of this run (all absolute)
@@ -208,8 +209,8 @@ void dspReceive(void *, const uint8_t *data, uint32_t length) {
     IOSimpleLockUnlock(gAudio.ringLock);
     IOLockWakeup(gAudio.lock, &gAudio.ringCount, false);
 }
-// The next answer, waiting up to ms; false on timeout.
-bool nextAnswer(ArAnswer &a, uint32_t ms) {
+// The next answer, waiting up to ms; false on timeout (or immediately when seenReq changes in serve()).
+bool nextAnswer(ArAnswer &a, uint32_t ms, const uint32_t *seenReq = nullptr) {
     const uint64_t end = nowMs() + ms;
     for (;;) {
         uint8_t data[kMessage];
@@ -229,13 +230,16 @@ bool nextAnswer(ArAnswer &a, uint32_t ms) {
             native_audio_stats[12] = (int32_t)a.opcode;
             return true;
         }
+        if (seenReq && __atomic_load_n(&gAudio.reqSeq, __ATOMIC_ACQUIRE) != *seenReq) return false;
         const uint64_t now = nowMs();
         if (now >= end) return false;
         uint64_t deadline;
         clock_interval_to_deadline((uint32_t)(end - now), kMillisecondScale, &deadline);
         IOLockLock(gAudio.lock);
-        if (!gAudio.ringCount) IOLockSleepDeadline(gAudio.lock, &gAudio.ringCount, deadline, THREAD_UNINT);
+        if (!gAudio.ringCount && (!seenReq || __atomic_load_n(&gAudio.reqSeq, __ATOMIC_ACQUIRE) == *seenReq))
+            IOLockSleepDeadline(gAudio.lock, &gAudio.ringCount, deadline, THREAD_UNINT);
         IOLockUnlock(gAudio.lock);
+        if (seenReq && __atomic_load_n(&gAudio.reqSeq, __ATOMIC_ACQUIRE) != *seenReq) return false;
     }
 }
 bool send(const uint8_t *packet, uint32_t length) {return length && sheng_adsp_send(gAudio.channel, packet, length) == 0;}
@@ -694,8 +698,8 @@ void startOutput() {
     // The DSP plays the first period at once, so it is the period of the timeline that plays now; the ones queued behind it follow in
     // order. (i533 labelled it kLeadFrames later, so every period was taken before the audio server wrote it: gaps, stutter and pops.)
     ShengAudioControl *c = gAudio.ctl;
-    // The plug-in adds each IO context's mix to the ring, so frames left from the last run must not be in it.
-    if (!gAudio.tone) memset(gAudio.out, 0, kRingFrames * kChannels * 2);
+    // The ring is cleared on init, after each consumed period in submit(), and in stopOutput(),
+    // so do not wipe gAudio.out here (clearing on start raced with audiomxd writing short UI clicks).
     gAudio.next = gAudio.done = gAudio.first = (framesNow() + kPeriodFrames - 1) / kPeriodFrames;
     c->out_frames = 0;
     gAudio.inFlight = 0;
@@ -711,6 +715,7 @@ void stopOutput() {
     gAudio.running = false;
     graphs(AR_OP_GRAPH_STOP);
     powerDownAmps();
+    if (!gAudio.tone) memset(gAudio.out, 0, kRingFrames * kChannels * 2);
     __atomic_and_fetch(&gAudio.ctl->state, ~ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
     native_audio_stats[14] = native_audio_stats[14] + (1 << 16);
 }
@@ -804,6 +809,7 @@ void handle(const ArAnswer &a) {
 void serve(uint32_t ms) {
     const uint64_t end = ms ? nowMs() + ms : 0;
     for (;;) {
+        const uint32_t seenReq = __atomic_load_n(&gAudio.reqSeq, __ATOMIC_ACQUIRE);
         const uint32_t want = __atomic_load_n(&gAudio.want, __ATOMIC_ACQUIRE);
         if (!ms) {
             // The path stays up kKeepMs after the plug-in stops: the amplifiers' power-up would cut the start of the next sound.
@@ -814,7 +820,7 @@ void serve(uint32_t ms) {
             if (!(want & ShengAudioInputRunning) && gAudio.capturing) stopInput();
         }
         ArAnswer a;
-        if (nextAnswer(a, gAudio.running || gAudio.capturing ? 100 : 1000)) handle(a);
+        if (nextAnswer(a, gAudio.running || gAudio.capturing ? 100 : 1000, ms ? nullptr : &seenReq)) handle(a);
         if (end && nowMs() >= end) return;
     }
 }
@@ -1328,7 +1334,22 @@ extern "C" int sheng_audio_request(uint32_t selector) {
     case ShengAudioStopInput: __atomic_and_fetch(&gAudio.want, ~ShengAudioInputRunning, __ATOMIC_ACQ_REL); break;
     default: return -1;
     }
+    __atomic_fetch_add(&gAudio.reqSeq, 1u, __ATOMIC_ACQ_REL);
+    IOLockLock(gAudio.lock);
     IOLockWakeup(gAudio.lock, &gAudio.ringCount, false);
+    IOLockUnlock(gAudio.lock);
+    // Wait synchronously (bounded 200 ms) for cold output/input bring-up so StartIO returns with
+    // amps and DSP graphs already live and the first short UI click or capture frame is not lost.
+    if (__atomic_load_n(&gAudio.serving, __ATOMIC_ACQUIRE)) {
+        const uint32_t waitBit = (selector == ShengAudioStartOutput) ? ShengAudioOutputRunning :
+                                 (selector == ShengAudioStartInput && gAudio.micReady) ? ShengAudioInputRunning : 0u;
+        if (waitBit) {
+            for (unsigned i = 0; i < 40u; ++i) {
+                if (__atomic_load_n(&gAudio.ctl->state, __ATOMIC_ACQUIRE) & waitBit) break;
+                IOSleep(5);
+            }
+        }
+    }
     return 0;
 }
 
