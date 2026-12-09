@@ -4,9 +4,8 @@
 // The unified log is not persisted on this port, so its history cannot be read; the live stream can (what `log stream` uses:
 // LoggingSupport's os_activity_stream). This daemon follows it and keeps the messages of the processes behind Apple's online
 // services (App Store, accounts, FairPlay, activation, push, attestation, weather, location, trust), and prints them:
-//   - to stdout, which the launchd job hands to /dev/console: the serial capture carries them as "FXLOG" lines (rate limited,
-//     the console is a slow line; errors and faults go first);
-//   - to /private/var/db/fuxi-logdump.log (capped), for a later look.
+//   - to stdout, which the launchd job hands to /dev/console: the serial capture carries only critical/error/fault "FXLOG"
+//     lines (rate limited, no disk writes, INFO/DEBUG omitted to keep boot overhead minimal).
 // Optional: /private/var/ngpu/etc/logdump/processes.txt, one process name (or path part) per line, replaces the built-in list.
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
@@ -37,13 +36,10 @@ typedef bool (^fx_stream_block)(fx_stream_entry *entry, int error);
 
 static const char *const kDefaultProcesses[] = {
     "audiomxd", "VirtualAudio", "mediaserverd",
-    "hapticd", "mediaplaybackd", "AudioConverterService", "VoiceMemos", "voicememod",
+    "hapticd", "mediaplaybackd", "AudioConverterService", "voicememod",
 };
 static char gProcesses[64][48];
 static unsigned gProcessCount;
-static FILE *gFile;
-static size_t gFileBytes;
-static const size_t kFileCap = 4u << 20;
 
 static void loadProcesses(void)
 {
@@ -162,64 +158,41 @@ int main(void)
         if (console >= 0) {dup2(console, 1); dup2(console, 2); if (console > 2) close(console);}
         setvbuf(stdout, NULL, _IOLBF, 0);
         loadProcesses();
-        gFile = fopen("/private/var/db/fuxi-logdump.log", "w");
         void *ls = dlopen("/System/Library/PrivateFrameworks/LoggingSupport.framework/LoggingSupport", RTLD_NOW);
         void *(*forPid)(pid_t, uint32_t, fx_stream_block) = ls ? (void *(*)(pid_t, uint32_t, fx_stream_block))dlsym(ls, "os_activity_stream_for_pid") : NULL;
         void (*resume)(void *) = ls ? (void (*)(void *))dlsym(ls, "os_activity_stream_resume") : NULL;
         char *(*formatted)(void *) = ls ? (char *(*)(void *))dlsym(ls, "os_log_copy_formatted_message") : NULL;
-        printf("FXLOG start: LoggingSupport %d stream %d resume %d format %d file %d processes %u\n", ls != NULL, forPid != NULL,
-               resume != NULL, formatted != NULL, gFile != NULL, gProcessCount);
+        printf("FXLOG start: LoggingSupport %d stream %d resume %d format %d processes %u (default/error/fault only)\n",
+               ls != NULL, forPid != NULL, resume != NULL, formatted != NULL, gProcessCount);
         if (!forPid || !resume || !formatted) {sleep(3600); return 1;}
         static double windowStart;
-        static unsigned windowLines, dropped, layoutA, layoutB, seen, kept;
-        static volatile pid_t gAudiomxdPid = 0;
-        static volatile double gRespawnAt = 0.0;
+        static unsigned windowLines, dropped, seen, kept, printed;
         const double started = now();
-        // 0x100 | 0x20: process info and log messages (the iOS 17 port's flags)
-        void *stream = forPid(-1, 0x100 | 0x20, ^bool(fx_stream_entry *entry, int error) {
+        // flags=0: stream Default/Error/Fault ONLY (omit 0x100 OS_ACTIVITY_STREAM_INFO and 0x20 OS_ACTIVITY_STREAM_DEBUG,
+        // which flooded diagnosticd + fuxi-logdump with ~500k messages and ~10.7 s CPU during boot).
+        void *stream = forPid(-1, 0, ^bool(fx_stream_entry *entry, int error) {
             if (error || !entry) return true;
-            static unsigned raw;
-            if (raw < 3) {   // calibration: the first events raw, whatever their type
-                ++raw;
-                const uint64_t *w = (const uint64_t *)(const void *)entry;
-                printf("FXLOG raw type %#x pid %d w", entry->type, entry->pid);
-                for (unsigned k = 1; k < 16; ++k) printf(" %llx", (unsigned long long)w[k]);
-                printf("\n");
-            }
             if (entry->type != 0x400 && entry->type != 0x480) return true;
             size_t offset = 0;
             const char *path = imagePath(entry, &offset);
             if (!path) return true;
             ++seen;
-            if (seen <= 15) printf("FXLOG path @%zu %.80s\n", offset - 24, path);
             if (!wanted(path)) return true;
-            if (offset == 52) ++layoutA; else ++layoutB;
             const char *name = strrchr(path, '/');
             name = name ? name + 1 : path;
-            if (gAudiomxdPid == 0 && entry->pid > 1 && !strcmp(name, "audiomxd")) {
-                gAudiomxdPid = entry->pid;
-            }
             char *text = formatted((uint8_t *)entry + offset);
             if (!text) return true;
             ++kept;
-            const double at = now() - started;
-            if (gFile && gFileBytes < kFileCap) {
-                const int n = fprintf(gFile, "%9.3f %s[%d] %.400s\n", at, name, entry->pid, text);
-                if (n > 0) gFileBytes += (size_t)n;
-                fflush(gFile);
-            }
-            if (!noisy(text)) {
+            if (!noisy(text) && urgent(text)) {
                 const double t = now();
+                const double at = t - started;
                 if (t - windowStart >= 1.0) {
-                    if (dropped) printf("FXLOG %9.3f (%u lines not on the console; all in the file)\n", at, dropped);
+                    if (dropped) printf("FXLOG %9.3f (%u critical lines throttled)\n", at, dropped);
                     windowStart = t; windowLines = 0; dropped = 0;
                 }
-                const bool inBurst = (gRespawnAt > 0.0 && (t - gRespawnAt) < 20.0);
-                const unsigned normCap = inBurst ? 80 : 30;
-                const unsigned urgCap = inBurst ? 160 : 120;
-                const bool important = urgent(text);
-                if (windowLines < normCap || (important && windowLines < urgCap)) {
+                if (windowLines < 60u) {
                     ++windowLines;
+                    ++printed;
                     printf("FXLOG %9.3f %s[%d] %.240s\n", at, name, entry->pid, text);
                 } else ++dropped;
             }
@@ -230,8 +203,8 @@ int main(void)
         if (!stream) {sleep(3600); return 1;}
         resume(stream);
         for (;;) {
-            sleep(60);
-            printf("FXLOG status: seen %u kept %u layout %u/%u file %zu bytes\n", seen, kept, layoutA, layoutB, gFileBytes);
+            sleep(300);
+            printf("FXLOG status: seen %u kept %u printed %u\n", seen, kept, printed);
         }
     }
 }
