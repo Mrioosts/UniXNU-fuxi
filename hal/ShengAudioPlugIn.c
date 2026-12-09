@@ -32,6 +32,7 @@
 #include <unistd.h>
 #include <os/log.h>
 #include "ShengAudioAbi.h"
+#include "ShengAudioHalMath.h"
 
 enum {
     kPlugIn = kAudioObjectPlugInObject,
@@ -71,7 +72,9 @@ static Float32 gVolume = 1.0f;   // the volume control's scalar (slider position
 static UInt32 gMicDataSources[8] = {'imic'};
 static UInt32 gMicDataSourceCount = 1u;
 static Float64 gHostTicksPerFrame;
+static uint32_t gClockPatchedMask = 0u;
 static void setHostClock(void);
+static void patchAudioClockImages(void);
 
 static inline bool isDevice(AudioObjectID o) {
     return o == kSpeakerDevice || o == kMicDevice || o == kActuatorDevice;
@@ -121,6 +124,98 @@ static int connectService(void) {
 }
 static kern_return_t call(uint32_t selector) {return gConnect ? IOConnectCallScalarMethod(gConnect, selector, NULL, 0, NULL, NULL) : KERN_FAILURE;}
 
+// Scan CoreAudio, AudioToolbox, AudioToolboxCore, and VirtualAudio once each as they are loaded and
+// rewrite remaining 24 MHz / (1/24 MHz) float64 constants and inlined 125/3 & 3/125 ARM64 sequences to
+// exact 19.2 MHz (625/12 & 12/625). Without this, AudioToolbox's HapticSynth/SynthOutput/SSPlayerSynchronizer
+// run at 0.8000x real time, delaying SpringBoard haptics by minutes and breaking alert/ringtone sync.
+static void patchAudioClockImages(void) {
+#if !TARGET_OS_OSX
+    if (!gConnect || (gClockPatchedMask & 0xfu) == 0xfu) return;
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    if (!tb.numer || (1000000000ULL * tb.denom / tb.numer) != 19200000ULL) {
+        gClockPatchedMask = 0xfu;
+        return;
+    }
+    static const char *const kClockImages[4] = {
+        "/CoreAudio.framework/CoreAudio",
+        "/AudioToolbox.framework/AudioToolbox",
+        "/AudioToolboxCore.framework/AudioToolboxCore",
+        "/VirtualAudio.plugin/VirtualAudio",
+    };
+    const uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count && (gClockPatchedMask & 0xfu) != 0xfu; ++i) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name) continue;
+        unsigned target = 4u;
+        for (unsigned t = 0; t < 4u; ++t) {
+            if (!(gClockPatchedMask & (1u << t)) && strstr(name, kClockImages[t])) {
+                target = t;
+                break;
+            }
+        }
+        if (target >= 4u) continue;
+        const struct mach_header_64 *hdr = (const struct mach_header_64 *)(const void *)_dyld_get_image_header(i);
+        if (!hdr || hdr->magic != MH_MAGIC_64) continue;
+        const intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+        uint32_t consts_found = 0u, consts_ok = 0u, insns_found = 0u, insns_ok = 0u;
+        const struct load_command *lc = (const struct load_command *)(hdr + 1);
+        for (uint32_t c = 0; c < hdr->ncmds; ++c, lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize)) {
+            if (lc->cmd != LC_SEGMENT_64 || lc->cmdsize < sizeof(struct segment_command_64)) continue;
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            if (strcmp(seg->segname, "__TEXT") != 0) continue;
+            if (lc->cmdsize < sizeof(struct segment_command_64) + (size_t)seg->nsects * sizeof(struct section_64)) continue;
+            const struct section_64 *secs = (const struct section_64 *)(seg + 1);
+            for (uint32_t s = 0; s < seg->nsects; ++s) {
+                const struct section_64 *sec = &secs[s];
+                if (!sec->size) continue;
+                const uintptr_t base = (uintptr_t)(sec->addr + (uint64_t)slide);
+                if (!strncmp(sec->sectname, "__const", 16) || !strncmp(sec->sectname, "__literal8", 16)) {
+                    uintptr_t p = (base + 7u) & ~(uintptr_t)7u;
+                    const uintptr_t end = base + (uintptr_t)sec->size;
+                    for (; p + 8u <= end; p += 8u) {
+                        const uint64_t v = *(const volatile uint64_t *)p;
+                        if (v == SHENG_HAL_APPLE_CLOCK_BITS || v == SHENG_HAL_APPLE_INV_CLOCK_BITS) {
+                            consts_found++;
+                            const uint64_t addr = (uint64_t)p;
+                            if (IOConnectCallScalarMethod(gConnect, ShengAudioSetHostClock, &addr, 1, NULL, NULL) == KERN_SUCCESS)
+                                consts_ok++;
+                        }
+                    }
+                } else if ((sec->flags & S_ATTR_PURE_INSTRUCTIONS) &&
+                           strncmp(sec->sectname, "__stubs", 16) != 0 &&
+                           strncmp(sec->sectname, "__auth_stubs", 16) != 0 &&
+                           strncmp(sec->sectname, "__objc_stubs", 16) != 0 &&
+                           (base & 3u) == 0u && sec->size >= 16u) {
+                    const uint32_t *insns = (const uint32_t *)base;
+                    const size_t ninsns = (size_t)(sec->size / 4u);
+                    for (size_t idx = 3u; idx < ninsns; ++idx) {
+                        const uint32_t w = insns[idx];
+                        if ((w & 0xfc000000u) != 0x94000000u && (w & 0xfc000000u) != 0x14000000u) continue;
+                        ShengHalInsnPatch patches[3];
+                        const size_t np = sheng_hal_match_24mhz_udivti3_call(insns, ninsns, idx, patches);
+                        for (size_t pi = 0; pi < np; ++pi) {
+                            insns_found++;
+                            uint64_t args[3] = {
+                                (uint64_t)(uintptr_t)(insns + patches[pi].index),
+                                (uint64_t)patches[pi].expected,
+                                (uint64_t)patches[pi].replacement,
+                            };
+                            if (IOConnectCallScalarMethod(gConnect, ShengAudioPatchInsn, args, 3, NULL, NULL) == KERN_SUCCESS)
+                                insns_ok++;
+                        }
+                    }
+                }
+            }
+        }
+        gClockPatchedMask |= (1u << target);
+        os_log_error(OS_LOG_DEFAULT, "ShengAudio: 19.2MHz clock patch %{public}s: consts=%u/%u insns=%u/%u",
+                     kClockImages[target], (unsigned)consts_ok, (unsigned)consts_found,
+                     (unsigned)insns_ok, (unsigned)insns_found);
+    }
+#endif
+}
+
 // CoreAudio's host clock frequency is a constant of 24 MHz (Apple's timer) that its IO clock and IO thread read directly; this board's timer
 // runs at 19.2 MHz, so the audio server's IO cycles would come 25 % late without rewriting it. AudioGetHostClockFrequency loads it with adrp
 // and ldr d0: the address is taken from those two instructions and the service sets the constant (on the shared page it cannot be written from here).
@@ -151,6 +246,7 @@ static void setHostClock(void) {
     const kern_return_t r = IOConnectCallScalarMethod(gConnect, ShengAudioSetHostClock, &address, 1, NULL, NULL);
     diag->host_clock_result = r;
     diag->host_clock = (uint32_t)frequency();
+    patchAudioClockImages();
 }
 
 static uint32_t sampleVirtualAudio(ShengAudioDiag **out_diag) {
@@ -405,6 +501,7 @@ static void *vaProbeThread(void *unused) {
         ShengAudioDiag *diag = NULL;
         pthread_mutex_lock(&gLock);
         const uint32_t va_plugin_id = sampleVirtualAudio(&diag);
+        if (gConnect && (gClockPatchedMask & 0xfu) != 0xfu) patchAudioClockImages();
         pthread_mutex_unlock(&gLock);
         if (va_plugin_id && diag) probeCoreAudioSrzl(va_plugin_id, diag);
     }

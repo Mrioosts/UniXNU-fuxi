@@ -124,10 +124,141 @@ static void test_arm64_host_clock_decoder(void) {
     CHECK(sheng_hal_decode_arm64_branch(0xd503201fu, pc) == 0ULL);
 }
 
+static void test_24mhz_to_19_2mhz_clock_patches(void) {
+    /* Verify exact IEEE-754 double bit patterns for 24 MHz, 19.2 MHz, and their reciprocals. */
+    union { double d; uint64_t u; } v;
+    v.d = 24000000.0;       CHECK(v.u == SHENG_HAL_APPLE_CLOCK_BITS);
+    v.d = 19200000.0;       CHECK(v.u == SHENG_HAL_FUXI_CLOCK_BITS);
+    v.d = 1.0 / 24000000.0; CHECK(v.u == SHENG_HAL_APPLE_INV_CLOCK_BITS);
+    v.d = 1.0 / 19200000.0; CHECK(v.u == SHENG_HAL_FUXI_INV_CLOCK_BITS);
+
+    /* Exact 19.2 MHz 128-bit round-trip: 10 hours at 19.2 MHz = 691,200,000,000 ticks = 36,000,000,000,000 ns. */
+    const uint64_t ht10h = 10ULL * 3600ULL * 19200000ULL;
+    const uint64_t ns10h = (uint64_t)(((__uint128_t)ht10h * 625u) / 12u);
+    CHECK(ns10h == 36000000000000ULL);
+    const uint64_t ht_rt = (uint64_t)(((__uint128_t)ns10h * 12u) / 625u);
+    CHECK(ht_rt == ht10h);
+
+    /* Case 1: Verbatim V57AP CoreAudio _AudioConvertHostTimeToNanos (0x229caef18..0x229caef44) */
+    uint32_t ht2ns[] = {
+        0xd503237fu, /* pacibsp */
+        0xa9bf7bfdu, /* stp x29, x30, [sp, #-0x10]! */
+        0x910003fdu, /* mov x29, sp */
+        0x52800fa9u, /* mov w9, #125 */
+        0x9b097c08u, /* mul x8, x0, x9 */
+        0x9bc97c01u, /* umulh x1, x0, x9 */
+        0xaa0803e0u, /* mov x0, x8 */
+        0x52800062u, /* mov w2, #3 */
+        0xd2800003u, /* mov x3, #0 */
+        0x9590bb51u, /* bl ___udivti3 */
+        0xa8c17bfdu, /* ldp x29, x30, [sp], #0x10 */
+        0xd65f0fffu, /* retab */
+    };
+    ShengHalInsnPatch p[3];
+    CHECK(sheng_hal_match_24mhz_udivti3_call(ht2ns, 12u, 9u, p) == 2u);
+    CHECK(p[0].index == 3u && p[0].expected == 0x52800fa9u && p[0].replacement == 0x52804e29u); /* mov w9, #625 */
+    CHECK(p[1].index == 7u && p[1].expected == 0x52800062u && p[1].replacement == 0x52800182u); /* mov w2, #12 */
+    ht2ns[p[0].index] = p[0].replacement;
+    ht2ns[p[1].index] = p[1].replacement;
+    /* Idempotent: already-patched code produces 0 matches. */
+    CHECK(sheng_hal_match_24mhz_udivti3_call(ht2ns, 12u, 9u, p) == 0u);
+
+    /* Case 2: Verbatim V57AP CoreAudio _AudioConvertNanosToHostTime (0x229caef48..0x229caef70) */
+    uint32_t ns2ht[] = {
+        0xd503237fu, /* pacibsp */
+        0xa9bf7bfdu, /* stp x29, x30, [sp, #-0x10]! */
+        0x910003fdu, /* mov x29, sp */
+        0x52800068u, /* mov w8, #3 */
+        0x9bc87c01u, /* umulh x1, x0, x8 */
+        0x8b000400u, /* add x0, x0, x0, lsl #1 */
+        0x52800fa2u, /* mov w2, #125 */
+        0xd2800003u, /* mov x3, #0 */
+        0x9590bb46u, /* bl ___udivti3 */
+        0xa8c17bfdu, /* ldp x29, x30, [sp], #0x10 */
+        0xd65f0fffu, /* retab */
+    };
+    CHECK(sheng_hal_match_24mhz_udivti3_call(ns2ht, 11u, 8u, p) == 3u);
+    CHECK(p[0].index == 3u && p[0].expected == 0x52800068u && p[0].replacement == 0x52800188u); /* mov w8, #12 */
+    CHECK(p[1].index == 5u && p[1].expected == 0x8b000400u && p[1].replacement == 0x9b087c00u); /* mul x0, x0, x8 */
+    CHECK(p[2].index == 6u && p[2].expected == 0x52800fa2u && p[2].replacement == 0x52804e22u); /* mov w2, #625 */
+    ns2ht[p[0].index] = p[0].replacement;
+    ns2ht[p[1].index] = p[1].replacement;
+    ns2ht[p[2].index] = p[2].replacement;
+    CHECK(sheng_hal_match_24mhz_udivti3_call(ns2ht, 11u, 8u, p) == 0u);
+
+    /* Case 3: Verbatim V57AP VirtualAudio 0x2a4920 (callee-saved w24 reused across two consecutive __udivti3 calls).
+     * Even after the first call patches w24 (#125 -> #625) in-place, the second call MUST still match and patch its mov w2, #3! */
+    uint32_t va_shared[] = {
+        0x52800fb8u, /* 0: mov w24, #125 */
+        0x9b187ea0u, /* 1: mul x0, x21, x24 */
+        0x9bd87ea1u, /* 2: umulh x1, x21, x24 */
+        0x52800062u, /* 3: mov w2, #3 */
+        0xd2800003u, /* 4: mov x3, #0 */
+        0x940aee32u, /* 5: bl ___udivti3 */
+        0xaa0003f6u, /* 6: mov x22, x0 */
+        0x9b187ee0u, /* 7: mul x0, x23, x24 */
+        0x9bd87ee1u, /* 8: umulh x1, x23, x24 */
+        0x52800062u, /* 9: mov w2, #3 */
+        0xd2800003u, /* 10: mov x3, #0 */
+        0x940aee2cu, /* 11: bl ___udivti3 */
+    };
+    CHECK(sheng_hal_match_24mhz_udivti3_call(va_shared, 12u, 5u, p) == 2u);
+    CHECK(p[0].index == 0u && p[0].replacement == 0x52804e38u); /* mov w24, #625 */
+    CHECK(p[1].index == 3u && p[1].replacement == 0x52800182u); /* mov w2, #12 */
+    va_shared[p[0].index] = p[0].replacement;
+    va_shared[p[1].index] = p[1].replacement;
+    /* Second call sees already-patched w24=#625 and emits ONLY the patch for index 9 (mov w2, #3 -> #12)! */
+    CHECK(sheng_hal_match_24mhz_udivti3_call(va_shared, 12u, 11u, p) == 1u);
+    CHECK(p[0].index == 9u && p[0].expected == 0x52800062u && p[0].replacement == 0x52800182u);
+    va_shared[p[0].index] = p[0].replacement;
+    CHECK(sheng_hal_match_24mhz_udivti3_call(va_shared, 12u, 11u, p) == 0u);
+
+    /* Case 4: Verbatim V57AP VirtualAudio 0x3b1648 (callee-saved w27 hoisted before bl mach_absolute_time) */
+    uint32_t va_hoisted[] = {
+        0x52800fbbu, /* 0: mov w27, #125 */
+        0x52800075u, /* 1: mov w21, #3 */
+        0x90001328u, /* 2: adrp x8, ... */
+        0xfd436500u, /* 3: ldr d0, [x8, ...] */
+        0x9406bbe1u, /* 4: bl _mach_absolute_time */
+        0x9b1b7c08u, /* 5: mul x8, x0, x27 */
+        0x9bdb7c01u, /* 6: umulh x1, x0, x27 */
+        0xaa0803e0u, /* 7: mov x0, x8 */
+        0x52800062u, /* 8: mov w2, #3 */
+        0xd2800003u, /* 9: mov x3, #0 */
+        0x9406badfu, /* 10: bl ___udivti3 */
+    };
+    CHECK(sheng_hal_match_24mhz_udivti3_call(va_hoisted, 11u, 10u, p) == 2u);
+    CHECK(p[0].index == 0u && p[0].expected == 0x52800fbbu && p[0].replacement == 0x52804e3bu);
+    CHECK(p[1].index == 8u && p[1].expected == 0x52800062u && p[1].replacement == 0x52800182u);
+
+    /* Case 5: Negative test — caller-saved w9 hoisted BEFORE a bl must NOT match across the bl (clobbered!). */
+    const uint32_t neg_clobbered[] = {
+        0x52800fa9u, /* 0: mov w9, #125 (caller-saved!) */
+        0x9406bbe1u, /* 1: bl foo (clobbers w9) */
+        0x9b097c08u, /* 2: mul x8, x0, x9 */
+        0x9bc97c01u, /* 3: umulh x1, x0, x9 */
+        0x52800062u, /* 4: mov w2, #3 */
+        0xd2800003u, /* 5: mov x3, #0 */
+        0x9406badfu, /* 6: bl ___udivti3 */
+    };
+    CHECK(sheng_hal_match_24mhz_udivti3_call(neg_clobbered, 7u, 6u, p) == 0u);
+
+    /* Case 6: Negative test — AudioUnitSetParameter(au, 120, kAudioUnitScope_Global=3, ...) must NEVER match. */
+    const uint32_t neg_au[] = {
+        0xf9400900u, /* ldr x0, [x8, #0x10] */
+        0x52800f01u, /* mov w1, #120 */
+        0x52800062u, /* mov w2, #3 */
+        0xd2800003u, /* mov x3, #0 */
+        0x95851a1bu, /* bl _AudioUnitSetParameter */
+    };
+    CHECK(sheng_hal_match_24mhz_udivti3_call(neg_au, 5u, 4u, p) == 0u);
+}
+
 int main(void) {
     test_timeline_19_2mhz();
     test_volume_and_mix();
     test_arm64_host_clock_decoder();
+    test_24mhz_to_19_2mhz_clock_patches();
     printf("sheng_hal_math_host: PASS (%d checks)\n", gChecks);
     return 0;
 }
