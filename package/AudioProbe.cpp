@@ -1365,9 +1365,18 @@ void halDiagRows() {
     }
     const ShengAudioTrace *tr = reinterpret_cast<const ShengAudioTrace *>(reinterpret_cast<const uint8_t *>(dg) - SHENG_AUDIO_DIAG_OFFSET +
                                                                          SHENG_AUDIO_TRACE_OFFSET);
-    static uint32_t lastDiag, lastTrace, lastWrites, lastVol, lastLoads, lastReq;
+    static uint32_t lastDiag, lastTrace, lastWrites, lastVol, lastLoads, lastReq, lastGaps;
+    static int32_t lastPri;
+    static uint32_t writesQuietTicks;
     const uint32_t dc = dg->count, tc = tr->count, req = (uint32_t)native_audio_requests[16];
-    if (dc == lastDiag && tc == lastTrace && dg->writes == lastWrites && dg->volume_sets == lastVol && dg->loads == lastLoads && req == lastReq) return;
+    const bool stateChanged = (dc != lastDiag || tc != lastTrace || dg->volume_sets != lastVol ||
+                               dg->loads != lastLoads || req != lastReq || dg->gaps != lastGaps ||
+                               dg->io_pri != lastPri);
+    if (!stateChanged) {
+        if (dg->writes == lastWrites) return;
+        if (++writesQuietTicks < 20u) return; // Throttle write-progress-only rows to every ~5 s (20 x 250 ms).
+    }
+    writesQuietTicks = 0;
     IOLog("fuxi hal: loads %u unknown %u trace %u writes %u frames %u gaps %u vol %u/%u peak %u clock %u/%d io pri %d tc %d req %u last %#llx\n",
           dg->loads, dc, tc, dg->writes, dg->frames_total, dg->gaps, dg->volume_milli, dg->volume_sets, dg->mix_peak, dg->host_clock,
           dg->host_clock_result, dg->io_pri, dg->io_tc, req, (unsigned long long)native_audio_requests[(req + 15) % 16]);
@@ -1387,7 +1396,8 @@ void halDiagRows() {
         path[sizeof path - 1] = 0;
         if (path[0]) IOLog("fuxi hal: path failed #%u %s\n", i, path);
     }
-    lastDiag = dc; lastTrace = tc; lastWrites = dg->writes; lastVol = dg->volume_sets; lastLoads = dg->loads; lastReq = req;
+    lastDiag = dc; lastTrace = tc; lastWrites = dg->writes; lastVol = dg->volume_sets; lastLoads = dg->loads;
+    lastReq = req; lastGaps = dg->gaps; lastPri = dg->io_pri;
 }
 // fuxi: "fuxi audio:" rows whenever the stats change (every 250 ms for 4 minutes, then every 5 s).
 void audioLogThread(void *, wait_result_t) {
