@@ -7,6 +7,7 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
+#include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 
@@ -27,6 +28,10 @@ struct Window { IOMemoryMap *map; volatile uint32_t *va; };
 struct Request {
     uint8_t pending;
     uint8_t is_tap;
+    uint8_t stream_pending;
+    uint8_t stream_amp;
+    uint8_t stop_req;
+    uint32_t stream_dur_ms;
     uint32_t strength_milli;
     uint32_t duration_ms;
 };
@@ -39,7 +44,7 @@ int gOwner[3] = {-1, -1, -1};
 fuxi_hap_dev_t gDev;
 IOLock *gLock;
 Request gReq;
-volatile uint32_t gWakeSeq;
+uint64_t gStopDeadline;
 int gMode = 1;
 
 bool mapWindow(Window &w, uint64_t base, uint64_t size) {
@@ -164,33 +169,56 @@ void workerThread(void *, wait_result_t) {
                mid.trig_prio, mid.swr_acc, mid.hpwr_ctl, mid.vset_cfg, mid.vmax_hdrm, mid.drv_duty);
     }
 
-    // Event-driven request loop (zero polling when idle).
-    uint32_t seen = __atomic_load_n(&gWakeSeq, __ATOMIC_ACQUIRE);
+    // Event-driven request + deadline-watchdog loop (zero polling when idle).
+    IOLockLock(gLock);
     for (;;) {
-        Request r = {};
-        IOLockLock(gLock);
-        if (gReq.pending) {
-            r = gReq;
-            gReq.pending = 0;
+        if (gReq.stream_pending) {
+            const uint8_t amp = gReq.stream_amp;
+            const uint32_t dur_ms = gReq.stream_dur_ms;
+            gReq.stream_pending = 0;
+            gReq.stop_req = 0;
+            clock_interval_to_deadline(dur_ms, kMillisecondScale, &gStopDeadline);
+            IOLockUnlock(gLock);
+            rc = fuxi_hap_stream_start_or_update(&gDev, amp);
+            syncStats(rc);
+            IOLockLock(gLock);
+            continue;
         }
-        IOLockUnlock(gLock);
-
-        if (r.pending) {
+        if (gReq.stop_req) {
+            gReq.stop_req = 0;
+            gStopDeadline = 0;
+            IOLockUnlock(gLock);
+            rc = fuxi_hap_stream_stop(&gDev);
+            syncStats(rc);
+            IOLockLock(gLock);
+            continue;
+        }
+        if (gReq.pending) {
+            const Request r = gReq;
+            gReq.pending = 0;
+            gStopDeadline = 0;
+            IOLockUnlock(gLock);
+            if (gDev.streaming) (void)fuxi_hap_stream_stop(&gDev);
             rc = r.is_tap ? fuxi_hap_play_tap(&gDev, r.strength_milli)
                           : fuxi_hap_play_direct(&gDev, r.strength_milli, r.duration_ms);
             syncStats(rc);
+            IOLockLock(gLock);
             continue;
         }
-
-        if (__atomic_load_n(&gWakeSeq, __ATOMIC_ACQUIRE) == seen) {
-            assert_wait(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gWakeSeq)), THREAD_UNINT);
-            if (__atomic_load_n(&gWakeSeq, __ATOMIC_ACQUIRE) == seen) {
-                thread_block(THREAD_CONTINUE_NULL);
-            } else {
-                clear_wait(current_thread(), THREAD_AWAKENED);
+        if (gDev.streaming && gStopDeadline != 0) {
+            const uint64_t now = mach_absolute_time();
+            if (now >= gStopDeadline) {
+                gStopDeadline = 0;
+                IOLockUnlock(gLock);
+                rc = fuxi_hap_stream_stop(&gDev);
+                syncStats(rc);
+                IOLockLock(gLock);
+                continue;
             }
+            IOLockSleepDeadline(gLock, &gStopDeadline, gStopDeadline, THREAD_UNINT);
+            continue;
         }
-        seen = __atomic_load_n(&gWakeSeq, __ATOMIC_ACQUIRE);
+        IOLockSleep(gLock, &gStopDeadline, THREAD_UNINT);
     }
 }
 } // namespace
@@ -223,9 +251,8 @@ extern "C" int fuxi_haptics_tap(uint32_t strength_milli) {
     gReq.is_tap = 1;
     gReq.strength_milli = strength_milli;
     gReq.duration_ms = 0;
+    IOLockWakeup(gLock, &gStopDeadline, false);
     IOLockUnlock(gLock);
-    __atomic_fetch_add(&gWakeSeq, 1u, __ATOMIC_RELEASE);
-    thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gWakeSeq)));
     return 0;
 }
 
@@ -236,25 +263,35 @@ extern "C" int fuxi_haptics_pulse(uint32_t strength_milli, uint32_t duration_ms)
     gReq.is_tap = 0;
     gReq.strength_milli = strength_milli;
     gReq.duration_ms = duration_ms;
+    IOLockWakeup(gLock, &gStopDeadline, false);
     IOLockUnlock(gLock);
-    __atomic_fetch_add(&gWakeSeq, 1u, __ATOMIC_RELEASE);
-    thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gWakeSeq)));
     return 0;
 }
 
 extern "C" int fuxi_haptics_set(uint32_t amp, uint32_t duration_ms) {
     if (native_haptics_stats[0] < 3 || !gLock) return -19;
-    if (amp == 0u || duration_ms == 0u) return 0;
-    if (amp > 255u) amp = 255u;
-    uint32_t strength_milli = (amp * 1000u + 127u) / 255u;
-    if (strength_milli < 250u) strength_milli = 250u;
+    if (amp == 0u || duration_ms == 0u) {
+        IOLockLock(gLock);
+        gReq.stream_pending = 0;
+        gReq.stop_req = 1;
+        IOLockWakeup(gLock, &gStopDeadline, false);
+        IOLockUnlock(gLock);
+        return 0;
+    }
+    if (amp > FUXI_HAP_MAX_SINE_AMP) amp = FUXI_HAP_MAX_SINE_AMP;
     if (duration_ms < 15u) duration_ms = 15u;
     if (duration_ms > 500u) duration_ms = 500u;
     static volatile uint32_t gSetCalls = 0;
     const uint32_t n = __atomic_fetch_add(&gSetCalls, 1u, __ATOMIC_RELAXED);
     if (n < 16u) {
-        printf("[fuxi-haptics] set #%u amp=%u str=%u dur=%ums\n", n, amp, strength_milli, duration_ms);
+        printf("[fuxi-haptics] stream #%u amp=%#x dur=%ums\n", n, amp, duration_ms);
     }
-    return (duration_ms <= 35u) ? fuxi_haptics_tap(strength_milli)
-                                : fuxi_haptics_pulse(strength_milli, duration_ms);
+    IOLockLock(gLock);
+    gReq.stream_pending = 1;
+    gReq.stop_req = 0;
+    gReq.stream_amp = (uint8_t)amp;
+    gReq.stream_dur_ms = duration_ms;
+    IOLockWakeup(gLock, &gStopDeadline, false);
+    IOLockUnlock(gLock);
+    return 0;
 }

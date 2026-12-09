@@ -132,10 +132,12 @@ text_fixups = [
   # V57AP (iPhone 17, 24A446, AID8023) VirtualAudio built-in speaker route bypasses:
   # Xiaomi 13 has no Apple closed-loop AOP/Thiele-Small speaker protection, so skip the
   # "HAL Speaker Protection is missing" failures in Playback (0x1460b4 tbz w19 -> nop),
-  # PlaybackAndRecord (0x10e6e4 tbnz x0,#32 -> b +0xc0), and Broadcast (0x35ae74 tbz w0 -> nop),
-  # plus the Device_Speaker_Aspen speaker-protection audit terminate guard (0x173350 cbnz -> nop)
-  # and Playback's kHardwareOnlyReadOnly volume-mode precondition check (0x1464e0 b.ne -> nop).
+  # PlaybackAndRecord (0x10e468 tbz w9 -> nop, plus volume-mode 0x10e6e4 tbnz x0,#32 -> b +0xc0),
+  # and Broadcast (0x35ae74 tbz w0 -> nop), plus the Device_Speaker_Aspen speaker-protection
+  # audit terminate guard (0x173350 cbnz -> nop) and Playback's kHardwareOnlyReadOnly
+  # volume-mode precondition check (0x1464e0 b.ne -> nop).
   "VirtualAudio,1460b4,73170036,1f2003d5",
+  "VirtualAudio,10e468,49140036,1f2003d5",
   "VirtualAudio,10e6e4,000600b7,30000014",
   "VirtualAudio,35ae74,c0010036,1f2003d5",
   "VirtualAudio,173350,801d0035,1f2003d5",

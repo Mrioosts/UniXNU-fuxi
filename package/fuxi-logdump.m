@@ -106,6 +106,8 @@ static bool noisy(const char *text)
         "BindingEvaluator::CreateWithBundleInfo", "Truncating a list of bindings",
         "Successfully built alternate concrete route", "Alt VAD type", "Attempt ActivateFor",
         "Using cached colistening", "Applying PolicyMute",
+        "nw_", "CFPrefs", "CloudKit", "APSConnection", "CKErrorDomain",
+        "Transaction created", "Transaction released", "rtaid::Manager",
     };
     for (unsigned i = 0; i < sizeof skip / sizeof skip[0]; ++i) if (strstr(text, skip[i])) return true;
     return false;
@@ -119,7 +121,8 @@ static bool urgent(const char *text)
         "EXCEPTION", "ASSERTION", "PRECONDITION", "CAException", "ExceptionBarrier",
         "VirtualAudio", "Routing", "Deferred", "Speaker", "Graph", "Tuning", "Could not",
         "Unknown product", "Initial route", "srzl", "ShengAudio", "PortManager", "SystemSettings",
-        "Haptic", "haptic", "Actuator", "HPMic", "Ringtone", "AudioConverter", "Record", "StartIO",
+        "Haptic", "haptic", "Actuator", "DigitalMic", "AHSFirmwareReadyNotifier",
+        "Ringtone", "AudioConverter", "Record", "StartIO",
     };
     for (unsigned i = 0; i < sizeof words / sizeof words[0]; ++i) if (strstr(text, words[i])) return true;
     return false;

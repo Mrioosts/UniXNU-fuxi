@@ -63,6 +63,10 @@ extern "C" uint32_t native_ufs_dpu_live(unsigned reg);
 extern "C" volatile uint32_t native_legacy_direct[14];
 extern "C" volatile uint32_t native_legacy_formats[10];
 extern "C" volatile uint32_t native_dpu_direct_info[16];
+extern "C" volatile uint64_t native_legacy_e1_stats[16];
+extern "C" volatile uint32_t native_gpu_dcvs[15];
+extern "C" volatile uint32_t native_gpu_dcvs_windows[8];
+extern "C" volatile uint64_t native_adreno_fence_wake[8];
 extern "C" void native_legacy_direct_snapshot(void);
 extern "C" volatile uint32_t native_data_persist_state, native_data_persist_header, native_data_write_back;
 extern "C" volatile uint64_t native_data_persist_pages, native_data_persist_writes, native_data_persist_syncs,
@@ -698,6 +702,22 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
                native_touch_hid_reports, native_touch_irq_stats[1], native_touch_irq_stats[2],
                d[0], d[9], d[11], d[12], d[13],
                (int)native_haptics_stats[0], (int)native_haptics_stats[6], (int)native_haptics_stats[8]);
+        {
+            char gbuf[224];
+            snprintf(gbuf, sizeof gbuf,
+                     "[fuxi-snap-gpu t=%us] dcvs L%u chg=%u err=%u busy=%u%% tb=%u wb=%u max=%uus@%uM | latch late=%u max=%uus avg=%uus fb=%u | e1 q=%llu fb=%llu cont=%llu/%lluus irq=%llu to=%llu | gq=%llu/%llu/%llu",
+                     sec,
+                     native_gpu_dcvs[1], native_gpu_dcvs[2], native_gpu_dcvs[3], native_gpu_dcvs[4],
+                     native_gpu_dcvs[13], native_gpu_dcvs[14],
+                     native_gpu_dcvs_windows[4], native_gpu_dcvs_windows[5],
+                     d[3], d[4], d[0] ? d[5] / d[0] : 0u, d[7],
+                     (unsigned long long)native_legacy_e1_stats[1], (unsigned long long)native_legacy_e1_stats[5],
+                     (unsigned long long)native_legacy_e1_stats[6], (unsigned long long)native_legacy_e1_stats[8],
+                     (unsigned long long)native_legacy_e1_stats[12], (unsigned long long)native_legacy_e1_stats[13],
+                     (unsigned long long)native_adreno_fence_wake[0], (unsigned long long)native_adreno_fence_wake[1],
+                     (unsigned long long)native_adreno_fence_wake[2]);
+            printf("%s\n", gbuf);
+        }
         {
             const ShengAudioDiag *dg = sheng_audio_diag();
             const ShengAudioTrace *tr = dg ? reinterpret_cast<const ShengAudioTrace *>(

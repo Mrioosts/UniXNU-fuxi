@@ -74,10 +74,10 @@ constexpr uint32_t kIntentSize = 512, kIntentCount = 20, kRing = 16, kMessage = 
 constexpr uint32_t kPort = 0x2001;                   // our GPR port; every answer comes back to it
 constexpr uint32_t kRate = SHENG_AUDIO_RATE, kChannels = SHENG_AUDIO_OUT_CHANNELS, kPeriodFrames = SHENG_AUDIO_PERIOD_FRAMES;
 constexpr uint32_t kPeriodBytes = kPeriodFrames * kChannels * 2, kSlots = 8, kBufferBytes = 64 * 1024, kRingFrames = SHENG_AUDIO_RING_FRAMES;
-// kLeadFrames: the least lead the plug-in is given (300 ms), so the audio server writes that far ahead. Its IO cycles come up to 157 ms
-// late (i539: write-ahead -734..6738 frames with a 120 ms safety offset), and each late cycle was a gap; a run raises it when the DSP's
-// queue needs more (syncPlayback).
-constexpr uint32_t kInFlight = 4, kLeadFrames = 30 * kPeriodFrames, kKeepMs = 5000;
+// kLeadFrames: initial write-ahead lead for the HAL plug-in (60 ms). With fuxi's RT IO thread (pri 97, tc=1,
+// 1 gap over 16,990 writes), 60 ms keeps audio responsive (~80 ms with safety offset) while syncPlayback() still
+// dynamically raises lead_frames if the DSP queue ever needs more headroom.
+constexpr uint32_t kInFlight = 4, kLeadFrames = 6 * kPeriodFrames, kKeepMs = 5000;
 // Capture periods (mono) live in the second half of the DSP buffer; the microphone graphs start in this order and stop in reverse.
 constexpr uint32_t kCapBytes = kPeriodFrames * 2, kCapOffset = 32 * 1024, kCapSlots = 8;
 const uint32_t kMicUp[2] = {AR_SG_MIC, AR_SG_CAPTURE}, kMicDown[2] = {AR_SG_CAPTURE, AR_SG_MIC};
@@ -1365,9 +1365,18 @@ void halDiagRows() {
     }
     const ShengAudioTrace *tr = reinterpret_cast<const ShengAudioTrace *>(reinterpret_cast<const uint8_t *>(dg) - SHENG_AUDIO_DIAG_OFFSET +
                                                                          SHENG_AUDIO_TRACE_OFFSET);
-    static uint32_t lastDiag, lastTrace, lastWrites, lastVol, lastLoads, lastReq;
+    static uint32_t lastDiag, lastTrace, lastWrites, lastVol, lastLoads, lastReq, lastGaps;
+    static int32_t lastPri;
+    static uint32_t writesQuietTicks;
     const uint32_t dc = dg->count, tc = tr->count, req = (uint32_t)native_audio_requests[16];
-    if (dc == lastDiag && tc == lastTrace && dg->writes == lastWrites && dg->volume_sets == lastVol && dg->loads == lastLoads && req == lastReq) return;
+    const bool stateChanged = (dc != lastDiag || tc != lastTrace || dg->volume_sets != lastVol ||
+                               dg->loads != lastLoads || req != lastReq || dg->gaps != lastGaps ||
+                               dg->io_pri != lastPri);
+    if (!stateChanged) {
+        if (dg->writes == lastWrites) return;
+        if (++writesQuietTicks < 20u) return; // Throttle write-progress-only rows to every ~5 s (20 x 250 ms).
+    }
+    writesQuietTicks = 0;
     IOLog("fuxi hal: loads %u unknown %u trace %u writes %u frames %u gaps %u vol %u/%u peak %u clock %u/%d io pri %d tc %d req %u last %#llx\n",
           dg->loads, dc, tc, dg->writes, dg->frames_total, dg->gaps, dg->volume_milli, dg->volume_sets, dg->mix_peak, dg->host_clock,
           dg->host_clock_result, dg->io_pri, dg->io_tc, req, (unsigned long long)native_audio_requests[(req + 15) % 16]);
@@ -1387,30 +1396,32 @@ void halDiagRows() {
         path[sizeof path - 1] = 0;
         if (path[0]) IOLog("fuxi hal: path failed #%u %s\n", i, path);
     }
-    lastDiag = dc; lastTrace = tc; lastWrites = dg->writes; lastVol = dg->volume_sets; lastLoads = dg->loads; lastReq = req;
+    lastDiag = dc; lastTrace = tc; lastWrites = dg->writes; lastVol = dg->volume_sets; lastLoads = dg->loads;
+    lastReq = req; lastGaps = dg->gaps; lastPri = dg->io_pri;
 }
 // fuxi: "fuxi audio:" rows whenever the stats change (every 250 ms for 4 minutes, then every 5 s).
 void audioLogThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "fuxi-audio-log");
-    int32_t last[16] = {}, lastMic[16] = {};
+    int32_t last[16] = {}, lastMic[16] = {}, lastCap[8] = {};
     uint32_t lastAmps[CS35_AMPS][4] = {};
     for (unsigned tick = 0;; ++tick) {
         IOSleep(tick < 960 ? 250 : 5000);
-        int32_t s[16], m[16];
+        int32_t s[16], m[16], c[8];
         uint32_t a[CS35_AMPS][4];
         for (unsigned i = 0; i < 16; ++i) {s[i] = native_audio_stats[i]; m[i] = native_mic_stats[i];}
+        for (unsigned i = 0; i < 8; ++i) c[i] = native_mic_capture[i];
         for (unsigned i = 0; i < CS35_AMPS; ++i) for (unsigned k = 0; k < 4; ++k) a[i][k] = native_audio_amps[i][k];
         halDiagRows();
-        bool changed = memcmp(lastAmps, a, sizeof a) || memcmp(lastMic, m, sizeof m);
+        bool changed = memcmp(lastAmps, a, sizeof a) || memcmp(lastMic, m, sizeof m) || memcmp(lastCap, c, sizeof c);
         for (unsigned i = 0; i < 16; ++i) if (i != 2 && i != 4 && i != 5 && s[i] != last[i]) changed = true;
         if (!changed && (tick % 240) != 0) continue;
-        memcpy(last, s, sizeof last); memcpy(lastMic, m, sizeof lastMic); memcpy(lastAmps, a, sizeof lastAmps);
+        memcpy(last, s, sizeof last); memcpy(lastMic, m, sizeof lastMic); memcpy(lastCap, c, sizeof lastCap); memcpy(lastAmps, a, sizeof lastAmps);
         IOLog("fuxi audio: stage %d dsp %d answers %d map %#x sent %d back %d amps %#x pll %#x err %#x smmu %#x bus %#x/%#x op %#x i2cfail %d io %#x ms %d pa %#llx\n",
               s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15], (unsigned long long)native_audio_pa);
         {
             const ShengAudioDiag *dg = sheng_audio_diag();
-            IOLog("fuxi audio svc: state %d open %d close %d calls %d refused %d maps %d mapfail %d | hal loads %u writes %u frames %u\n",
-                  (int)native_audio_service[0], (int)native_audio_service[1], (int)native_audio_service[2], (int)native_audio_service[3],
+            IOLog("fuxi audio svc: state %d ahs %d open %d close %d calls %d refused %d maps %d mapfail %d | hal loads %u writes %u frames %u\n",
+                  (int)native_audio_service[0], (int)native_audio_service[6], (int)native_audio_service[1], (int)native_audio_service[2], (int)native_audio_service[3],
                   (int)native_audio_service[4], (int)native_audio_service[5], (int)native_audio_service[8],
                   dg ? dg->loads : 0u, dg ? dg->writes : 0u, dg ? dg->frames_total : 0u);
         }
@@ -1418,6 +1429,8 @@ void audioLogThread(void *, wait_result_t) {
             IOLog("fuxi audio: amp %u @%#x devid %#x rev %#x st1 %#x st3 %#x\n", i, cs35_address(i), a[i][0], a[i][1], a[i][2], a[i][3]);
         if (m[0]) IOLog("fuxi mic: stage %d prm %d rail %#x swr %#x link %#x devs %#x id %#x/%#x efuse %#x chip %#x tx %#x va %#x int %#x ms %d\n",
                         m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12], m[15]);
+        if (c[0]) IOLog("fuxi mic-cap: stage %d dsp %d ask %d back %d bytes %d peak %d mean %d nz %d ready %d\n",
+                        c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], gAudio.micReady ? 1 : 0);
     }
 }
 }  // namespace
