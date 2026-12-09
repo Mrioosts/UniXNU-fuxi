@@ -87,10 +87,10 @@ struct Note {   /* what the event thread hands to the sink */
     uint32_t event;
 };
 
-// fuxi round 70: the session table (~145 KiB) is allocated at the first open, the kernel __DATA has no room for it
+// fuxi: session table (~145 KiB) and event ring (~10.5 KiB) are allocated lazily to fit V57AP native __DATA room.
 Media *gTable;
 uint32_t gNextId = 1;
-Note gRing[RingSize];
+Note *gRing;
 uint32_t gHead, gTail;          /* under the device's lock */
 bool gThreadStarted;
 void (*gSink)(void *, const uint8_t *, uint32_t);
@@ -116,7 +116,7 @@ void cacheSync(IOMemoryDescriptor *memory, uint64_t length) {
 
 /* The lock held: a note for the event thread. A full ring drops the note and fails the session, which the client then closes. */
 void note(const Note &n) {
-    if (gHead - gTail >= RingSize) {
+    if (!gRing || gHead - gTail >= RingSize) {
         Media *m = find(n.session);
         if (m) m->failed = true;
         iris_media_stats[6] = iris_media_stats[6] + 1;
@@ -144,7 +144,7 @@ void eventThread(void *, wait_result_t) {
     IOLock *l = lock();
     IOLockLock(l);
     for (;;) {
-        while (gHead == gTail) IOLockSleep(l, &gRing, THREAD_UNINT);
+        while (gHead == gTail || !gRing) IOLockSleep(l, &gRing, THREAD_UNINT);
         const Note n = gRing[gTail++ % RingSize];
         void (*sink)(void *, const uint8_t *, uint32_t) = gSink;
         void *context = gSinkContext;
@@ -445,7 +445,8 @@ int iris_media_open(unsigned device, uint32_t *session) {
     IOLockLock(lock());
     Media *m = nullptr;
     if (!gTable) gTable = static_cast<Media *>(IOMallocZero(sizeof(Media) * MaxSessions));
-    for (unsigned k = 0; gTable && k < MaxSessions; ++k) if (!gTable[k].used) { m = &gTable[k]; break; }
+    if (!gRing) gRing = static_cast<Note *>(IOMallocZero(sizeof(Note) * RingSize));
+    for (unsigned k = 0; gTable && gRing && k < MaxSessions; ++k) if (!gTable[k].used) { m = &gTable[k]; break; }
     if (m) {
         memset(m, 0, sizeof *m);
         m->used = true;

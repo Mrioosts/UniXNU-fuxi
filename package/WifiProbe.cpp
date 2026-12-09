@@ -79,10 +79,10 @@ volatile uint32_t native_wifi_mhi[16];
 // Milliseconds since the download started when: [0] the buffers were ready, [1] Data firmware was found, [2] the image was read, [3] the SMMU stream was mapped,
 // [4] the boot loader was started, [5] the contexts were programmed, [6] the run ended.
 volatile uint32_t native_wifi_mhi_ms[8];
-// The WiFi module's messages: a ring of 512 lines, newest at native_wifi_text_n - 1.
-char native_wifi_text[512][112]; volatile uint32_t native_wifi_text_n;
+// The WiFi module's messages: compact rings kept small for V57AP native __DATA budget (fuxi prints notes to serial).
+char native_wifi_text[16][112]; volatile uint32_t native_wifi_text_n;
 // The same messages of level 6 and below (notices, warnings, errors) in a ring of their own, which the driver's debug lines do not push out.
-char native_wifi_note[128][112]; volatile uint32_t native_wifi_note_n;}
+char native_wifi_note[16][112]; volatile uint32_t native_wifi_note_n;}
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_WifiNet.cpp");
@@ -742,7 +742,7 @@ void pLog(int level, const char *line) {
     recent[0] = h;
     const uint64_t now = pNow();
     if (!first) first = now;
-    const uint32_t i = __atomic_fetch_add(const_cast<uint32_t *>(&native_wifi_text_n), 1u, __ATOMIC_RELAXED) % 512;
+    const uint32_t i = __atomic_fetch_add(const_cast<uint32_t *>(&native_wifi_text_n), 1u, __ATOMIC_RELAXED) % 16;
     snprintf(native_wifi_text[i], sizeof native_wifi_text[i], "%u %d %.100s", static_cast<uint32_t>(now - first), level, line);
     // fuxi probe: this board has no sheng log reader; the notes (level <= 6, first 400) also go to the serial console.
     // Keep level <= 6 operational logs on serial without letting level 7 regd/beacon chatter exhaust the cap.
@@ -754,7 +754,7 @@ void pLog(int level, const char *line) {
                           : (level <= 6 && fuxiPrinted++ < 4000))
         printf("[fuxi-wifi] %s\n", native_wifi_text[i]);
     if (level <= 6) {
-        const uint32_t j = __atomic_fetch_add(const_cast<uint32_t *>(&native_wifi_note_n), 1u, __ATOMIC_RELAXED) % 128;
+        const uint32_t j = __atomic_fetch_add(const_cast<uint32_t *>(&native_wifi_note_n), 1u, __ATOMIC_RELAXED) % 16;
         memcpy(native_wifi_note[j], native_wifi_text[i], sizeof native_wifi_note[j]);
     }
     // when the driver reports a command stuck: what the root port saw (device status, link, advanced error reporting)
