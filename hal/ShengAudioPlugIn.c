@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The fuxi audio devices for the iOS 27 (V57AP, AID8023) audio server:
 //   - "Speaker"    (Device_Speaker_Aspen, BuiltIn): stereo 48 kHz output stream (dual CS35L41) + output volume control
+//                  + 2 stereo 48 kHz silence input streams (Telemetry idx 0, Tap idx 1 with 'taps'=1) required by V57AP VirtualAudio
 //   - "DigitalMic" (DigitalMic_Aspen,     BuiltIn): mono 48 kHz input stream (WCD9385 microphone)
 //   - "Actuator"   (Actuator_Aspen,       BuiltIn): mono 48 kHz haptic output stream -> ShengAudioSetHaptic -> PM8550B HAP525_HV LRA
 // Samples move through rings shared with the kernel service ShengAudio (package/ShengAudioAbi.h); the service feeds the audio DSP.
-// Objects: plug-in (1), Speaker (2), out stream (3), in stream (4), volume (5), DigitalMic (6), Actuator (7), actuator stream (8).
+// Objects: plug-in (1), Speaker (2), out stream (3), in stream (4), volume (5), DigitalMic (6), Actuator (7), actuator stream (8),
+// speaker telemetry stream (9), speaker tap stream (10).
 // Built against Apple's official <CoreAudio/AudioServerPlugIn.h> headers from the macOS SDK so every FourCC selector,
 // UUID, and struct layout matches audiomxd's exact ABI.
 #include <CoreAudio/AudioServerPlugIn.h>
@@ -40,6 +42,8 @@ enum {
     kMicDevice = 6,
     kActuatorDevice = 7,
     kActuatorStream = 8,
+    kSpeakerTelemetryStream = 9,
+    kSpeakerTapStream = 10,
 };
 #define kPlugInBundleID "org.unixnu.sheng.audio"
 #define kSpeakerUID "Speaker"
@@ -51,7 +55,7 @@ static const UInt32 kZeroPeriod = SHENG_AUDIO_RING_FRAMES;
 // The time stamps start at the frame IO started on, as in Apple's sample driver, not on a grid from boot.
 static uint64_t gOutZeroOrigin, gOutZeroSeed;
 static uint64_t gInZeroOrigin, gInZeroSeed;
-static uint64_t gActZeroOrigin, gActZeroSeed;
+static uint64_t gActAnchorHost, gActZeroOrigin, gActZeroSeed;
 
 static AudioServerPlugInHostRef gHost;
 static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
@@ -70,7 +74,14 @@ static inline bool isDevice(AudioObjectID o) {
     return o == kSpeakerDevice || o == kMicDevice || o == kActuatorDevice;
 }
 static inline bool isStream(AudioObjectID o) {
-    return o == kOutStream || o == kInStream || o == kActuatorStream;
+    return o == kOutStream || o == kInStream || o == kActuatorStream ||
+           o == kSpeakerTelemetryStream || o == kSpeakerTapStream;
+}
+static inline bool isInputStream(AudioObjectID o) {
+    return o == kInStream || o == kSpeakerTelemetryStream || o == kSpeakerTapStream;
+}
+static inline UInt32 streamChannels(AudioObjectID o) {
+    return (o == kOutStream || o == kSpeakerTelemetryStream || o == kSpeakerTapStream) ? 2u : 1u;
 }
 static inline void sendHaptic(uint32_t amp, uint32_t dur_ms) {
     if (!gConnect) return;
@@ -536,7 +547,7 @@ static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a
     }
     if (isStream(o) && (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat)) {
         const AudioStreamBasicDescription *f = data;
-        return size >= sizeof *f && f->mSampleRate == kRate && f->mChannelsPerFrame == (o == kOutStream ? 2u : 1u) ? 0 : kAudioDeviceUnsupportedFormatError;
+        return size >= sizeof *f && f->mSampleRate == kRate && f->mChannelsPerFrame == streamChannels(o) ? 0 : kAudioDeviceUnsupportedFormatError;
     }
     if (isDevice(o) && a->mSelector == kAudioDevicePropertyNominalSampleRate)
         return size >= sizeof(Float64) && *(const Float64 *)data == kRate ? 0 : kAudioDeviceUnsupportedFormatError;
@@ -577,6 +588,10 @@ static UInt32 objects(AudioObjectID o, AudioObjectPropertyScope scope, AudioObje
             list[n++] = kOutStream;
             list[n++] = kVolume;
         }
+        if (scope != kAudioObjectPropertyScopeOutput) {
+            list[n++] = kSpeakerTelemetryStream;
+            list[n++] = kSpeakerTapStream;
+        }
     } else if (o == kMicDevice) {
         if (scope != kAudioObjectPropertyScopeOutput) list[n++] = kInStream;
     } else if (o == kActuatorDevice) {
@@ -590,8 +605,8 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
     const AudioObjectPropertySelector s = a->mSelector;
     // Lists every object answers, empty here: custom properties ('cust'), and on the plug-in its boxes and clock devices. The audio
     // server's device manager reads them for each new device and drops a device whose answer is an unknown-property error.
-    if (o <= kActuatorStream && (s == kAudioObjectPropertyCustomPropertyInfoList || ((s == kAudioPlugInPropertyBoxList ||
-        s == kAudioPlugInPropertyClockDeviceList) && o == kPlugIn) || ((s == 'taps') && isStream(o)))) {
+    if (o <= kSpeakerTapStream && (s == kAudioObjectPropertyCustomPropertyInfoList || ((s == kAudioPlugInPropertyBoxList ||
+        s == kAudioPlugInPropertyClockDeviceList) && o == kPlugIn) || ((s == 'taps') && isStream(o) && o != kSpeakerTapStream))) {
         *outDataSize = 0;
         return 0;
     }
@@ -628,7 +643,7 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
     case kSpeakerDevice:
     case kMicDevice:
     case kActuatorDevice: {
-        const UInt32 devCh = (o == kSpeakerDevice) ? 2u : 1u;
+        const UInt32 devCh = (o == kSpeakerDevice) ? ((a->mScope == kAudioObjectPropertyScopeInput) ? 4u : 2u) : 1u;
         const bool running = (o == kSpeakerDevice) ? (gOutUsers > 0) : (o == kMicDevice) ? (gInUsers > 0) : (gActUsers > 0);
         switch (s) {
         case kAudioObjectPropertyBaseClass: REPLY(AudioClassID, kAudioObjectClassID);
@@ -659,8 +674,11 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioDevicePropertyClockDomain: REPLY(UInt32, 0);
         case kAudioDevicePropertyDeviceIsAlive: REPLY(UInt32, 1);
         case kAudioDevicePropertyDeviceIsRunning: REPLY(UInt32, running);
-        case kAudioDevicePropertyDeviceCanBeDefaultDevice: REPLY(UInt32, o != kActuatorDevice);
-        case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice: REPLY(UInt32, o == kSpeakerDevice);
+        case kAudioDevicePropertyDeviceCanBeDefaultDevice:
+            REPLY(UInt32, (o == kSpeakerDevice && a->mScope != kAudioObjectPropertyScopeInput) ||
+                          (o == kMicDevice && a->mScope != kAudioObjectPropertyScopeOutput));
+        case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
+            REPLY(UInt32, o == kSpeakerDevice && a->mScope != kAudioObjectPropertyScopeInput);
         case kAudioDevicePropertyLatency: REPLY(UInt32, o == kActuatorDevice ? 0u : latencyFrames());
         case kAudioDevicePropertySafetyOffset: REPLY(UInt32, o == kActuatorDevice ? SHENG_AUDIO_PERIOD_FRAMES : latencyFrames() + 2 * SHENG_AUDIO_PERIOD_FRAMES);
         case kAudioDevicePropertyNominalSampleRate: REPLY(Float64, kRate);
@@ -671,7 +689,7 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioDevicePropertyClockAlgorithm: REPLY(UInt32, kAudioDeviceClockAlgorithmRaw);
         case kAudioDevicePropertyPreferredChannelsForStereo: {
             if (inDataSize < 2 * sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-            ((UInt32 *)outData)[0] = 1; ((UInt32 *)outData)[1] = devCh == 2u ? 2u : 1u;
+            ((UInt32 *)outData)[0] = 1; ((UInt32 *)outData)[1] = devCh >= 2u ? 2u : 1u;
             *outDataSize = 2 * sizeof(UInt32); return 0;
         }
         case kAudioDevicePropertyPreferredChannelLayout: {
@@ -681,14 +699,18 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
             memset(l, 0, bytes);
             l->mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions;
             l->mNumberChannelDescriptions = devCh;
-            l->mChannelDescriptions[0].mChannelLabel = devCh == 1u ? kAudioChannelLabel_Mono : kAudioChannelLabel_Left;
-            if (devCh == 2u) l->mChannelDescriptions[1].mChannelLabel = kAudioChannelLabel_Right;
+            if (devCh == 1u) {
+                l->mChannelDescriptions[0].mChannelLabel = kAudioChannelLabel_Mono;
+            } else {
+                for (UInt32 c = 0; c < devCh; ++c)
+                    l->mChannelDescriptions[c].mChannelLabel = (c & 1u) ? kAudioChannelLabel_Right : kAudioChannelLabel_Left;
+            }
             *outDataSize = bytes; return 0;
         }
         case kAudioObjectPropertyOwnedObjects:
         case kAudioDevicePropertyStreams:
         case kAudioObjectPropertyControlList: {
-            AudioObjectID list[3];
+            AudioObjectID list[4];
             UInt32 n = objects(o, a->mScope, list), out = 0;
             for (UInt32 i = 0; i < n; ++i) {
                 if (s == kAudioDevicePropertyStreams && list[i] == kVolume) continue;
@@ -703,22 +725,31 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
     }
     case kOutStream:
     case kInStream:
-    case kActuatorStream: {
-        const UInt32 channels = o == kOutStream ? 2u : 1u;
-        const AudioObjectID owner = (o == kOutStream) ? kSpeakerDevice : (o == kInStream) ? kMicDevice : kActuatorDevice;
+    case kActuatorStream:
+    case kSpeakerTelemetryStream:
+    case kSpeakerTapStream: {
+        const UInt32 channels = streamChannels(o);
+        const AudioObjectID owner = (o == kOutStream || o == kSpeakerTelemetryStream || o == kSpeakerTapStream) ? kSpeakerDevice :
+                                    (o == kInStream) ? kMicDevice : kActuatorDevice;
         switch (s) {
         case kAudioObjectPropertyBaseClass: REPLY(AudioClassID, kAudioObjectClassID);
         case kAudioObjectPropertyClass: REPLY(AudioClassID, kAudioStreamClassID);
         case kAudioObjectPropertyOwner: REPLY(AudioObjectID, owner);
         case kAudioObjectPropertyName:
             if (o == kOutStream) REPLY_STR("Speaker");
+            if (o == kSpeakerTelemetryStream) REPLY_STR("SpeakerTelemetry");
+            if (o == kSpeakerTapStream) REPLY_STR("SpeakerTap");
             if (o == kInStream) REPLY_STR("Microphone");
             REPLY_STR("Actuator");
         case kAudioObjectPropertyOwnedObjects: *outDataSize = 0; return 0;
+        case 'taps': REPLY(UInt32, 1);
         case kAudioStreamPropertyIsActive: REPLY(UInt32, 1);
-        case kAudioStreamPropertyDirection: REPLY(UInt32, o == kInStream);
-        case kAudioStreamPropertyTerminalType: REPLY(UInt32, o == kInStream ? kAudioStreamTerminalTypeMicrophone : kAudioStreamTerminalTypeSpeaker);
-        case kAudioStreamPropertyStartingChannel: REPLY(UInt32, 1);
+        case kAudioStreamPropertyDirection: REPLY(UInt32, isInputStream(o));
+        case kAudioStreamPropertyTerminalType:
+            REPLY(UInt32, o == kInStream ? kAudioStreamTerminalTypeMicrophone :
+                          (o == kSpeakerTelemetryStream || o == kSpeakerTapStream) ? kAudioStreamTerminalTypeUnknown :
+                          kAudioStreamTerminalTypeSpeaker);
+        case kAudioStreamPropertyStartingChannel: REPLY(UInt32, o == kSpeakerTapStream ? 3u : 1u);
         case kAudioStreamPropertyLatency: REPLY(UInt32, 0);
         case kAudioStreamPropertyVirtualFormat:
         case kAudioStreamPropertyPhysicalFormat: REPLY(AudioStreamBasicDescription, format(channels));
@@ -815,8 +846,8 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
     } else {
         if (gActUsers == 0) {
             setHostClock();
-            const uint64_t host = mach_absolute_time(), anchor = gControl->out_anchor_host;
-            gActZeroOrigin = host > anchor ? (uint64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0;
+            gActAnchorHost = mach_absolute_time();
+            gActZeroOrigin = 0;
             gActZeroSeed++;
         }
         gActUsers++;
@@ -837,10 +868,12 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cli
 static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client, Float64 *sampleTime, UInt64 *hostTime, UInt64 *seed) {
     (void)d; (void)client;
     if (!gControl) return kAudioHardwareNotRunningError;
-    uint32_t seq;
+    uint32_t seq = 0;
     uint64_t anchor;
     if (o == kMicDevice) {
         do {seq = gControl->in_seq; anchor = gControl->in_anchor_host;} while ((seq & 1) || seq != gControl->in_seq);
+    } else if (o == kActuatorDevice) {
+        anchor = gActAnchorHost ? gActAnchorHost : mach_absolute_time();
     } else {
         do {seq = gControl->out_seq; anchor = gControl->out_anchor_host;} while ((seq & 1) || seq != gControl->out_seq);
     }
@@ -858,6 +891,7 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID o, 
 static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client, UInt32 op, Boolean *will, Boolean *inPlace) {
     (void)d; (void)client;
     if (o == kMicDevice) *will = (op == kAudioServerPlugInIOOperationReadInput);
+    else if (o == kSpeakerDevice) *will = (op == kAudioServerPlugInIOOperationWriteMix || op == kAudioServerPlugInIOOperationReadInput);
     else *will = (op == kAudioServerPlugInIOOperationWriteMix);
     *inPlace = true;
     return 0;
@@ -945,6 +979,8 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
             if (dur_ms < 20u) dur_ms = 20u;
             sendHaptic(amp, dur_ms);
         }
+    } else if (op == kAudioServerPlugInIOOperationReadInput && (stream == kSpeakerTelemetryStream || stream == kSpeakerTapStream)) {
+        memset(main, 0, (size_t)frames * 2u * sizeof(Float32));
     } else if (op == kAudioServerPlugInIOOperationReadInput && stream == kInStream) {
         const int32_t behind = (int32_t)(nowFrames - (int64_t)info->mInputTime.mSampleTime);
         if (!diag->behind_max || behind < diag->behind_min) diag->behind_min = behind;

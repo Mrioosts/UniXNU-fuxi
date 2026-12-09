@@ -99,6 +99,8 @@ static bool noisy(const char *text)
         "com.apple.iokit.powerdxpc", "Monitoring process with pid",
         "Updating configuration of monitor", "Successfully synced configuration",
         "VirtualAudio_PlugIn.mm:5943", "VirtualAudio_PlugIn.mm:6300", "VirtualAudio_PlugIn.mm:6303",
+        "Checking whether the alternate", "Alternate device specification",
+        "Creating alternate vad specification",
     };
     for (unsigned i = 0; i < sizeof skip / sizeof skip[0]; ++i) if (strstr(text, skip[i])) return true;
     return false;

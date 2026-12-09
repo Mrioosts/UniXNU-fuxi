@@ -140,15 +140,13 @@ text_fixups = [
   "VirtualAudio,35ae74,c0010036,1f2003d5",
   "VirtualAudio,173350,801d0035,1f2003d5",
   "VirtualAudio,1464e0,81870054,1f2003d5",
-  # V57AP (24A446, AID8023) VirtualAudio IsVirtualized() + TapStreamPolicy fixes:
-  # 1) 0x31caac (bl MGCopyAnswer("IsVirtualDevice") -> mov x0, #0): with vmm-present=1, IsVirtualized()
-  #    otherwise hijacks GetProductID() to virtual pid=195 ("v101") instead of real V57AP pid=8023,
-  #    causing RoutingManager::RoutingManager to skip AID8023/VAD/graph_configurations.plist and throw.
-  # 2) 0x449284 (eor w0, w8, #1 -> mov w0, #1): EnableTapStreamPolicy() otherwise returns 0 (enabled)
-  #    for pid=8023, causing Device_Speaker_Aspen::Initialize (0x3ee808) to throw "TapStream is enabled
-  #    by policy but not found" because ShengAudio.driver's Speaker exposes no 'injm' input tap stream.
+  # V57AP (24A446, AID8023) VirtualAudio IsVirtualized() fix:
+  # 0x31caac (bl MGCopyAnswer("IsVirtualDevice") -> mov x0, #0): with vmm-present=1, IsVirtualized()
+  # otherwise hijacks GetProductID() to virtual pid=195 ("v101") instead of real V57AP pid=8023,
+  # causing RoutingManager::RoutingManager to skip AID8023/VAD/graph_configurations.plist and throw.
+  # TapStreamPolicy (0x449284) is left at Apple's native V57AP value (0 = enabled) now that
+  # ShengAudio.driver's Speaker exposes Telemetry (idx 0) + Tap (idx 1, 'taps'=1) input streams.
   "VirtualAudio,31caac,f80a0994,000080d2",
-  "VirtualAudio,449284,00010052,20008052",
 ]
 kernel_args = [
   "debug=0x14e",
