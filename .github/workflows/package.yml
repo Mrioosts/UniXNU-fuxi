@@ -285,7 +285,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root/fuxi-data.dbr
-          key: fuxi-data-seed-${{ inputs.os }}-119gib-v2
+          key: fuxi-data-seed-${{ inputs.os }}-119gib-v1
       - name: install pinned data seed
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
