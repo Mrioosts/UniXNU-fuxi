@@ -2,10 +2,10 @@
 // The fuxi audio devices for the iOS 27 (V57AP, AID8023) audio server:
 //   - "Speaker"    (Device_Speaker_Aspen, BuiltIn): stereo 48 kHz output stream (dual CS35L41) + output volume control
 //                  + 2 stereo 48 kHz silence input streams (Telemetry idx 0, Tap idx 1 with 'taps'=1) required by V57AP VirtualAudio
-//   - "HPMic"      (Device_HPMic_Aspen,   BuiltIn): 4-channel 48 kHz input stream (WCD9385 mono duplicated across 4ch for AID8023)
-//   - "Actuator"   (Actuator_Aspen,       BuiltIn): mono 48 kHz haptic output stream -> ShengAudioSetHaptic -> PM8550B HAP525_HV LRA
+//   - "DigitalMic" (Device_DigitalMic_Aspen, BuiltIn): mono 48 kHz input stream (WCD9385 microphone)
+//   - "Actuator"   (Actuator_Aspen,          BuiltIn): mono 48 kHz haptic output stream -> ShengAudioSetHaptic -> PM8550B HAP525_HV LRA
 // Samples move through rings shared with the kernel service ShengAudio (package/ShengAudioAbi.h); the service feeds the audio DSP.
-// Objects: plug-in (1), Speaker (2), out stream (3), in stream (4), volume (5), HPMic (6), Actuator (7), actuator stream (8),
+// Objects: plug-in (1), Speaker (2), out stream (3), in stream (4), volume (5), DigitalMic (6), Actuator (7), actuator stream (8),
 // speaker telemetry stream (9), speaker tap stream (10).
 // Built against Apple's official <CoreAudio/AudioServerPlugIn.h> headers from the macOS SDK so every FourCC selector,
 // UUID, and struct layout matches audiomxd's exact ABI.
@@ -47,8 +47,8 @@ enum {
 };
 #define kPlugInBundleID "org.unixnu.sheng.audio"
 #define kSpeakerUID "Speaker"
-#define kMicUID "HPMic"
-#define kMicChannels 4u
+#define kMicUID "DigitalMic"
+#define kMicChannels 1u
 #define kActuatorUID "Actuator"
 static const Float64 kRate = SHENG_AUDIO_RATE;
 // The time stamp period. It must exceed the safety offset plus an IO cycle, or the audio server never runs IO.
@@ -674,7 +674,7 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case 'auto': REPLY(UInt32, 0);
         case kAudioObjectPropertyElementName: REPLY_STR("");
         case kAudioDevicePropertyConfigurationApplication: REPLY_STR("com.apple.Preferences");
-        // BuiltIn: V57AP AID8023 VirtualAudio matches Device_Speaker_Aspen ("Speaker"), Device_HPMic_Aspen ("HPMic"), and Actuator_Aspen ("Actuator").
+        // BuiltIn: V57AP AID8023 VirtualAudio matches Device_Speaker_Aspen ("Speaker"), Device_DigitalMic_Aspen ("DigitalMic"), and Actuator_Aspen ("Actuator").
         case kAudioDevicePropertyTransportType: REPLY(UInt32, kAudioDeviceTransportTypeBuiltIn);
         case kAudioDevicePropertyRelatedDevices: REPLY(AudioObjectID, o);
         case kAudioDevicePropertyClockDomain: REPLY(UInt32, 0);
@@ -709,10 +709,7 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
             memset(l, 0, bytes);
             l->mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions;
             l->mNumberChannelDescriptions = devCh;
-            if (o == kMicDevice) {
-                for (UInt32 c = 0; c < devCh; ++c)
-                    l->mChannelDescriptions[c].mChannelLabel = kAudioChannelLabel_Discrete_0 + c;
-            } else if (devCh == 1u) {
+            if (devCh == 1u) {
                 l->mChannelDescriptions[0].mChannelLabel = kAudioChannelLabel_Mono;
             } else {
                 for (UInt32 c = 0; c < devCh; ++c)
@@ -752,7 +749,7 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
             if (o == kOutStream) REPLY_STR("Speaker");
             if (o == kSpeakerTelemetryStream) REPLY_STR("SpeakerTelemetry");
             if (o == kSpeakerTapStream) REPLY_STR("SpeakerTap");
-            if (o == kInStream) REPLY_STR("HPMic");
+            if (o == kInStream) REPLY_STR("Microphone");
             REPLY_STR("Actuator");
         case kAudioObjectPropertyOwnedObjects: *outDataSize = 0; return 0;
         case 'taps': REPLY(UInt32, 1);
@@ -854,7 +851,7 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
                 gInZeroOrigin = host > anchor ? (uint64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0;
                 gInZeroSeed++;
             }
-            os_log_error(OS_LOG_DEFAULT, "ShengAudio: StartIO HPMic r=%d", (int)r);
+            os_log_error(OS_LOG_DEFAULT, "ShengAudio: StartIO DigitalMic r=%d", (int)r);
         }
         if (!r) gInUsers++;
     } else {
@@ -992,6 +989,11 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
             if (amp < 40u) amp = 40u;
             UInt32 dur_ms = (UInt32)(((uint64_t)frames * 1000ULL + SHENG_AUDIO_RATE - 1ULL) / SHENG_AUDIO_RATE);
             if (dur_ms < 20u) dur_ms = 20u;
+            static atomic_uint actLogCount = 0;
+            const unsigned n = atomic_fetch_add(&actLogCount, 1u);
+            if (n < 8u) {
+                os_log_error(OS_LOG_DEFAULT, "ShengAudio: Actuator haptic #%u frames=%u amp=%u dur=%ums", n, (unsigned)frames, (unsigned)amp, (unsigned)dur_ms);
+            }
             sendHaptic(amp, dur_ms);
         }
     } else if (op == kAudioServerPlugInIOOperationReadInput && (stream == kSpeakerTelemetryStream || stream == kSpeakerTapStream)) {

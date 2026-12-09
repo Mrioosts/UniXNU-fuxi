@@ -17,7 +17,7 @@ extern "C" IOBufferMemoryDescriptor *sheng_audio_memory(uint32_t type);   // ret
 extern "C" int sheng_audio_request(uint32_t selector);                     // 0 accepted
 extern "C" int fuxi_haptics_set(uint32_t amp, uint32_t duration_ms);       // 0 accepted
 // [0] service state (1 published; negative: the step that failed), [1] opens, [2] closes, [3] requests, [4] refused requests,
-// [5] memory maps
+// [5] memory maps, [6] AHSFirmwareReadyNotifier state (1 published, negative on failure)
 extern "C" {volatile int32_t native_audio_service[10];}
 extern "C" vm_offset_t phystokv(uint64_t pa);
 extern "C" uint64_t pmap_find_pa(void *pmap, uint64_t va);
@@ -129,6 +129,16 @@ public:
 };
 OSDefineMetaClassAndStructors(ShengAudioUserClient, IOUserClient)
 
+class AHSFirmwareReadyNotifier : public IOService {
+    OSDeclareDefaultStructors(AHSFirmwareReadyNotifier)
+public:
+    bool startNotifier() {
+        registerService();
+        return true;
+    }
+};
+OSDefineMetaClassAndStructors(AHSFirmwareReadyNotifier, IOService)
+
 // Called by AudioProbe.cpp once the speaker path is ready and this file's classes are registered.
 extern "C" void sheng_audio_service_start(void) {
     ShengAudio *audio = OSTypeAlloc(ShengAudio);
@@ -145,4 +155,24 @@ extern "C" void sheng_audio_service_start(void) {
     }
     native_audio_service[0] = 1;
     audio->release();   // the platform's attachment keeps it
+
+    // AudioToolbox's HapticServerManager defers AVHapticServer (com.apple.audio.hapticd) initialization
+    // until both vzzz->pact is routed AND an IOKit service of class AHSFirmwareReadyNotifier is present.
+    // Publish AHSFirmwareReadyNotifier alongside ShengAudio so haptics and ringtones (FigHapticEngine)
+    // do not stall on NSCocoaErrorDomain 4099; PM8550B HAP525_HV serves the Actuator stream.
+    AHSFirmwareReadyNotifier *ahs = OSTypeAlloc(AHSFirmwareReadyNotifier);
+    if (!ahs || !ahs->init() || !ahs->attach(IOService::getPlatform())) {
+        if (ahs) ahs->release();
+        native_audio_service[6] = -1;
+        return;
+    }
+    if (!ahs->start(IOService::getPlatform()) || !ahs->startNotifier()) {
+        native_audio_service[6] = -2;
+        ahs->detach(IOService::getPlatform());
+        ahs->release();
+        return;
+    }
+    native_audio_service[6] = 1;
+    ahs->release();   // the platform's attachment keeps it
+    IOLog("[fuxi-haptics] AHSFirmwareReadyNotifier published\n");
 }

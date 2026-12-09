@@ -110,8 +110,11 @@ def check_configs():
         raise CheckFailure(f'hal/ShengAudioPlugIn.c missing factory function {fac_sym}')
     if '#include <CoreAudio/AudioServerPlugIn.h>' not in hal_src:
         raise CheckFailure('hal/ShengAudioPlugIn.c must include official <CoreAudio/AudioServerPlugIn.h> (no hand-written ABI constants)')
-    if 'kAudioDeviceTransportTypeBuiltIn' not in hal_src or '"Speaker"' not in hal_src or '"HPMic"' not in hal_src or '"Actuator"' not in hal_src:
-        raise CheckFailure('hal/ShengAudioPlugIn.c must expose BuiltIn Speaker, HPMic, and Actuator devices for V57AP VirtualAudio routing')
+    if 'kAudioDeviceTransportTypeBuiltIn' not in hal_src or '"Speaker"' not in hal_src or '"DigitalMic"' not in hal_src or '"Actuator"' not in hal_src:
+        raise CheckFailure('hal/ShengAudioPlugIn.c must expose BuiltIn Speaker, DigitalMic, and Actuator devices for V57AP VirtualAudio routing')
+    audio_svc_src = (DEVICE / 'package/ShengAudioService.cpp').read_text(encoding='utf-8')
+    if 'AHSFirmwareReadyNotifier' not in audio_svc_src:
+        raise CheckFailure('package/ShengAudioService.cpp must publish AHSFirmwareReadyNotifier for AudioToolbox HapticServerManager')
 
     print(f'  OK: kernel_args={len(cmdline)}/1000 B, {len(board["payload"].get("text_fixups", []))} text_fixups, manifests & HAL plist valid')
 
