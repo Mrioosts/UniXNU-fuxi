@@ -2,10 +2,10 @@
 // The fuxi audio devices for the iOS 27 (V57AP, AID8023) audio server:
 //   - "Speaker"    (Device_Speaker_Aspen, BuiltIn): stereo 48 kHz output stream (dual CS35L41) + output volume control
 //                  + 2 stereo 48 kHz silence input streams (Telemetry idx 0, Tap idx 1 with 'taps'=1) required by V57AP VirtualAudio
-//   - "DigitalMic" (DigitalMic_Aspen,     BuiltIn): mono 48 kHz input stream (WCD9385 microphone)
+//   - "HPMic"      (Device_HPMic_Aspen,   BuiltIn): 4-channel 48 kHz input stream (WCD9385 mono duplicated across 4ch for AID8023)
 //   - "Actuator"   (Actuator_Aspen,       BuiltIn): mono 48 kHz haptic output stream -> ShengAudioSetHaptic -> PM8550B HAP525_HV LRA
 // Samples move through rings shared with the kernel service ShengAudio (package/ShengAudioAbi.h); the service feeds the audio DSP.
-// Objects: plug-in (1), Speaker (2), out stream (3), in stream (4), volume (5), DigitalMic (6), Actuator (7), actuator stream (8),
+// Objects: plug-in (1), Speaker (2), out stream (3), in stream (4), volume (5), HPMic (6), Actuator (7), actuator stream (8),
 // speaker telemetry stream (9), speaker tap stream (10).
 // Built against Apple's official <CoreAudio/AudioServerPlugIn.h> headers from the macOS SDK so every FourCC selector,
 // UUID, and struct layout matches audiomxd's exact ABI.
@@ -47,7 +47,8 @@ enum {
 };
 #define kPlugInBundleID "org.unixnu.sheng.audio"
 #define kSpeakerUID "Speaker"
-#define kMicUID "DigitalMic"
+#define kMicUID "HPMic"
+#define kMicChannels 4u
 #define kActuatorUID "Actuator"
 static const Float64 kRate = SHENG_AUDIO_RATE;
 // The time stamp period. It must exceed the safety offset plus an IO cycle, or the audio server never runs IO.
@@ -81,6 +82,7 @@ static inline bool isInputStream(AudioObjectID o) {
     return o == kInStream || o == kSpeakerTelemetryStream || o == kSpeakerTapStream;
 }
 static inline UInt32 streamChannels(AudioObjectID o) {
+    if (o == kInStream) return kMicChannels;
     return (o == kOutStream || o == kSpeakerTelemetryStream || o == kSpeakerTapStream) ? 2u : 1u;
 }
 static inline void sendHaptic(uint32_t amp, uint32_t dur_ms) {
@@ -643,7 +645,8 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
     case kSpeakerDevice:
     case kMicDevice:
     case kActuatorDevice: {
-        const UInt32 devCh = (o == kSpeakerDevice) ? ((a->mScope == kAudioObjectPropertyScopeInput) ? 4u : 2u) : 1u;
+        const UInt32 devCh = (o == kSpeakerDevice) ? ((a->mScope == kAudioObjectPropertyScopeInput) ? 4u : 2u) :
+                             (o == kMicDevice) ? kMicChannels : 1u;
         const bool running = (o == kSpeakerDevice) ? (gOutUsers > 0) : (o == kMicDevice) ? (gInUsers > 0) : (gActUsers > 0);
         switch (s) {
         case kAudioObjectPropertyBaseClass: REPLY(AudioClassID, kAudioObjectClassID);
@@ -660,7 +663,10 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
             if (o == kSpeakerDevice) REPLY_STR(kSpeakerUID);
             if (o == kMicDevice) REPLY_STR(kMicUID);
             REPLY_STR(kActuatorUID);
-        case kAudioObjectPropertySerialNumber: REPLY_STR("0001");
+        case kAudioObjectPropertySerialNumber:
+            if (o == kSpeakerDevice) REPLY_STR("0001");
+            if (o == kMicDevice) REPLY_STR("0002");
+            REPLY_STR("0003");
         case kAudioObjectPropertyFirmwareVersion: REPLY_STR("1.0");
         case kAudioObjectPropertyIdentify: REPLY(UInt32, 0);
         // Private device properties the audio server reads for each new device.
@@ -668,7 +674,7 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case 'auto': REPLY(UInt32, 0);
         case kAudioObjectPropertyElementName: REPLY_STR("");
         case kAudioDevicePropertyConfigurationApplication: REPLY_STR("com.apple.Preferences");
-        // BuiltIn: V57AP AID8023 VirtualAudio matches Device_Speaker_Aspen ("Speaker"), DigitalMic_Aspen ("DigitalMic"), and Actuator_Aspen ("Actuator").
+        // BuiltIn: V57AP AID8023 VirtualAudio matches Device_Speaker_Aspen ("Speaker"), Device_HPMic_Aspen ("HPMic"), and Actuator_Aspen ("Actuator").
         case kAudioDevicePropertyTransportType: REPLY(UInt32, kAudioDeviceTransportTypeBuiltIn);
         case kAudioDevicePropertyRelatedDevices: REPLY(AudioObjectID, o);
         case kAudioDevicePropertyClockDomain: REPLY(UInt32, 0);
@@ -679,8 +685,12 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
                           (o == kMicDevice && a->mScope != kAudioObjectPropertyScopeOutput));
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
             REPLY(UInt32, o == kSpeakerDevice && a->mScope != kAudioObjectPropertyScopeInput);
-        case kAudioDevicePropertyLatency: REPLY(UInt32, o == kActuatorDevice ? 0u : latencyFrames());
-        case kAudioDevicePropertySafetyOffset: REPLY(UInt32, o == kActuatorDevice ? SHENG_AUDIO_PERIOD_FRAMES : latencyFrames() + 2 * SHENG_AUDIO_PERIOD_FRAMES);
+        case kAudioDevicePropertyLatency:
+            if (o == kMicDevice && a->mScope == kAudioObjectPropertyScopeOutput) REPLY(UInt32, 0);
+            REPLY(UInt32, o == kActuatorDevice ? 0u : latencyFrames());
+        case kAudioDevicePropertySafetyOffset:
+            if (o == kMicDevice && a->mScope == kAudioObjectPropertyScopeOutput) REPLY(UInt32, 0);
+            REPLY(UInt32, o == kActuatorDevice ? SHENG_AUDIO_PERIOD_FRAMES : latencyFrames() + 2 * SHENG_AUDIO_PERIOD_FRAMES);
         case kAudioDevicePropertyNominalSampleRate: REPLY(Float64, kRate);
         case kAudioDevicePropertyAvailableNominalSampleRates: REPLY(AudioValueRange, ((AudioValueRange){kRate, kRate}));
         case kAudioDevicePropertyIsHidden: REPLY(UInt32, 0);
@@ -699,7 +709,10 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
             memset(l, 0, bytes);
             l->mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions;
             l->mNumberChannelDescriptions = devCh;
-            if (devCh == 1u) {
+            if (o == kMicDevice) {
+                for (UInt32 c = 0; c < devCh; ++c)
+                    l->mChannelDescriptions[c].mChannelLabel = kAudioChannelLabel_Discrete_0 + c;
+            } else if (devCh == 1u) {
                 l->mChannelDescriptions[0].mChannelLabel = kAudioChannelLabel_Mono;
             } else {
                 for (UInt32 c = 0; c < devCh; ++c)
@@ -739,7 +752,7 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
             if (o == kOutStream) REPLY_STR("Speaker");
             if (o == kSpeakerTelemetryStream) REPLY_STR("SpeakerTelemetry");
             if (o == kSpeakerTapStream) REPLY_STR("SpeakerTap");
-            if (o == kInStream) REPLY_STR("Microphone");
+            if (o == kInStream) REPLY_STR("HPMic");
             REPLY_STR("Actuator");
         case kAudioObjectPropertyOwnedObjects: *outDataSize = 0; return 0;
         case 'taps': REPLY(UInt32, 1);
@@ -841,6 +854,7 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
                 gInZeroOrigin = host > anchor ? (uint64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0;
                 gInZeroSeed++;
             }
+            os_log_error(OS_LOG_DEFAULT, "ShengAudio: StartIO HPMic r=%d", (int)r);
         }
         if (!r) gInUsers++;
     } else {
@@ -849,6 +863,7 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
             gActAnchorHost = mach_absolute_time();
             gActZeroOrigin = 0;
             gActZeroSeed++;
+            os_log_error(OS_LOG_DEFAULT, "ShengAudio: StartIO Actuator");
         }
         gActUsers++;
     }
@@ -982,14 +997,19 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
     } else if (op == kAudioServerPlugInIOOperationReadInput && (stream == kSpeakerTelemetryStream || stream == kSpeakerTapStream)) {
         memset(main, 0, (size_t)frames * 2u * sizeof(Float32));
     } else if (op == kAudioServerPlugInIOOperationReadInput && stream == kInStream) {
-        const int32_t behind = (int32_t)(nowFrames - (int64_t)info->mInputTime.mSampleTime);
+        const uint64_t inAnchor = gControl->in_anchor_host;
+        const int64_t inNowFrames = host > inAnchor ? (int64_t)((Float64)(host - inAnchor) / gHostTicksPerFrame) : 0;
+        const int32_t behind = (int32_t)(inNowFrames - (int64_t)info->mInputTime.mSampleTime);
         if (!diag->behind_max || behind < diag->behind_min) diag->behind_min = behind;
         if (behind > diag->behind_max) diag->behind_max = behind;
         Float32 *dst = main;
         uint64_t t = (uint64_t)info->mInputTime.mSampleTime;
         const uint64_t written = gControl->in_written;
         if (t + frames > written) diag->in_misses += 1;
-        for (UInt32 i = 0; i < frames; ++i, ++t) dst[i] = t < written ? gIn[t % SHENG_AUDIO_RING_FRAMES] / 32768.0f : 0.0f;
+        for (UInt32 i = 0; i < frames; ++i, ++t) {
+            const Float32 s = t < written ? gIn[t % SHENG_AUDIO_RING_FRAMES] / 32768.0f : 0.0f;
+            for (UInt32 c = 0; c < kMicChannels; ++c) dst[kMicChannels * i + c] = s;
+        }
     }
     return 0;
 }

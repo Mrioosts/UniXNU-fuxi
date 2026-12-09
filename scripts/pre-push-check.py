@@ -110,8 +110,8 @@ def check_configs():
         raise CheckFailure(f'hal/ShengAudioPlugIn.c missing factory function {fac_sym}')
     if '#include <CoreAudio/AudioServerPlugIn.h>' not in hal_src:
         raise CheckFailure('hal/ShengAudioPlugIn.c must include official <CoreAudio/AudioServerPlugIn.h> (no hand-written ABI constants)')
-    if 'kAudioDeviceTransportTypeBuiltIn' not in hal_src or '"Speaker"' not in hal_src or '"Actuator"' not in hal_src:
-        raise CheckFailure('hal/ShengAudioPlugIn.c must expose BuiltIn Speaker and Actuator devices for V57AP VirtualAudio routing')
+    if 'kAudioDeviceTransportTypeBuiltIn' not in hal_src or '"Speaker"' not in hal_src or '"HPMic"' not in hal_src or '"Actuator"' not in hal_src:
+        raise CheckFailure('hal/ShengAudioPlugIn.c must expose BuiltIn Speaker, HPMic, and Actuator devices for V57AP VirtualAudio routing')
 
     print(f'  OK: kernel_args={len(cmdline)}/1000 B, {len(board["payload"].get("text_fixups", []))} text_fixups, manifests & HAL plist valid')
 

@@ -37,6 +37,7 @@ typedef bool (^fx_stream_block)(fx_stream_entry *entry, int error);
 
 static const char *const kDefaultProcesses[] = {
     "audiomxd", "VirtualAudio", "mediaserverd",
+    "hapticd", "mediaplaybackd", "AudioConverterService", "VoiceMemos", "voicememod",
 };
 static char gProcesses[64][48];
 static unsigned gProcessCount;
@@ -101,6 +102,10 @@ static bool noisy(const char *text)
         "VirtualAudio_PlugIn.mm:5943", "VirtualAudio_PlugIn.mm:6300", "VirtualAudio_PlugIn.mm:6303",
         "Checking whether the alternate", "Alternate device specification",
         "Creating alternate vad specification",
+        "HALS_IOStreamDSP.cpp:756", "HALS_IOStreamDSP.cpp:642",
+        "BindingEvaluator::CreateWithBundleInfo", "Truncating a list of bindings",
+        "Successfully built alternate concrete route", "Alt VAD type", "Attempt ActivateFor",
+        "Using cached colistening", "Applying PolicyMute",
     };
     for (unsigned i = 0; i < sizeof skip / sizeof skip[0]; ++i) if (strstr(text, skip[i])) return true;
     return false;
@@ -114,6 +119,7 @@ static bool urgent(const char *text)
         "EXCEPTION", "ASSERTION", "PRECONDITION", "CAException", "ExceptionBarrier",
         "VirtualAudio", "Routing", "Deferred", "Speaker", "Graph", "Tuning", "Could not",
         "Unknown product", "Initial route", "srzl", "ShengAudio", "PortManager", "SystemSettings",
+        "Haptic", "haptic", "Actuator", "HPMic", "Ringtone", "AudioConverter", "Record", "StartIO",
     };
     for (unsigned i = 0; i < sizeof words / sizeof words[0]; ++i) if (strstr(text, words[i])) return true;
     return false;
