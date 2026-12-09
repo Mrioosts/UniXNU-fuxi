@@ -984,11 +984,14 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
             const Float32 v = fabsf(src[i]);
             if (v > peak) peak = v;
         }
-        if (peak > 0.008f) {
-            UInt32 amp = (UInt32)(fminf(peak, 1.0f) * 255.0f + 0.5f);
-            if (amp < 40u) amp = 40u;
-            UInt32 dur_ms = (UInt32)(((uint64_t)frames * 1000ULL + SHENG_AUDIO_RATE - 1ULL) / SHENG_AUDIO_RATE);
-            if (dur_ms < 20u) dur_ms = 20u;
+        if (peak > 0.005f) {
+            /* Apple HapticSynth outputs normalized Float32 peaks typically in 0.02..0.50; map perceptually
+             * with sqrtf() into PM8550B WF_SINE 2's complement positive range 0x38..0x7F (56..127). */
+            const Float32 norm = sqrtf(fminf(peak, 1.0f));
+            UInt32 amp = 56u + (UInt32)(norm * 71.0f + 0.5f);
+            if (amp > 0x7fu) amp = 0x7fu;
+            UInt32 dur_ms = (UInt32)(((uint64_t)frames * 1000ULL + SHENG_AUDIO_RATE - 1ULL) / SHENG_AUDIO_RATE) + 16u;
+            if (dur_ms < 24u) dur_ms = 24u;
             static atomic_uint actLogCount = 0;
             const unsigned n = atomic_fetch_add(&actLogCount, 1u);
             if (n < 8u) {

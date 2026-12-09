@@ -96,9 +96,9 @@ int main(void) {
 
     CHECK(fuxi_hap_strength_to_amp(0u) == 0u, "strength 0 -> 0");
     CHECK(fuxi_hap_strength_to_amp(1u) == 1u, "strength 1 -> >=1");
-    CHECK(fuxi_hap_strength_to_amp(500u) == 128u, "strength 500 -> 128");
-    CHECK(fuxi_hap_strength_to_amp(1000u) == 255u, "strength 1000 -> 255");
-    CHECK(fuxi_hap_strength_to_amp(5000u) == 255u, "strength >1000 clamped to 255");
+    CHECK(fuxi_hap_strength_to_amp(500u) == 64u, "strength 500 -> 64 (2's complement WF_SINE)");
+    CHECK(fuxi_hap_strength_to_amp(1000u) == 0x7Fu, "strength 1000 -> 0x7F positive max");
+    CHECK(fuxi_hap_strength_to_amp(5000u) == 0x7Fu, "strength >1000 clamped to 0x7F");
 
     /* 2. Reject wrong hardware revision with zero register writes. */
     MockPm8550b m;
@@ -150,7 +150,7 @@ int main(void) {
     CHECK(m.play_seen_en == 1u && m.play_last_on == (FUXI_HAP_PLAY_EN_BIT | FUXI_HAP_BRAKE_EN_BIT | FUXI_HAP_PAT_SRC_DIRECT),
           "SPMI_PLAY DIRECT_PLAY + BRAKE triggered");
     CHECK(m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_VMAX] == 48u, "DIRECT_PLAY VMAX <= 2400 mV");
-    CHECK(m.regs[FUXI_HAP_BLK_PTN][FUXI_HAP_PTN_DIRECT_PLAY] == 204u, "800/1000 -> amp 204");
+    CHECK(m.regs[FUXI_HAP_BLK_PTN][FUXI_HAP_PTN_DIRECT_PLAY] == 102u, "800/1000 -> amp 102 (0x66)");
     CHECK((m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_AUTORES_CFG] & FUXI_HAP_AUTORES_EN_BIT) != 0u, "autores enabled for DIRECT_PLAY");
     CHECK(m.total_sleep_us >= 2000000u && m.total_sleep_us < 2050000u, "duration clamped to 2000 ms + brake poll");
     CHECK(m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_EN_CTL] == 0u, "HAPTICS_EN == 0 after DIRECT_PLAY");
@@ -179,10 +179,29 @@ int main(void) {
     CHECK(diag.spmi_play == (FUXI_HAP_PLAY_EN_BIT | FUXI_HAP_BRAKE_EN_BIT | FUXI_HAP_PAT_SRC_DIRECT), "mid-pulse SPMI_PLAY active");
     CHECK(diag.hbst_follow == 0xE0u && diag.hbst_vreg_en == 0x80u && diag.hbst_status4 == 0x01u, "mid-pulse HBOOST snapshot");
     CHECK(diag.drv_duty == 0x10u && diag.vmax_hdrm == 0x14u && diag.vset_cfg == 0x01u, "mid-pulse CFG snapshot");
-    CHECK(diag.lra_imp == 0x24u && diag.mod_src == 0x01u && diag.ptn_direct == 0xFFu, "mid-pulse coil impedance, mod_src, and direct amplitude");
+    CHECK(diag.lra_imp == 0x24u && diag.mod_src == 0x01u && diag.ptn_direct == 0x7Fu, "mid-pulse coil impedance, mod_src, and direct amplitude");
 
     /* 8. Zero-strength no-op. */
     CHECK(fuxi_hap_play_tap(&d, 0u) == 0 && fuxi_hap_play_direct(&d, 0u, 100u) == 0, "strength 0 is no-op");
+
+    /* 9. Real-time non-blocking DIRECT_PLAY streaming (3600 mV, live amp update, closed-loop brake stop). */
+    m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_HPWR_INTF] = FUXI_HAP_HPWR_DISABLED;
+    m.play_seen_en = 0; m.total_sleep_us = 0;
+    const uint32_t pulses_before = d.pulses_ok;
+    CHECK(fuxi_hap_stream_start_or_update(&d, 0x55u) == 0, "stream start succeeds");
+    CHECK(d.streaming == 1u && d.cur_amp == 0x55u && d.pulses_ok == pulses_before + 1u, "stream state active");
+    CHECK(m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_VMAX] == 72u, "stream VMAX == 3600 mV (72 * 50 mV)");
+    CHECK(m.regs[FUXI_HAP_BLK_PTN][FUXI_HAP_PTN_DIRECT_PLAY] == 0x55u, "stream initial amp written");
+    CHECK(m.total_sleep_us == 0u, "stream start does not sleep/block");
+    const uint32_t writes_after_start = m.write_count;
+    CHECK(fuxi_hap_stream_start_or_update(&d, 0x55u) == 0 && m.write_count == writes_after_start, "redundant amp update skipped");
+    CHECK(fuxi_hap_stream_start_or_update(&d, 0xFFu) == 0 && d.cur_amp == 0x7Fu &&
+          m.regs[FUXI_HAP_BLK_PTN][FUXI_HAP_PTN_DIRECT_PLAY] == 0x7Fu && m.write_count == writes_after_start + 1u,
+          "live update clamps to 0x7F in 1 register write");
+    CHECK(fuxi_hap_stream_stop(&d) == 0 && d.streaming == 0u && d.cur_amp == 0u, "stream stop succeeds");
+    CHECK(m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_SPMI_PLAY] == (FUXI_HAP_BRAKE_EN_BIT | FUXI_HAP_PAT_SRC_DIRECT),
+          "stream stop leaves BRAKE_EN set while clearing PLAY_EN");
+    CHECK(m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_EN_CTL] == 0u, "stream stop disables module");
 
     if (g_fails) {
         fprintf(stderr, "fuxi_haptics_host: %u/%u FAILED\n", g_fails, g_checks);

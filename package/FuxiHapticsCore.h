@@ -101,7 +101,9 @@ enum {
     FUXI_HAP_LRA_PERIOD_US = 5882u,    /* 0x16fa (~170.0 Hz) */
     FUXI_HAP_TAP_PERIOD_US = 6667u,    /* 0x1a0b (effect_0) */
     FUXI_HAP_MAX_DIRECT_VMAX_MV = 2400u, /* continuous direct-play cap (well below 5 V clamp) */
+    FUXI_HAP_MAX_STREAM_VMAX_MV = 3600u, /* real-time CoreHaptics/Actuator stream cap (matches factory effect_0) */
     FUXI_HAP_MAX_TAP_VMAX_MV = 3600u,    /* Xiaomi 13 factory effect_0 qcom,wf-vmax-mv = 0xe10 */
+    FUXI_HAP_MAX_SINE_AMP = 0x7Fu,       /* 2's complement signed 8-bit positive max for WF_SINE */
     FUXI_HAP_MIN_DURATION_MS = 10u,
     FUXI_HAP_MAX_DURATION_MS = 2000u,
     FUXI_HAP_HPWR_SETTLE_POLLS = 10u,
@@ -134,6 +136,8 @@ typedef struct {
     uint8_t has_hbst;
     uint8_t initialized;
     uint8_t last_fault;
+    uint8_t streaming;
+    uint8_t cur_amp;
     uint32_t pulses_ok;
     uint32_t taps_ok;
     uint32_t errors;
@@ -163,9 +167,10 @@ static inline uint32_t fuxi_hap_clamp_duration_ms(uint32_t duration_ms) {
 static inline uint8_t fuxi_hap_strength_to_amp(uint32_t strength_milli) {
     if (strength_milli == 0u) return 0u;
     if (strength_milli > 1000u) strength_milli = 1000u;
-    uint32_t amp = (strength_milli * 255u + 500u) / 1000u;
+    /* WF_SINE uses 8-bit 2's complement amplitude (0x01..0x7F = positive full scale). */
+    uint32_t amp = (strength_milli * FUXI_HAP_MAX_SINE_AMP + 500u) / 1000u;
     if (amp == 0u) amp = 1u;
-    if (amp > 255u) amp = 255u;
+    if (amp > FUXI_HAP_MAX_SINE_AMP) amp = FUXI_HAP_MAX_SINE_AMP;
     return (uint8_t)amp;
 }
 
@@ -462,6 +467,65 @@ static inline int fuxi_hap_play_direct_diag(fuxi_hap_dev_t *d, uint32_t strength
 
 static inline int fuxi_hap_play_direct(fuxi_hap_dev_t *d, uint32_t strength_milli, uint32_t duration_ms) {
     return fuxi_hap_play_direct_diag(d, strength_milli, duration_ms, NULL);
+}
+
+/* Non-blocking real-time DIRECT_PLAY stream start or live amplitude update (amp: 1..0x7F, 3600 mV HV-LRA).
+ * Leaves the LRA running without sleeping or braking between consecutive CoreAudio Actuator IO cycles. */
+static inline int fuxi_hap_stream_start_or_update(fuxi_hap_dev_t *d, uint8_t amp) {
+    if (!d || !d->initialized) return -19;
+    if (amp == 0u) return 0;
+    if (amp > FUXI_HAP_MAX_SINE_AMP) amp = FUXI_HAP_MAX_SINE_AMP;
+
+    if (!d->streaming) {
+        int rc = d->bus.write8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_FAULT_CLR, FUXI_HAP_FAULT_CLR_ALL);
+        if (!rc) rc = fuxi_hap_set_vmax(d, FUXI_HAP_MAX_STREAM_VMAX_MV, FUXI_HAP_MAX_STREAM_VMAX_MV);
+        if (!rc) rc = fuxi_hap_masked_write(d, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_AUTORES_CFG,
+                                            FUXI_HAP_AUTORES_EN_BIT, FUXI_HAP_AUTORES_EN_BIT);
+        if (!rc) rc = d->bus.write8(d->bus.ctx, FUXI_HAP_BLK_PTN, FUXI_HAP_PTN_DIRECT_PLAY, amp);
+        if (!rc) rc = fuxi_hap_module_enable(d, 1u);
+        if (!rc) rc = d->bus.write8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_SPMI_PLAY,
+                                    (uint8_t)(FUXI_HAP_PLAY_EN_BIT | FUXI_HAP_BRAKE_EN_BIT | FUXI_HAP_PAT_SRC_DIRECT));
+        if (rc) {
+            d->errors += 1u;
+            (void)fuxi_hap_stop(d);
+            d->streaming = 0u;
+            d->cur_amp = 0u;
+            return rc;
+        }
+        d->streaming = 1u;
+        d->cur_amp = amp;
+        d->pulses_ok += 1u;
+        return 0;
+    }
+
+    if (amp != d->cur_amp) {
+        int rc = d->bus.write8(d->bus.ctx, FUXI_HAP_BLK_PTN, FUXI_HAP_PTN_DIRECT_PLAY, amp);
+        if (rc) {
+            d->errors += 1u;
+            return rc;
+        }
+        d->cur_amp = amp;
+    }
+    return 0;
+}
+
+/* Crisp closed-loop brake shutdown when the Actuator stream goes silent past its hold deadline. */
+static inline int fuxi_hap_stream_stop(fuxi_hap_dev_t *d) {
+    if (!d || !d->initialized) return -19;
+    if (!d->streaming) return 0;
+
+    int rc = d->bus.write8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_SPMI_PLAY,
+                           (uint8_t)(FUXI_HAP_BRAKE_EN_BIT | FUXI_HAP_PAT_SRC_DIRECT));
+    if (!rc) rc = fuxi_hap_wait_brake_done(d);
+    (void)d->bus.read8(d->bus.ctx, FUXI_HAP_BLK_CFG, FUXI_HAP_CFG_FAULT_STATUS, &d->last_fault);
+    int rc2 = fuxi_hap_module_enable(d, 0u);
+    d->streaming = 0u;
+    d->cur_amp = 0u;
+    if (rc || rc2) {
+        d->errors += 1u;
+        return rc ? rc : rc2;
+    }
+    return 0;
 }
 
 #ifdef __cplusplus
