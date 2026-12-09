@@ -285,7 +285,31 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root/fuxi-data.dbr
-          key: fuxi-data-seed-${{ inputs.os }}-119gib-v1
+          key: fuxi-data-seed-${{ inputs.os }}-119gib-v2
+      - name: install pinned data seed
+        if: ${{ !inputs.root_image_only }}
+        working-directory: UniXNU-fuxi
+        env:
+          SEED_TOKEN: ${{ secrets.SEED_REPO_TOKEN }}
+        run: |
+          # The persistent Data volume identity is the APFS volume UUID of this seed, so the
+          # seed has to be the same file on every run: a regenerated seed carries a fresh UUID
+          # and orphans the Data volume an earlier build initialised. The file is kept in the
+          # private SadNutWall/fuxi-seed repository because its plists come from an Apple IPSW.
+          # This step runs after the cache restore on purpose: the pinned seed wins over a
+          # cached one, so a cache entry written by an older build cannot reintroduce its UUID.
+          data_dir="../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/fuxi-root"
+          mkdir -p "$data_dir"
+          if [ -z "${SEED_TOKEN:-}" ]; then
+            echo '::error::Set the repository secret SEED_REPO_TOKEN: a token with read access to SadNutWall/fuxi-seed.'
+            exit 1
+          fi
+          curl -fsSL -H "Authorization: token $SEED_TOKEN" \
+            -H "Accept: application/vnd.github.raw" \
+            -o "$data_dir/fuxi-data.dbr" \
+            "https://api.github.com/repos/SadNutWall/fuxi-seed/contents/fuxi-data.dbr?ref=main"
+          echo "980067513c1afbc80087ed6f4edcde14d19e4af7b88228b16c0a3241f525effd  $data_dir/fuxi-data.dbr" | shasum -a 256 -c -
+          echo "pinned Data seed in place: $(ls -l "$data_dir/fuxi-data.dbr" | awk '{print $5}') bytes"
       - name: data seed
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
