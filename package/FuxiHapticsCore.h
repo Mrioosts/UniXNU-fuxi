@@ -101,7 +101,7 @@ enum {
     FUXI_HAP_LRA_PERIOD_US = 5882u,    /* 0x16fa (~170.0 Hz) */
     FUXI_HAP_TAP_PERIOD_US = 6667u,    /* 0x1a0b (effect_0) */
     FUXI_HAP_MAX_DIRECT_VMAX_MV = 2400u, /* continuous direct-play cap (well below 5 V clamp) */
-    FUXI_HAP_MAX_STREAM_VMAX_MV = 3600u, /* real-time CoreHaptics/Actuator stream cap (matches factory effect_0) */
+    FUXI_HAP_MAX_STREAM_VMAX_MV = 2400u, /* real-time CoreHaptics/Actuator stream cap (clean non-buzzing HV level) */
     FUXI_HAP_MAX_TAP_VMAX_MV = 3600u,    /* Xiaomi 13 factory effect_0 qcom,wf-vmax-mv = 0xe10 */
     FUXI_HAP_MAX_SINE_AMP = 0x7Fu,       /* 2's complement signed 8-bit positive max for WF_SINE */
     FUXI_HAP_MIN_DURATION_MS = 10u,
@@ -469,7 +469,7 @@ static inline int fuxi_hap_play_direct(fuxi_hap_dev_t *d, uint32_t strength_mill
     return fuxi_hap_play_direct_diag(d, strength_milli, duration_ms, NULL);
 }
 
-/* Non-blocking real-time DIRECT_PLAY stream start or live amplitude update (amp: 1..0x7F, 3600 mV HV-LRA).
+/* Non-blocking real-time DIRECT_PLAY stream start or live amplitude update (amp: 1..0x7F, 2400 mV HV-LRA).
  * Leaves the LRA running without sleeping or braking between consecutive CoreAudio Actuator IO cycles. */
 static inline int fuxi_hap_stream_start_or_update(fuxi_hap_dev_t *d, uint8_t amp) {
     if (!d || !d->initialized) return -19;

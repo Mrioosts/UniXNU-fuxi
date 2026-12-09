@@ -27,11 +27,11 @@ jobs:
       - name: tools
         run: |
           brew install blacktop/tap/ipsw
-      - name: inspect HapticServerManager, launchd hapticd, and AID8023 mic specs
+      - name: inspect CoreAudio and AudioToolbox 24MHz host-time & HapticSynth render clock
         working-directory: UniXNU-fuxi
         run: |
           set -o pipefail
-          python3 -u - <<'PY' 2>&1 | tee /tmp/v57ap-haptic-mic.txt
+          python3 -u - <<'PY' 2>&1 | tee /tmp/v57ap-haptic-clock.txt
           import json, plistlib, re, struct, subprocess, sys, tempfile
           from pathlib import Path
 
@@ -141,8 +141,8 @@ jobs:
                               note += f'  ;; {sym}'
                   print(line + note, flush=True)
 
-          # === PART A: Cryptex1,SystemOS -> AudioToolbox HapticServerManager ===
-          print('=== PART A: AudioToolbox HapticServerManager & ReadinessObserver ===', flush=True)
+          # === PART A: Cryptex1,SystemOS -> CoreAudio + AudioToolbox* 24 MHz host-time & HapticSynth clock ===
+          print('=== PART A: V57AP CoreAudio / AudioToolbox / AudioToolboxCore / libAudioToolboxUtility 24MHz Audit ===', flush=True)
           with tempfile.TemporaryDirectory(prefix='fuxi-sysos-') as td:
               td = Path(td)
               sysos_dmg = src.disk_image('Cryptex1,SystemOS')
@@ -244,101 +244,188 @@ jobs:
                       stub_cache[va] = res
                       return res
 
-                  ext = td / 'ext'
-                  ext.mkdir(exist_ok=True)
-                  subprocess.run(['ipsw', 'dyld', 'extract', '--output', str(ext), dsc, 'AudioToolbox'], check=True)
-                  at_bin = next(ext.rglob('AudioToolbox'))
-                  at_raw = at_bin.read_bytes()
-                  at_segs = parse_macho_segments(at_raw)
-                  at_syms = load_nm_syms(at_bin)
+                  def parse_uuid(raw):
+                      magic, _, _, _, ncmds, _, _, _ = struct.unpack_from('<IIIIIIII', raw, 0)
+                      off = 32
+                      for _ in range(ncmds):
+                          cmd, cmdsize = struct.unpack_from('<II', raw, off)
+                          if cmd == 0x1b and cmdsize >= 24:
+                              return raw[off+8:off+24].hex()
+                          off += cmdsize
+                      return '?'
 
-                  print('\n--- A1. AudioToolbox HapticServer* symbols ---', flush=True)
-                  h_syms = []
-                  for va, nm in sorted(at_syms.items()):
-                      if any(k in nm for k in ('HapticServerManager', 'HapticServerDependencyReadinessObserver', 'HapticServer', 'hapticd')):
-                          print(f'  {hex(va)} {nm}', flush=True)
-                          h_syms.append((va, nm))
+                  def sym_for_va(sorted_syms, va):
+                      import bisect
+                      idx = bisect.bisect_right(sorted_syms, (va, '\xff')) - 1
+                      if idx >= 0:
+                          sva, snm = sorted_syms[idx]
+                          if va - sva < 0x10000:
+                              return f'{snm}+{hex(va - sva)}'
+                      return '?'
 
-                  # Disassemble HapticServerManager::HapticsVADRoutedToActuator and ReadinessObserver methods
-                  disasm_range(at_bin, at_raw, at_segs, 0x1b1e6cde0, 0x1b1e6d480,
-                               'HapticServerManager::HapticsVADRoutedToActuator + ReadinessObserver',
-                               extra_read_cstr=dsc_read_cstr, local_syms=at_syms, resolve_stub=resolve_stub)
+                  def find_adrp_xrefs(raw, segs, target_vas):
+                      tset = set(target_vas)
+                      tpages = {v & ~0xfff for v in tset}
+                      hits = {v: [] for v in tset}
+                      for sname, vmaddr, vmsize, foff, fsz in segs:
+                          if sname != '__TEXT':
+                              continue
+                          sz = min(vmsize, fsz)
+                          for i in range(0, sz - 4, 4):
+                              insn = struct.unpack_from('<I', raw, foff + i)[0]
+                              if (insn & 0x9f000000) == 0x90000000:
+                                  pc = vmaddr + i
+                                  imm = (((insn >> 5) & 0x7ffff) << 2) | ((insn >> 29) & 3)
+                                  if imm & (1 << 20):
+                                      imm -= (1 << 21)
+                                  page = (pc & ~0xfff) + (imm << 12)
+                                  if page not in tpages:
+                                      continue
+                                  rd = insn & 31
+                                  for k in range(1, 8):
+                                      if i + 4 * k >= sz:
+                                          break
+                                      n2 = struct.unpack_from('<I', raw, foff + i + 4 * k)[0]
+                                      if ((n2 >> 5) & 31) != rd:
+                                          continue
+                                      cand = None
+                                      if (n2 & 0xffc00000) in (0xfd400000, 0xf9400000):
+                                          cand = page + (((n2 >> 10) & 0xfff) * 8)
+                                      elif (n2 & 0xffc00000) in (0xbd400000, 0xb9400000):
+                                          cand = page + (((n2 >> 10) & 0xfff) * 4)
+                                      elif (n2 & 0xffc00000) == 0x91000000:
+                                          cand = page + ((n2 >> 10) & 0xfff)
+                                      if cand in tset:
+                                          hits[cand].append(pc)
+                                          break
+                      return hits
 
-                  # Disassemble _AudioToolboxServerInit haptic setup region
-                  disasm_range(at_bin, at_raw, at_segs, 0x1b1efb060, 0x1b1efb224,
-                               '_AudioToolboxServerInit haptic pre-check',
-                               extra_read_cstr=dsc_read_cstr, local_syms=at_syms, resolve_stub=resolve_stub)
-                  disasm_range(at_bin, at_raw, at_segs, 0x1b1efb4b0, 0x1b1efb760,
-                               '_AudioToolboxServerInit haptic post-check / start',
-                               extra_read_cstr=dsc_read_cstr, local_syms=at_syms, resolve_stub=resolve_stub)
+                  def scan_image(img_name, dylib_filter):
+                      ext = td / f'ext_{img_name}'
+                      ext.mkdir(exist_ok=True)
+                      r = subprocess.run(['ipsw', 'dyld', 'extract', '--output', str(ext), dsc, dylib_filter],
+                                         text=True, capture_output=True)
+                      bins = [p for p in ext.rglob('*') if p.is_file()]
+                      if not bins:
+                          print(f'\n=== {img_name}: extract failed: {r.stderr[:200]} ===', flush=True)
+                          return None, None, None, None
+                      bpath = bins[0]
+                      raw = bpath.read_bytes()
+                      segs = parse_macho_segments(raw)
+                      syms = load_nm_syms(bpath)
+                      ssyms = sorted(syms.items())
+                      print(f'\n================ {img_name} ({bpath.name}) uuid={parse_uuid(raw)} ================', flush=True)
+                      for sname, vm, vsz, fo, fsz in segs:
+                          print(f'  SEG {sname:14s} vm={hex(vm)} sz={hex(vsz)}', flush=True)
 
-                  # Check com.apple.audio.hapticd strings in AudioToolbox
-                  print('\n--- A2. AudioToolbox hapticd/HapticServer strings ---', flush=True)
-                  for m in re.finditer(rb'(?:com\.apple\.audio\.hapticd|HapticServer|Actuator|vzzz|pact|HapticsVAD|Readiness)[^\x00]{0,100}', at_raw):
-                      print('  STR:', m.group(0).decode('ascii', 'replace'), flush=True)
+                      consts = {
+                          '24000000.0(f64)': struct.pack('<d', 24000000.0),
+                          '1/24000000.0(f64)': struct.pack('<d', 1.0 / 24000000.0),
+                          '0.024(f64)': struct.pack('<d', 24000000.0 / 1e9),
+                          '41.6667(f64)': struct.pack('<d', 1e9 / 24000000.0),
+                          '24000000.0(f32)': struct.pack('<f', 24000000.0),
+                      }
+                      const_vas = []
+                      for cname, pat in consts.items():
+                          found = []
+                          for sname, vm, vsz, fo, fsz in segs:
+                              blob = raw[fo:fo+min(vsz, fsz)]
+                              pos = 0
+                              while True:
+                                  p = blob.find(pat, pos)
+                                  if p < 0:
+                                      break
+                                  va = vm + p
+                                  found.append((sname, va))
+                                  const_vas.append(va)
+                                  pos = p + 4
+                          if found:
+                              print(f'  CONST {cname}: {[(sn, hex(v)) for sn, v in found[:24]]}', flush=True)
+
+                      if const_vas:
+                          xrefs = find_adrp_xrefs(raw, segs, const_vas)
+                          for cva in const_vas[:24]:
+                              xs = xrefs.get(cva, [])
+                              if xs:
+                                  print(f'    XREF {hex(cva)}: {[(hex(x), sym_for_va(ssyms, x)) for x in xs[:12]]}', flush=True)
+
+                      # Scan __TEXT for inlined 125/3 or 3/125 pairs
+                      i125 = []
+                      for sname, vm, vsz, fo, fsz in segs:
+                          if sname != '__TEXT':
+                              continue
+                          sz = min(vsz, fsz)
+                          for i in range(0, sz - 24, 4):
+                              insn = struct.unpack_from('<I', raw, fo + i)[0]
+                              if (insn & 0xffffffe0) == 0x52800fa0: # mov wN, #125
+                                  for k in range(-6, 8):
+                                      j = i + 4 * k
+                                      if j < 0 or j >= sz or k == 0:
+                                          continue
+                                      n2 = struct.unpack_from('<I', raw, fo + j)[0]
+                                      if (n2 & 0xffffffe0) == 0x52800060: # mov wM, #3
+                                          i125.append(vm + i)
+                                          break
+                      print(f'  INLINED 125/3 sites ({len(i125)}):', flush=True)
+                      for va in i125[:40]:
+                          print(f'    {hex(va)} {sym_for_va(ssyms, va)}', flush=True)
+
+                      return bpath, raw, segs, syms
+
+                  ca = scan_image('CoreAudio', 'CoreAudio')
+                  at = scan_image('AudioToolbox', 'AudioToolbox')
+                  atc = scan_image('AudioToolboxCore', 'AudioToolboxCore')
+                  atu = scan_image('libAudioToolboxUtility', 'libAudioToolboxUtility')
+
+                  # Disassemble CoreAudio HostTime APIs
+                  if ca[0]:
+                      bpath, raw, segs, syms = ca
+                      ssyms = sorted(syms.items())
+                      for i, (va, nm) in enumerate(ssyms):
+                          if any(k in nm for k in ('AudioGetHostClockFrequency', 'AudioConvertHostTimeToNanos',
+                                                   'AudioConvertNanosToHostTime', 'AudioGetHostClockMinimumTimeDelta',
+                                                   'CAHostTimeBase')):
+                              nxt = ssyms[i+1][0] if i + 1 < len(ssyms) else va + 0x80
+                              stop = min(nxt, va + 0x140)
+                              disasm_range(bpath, raw, segs, va, stop, f'CoreAudio {nm}',
+                                           extra_read_cstr=dsc_read_cstr, local_syms=syms, resolve_stub=resolve_stub)
+
+                  # Disassemble AudioToolbox / AudioToolboxCore / libAudioToolboxUtility HapticSynth / ClientEntry / SynthOutput / HostTime
+                  for label, tup in (('AudioToolbox', at), ('AudioToolboxCore', atc), ('libAudioToolboxUtility', atu)):
+                      if not tup[0]:
+                          continue
+                      bpath, raw, segs, syms = tup
+                      ssyms = sorted(syms.items())
+                      print(f'\n--- {label} relevant symbols ---', flush=True)
+                      targets = []
+                      for i, (va, nm) in enumerate(ssyms):
+                          if any(k in nm for k in ('ClientEntry', 'SynthOutput', 'MultiOutputHapticSynth',
+                                                   'HapticSynth', 'CAHostTimeBase', 'HostTime', 'TimelinesAreAligned',
+                                                   'DequeueOutput')):
+                              if any(k in nm for k in ('flush', 'DequeueOutput', 'TimelinesAreAligned', 'Render',
+                                                       'render', 'HostTime', 'Seconds', 'Nanos', 'Frequency',
+                                                       'StartRunning', 'Sync', 'Clock', 'Time')):
+                                  print(f'  SYM {hex(va)} {nm}', flush=True)
+                                  nxt = ssyms[i+1][0] if i + 1 < len(ssyms) else va + 0x200
+                                  targets.append((va, min(nxt, va + 0x380), nm))
+                      for va, stop, nm in targets[:24]:
+                          disasm_range(bpath, raw, segs, va, stop, f'{label} {nm}',
+                                       extra_read_cstr=dsc_read_cstr, local_syms=syms, resolve_stub=resolve_stub)
+
+                      # Also find callers of ClientEntry::flush (or xrefs to "ClientEntry.mm" / "SynthOutput.mm")
+                      for fn_str in (b'ClientEntry.mm\0', b'SynthOutput.mm\0'):
+                          for sname, vm, vsz, fo, fsz in segs:
+                              p = raw[fo:fo+min(vsz, fsz)].find(fn_str)
+                              if p >= 0:
+                                  sva = vm + p
+                                  xs = find_adrp_xrefs(raw, segs, [sva]).get(sva, [])
+                                  print(f'  FILE_XREF {label} {fn_str[:-1].decode()} ({hex(sva)}): {[(hex(x), sym_for_va(ssyms, x)) for x in xs[:20]]}', flush=True)
               finally:
                   subprocess.run(['hdiutil', 'detach', '-force', sysos_dev], check=False)
-
-          # === PART B: OS dmg -> launchd.plist + AID8023 mic graph + VirtualAudio HPMic/DigitalMic ===
-          print('\n=== PART B: OS dmg (launchd.plist, AID8023 mic graph, VirtualAudio HPMic/DigitalMic) ===', flush=True)
-          with tempfile.TemporaryDirectory(prefix='fuxi-os-') as td:
-              td = Path(td)
-              os_dmg = src.disk_image('OS')
-              os_mp = td / 'os'
-              os_dev = attach_dmg(os_dmg, os_mp)
-              try:
-                  lp = os_mp / 'System/Library/xpc/launchd.plist'
-                  if lp.is_file():
-                      print('\n--- B1. launchd.plist entries for haptic/audio ---', flush=True)
-                      ld = plistlib.loads(lp.read_bytes())
-                      jobs = ld.get('LaunchDaemons', ld)
-                      for k, v in sorted(jobs.items()):
-                          if any(w in k.lower() for w in ('haptic', 'audiomx', 'mediaserver', 'audioconverter')):
-                              print(f'  JOB {k}: {json.dumps(v, default=str)[:1200]}', flush=True)
-                  # Also check /usr/libexec/hapticd or /usr/sbin/hapticd existence
-                  for cand in ('usr/libexec/hapticd', 'usr/sbin/hapticd', 'System/Library/LaunchDaemons/com.apple.audio.hapticd.plist'):
-                      p = os_mp / cand
-                      print(f'  EXISTS {cand}: {p.exists()}', flush=True)
-
-                  gp = os_mp / 'System/Library/Audio/Tunings/AID8023/VAD/graph_configurations.plist'
-                  if gp.is_file():
-                      print('\n--- B2. AID8023/VAD/graph_configurations.plist mic/record/haptics summary ---', flush=True)
-                      gd = plistlib.loads(gp.read_bytes())
-                      def summarize(obj, path=''):
-                          if isinstance(obj, dict):
-                              s = json.dumps(obj, default=str)
-                              if any(w in path.lower() for w in ('mic', 'record', 'memo', 'haptic', 'actuator', 'vzzz')):
-                                  print(f'  [{path}] {s[:600]}', flush=True)
-                                  return
-                              for k, v in obj.items():
-                                  summarize(v, f'{path}/{k}')
-                          elif isinstance(obj, list) and len(obj) < 40:
-                              for i, v in enumerate(obj):
-                                  summarize(v, f'{path}[{i}]')
-                      summarize(gd)
-
-                  va_bin = os_mp / 'Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio'
-                  if va_bin.is_file():
-                      print('\n--- B3. VirtualAudio HPMic / DigitalMic / Actuator strings & symbols ---', flush=True)
-                      va_raw = va_bin.read_bytes()
-                      va_segs = parse_macho_segments(va_raw)
-                      va_syms = load_nm_syms(va_bin)
-                      for va, nm in sorted(va_syms.items()):
-                          if any(k in nm for k in ('HPMic', 'DigitalMic', 'Device_Mic', 'BuiltInMic', 'Actuator')):
-                              if any(k in nm for k in ('C1', 'C2', 'Initialize', 'Create', 'Validate', 'Check', 'Has', 'Port')):
-                                  print(f'  VA_SYM {hex(va)} {nm}', flush=True)
-                      for pat in (b'HPMic', b'DigitalMic', b'Device_HPMic', b'DigitalMic_Aspen', b'BuiltInMic'):
-                          hits = [m.start() for m in re.finditer(re.escape(pat), va_raw)]
-                          print(f'  VA_STR {pat.decode()}: {len(hits)} hits', flush=True)
-                          for off in hits[:6]:
-                              s = va_raw[max(0, off-24):off+80]
-                              print('   ', repr(s), flush=True)
-              finally:
-                  subprocess.run(['hdiutil', 'detach', '-force', os_dev], check=False)
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: v57ap-haptic-mic
-          path: /tmp/v57ap-haptic-mic.txt
+          name: v57ap-haptic-clock
+          path: /tmp/v57ap-haptic-clock.txt
           retention-days: 3

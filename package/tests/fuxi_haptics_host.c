@@ -184,13 +184,13 @@ int main(void) {
     /* 8. Zero-strength no-op. */
     CHECK(fuxi_hap_play_tap(&d, 0u) == 0 && fuxi_hap_play_direct(&d, 0u, 100u) == 0, "strength 0 is no-op");
 
-    /* 9. Real-time non-blocking DIRECT_PLAY streaming (3600 mV, live amp update, closed-loop brake stop). */
+    /* 9. Real-time non-blocking DIRECT_PLAY streaming (2400 mV, live amp update, closed-loop brake stop). */
     m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_HPWR_INTF] = FUXI_HAP_HPWR_DISABLED;
     m.play_seen_en = 0; m.total_sleep_us = 0;
     const uint32_t pulses_before = d.pulses_ok;
     CHECK(fuxi_hap_stream_start_or_update(&d, 0x55u) == 0, "stream start succeeds");
     CHECK(d.streaming == 1u && d.cur_amp == 0x55u && d.pulses_ok == pulses_before + 1u, "stream state active");
-    CHECK(m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_VMAX] == 72u, "stream VMAX == 3600 mV (72 * 50 mV)");
+    CHECK(m.regs[FUXI_HAP_BLK_CFG][FUXI_HAP_CFG_VMAX] == 48u, "stream VMAX == 2400 mV (48 * 50 mV)");
     CHECK(m.regs[FUXI_HAP_BLK_PTN][FUXI_HAP_PTN_DIRECT_PLAY] == 0x55u, "stream initial amp written");
     CHECK(m.total_sleep_us == 0u, "stream start does not sleep/block");
     const uint32_t writes_after_start = m.write_count;

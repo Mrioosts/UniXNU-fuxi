@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Xiaomi 13 (fuxi, SM8550) PM8550B High-Voltage Haptics (qcom,hv-haptics / HAP525_HV) kernel driver.
 // Drives the LRA over SM8550 SPMI PMIC Arbiter v7 (spmi@c400000, EE 0, SID 7: PPID 0x7f0 CFG, 0x7f1 PTN, 0x7f2 HBOOST).
-// Default boot-arg: haptics=1 (probe + init + single crisp boot confirmation tap; haptics=0 disables, haptics=2 runs a 2-tap test).
+// Default boot-arg: haptics=1 (probe + init ready for iOS CoreHaptics/Actuator, silent at boot; haptics=0 disables, haptics=2 runs boot confirmation taps).
 // Exposes lock-serialized async kernel API fuxi_haptics_tap() / fuxi_haptics_pulse() backed by one event-driven worker thread (0% idle CPU).
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -147,8 +147,8 @@ void workerThread(void *, wait_result_t) {
            gApid[0], gApid[1], gApid[2], gDev.cfg_rev2, gDev.cfg_rev1, gDev.ptn_rev2,
            gDev.hbst_rev, gDev.is_hv, gDev.clamp_5v, gDev.last_fault);
 
-    // Boot confirmation test: crisp 80 ms 2400 mV DIRECT_PLAY pulse + 3600 mV factory effect_0 tap.
-    if (gMode >= 1) {
+    // Optional boot confirmation test (haptics=2 only; default haptics=1 stays silent before the Apple logo).
+    if (gMode >= 2) {
         fuxi_hap_diag_t pre = {}, mid = {};
         fuxi_hap_read_diag(&gDev, &pre);
         const int rc_dir = fuxi_hap_play_direct_diag(&gDev, 1000u, 80u, &mid);
@@ -279,7 +279,7 @@ extern "C" int fuxi_haptics_set(uint32_t amp, uint32_t duration_ms) {
         return 0;
     }
     if (amp > FUXI_HAP_MAX_SINE_AMP) amp = FUXI_HAP_MAX_SINE_AMP;
-    if (duration_ms < 15u) duration_ms = 15u;
+    if (duration_ms < 12u) duration_ms = 12u;
     if (duration_ms > 500u) duration_ms = 500u;
     static volatile uint32_t gSetCalls = 0;
     const uint32_t n = __atomic_fetch_add(&gSetCalls, 1u, __ATOMIC_RELAXED);
