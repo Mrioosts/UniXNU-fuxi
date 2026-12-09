@@ -59,6 +59,12 @@ static uint64_t gOutZeroOrigin, gOutZeroSeed;
 static uint64_t gInZeroOrigin, gInZeroSeed;
 static uint64_t gActAnchorHost, gActZeroOrigin, gActZeroSeed;
 
+enum {
+    kShengDevicePropertyDataSource = 'ssrc',
+    kShengDevicePropertyDataSources = 'ssc#',
+    kShengDevicePropertyDataSourceNameForIDCFString = 'lscn',
+};
+
 static AudioServerPlugInHostRef gHost;
 static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_uint gRefs = 1;
@@ -620,7 +626,7 @@ static OSStatus IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID o
            (isStream(o) && (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat ||
                             a->mSelector == kAudioStreamPropertyIsActive)) ||
            (isDevice(o) && a->mSelector == kAudioDevicePropertyNominalSampleRate) ||
-           (o == kMicDevice && a->mSelector == kAudioDevicePropertyDataSource && a->mScope != kAudioObjectPropertyScopeOutput);
+           (o == kMicDevice && a->mSelector == kShengDevicePropertyDataSource && a->mScope != kAudioObjectPropertyScopeOutput);
     return HasProperty(d, o, pid, a) ? 0 : kAudioHardwareUnknownPropertyError;
 }
 
@@ -653,14 +659,14 @@ static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a
     }
     if (isDevice(o) && a->mSelector == kAudioDevicePropertyNominalSampleRate)
         return size >= sizeof(Float64) && *(const Float64 *)data == kRate ? 0 : kAudioDeviceUnsupportedFormatError;
-    if (o == kMicDevice && a->mSelector == kAudioDevicePropertyDataSource && a->mScope != kAudioObjectPropertyScopeOutput) {
+    if (o == kMicDevice && a->mSelector == kShengDevicePropertyDataSource && a->mScope != kAudioObjectPropertyScopeOutput) {
         if ((size % sizeof(UInt32)) != 0 || size > sizeof(gMicDataSources)) return kAudioHardwareBadPropertySizeError;
         const UInt32 count = size / (UInt32)sizeof(UInt32);
         pthread_mutex_lock(&gLock);
         if (count > 0 && data) memcpy(gMicDataSources, data, size);
         gMicDataSourceCount = count;
         pthread_mutex_unlock(&gLock);
-        AudioObjectPropertyAddress changed = {kAudioDevicePropertyDataSource, kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMain};
+        AudioObjectPropertyAddress changed = {kShengDevicePropertyDataSource, kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMain};
         if (gHost && gHost->PropertiesChanged) gHost->PropertiesChanged(gHost, kMicDevice, 1, &changed);
         return 0;
     }
@@ -683,7 +689,7 @@ static Boolean HasProperty(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t 
 
 static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a,
                                     UInt32 qs, const void *q, UInt32 *size) {
-    if (o == kMicDevice && a->mSelector == kAudioDevicePropertyDataSourceNameForIDCFString &&
+    if (o == kMicDevice && a->mSelector == kShengDevicePropertyDataSourceNameForIDCFString &&
         a->mScope != kAudioObjectPropertyScopeOutput) {
         *size = (UInt32)sizeof(AudioValueTranslation);
         return 0;
@@ -813,10 +819,10 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioDevicePropertyZeroTimeStampPeriod: REPLY(UInt32, kZeroPeriod);
         case kAudioDevicePropertyClockIsStable: REPLY(UInt32, 1);
         case kAudioDevicePropertyClockAlgorithm: REPLY(UInt32, kAudioDeviceClockAlgorithmRaw);
-        case kAudioDevicePropertyDataSources:
+        case kShengDevicePropertyDataSources:
             if (o != kMicDevice || a->mScope == kAudioObjectPropertyScopeOutput) return kAudioHardwareUnknownPropertyError;
             REPLY(UInt32, 'imic');
-        case kAudioDevicePropertyDataSource: {
+        case kShengDevicePropertyDataSource: {
             if (o != kMicDevice || a->mScope == kAudioObjectPropertyScopeOutput) return kAudioHardwareUnknownPropertyError;
             pthread_mutex_lock(&gLock);
             const UInt32 bytes = gMicDataSourceCount * (UInt32)sizeof(UInt32);
@@ -829,7 +835,7 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
             *outDataSize = bytes;
             return 0;
         }
-        case kAudioDevicePropertyDataSourceNameForIDCFString: {
+        case kShengDevicePropertyDataSourceNameForIDCFString: {
             if (o != kMicDevice || a->mScope == kAudioObjectPropertyScopeOutput) return kAudioHardwareUnknownPropertyError;
             if (inDataSize < sizeof(AudioValueTranslation)) return kAudioHardwareBadPropertySizeError;
             AudioValueTranslation *tr = (AudioValueTranslation *)outData;
