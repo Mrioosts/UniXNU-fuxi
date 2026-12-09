@@ -112,6 +112,10 @@ def check_configs():
         raise CheckFailure('hal/ShengAudioPlugIn.c must include official <CoreAudio/AudioServerPlugIn.h> (no hand-written ABI constants)')
     if 'kAudioDeviceTransportTypeBuiltIn' not in hal_src or '"Speaker"' not in hal_src or '"DigitalMic"' not in hal_src or '"Actuator"' not in hal_src:
         raise CheckFailure('hal/ShengAudioPlugIn.c must expose BuiltIn Speaker, DigitalMic, and Actuator devices for V57AP VirtualAudio routing')
+    # AudioHardwareBase.h from macOS SDK omits legacy kAudioDevicePropertyDataSource* selectors under iOS target (-Werror).
+    for bad_sel in ('kAudioDevicePropertyDataSource', 'kAudioDevicePropertyDataSources', 'kAudioDevicePropertyDataSourceNameForIDCFString'):
+        if re.search(rf'\b{bad_sel}\b', hal_src):
+            raise CheckFailure(f'hal/ShengAudioPlugIn.c uses {bad_sel} which is undeclared under iOS SDK; use local kSheng* FourCC enum')
     audio_svc_src = (DEVICE / 'package/ShengAudioService.cpp').read_text(encoding='utf-8')
     if 'AHSFirmwareReadyNotifier' not in audio_svc_src:
         raise CheckFailure('package/ShengAudioService.cpp must publish AHSFirmwareReadyNotifier for AudioToolbox HapticServerManager')
@@ -146,7 +150,61 @@ def check_patches(unixnu):
             break
 
     if xnu_repo is None:
-        print(f'  OK: all {len(patches)} XNU patches passed release --check and git apply --stat (no local xnu HEAD for live apply)')
+        # Even without a local xnu checkout, verify sequential `git apply` across the coupled
+        # bsd/kern/kern_exec.c addon/mount patch chain synthesized from zzy-native-gpu-addon-mount + zzy-staged-system-apps.
+        by_name = {p.name: p for p in patches}
+        p60 = by_name.get('zzy-native-gpu-addon-mount.patch')
+        p61 = by_name.get('zzy-staged-system-apps.patch')
+        chain = [by_name[n] for n in (
+            'zzyb-native-cryptex-os-view.patch',
+            'fuxi-staged-apps-union.patch',
+            'fuxi-wifi-launchd-cache.patch',
+            'fuxi-audio-hal-mount.patch',
+            'fuxi-bluetooth-runtime.patch',
+            'fuxi-appsync-runtime.patch',
+        ) if n in by_name]
+        if p60 and p61 and chain:
+            def _added_kern_exec_hunk0(patch_path):
+                in_ke, hunk_idx, lines = False, -1, []
+                for ln in patch_path.read_text(errors='replace').splitlines():
+                    if ln.startswith('+++ b/'):
+                        in_ke = (ln == '+++ b/bsd/kern/kern_exec.c')
+                        continue
+                    if not in_ke:
+                        continue
+                    if ln.startswith('@@ '):
+                        hunk_idx += 1
+                        continue
+                    if hunk_idx == 0 and ln.startswith('+') and not ln.startswith('+++'):
+                        lines.append(ln[1:])
+                return lines
+
+            synth = ['/* pad */'] * 8120
+            synth.extend(_added_kern_exec_hunk0(p60))
+            synth.extend(_added_kern_exec_hunk0(p61))
+            synth.extend([
+                'static int',
+                'native_owner_data_prepare(proc_t p, user_addr_t scratch)',
+                '{',
+                '\t    (error = copyout("/private/var", request.path, 13)) ||',
+                '\t    (error = copyout(device_path, spec, strlen(device_path) + 1)) ||',
+                '\t    (error = copyout(payload, request.data, sizeof(payload)))) goto done;',
+                '\tnative_owner_data_stage = 2;',
+                '\terror = mount(p, &request, &result);',
+                '\tif (error) goto done;',
+                '}',
+            ])
+            with tempfile.TemporaryDirectory(prefix='fuxi-kern-exec-chain-') as td:
+                ke = Path(td) / 'bsd/kern/kern_exec.c'
+                ke.parent.mkdir(parents=True)
+                ke.write_text('\n'.join(synth) + '\n')
+                for p in chain:
+                    res = subprocess.run(['git', 'apply', str(p)], cwd=td, text=True, capture_output=True)
+                    if res.returncode != 0:
+                        raise CheckFailure(
+                            f'Coupled kern_exec.c patch chain failed at {p.name}:\n{res.stdout}{res.stderr}'
+                        )
+        print(f'  OK: all {len(patches)} XNU patches passed release --check, git apply --stat, and kern_exec.c chain apply ({len(chain)} patches)')
         return
 
     touched = set()

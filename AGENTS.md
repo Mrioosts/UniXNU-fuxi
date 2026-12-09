@@ -81,3 +81,14 @@ Follow [Port a device](https://unixnu.com/porting/) in order. Read the
 components. Follow each subsystem guide for board inputs, implementation paths,
 archive integration and expected results. Include board-package services such as
 brightness, buttons, Wi-Fi, DSP, battery and CPU frequency in the porting record.
+
+## Packaging & CI pitfalls (fuxi)
+
+Always run `python3 scripts/pre-push-check.py` after committing and before pushing. Keep these CI-verified constraints in mind:
+
+1. **Coupled `bsd/kern/kern_exec.c` XNU patches**: `zzyb-native-cryptex-os-view` → `fuxi-staged-apps-union` → `fuxi-wifi-launchd-cache` → `fuxi-audio-hal-mount` → `fuxi-bluetooth-runtime` → `fuxi-appsync-runtime` patch adjacent context around `native_ls_store_drop()` / `native_gpu_addon_prepare()`. Whenever any patch in this chain changes, verify sequential `git apply` across the entire chain (now enforced automatically by `pre-push-check.py`).
+2. **Audio HAL iOS SDK headers (`hal/ShengAudioPlugIn.c`)**: `scripts/build-audio-hal.py` compiles for `arm64e-apple-ios27.0` with `-Wall -Wextra -Werror` using macOS SDK `<CoreAudio/AudioServerPlugIn.h>` / `AudioHardwareBase.h`. Selectors not declared in `AudioHardwareBase.h` (such as `kAudioDevicePropertyDataSource*`, `'cfsz'`, `'fsz#'`) must use local `kSheng*` FourCC enums instead of macOS-only macros.
+3. **Prelink `__DATA` segment budget (`Native __DATA overlaps a retained segment`)**: Avoid large static global arrays or buffers in `package/` and XNU patches; allocate dynamically (`IOMalloc` / `kalloc_data`) or keep static state compact.
+4. **Boot image & boot-args limits**: Xiaomi 13 `boot_a`/`boot_b` is 192 MiB, so keep `[payload].size_mib <= 185` (~188 MiB `boot.img`) and `kernel_args < 1000` bytes (with `vermeer-root-partition=unixnu` and `[userdata].first_lba >= 87630592`).
+5. **Porting record area coverage**: `porting-record.py check` requires updating `findings` in every area whose `paths` match touched files (note `package/GpuPowerProbe.cpp` matches `gpu`, `power`, and `diagnostics`; `package/AudioProbe.cpp` matches `audio` and `diagnostics`; `patches/**` matches `packaging`).
+6. **GitHub Actions workflow caching**: Never use `hashFiles()` on directories containing Cargo target trees (hits the 120 s Actions timeout); use explicit shell existence checks or narrow source paths in cache keys. Use `usb_debug = true` in `package.yml` when COM3 serial logging is needed; default builds use native USB (`usb=1`).
