@@ -108,6 +108,17 @@ static bool noisy(const char *text)
         "Using cached colistening", "Applying PolicyMute",
         "nw_", "CFPrefs", "CloudKit", "APSConnection", "CKErrorDomain",
         "Transaction created", "Transaction released", "rtaid::Manager",
+        "MXAccessor.mm", "AudioSessionServerImpCommon.mm", "CMSMDebugUtility",
+        "Evaluating dispatch of UIEvent", "Sending UIEvent", "CADisplayLink",
+        "Reloading input views", "FigPlayMonitor", "MX_SystemStatus",
+        "MX_RunningBoardServices", "DetectorNode.cpp", "Detector.cpp",
+        "SpatializationManager", "SessionCore_NotificationHandlers",
+        "AVAudioSessionCallbackDispatcher", "SessionMap.mm",
+        "AVAudioSessionCachingUtils", "Recording audio file exists",
+        "AudioSessionClock", "audioSessionClock_GetAnchorTime",
+        "Sampling value:", "Flush manager", "personaAttributesForPersonaType",
+        "Current reporterIDs", "Destroying reporter", "Stopping reporter",
+        "Sending message. { reporterID=",
     };
     for (unsigned i = 0; i < sizeof skip / sizeof skip[0]; ++i) if (strstr(text, skip[i])) return true;
     return false;
@@ -117,12 +128,12 @@ static bool urgent(const char *text)
 {
     static const char *const words[] = {
         "rror", "ail", "fault", "ault", "denied", "Denied", "nvalid", "nable to", "annot",
-        "imeout", "imed out", "rejected", "not allowed", "unsupported", "nsupported", "-1",
+        "imeout", "imed out", "rejected", "not allowed", "unsupported", "nsupported",
         "EXCEPTION", "ASSERTION", "PRECONDITION", "CAException", "ExceptionBarrier",
-        "VirtualAudio", "Routing", "Deferred", "Speaker", "Graph", "Tuning", "Could not",
-        "Unknown product", "Initial route", "srzl", "ShengAudio", "PortManager", "SystemSettings",
-        "Haptic", "haptic", "Actuator", "DigitalMic", "AHSFirmwareReadyNotifier",
-        "Ringtone", "AudioConverter", "Record", "StartIO",
+        "Could not", "Unknown product", "Initial route", "SubPort", "ssrc",
+        "ShengAudio:", "19.2MHz", "AHSFirmwareReadyNotifier",
+        "AQMEIO", "AudioQueue", "-66681", "StartIO", "StartInput",
+        "DigitalMic", "PlayAndRecord", "ClientEntry.mm:921", "SynthOutput.mm:725",
     };
     for (unsigned i = 0; i < sizeof words / sizeof words[0]; ++i) if (strstr(text, words[i])) return true;
     return false;
@@ -204,8 +215,8 @@ int main(void)
                     windowStart = t; windowLines = 0; dropped = 0;
                 }
                 const bool inBurst = (gRespawnAt > 0.0 && (t - gRespawnAt) < 20.0);
-                const unsigned normCap = inBurst ? 80 : 25;
-                const unsigned urgCap = inBurst ? 140 : 40;
+                const unsigned normCap = inBurst ? 80 : 30;
+                const unsigned urgCap = inBurst ? 160 : 120;
                 const bool important = urgent(text);
                 if (windowLines < normCap || (important && windowLines < urgCap)) {
                     ++windowLines;

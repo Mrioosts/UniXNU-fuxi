@@ -136,10 +136,13 @@ static kern_return_t call(uint32_t selector) {return gConnect ? IOConnectCallSca
 // run at 0.8000x real time, delaying SpringBoard haptics by minutes and breaking alert/ringtone sync.
 static void patchAudioClockImages(void) {
 #if !TARGET_OS_OSX
-    if (!gConnect || (gClockPatchedMask & 0xfu) == 0xfu) return;
-    mach_timebase_info_data_t tb;
-    mach_timebase_info(&tb);
-    if (!tb.numer || (1000000000ULL * tb.denom / tb.numer) != 19200000ULL) {
+    if (!gConnect || !gControl || (gClockPatchedMask & 0xfu) == 0xfu) return;
+    /* Do NOT use userspace mach_timebase_info() here: iOS libsystem_kernel hardcodes 125/3 (24 MHz)
+     * in userspace even on 19.2 MHz hardware! Use the kernel-supplied gControl->ticks_per_frame_q32
+     * (400.0 ticks/frame * 48000 Hz = 19200000 Hz); kernel patchHostClockInsn() also re-verifies via
+     * clock_timebase_info(). */
+    const uint64_t kernel_hz = (uint64_t)(gHostTicksPerFrame * kRate + 0.5);
+    if (kernel_hz != 19200000ULL) {
         gClockPatchedMask = 0xfu;
         return;
     }

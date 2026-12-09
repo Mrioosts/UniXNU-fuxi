@@ -24,6 +24,8 @@ extern "C" uint64_t pmap_find_pa(void *pmap, uint64_t va);
 // [audio-clock]: the last host clock request: the step it stopped at (0 done, 1 address, 2 prepare, 3 read through the caller, 4 physical
 // address, 5 value), the caller's address, the physical address, the value the caller reads (bits).
 extern "C" {volatile uint64_t native_audio_clock[4];}
+static uint32_t gClockConstPatches = 0;
+static uint32_t gClockInsnPatches = 0;
 
 // CoreAudio, AudioToolbox, AudioToolboxCore, and VirtualAudio hardcode Apple's 24 MHz host timer in both float64 constants
 // (24000000.0 and 1.0/24000000.0) and inlined 125/3 (HostTimeToNanos) / 3/125 (NanosToHostTime) ARM64 instruction sequences.
@@ -72,6 +74,8 @@ static IOReturn setHostClock(task_t task, uint64_t address) {
             if (*value != target) {
                 *value = target;
                 __asm__ volatile("dc cvau, %0\ndsb ish\n" :: "r"(value) : "memory");
+                const uint32_t n = __atomic_add_fetch(&gClockConstPatches, 1u, __ATOMIC_RELAXED);
+                IOLog("[fuxi-audio-clk] const #%u va=%#llx -> %#llx\n", n, (unsigned long long)address, (unsigned long long)target);
             }
             native_audio_clock[0] = 0;
             r = kIOReturnSuccess;
@@ -130,6 +134,10 @@ static IOReturn patchHostClockInsn(task_t task, uint64_t address, uint32_t expec
                 "dsb ish\n"
                 "isb\n"
                 :: "r"(insn) : "memory");
+            const uint32_t n = __atomic_add_fetch(&gClockInsnPatches, 1u, __ATOMIC_RELAXED);
+            if (n == 1u || (n % 50u) == 0u) {
+                IOLog("[fuxi-audio-clk] insn #%u va=%#llx %08x->%08x\n", n, (unsigned long long)address, expected, replacement);
+            }
             r = kIOReturnSuccess;
         } else {
             r = kIOReturnUnsupported;
