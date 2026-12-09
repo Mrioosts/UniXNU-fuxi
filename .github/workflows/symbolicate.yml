@@ -27,12 +27,12 @@ jobs:
       - name: tools
         run: |
           brew install blacktop/tap/ipsw
-      - name: inspect CoreAudio HALS_PlugIn Has/Settable/Set/Activate and HALS_UCPlugIn SetPropertyData
+      - name: inspect HapticServerManager, launchd hapticd, and AID8023 mic specs
         working-directory: UniXNU-fuxi
         run: |
           set -o pipefail
-          python3 -u - <<'PY' 2>&1 | tee /tmp/v57ap-hals-plugin.txt
-          import plistlib, re, struct, subprocess, sys, tempfile
+          python3 -u - <<'PY' 2>&1 | tee /tmp/v57ap-haptic-mic.txt
+          import json, plistlib, re, struct, subprocess, sys, tempfile
           from pathlib import Path
 
           root = Path.cwd()
@@ -141,6 +141,8 @@ jobs:
                               note += f'  ;; {sym}'
                   print(line + note, flush=True)
 
+          # === PART A: Cryptex1,SystemOS -> AudioToolbox HapticServerManager ===
+          print('=== PART A: AudioToolbox HapticServerManager & ReadinessObserver ===', flush=True)
           with tempfile.TemporaryDirectory(prefix='fuxi-sysos-') as td:
               td = Path(td)
               sysos_dmg = src.disk_image('Cryptex1,SystemOS')
@@ -244,52 +246,99 @@ jobs:
 
                   ext = td / 'ext'
                   ext.mkdir(exist_ok=True)
-                  subprocess.run(['ipsw', 'dyld', 'extract', '--output', str(ext), dsc, 'CoreAudio'], check=True)
-                  ca_bin = next(ext.rglob('CoreAudio'))
-                  ca_raw = ca_bin.read_bytes()
-                  ca_segs = parse_macho_segments(ca_raw)
-                  ca_syms = load_nm_syms(ca_bin)
+                  subprocess.run(['ipsw', 'dyld', 'extract', '--output', str(ext), dsc, 'AudioToolbox'], check=True)
+                  at_bin = next(ext.rglob('AudioToolbox'))
+                  at_raw = at_bin.read_bytes()
+                  at_segs = parse_macho_segments(at_raw)
+                  at_syms = load_nm_syms(at_bin)
 
-                  # 1. _AudioObjectSetPropertyData non-device branch (0x22994ac00..0x22994af80)
-                  disasm_range(ca_bin, ca_raw, ca_segs, 0x22994ac00, 0x22994af80,
-                               '_AudioObjectSetPropertyData non-device branch',
-                               extra_read_cstr=dsc_read_cstr, local_syms=ca_syms, resolve_stub=resolve_stub)
-
-                  # 2. HALS_PlugIn::HasProperty, IsPropertySettable, SetPropertyData tail
-                  disasm_range(ca_bin, ca_raw, ca_segs, 0x22977d4f8, 0x22977d754,
-                               'HALS_PlugIn::HasProperty',
-                               extra_read_cstr=dsc_read_cstr, local_syms=ca_syms, resolve_stub=resolve_stub)
-                  disasm_range(ca_bin, ca_raw, ca_segs, 0x22977d754, 0x22977d9d8,
-                               'HALS_PlugIn::IsPropertySettable',
-                               extra_read_cstr=dsc_read_cstr, local_syms=ca_syms, resolve_stub=resolve_stub)
-                  disasm_range(ca_bin, ca_raw, ca_segs, 0x22977e78c, 0x22977e980,
-                               'HALS_PlugIn::SetPropertyData tail',
-                               extra_read_cstr=dsc_read_cstr, local_syms=ca_syms, resolve_stub=resolve_stub)
-
-                  # 3. HALS_PlugIn::Activate (custom property list load)
-                  disasm_range(ca_bin, ca_raw, ca_segs, 0x22977b344, 0x22977b740,
-                               'HALS_PlugIn::Activate',
-                               extra_read_cstr=dsc_read_cstr, local_syms=ca_syms, resolve_stub=resolve_stub)
-
-                  # 4. HALS_UCPlugIn::ObjectSetPropertyData & CustomPropertyInfo helpers
-                  print('\n--- HALS_UCPlugIn / CustomProperty symbols ---', flush=True)
-                  uc_targets = []
-                  for va, nm in sorted(ca_syms.items()):
-                      if ('HALS_UCPlugIn' in nm or 'CustomProperty' in nm) and ('SetPropertyData' in nm or 'HasProperty' in nm or 'HasCustom' in nm or 'Initialize' in nm):
+                  print('\n--- A1. AudioToolbox HapticServer* symbols ---', flush=True)
+                  h_syms = []
+                  for va, nm in sorted(at_syms.items()):
+                      if any(k in nm for k in ('HapticServerManager', 'HapticServerDependencyReadinessObserver', 'HapticServer', 'hapticd')):
                           print(f'  {hex(va)} {nm}', flush=True)
-                          if 'ObjectSetPropertyData' in nm or 'HasCustomProperty' in nm:
-                              uc_targets.append((va, nm))
+                          h_syms.append((va, nm))
 
-                  for va, nm in uc_targets[:6]:
-                      disasm_range(ca_bin, ca_raw, ca_segs, va, va + 0x1c0,
-                                   nm, extra_read_cstr=dsc_read_cstr, local_syms=ca_syms, resolve_stub=resolve_stub)
+                  # Disassemble HapticServerManager::HapticsVADRoutedToActuator and ReadinessObserver methods
+                  disasm_range(at_bin, at_raw, at_segs, 0x1b1e6cde0, 0x1b1e6d480,
+                               'HapticServerManager::HapticsVADRoutedToActuator + ReadinessObserver',
+                               extra_read_cstr=dsc_read_cstr, local_syms=at_syms, resolve_stub=resolve_stub)
 
+                  # Disassemble _AudioToolboxServerInit haptic setup region
+                  disasm_range(at_bin, at_raw, at_segs, 0x1b1efb060, 0x1b1efb224,
+                               '_AudioToolboxServerInit haptic pre-check',
+                               extra_read_cstr=dsc_read_cstr, local_syms=at_syms, resolve_stub=resolve_stub)
+                  disasm_range(at_bin, at_raw, at_segs, 0x1b1efb4b0, 0x1b1efb760,
+                               '_AudioToolboxServerInit haptic post-check / start',
+                               extra_read_cstr=dsc_read_cstr, local_syms=at_syms, resolve_stub=resolve_stub)
+
+                  # Check com.apple.audio.hapticd strings in AudioToolbox
+                  print('\n--- A2. AudioToolbox hapticd/HapticServer strings ---', flush=True)
+                  for m in re.finditer(rb'(?:com\.apple\.audio\.hapticd|HapticServer|Actuator|vzzz|pact|HapticsVAD|Readiness)[^\x00]{0,100}', at_raw):
+                      print('  STR:', m.group(0).decode('ascii', 'replace'), flush=True)
               finally:
                   subprocess.run(['hdiutil', 'detach', '-force', sysos_dev], check=False)
+
+          # === PART B: OS dmg -> launchd.plist + AID8023 mic graph + VirtualAudio HPMic/DigitalMic ===
+          print('\n=== PART B: OS dmg (launchd.plist, AID8023 mic graph, VirtualAudio HPMic/DigitalMic) ===', flush=True)
+          with tempfile.TemporaryDirectory(prefix='fuxi-os-') as td:
+              td = Path(td)
+              os_dmg = src.disk_image('OS')
+              os_mp = td / 'os'
+              os_dev = attach_dmg(os_dmg, os_mp)
+              try:
+                  lp = os_mp / 'System/Library/xpc/launchd.plist'
+                  if lp.is_file():
+                      print('\n--- B1. launchd.plist entries for haptic/audio ---', flush=True)
+                      ld = plistlib.loads(lp.read_bytes())
+                      jobs = ld.get('LaunchDaemons', ld)
+                      for k, v in sorted(jobs.items()):
+                          if any(w in k.lower() for w in ('haptic', 'audiomx', 'mediaserver', 'audioconverter')):
+                              print(f'  JOB {k}: {json.dumps(v, default=str)[:1200]}', flush=True)
+                  # Also check /usr/libexec/hapticd or /usr/sbin/hapticd existence
+                  for cand in ('usr/libexec/hapticd', 'usr/sbin/hapticd', 'System/Library/LaunchDaemons/com.apple.audio.hapticd.plist'):
+                      p = os_mp / cand
+                      print(f'  EXISTS {cand}: {p.exists()}', flush=True)
+
+                  gp = os_mp / 'System/Library/Audio/Tunings/AID8023/VAD/graph_configurations.plist'
+                  if gp.is_file():
+                      print('\n--- B2. AID8023/VAD/graph_configurations.plist mic/record/haptics summary ---', flush=True)
+                      gd = plistlib.loads(gp.read_bytes())
+                      def summarize(obj, path=''):
+                          if isinstance(obj, dict):
+                              s = json.dumps(obj, default=str)
+                              if any(w in path.lower() for w in ('mic', 'record', 'memo', 'haptic', 'actuator', 'vzzz')):
+                                  print(f'  [{path}] {s[:600]}', flush=True)
+                                  return
+                              for k, v in obj.items():
+                                  summarize(v, f'{path}/{k}')
+                          elif isinstance(obj, list) and len(obj) < 40:
+                              for i, v in enumerate(obj):
+                                  summarize(v, f'{path}[{i}]')
+                      summarize(gd)
+
+                  va_bin = os_mp / 'Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio'
+                  if va_bin.is_file():
+                      print('\n--- B3. VirtualAudio HPMic / DigitalMic / Actuator strings & symbols ---', flush=True)
+                      va_raw = va_bin.read_bytes()
+                      va_segs = parse_macho_segments(va_raw)
+                      va_syms = load_nm_syms(va_bin)
+                      for va, nm in sorted(va_syms.items()):
+                          if any(k in nm for k in ('HPMic', 'DigitalMic', 'Device_Mic', 'BuiltInMic', 'Actuator')):
+                              if any(k in nm for k in ('C1', 'C2', 'Initialize', 'Create', 'Validate', 'Check', 'Has', 'Port')):
+                                  print(f'  VA_SYM {hex(va)} {nm}', flush=True)
+                      for pat in (b'HPMic', b'DigitalMic', b'Device_HPMic', b'DigitalMic_Aspen', b'BuiltInMic'):
+                          hits = [m.start() for m in re.finditer(re.escape(pat), va_raw)]
+                          print(f'  VA_STR {pat.decode()}: {len(hits)} hits', flush=True)
+                          for off in hits[:6]:
+                              s = va_raw[max(0, off-24):off+80]
+                              print('   ', repr(s), flush=True)
+              finally:
+                  subprocess.run(['hdiutil', 'detach', '-force', os_dev], check=False)
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: v57ap-hals-plugin
-          path: /tmp/v57ap-hals-plugin.txt
+          name: v57ap-haptic-mic
+          path: /tmp/v57ap-haptic-mic.txt
           retention-days: 3
