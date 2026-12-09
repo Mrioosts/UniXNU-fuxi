@@ -377,6 +377,23 @@ def main():
         compile_from_record(c_rec, src, dst, extra=adsp_inc, is_cpp=False)
         adsp_battery_objects.append(dst)
 
+    # Video (round 70): sheng's QcomIris (the SM8550 iris VPU, the same block on fuxi), its decoder device and VideoToolbox's
+    # paravirtualized codec host; fuxi's own signed vpu30_4v.mbn (odm partition) from the Data addon, the 0x9bb00000 7 MiB carveout.
+    iris = DEVICE / 'drivers/QcomIris'
+    video_objects = [Path(line.split(' ', 1)[1]) for line in subprocess.check_output(['python3', str(DEVICE / 'scripts/build-qcom-iris.py'),
+        str(iris), str(OUT / 'qcom-iris'), '--tree', str(ROOT)], timeout=3600, text=True).splitlines() if line.startswith('OBJ ')]
+    plat = ROOT / 'kits/Sm8550Platform'
+    for stem in ('Sm8550VideoCc', 'Sm8550AppsSmmu'):
+        compile_from_record(c_rec, plat / (stem + '.c'), OUT / (stem + '.o'), extra=['-I', plat, '-I', ROOT / 'kits/ArmSmmu4K', '-Os'], is_cpp=False)
+        video_objects.append(OUT / (stem + '.o'))
+    iris_inc = ['-I', pkg, '-I', iris / 'include', '-I', iris / 'kernel', '-I', iris / 'shim', '-I', iris / 'deps/linux/drivers/media/platform/qcom/iris',
+                '-I', plat, '-I', ROOT / 'kits/ArmSmmu4K', '-Os']
+    for src in (pkg / 'VideoProbe.cpp', pkg / 'VideoToolboxProbe.cpp', iris / 'kernel/IrisMedia.cpp', iris / 'kernel/VtHost.cpp', iris / 'kernel/VtParavirt.cpp'):
+        compile_from_record(cxx_rec, src, OUT / (src.stem + '.o'), extra=iris_inc, is_cpp=True)
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_VtParavirt.cpp', OUT / 'VtParavirt.o', OUT / 'VtParavirt.late.o'])
+    video_objects += [OUT / 'VideoProbe.o', OUT / 'VideoToolboxProbe.o', OUT / 'IrisMedia.o', OUT / 'VtHost.o', OUT / 'VtParavirt.late.o']
+
     # Bluetooth (UniXNU/QcaBluetooth over QUP2 SE6 GENI UART14 + SM8550 Sm8550Gcc/GeniUart/QupDma):
     # resolved from the assembled tree (board.toml component "QcaBluetooth"), matching Ath12kWifi.
     qbt_dir = Path(os.environ.get('QCA_BLUETOOTH_DIR') or ROOT / 'drivers/QcaBluetooth')
@@ -422,6 +439,7 @@ def main():
         *c_objects,
         *wifi_objects,
         *adsp_battery_objects,
+        *video_objects,
         *bt_objects,
     ]
     run(['xcrun', 'ar', 'rcs', archive, *objects])
