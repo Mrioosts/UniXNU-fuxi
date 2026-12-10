@@ -750,6 +750,34 @@ static void fuxi_install_hooks(void) {
     if (gRoles & kRoleAnisette) {
         Class akSess = objc_getClass("AKAppleIDSession");
         fuxi_swizzle(akSess, "URLSession:task:getAppleIDHeadersForResponse:completionHandler:", (IMP)fuxi_ak_urlsess_hdrs, &gOrigAkUrlSessHdrs, &gHookedAkUrlSessHdrs, "-[AKAppleIDSession URLSession:task:getAppleIDHeadersForResponse:completionHandler:]");
+
+        /* AuthKit asks AKAnisetteProvisioningController for the ADI ticket before every GSA request.
+         * Without SEP the real ADI signing fails (AKAnisetteError -8025 / ADIErrors -45017), so the
+         * request goes out without X-Apple-I-MD and GSA answers ec=-22410. Serve the ticket from the
+         * on-device fuxi-fpengine (127.0.0.1:6969/anisette) instead. All signatures below are tried;
+         * fuxi_swizzle silently skips a selector the OS version does not have. */
+        Class ani = objc_getClass("AKAnisetteProvisioningController");
+        if (ani) {
+            struct { const char *sel; IMP imp; IMP *orig; BOOL *flag; } kAni[] = {
+                { "anisetteDataWithError:", (IMP)fuxi_ak_ani_err, &gOrigAkAniErr, &gHookedAkAniErr },
+                { "anisetteDataWithCompletionHandler:", (IMP)fuxi_ak_ani_comp, &gOrigAkAniComp, &gHookedAkAniComp },
+                { "anisetteDataForURLRequest:error:", (IMP)fuxi_ak_ani_req_err, &gOrigAkAniReqErr, &gHookedAkAniReqErr },
+                { "anisetteDataForURLRequest:completionHandler:", (IMP)fuxi_ak_ani_req_comp, &gOrigAkAniReqComp, &gHookedAkAniReqComp },
+                { "fetchAnisetteDataAndProvisionIfNecessary:error:", (IMP)fuxi_ak_fetch_err, &gOrigAkFetchErr, &gHookedAkFetchErr },
+                { "fetchAnisetteDataAndProvisionIfNecessary:completionHandler:", (IMP)fuxi_ak_fetch_comp, &gOrigAkFetchComp, &gHookedAkFetchComp },
+                { "_fetchAnisetteDataAndProvision:error:", (IMP)fuxi_ak_priv_fetch_err, &gOrigAkPrivFetchErr, &gHookedAkPrivFetchErr },
+                { "_fetchAnisetteDataAndProvision:completionHandler:", (IMP)fuxi_ak_priv_fetch_comp, &gOrigAkPrivFetchComp, &gHookedAkPrivFetchComp },
+            };
+            for (size_t i = 0; i < sizeof(kAni) / sizeof(kAni[0]); ++i) {
+                fuxi_swizzle(ani, kAni[i].sel, kAni[i].imp, kAni[i].orig, kAni[i].flag, kAni[i].sel);
+            }
+        }
+
+        /* Sign-in also ships the ADI ticket inside the request body; the relay signs that payload. */
+        Class devProv = objc_getClass("AADeviceProvisioningSession");
+        if (devProv) {
+            fuxi_swizzle(devProv, "addDeviceProvisioningData:sendEmpty:", (IMP)fuxi_aa_dev_prov_add, &gOrigAaDevProvAdd, &gHookedAaDevProvAdd, "-[AADeviceProvisioningSession addDeviceProvisioningData:sendEmpty:]");
+        }
     }
 
     os_unfair_lock_unlock(&gLock);
