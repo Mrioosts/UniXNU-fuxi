@@ -997,10 +997,11 @@ bool micStream(uint8_t dev, uintptr_t tx, uintptr_t m) {
     if (!ok) {capStage(-1); return false;}
     capStage(2);
     // fuxi main-mic (AMIC1): MICBIAS1 (0x3022) at 2.75 V (0x23, matching DTB qcom,cdc-micbias1-mv = 2750), then enabled (0x40);
-    // AMIC1 analog select (0x345a bit 0 = 0); TX analog & div2 clocks (0x3408); ADC1 request in normal mode (0x3457 FS_RATE_4P8,
-    // 0x300f bit 6 HPF1_INIT pulse, 0x3410 bits 3:0 TXD0_MODE = 3, 0x3409 bit 4 TXD0_CLK_EN); ADC1 gain 16 (+24 dB) in ANA_TX_CH1 (0x300e).
+    // AMIC1 analog select (0x345a bit 0 = 1: Xiaomi 13 wcd938x_dlkm.ko default is 0x0f, 1=AMIC, 0=DMIC; mainline wcd938x.h has a typo defining AMIC=0);
+    // TX analog & div2 clocks (0x3408); ADC1 request in normal mode (0x3457 FS_RATE_4P8, 0x300f bit 6 HPF1_INIT pulse,
+    // 0x3410 bits 3:0 TXD0_MODE = 3, 0x3409 bit 4 TXD0_CLK_EN); ADC1 gain 16 (+24 dB) in ANA_TX_CH1 (0x300e).
     ok = swrUpdate(dev, 0x3022, 0x3f, 0x23) && swrUpdate(dev, 0x3409, 0xf0, 0xf0) && swrUpdate(dev, 0x3408, 0x10, 0x10) &&
-         swrUpdate(dev, 0x3417, 0x01, 0x01) && swrUpdate(dev, 0x3022, 0xc0, 0x40) && swrUpdate(dev, 0x345a, 0x01, 0) &&
+         swrUpdate(dev, 0x3417, 0x01, 0x01) && swrUpdate(dev, 0x3022, 0xc0, 0x40) && swrUpdate(dev, 0x345a, 0x01, 0x01) &&
          swrUpdate(dev, 0x3408, 0x18, 0x18) && swrUpdate(dev, 0x3457, 0x03, 0x02) && swrUpdate(dev, 0x300f, 0x40, 0x40) &&
          swrUpdate(dev, 0x3410, 0x0f, 0x03) && swrUpdate(dev, 0x3409, 0x10, 0x10) && swrUpdate(dev, 0x300f, 0x40, 0) &&
          swrUpdate(dev, 0x300e, 0x1f, 16);
