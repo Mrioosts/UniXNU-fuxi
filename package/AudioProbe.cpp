@@ -1014,11 +1014,11 @@ bool micStream(uint8_t dev, uintptr_t tx, uintptr_t m) {
     ok = ok && swrWrite(dev, 0x102, 0) && swrWrite(dev, 0x103, 0) && swrWrite(dev, 0x105, 0x01);
     for (uint16_t bank = 0; bank <= 0x10 && ok; bank += 0x10) ok = swrWrite(dev, (uint16_t)(0x120 + bank), 0x01);
     if (!ok) {capStage(-3); return false;}
-    // Master data port 2 in both banks: sample interval 1 (the device tree's value), offsets 0, lane 2, horizontal 0 to 15, word length 1,
-    // channel 1 (BIT(0) = SWRM_TX2_CH1 / ch_id 0x2e) enabled.
+    // Master data port 2 in both banks: sample interval 1 (bits 7:0), channel 1 enabled (EN_CHAN = BIT(0) << 24) in PORT_CTRL_BANK (0x1224),
+    // lane 2 (0x02, matching Slave DP1 lane 2 and sm8550.dtsi qcom,ports-lane-control) in PORT_CTRL_2_BANK (0x1228), horizontal 0..15, word length 1.
     for (uint32_t bank = 0; bank < 2; ++bank) {
-        wr32(m, 0x1224 + 0x40 * bank, 0x01u | 0x02u << 24);
-        wr32(m, 0x1228 + 0x40 * bank, 0x01);
+        wr32(m, 0x1224 + 0x40 * bank, 0x01u | 0x01u << 24);
+        wr32(m, 0x1228 + 0x40 * bank, 0x02);
         wr32(m, 0x1234 + 0x40 * bank, 0xf0);
     }
     wr32(m, 0x122c, 0);
