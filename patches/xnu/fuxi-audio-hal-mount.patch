@@ -1,9 +1,9 @@
 --- a/bsd/kern/kern_exec.c	2026-12-05 19:00:00
 +++ b/bsd/kern/kern_exec.c	2026-12-06 23:55:00
-@@ -8501,6 +8501,8 @@
- 	(void)p;
- 	(void)scratch;
- 	native_ls_store_status = 0;
+@@ -8600,6 +8600,8 @@
+ 	if (path) {
+ 		kfree_data(path, 256);
+ 	}
  }
 +volatile int native_audio_hal_stage = -1;
 +volatile int native_audio_hal_status = -1;
