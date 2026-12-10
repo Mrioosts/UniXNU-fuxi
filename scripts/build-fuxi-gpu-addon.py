@@ -984,11 +984,31 @@ def main():
         if args.target in ('ios', 'ios27'):
             if frontend.is_file():
                 text = frontend.read_text()
+                updated = text
                 old = 'if(scope&~(MTLBarrierScopeBuffers|MTLBarrierScopeTextures|MTLBarrierScopeRenderTargets))'
                 new = 'if(scope&~(MTLBarrierScopeBuffers|MTLBarrierScopeTextures|(MTLBarrierScope)(1UL<<2)))'
-                if old in text:
+                if old in updated:
+                    updated = updated.replace(old, new, 1)
+                # Apple <Metal/MTLLibrary.h> declares MTLFunctionConstant.required without getter=isRequired;
+                # Weather (com.apple.weather) and Metal shader introspection invoke -[MTLFunctionConstant required].
+                old_fc = (
+                    '@property(nonatomic,getter=isRequired) BOOL required;\n'
+                    '@end\n'
+                    '@implementation NBFunctionConstant\n'
+                    '@end'
+                )
+                new_fc = (
+                    '@property(nonatomic) BOOL required;\n'
+                    '@end\n'
+                    '@implementation NBFunctionConstant\n'
+                    '-(BOOL)isRequired {return _required;}\n'
+                    '@end'
+                )
+                if old_fc in updated:
+                    updated = updated.replace(old_fc, new_fc, 1)
+                if updated != text:
                     restores.append((frontend, text))
-                    frontend.write_text(text.replace(old, new, 1))
+                    frontend.write_text(updated)
             if plugin_mm.is_file():
                 text = plugin_mm.read_text()
                 old_qc = (
