@@ -274,9 +274,10 @@ model = "V57AP"
 
 [adt.product.u32]
 "thin-bezel" = 1
-# Match 1080x2400 @3x (360x800 pt) closely with iPhone 375x812 @3x (2436) layout geometry
-# instead of V57AP's 402x874 (2622), keeping 1:1 native pixel scanout without cramped widgets/SpringBoard.
-"artwork-device-subtype" = 2436
+# Match real iPhone 17 V57AP native 1206x2622 @3x (402x874 pt, subtype 2622) so FrontBoard/UIKit
+# runs all third-party apps full-screen without Classic Mode letterboxing; SM8550 DPU VIG0 QSEED4
+# hardware-downscales 1206x2622 -> 1080x2400 at zero CPU/GPU overhead.
+"artwork-device-subtype" = 2622
 # Match real V57AP DeviceTree.v57ap.im4p /product traits so Settings -> Accessibility -> Touch exposes
 # Reachability ("便捷访问") and SpringBoard enables the swipe-down gesture + Picture-in-Picture.
 "ui-reachability" = 1

@@ -239,11 +239,35 @@ static Class fuxiPreferredSplitClass(const char *primary, const char *fallback) 
     Class c = objc_getClass(primary);
     return c ? c : objc_getClass(fallback);
 }
+static BOOL fuxiScreenIsWide(id screen) {
+    if (!screen) {
+        Class screenClass = objc_getClass("UIScreen");
+        if (screenClass) screen = ((id (*)(id, SEL))objc_msgSend)((id)screenClass, sel_registerName("mainScreen"));
+    }
+    if (!screen) return NO;
+    SEL nbSel = sel_registerName("nativeBounds");
+    if ([screen respondsToSelector:nbSel]) {
+        CGRect nb = ((CGRect (*)(id, SEL))objc_msgSend)(screen, nbSel);
+        double w = nb.size.width < nb.size.height ? nb.size.width : nb.size.height;
+        if (w >= 1200.0) return YES;
+    }
+    if ([screen respondsToSelector:@selector(bounds)]) {
+        CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(screen, @selector(bounds));
+        double w = b.size.width < b.size.height ? b.size.width : b.size.height;
+        if (w >= 395.0) return YES;
+    }
+    return NO;
+}
+static BOOL fuxiShouldReplaceProvider(const char *name, id screen) {
+    if (strstr(name, "Fallback")) return YES;
+    if (strstr(name, "DynamicSplit") && !fuxiScreenIsWide(screen)) return YES;
+    return NO;
+}
 static Class fuxiPickProvider(Class chosen, const char *split1125, const char *split1080) {
     const char *name = chosen ? class_getName(chosen) : "";
     const char *tail = strstr(name, "Provider_");
     strlcpy(fuxiChosenProvider, tail ? tail + 9 : name, sizeof fuxiChosenProvider);
-    if (strstr(name, "DynamicSplit") || strstr(name, "Fallback")) {
+    if (fuxiShouldReplaceProvider(name, nil)) {
         Class replacement = fuxiPreferredSplitClass(split1125, split1080);
         if (replacement) return replacement;
     }
@@ -277,11 +301,11 @@ static void fuxiResetIfNeeded(id self) {
     const char *name = provider ? object_getClassName(provider) : "";
     const char *tail = strstr(name, "Provider_");
     strlcpy(fuxiChosenProvider, tail ? tail + 9 : name, sizeof fuxiChosenProvider);
-    if ((strstr(name, "DynamicSplit") || strstr(name, "Fallback")) && [self respondsToSelector:sel_registerName("resetVisualProvider")])
+    if (fuxiShouldReplaceProvider(name, nil) && [self respondsToSelector:sel_registerName("resetVisualProvider")])
         ((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("resetVisualProvider"));
 }
-// Round 16+: on this rounded-corner punch-hole panel, nudge leading/trailing regions inward and slightly down so time and
-// battery/Wi-Fi clear the corner radius without crowding the center punch-hole (gentler on 375pt Split1125 canvas).
+// Round 16+: on narrow override canvases (360pt/375pt), nudge leading/trailing regions inward and slightly down so time and
+// battery/Wi-Fi clear the corner radius without crowding the center punch-hole. On native 402pt (1206x2622) DynamicSplit, leave intact.
 static int fuxiNudged;
 static void fuxiNudgeRegions(id bar) {
     SEL regionsSel = sel_registerName("regions");
@@ -291,6 +315,7 @@ static void fuxiNudgeRegions(id bar) {
         CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(bar, @selector(bounds));
         barW = b.size.width;
     }
+    if (barW >= 395.0) return;
     const double magX = (barW >= 370.0) ? 12.0 : 18.0;
     const double magY = (barW >= 370.0) ? 6.0 : 7.0;
     id regions = ((id (*)(id, SEL))objc_msgSend)(bar, regionsSel);
@@ -348,7 +373,7 @@ static void fuxiHookSubclassPicker(const char *family, const char *split1125, co
         const char *name = chosen ? class_getName(chosen) : "";
         const char *tail = strstr(name, "Provider_");
         strlcpy(fuxiChosenProvider, tail ? tail + 9 : name, sizeof fuxiChosenProvider);
-        if (strstr(name, "Fallback") || strstr(name, "DynamicSplit")) {
+        if (fuxiShouldReplaceProvider(name, screen)) {
             Class replacement = fuxiPreferredSplitClass(primary, fallback);
             if (replacement) return replacement;
         }
