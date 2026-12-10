@@ -93,6 +93,7 @@ typedef struct {
     volatile uint32_t va_ca_srzl;                 /* 'srzl' size (16) or exact CoreAudio OSStatus error */
     volatile uint32_t va_ca_vain;                 /* 'vain' value (0=Initialized, 1=NotInit) or exact CoreAudio OSStatus error */
     volatile uint32_t va_ca_dev;                  /* [15:0]=defaultVADID ('duid') [31:16]=vaPlugIn 'dev#' count */
+    volatile uint32_t cur_peak;                   /* fuxi: per-log-window output mix peak (reset by kernel halDiagRows) */
 } ShengAudioDiag;
 #if defined(__cplusplus)
 static_assert(sizeof(ShengAudioDiag) <= 512u, "ShengAudioDiag overlaps ShengAudioTrace");

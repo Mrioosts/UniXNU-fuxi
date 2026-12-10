@@ -1138,6 +1138,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         for (UInt32 i = 0; i < 2 * frames; ++i) {const Float32 v = fabsf(src[i]); if (v > peak) peak = v;}
         const UInt32 p = (UInt32)(fminf(peak, 1.0f) * 32767.0f);
         if (p > diag->mix_peak) diag->mix_peak = p;
+        if (p > diag->cur_peak) diag->cur_peak = p;
         if (diag->last_host) {
             const Float64 ms = (Float64)(host - diag->last_host) / gHostTicksPerFrame / (kRate / 1000.0);
             diag->interval[ms < 15 ? 0 : ms < 25 ? 1 : ms < 40 ? 2 : ms < 80 ? 3 : ms < 160 ? 4 : 5] += 1;

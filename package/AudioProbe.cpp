@@ -577,14 +577,17 @@ bool setupShared() {
 }
 
 // [audio-service] peak=: the largest sample magnitude the plug-in's playback (low half) and capture (high half) carried; the boot's test
-// tone is not counted.
+// tone is not counted. gWinOutPeak / gWinInPeak track per-log-window peaks for live diagnostics.
 extern "C" volatile int32_t native_audio_service[10];
+volatile uint32_t gWinOutPeak, gWinInPeak;
 void notePeak(const int16_t *p, uint32_t count, unsigned shift) {
     int32_t peak = 0;
     for (uint32_t i = 0; i < count; ++i) {const int32_t v = p[i] < 0 ? -p[i] : p[i]; if (v > peak) peak = v;}
     if (peak > 0x7fff) peak = 0x7fff;
     const uint32_t now = (uint32_t)native_audio_service[7], mine = (now >> shift) & 0xffffu;
     if ((uint32_t)peak > mine) native_audio_service[7] = (int32_t)((now & ~(0xffffu << shift)) | (uint32_t)peak << shift);
+    volatile uint32_t *win = shift ? &gWinInPeak : &gWinOutPeak;
+    if ((uint32_t)peak > __atomic_load_n(win, __ATOMIC_RELAXED)) __atomic_store_n(win, (uint32_t)peak, __ATOMIC_RELAXED);
 }
 
 // The frame of the shared timeline that plays now.
@@ -964,10 +967,10 @@ bool swrRead(uint8_t dev, uint16_t reg, uint8_t *value) {
     return false;
 }
 
-// The capture stream of one microphone (the board's "Mic1" route: AMIC3 on micbias 3 into ADC2, slave data port 1 channel 2, master
-// port 2, TX decimator 0 from SWR_MIC1, codec DMA TX3) for sheng-audio bit 2, run for about two seconds: [0] stage (positive progress,
-// negative the failing step), [1] last DSP status, [2] periods asked, [3] periods returned, [4] bytes, [5] peak, [6] mean absolute value,
-// [7] non-zero samples
+// The capture stream of Xiaomi 13 (fuxi) bottom main microphone ("main-mic" / "handset-mic" in stock odm mixer_paths_kalama_mtp.xml:
+// AMIC1 on MICBIAS1 2.75 V into ADC1, slave data port 1 channel 1, master port 2 channel 1, TX decimator 0 from SWR_MIC0, codec DMA TX3)
+// for audio bit 2, run for about two seconds: [0] stage (positive progress, negative the failing step), [1] last DSP status,
+// [2] periods asked, [3] periods returned, [4] bytes, [5] peak, [6] mean absolute value, [7] non-zero samples.
 extern "C" {volatile int32_t native_mic_capture[8];}
 bool swrUpdate(uint8_t dev, uint16_t reg, uint8_t mask, uint8_t value) {
     uint8_t v = 0;
@@ -993,34 +996,35 @@ bool micStream(uint8_t dev, uintptr_t tx, uintptr_t m) {
     ok = ok && swrUpdate(dev, 0x308f, 0x01, 0);
     if (!ok) {capStage(-1); return false;}
     capStage(2);
-    // Micbias 3 at 2.75 V, then on; ADC2 from INP3 (AMIC3); the ADC clocks; ADC2 request in normal mode; ADC2 gain 18 (of 20; recordings
-    // at 10 were quiet, i533).
-    ok = swrUpdate(dev, 0x3025, 0x3f, 0x23) && swrUpdate(dev, 0x3409, 0xf0, 0xf0) && swrUpdate(dev, 0x3408, 0x10, 0x10) &&
-         swrUpdate(dev, 0x3417, 0x01, 0x01) && swrUpdate(dev, 0x3025, 0xc0, 0x40) && swrUpdate(dev, 0x3127, 0x80, 0x80) &&
-         swrUpdate(dev, 0x3408, 0x18, 0x18) && swrUpdate(dev, 0x3457, 0x03, 0x02) && swrUpdate(dev, 0x300f, 0x20, 0x20) &&
-         swrUpdate(dev, 0x3410, 0xf0, 0x30) && swrUpdate(dev, 0x3409, 0x20, 0x20) && swrUpdate(dev, 0x300f, 0x20, 0) &&
-         swrUpdate(dev, 0x300f, 0x1f, 18);
+    // fuxi main-mic (AMIC1): MICBIAS1 (0x3022) at 2.75 V (0x23, matching DTB qcom,cdc-micbias1-mv = 2750), then enabled (0x40);
+    // AMIC1 analog select (0x345a bit 0 = 0); TX analog & div2 clocks (0x3408); ADC1 request in normal mode (0x3457 FS_RATE_4P8,
+    // 0x300f bit 6 HPF1_INIT pulse, 0x3410 bits 3:0 TXD0_MODE = 3, 0x3409 bit 4 TXD0_CLK_EN); ADC1 gain 16 (+24 dB) in ANA_TX_CH1 (0x300e).
+    ok = swrUpdate(dev, 0x3022, 0x3f, 0x23) && swrUpdate(dev, 0x3409, 0xf0, 0xf0) && swrUpdate(dev, 0x3408, 0x10, 0x10) &&
+         swrUpdate(dev, 0x3417, 0x01, 0x01) && swrUpdate(dev, 0x3022, 0xc0, 0x40) && swrUpdate(dev, 0x345a, 0x01, 0) &&
+         swrUpdate(dev, 0x3408, 0x18, 0x18) && swrUpdate(dev, 0x3457, 0x03, 0x02) && swrUpdate(dev, 0x300f, 0x40, 0x40) &&
+         swrUpdate(dev, 0x3410, 0x0f, 0x03) && swrUpdate(dev, 0x3409, 0x10, 0x10) && swrUpdate(dev, 0x300f, 0x40, 0) &&
+         swrUpdate(dev, 0x300e, 0x1f, 16);
     if (!ok) {capStage(-2); return false;}
     capStage(3);
-    // Slave data port 1 (ADC1/ADC2), channel 2, both banks: isochronous normal mode, 1 bit per sample, sample interval 2, offsets 0,
-    // horizontal start and stop 15, lane 2; then prepare and enable the channel.
+    // Slave data port 1 (ADC1/ADC2), channel 1 (BIT(0) = ADC1), both banks: isochronous normal mode, 1 bit per sample,
+    // sample interval 2, offsets 0, horizontal start and stop 15, lane 2; then prepare and enable channel 1.
     for (uint16_t bank = 0; bank <= 0x10 && ok; bank += 0x10)
         ok = swrWrite(dev, (uint16_t)(0x122 + bank), 1) && swrWrite(dev, (uint16_t)(0x123 + bank), 0) && swrWrite(dev, (uint16_t)(0x124 + bank), 0) &&
              swrWrite(dev, (uint16_t)(0x125 + bank), 0) && swrWrite(dev, (uint16_t)(0x126 + bank), 0xff) && swrWrite(dev, (uint16_t)(0x128 + bank), 2);
-    ok = ok && swrWrite(dev, 0x102, 0) && swrWrite(dev, 0x103, 0) && swrWrite(dev, 0x105, 0x02);
-    for (uint16_t bank = 0; bank <= 0x10 && ok; bank += 0x10) ok = swrWrite(dev, (uint16_t)(0x120 + bank), 0x02);
+    ok = ok && swrWrite(dev, 0x102, 0) && swrWrite(dev, 0x103, 0) && swrWrite(dev, 0x105, 0x01);
+    for (uint16_t bank = 0; bank <= 0x10 && ok; bank += 0x10) ok = swrWrite(dev, (uint16_t)(0x120 + bank), 0x01);
     if (!ok) {capStage(-3); return false;}
     // Master data port 2 in both banks: sample interval 1 (the device tree's value), offsets 0, lane 2, horizontal 0 to 15, word length 1,
-    // channel 2 enabled.
+    // channel 1 (BIT(0) = SWRM_TX2_CH1 / ch_id 0x2e) enabled.
     for (uint32_t bank = 0; bank < 2; ++bank) {
         wr32(m, 0x1224 + 0x40 * bank, 0x01u | 0x02u << 24);
-        wr32(m, 0x1228 + 0x40 * bank, 0x02);
+        wr32(m, 0x1228 + 0x40 * bank, 0x01);
         wr32(m, 0x1234 + 0x40 * bank, 0xf0);
     }
     wr32(m, 0x122c, 0);
     capStage(4);
-    // TX macro decimator 0: SWR_MIC1 through SWR_MIC, 48 kHz, 150 Hz high-pass, clock on, muted until the analog path settles.
-    wr32(tx, 0x100, (rd32(tx, 0x100) & ~0xfu) | 2);
+    // TX macro decimator 0: SWR_MIC0 (index 1, Master DP2 CH1) through SWR_MIC, 48 kHz, 150 Hz high-pass, clock on, muted until settling.
+    wr32(tx, 0x100, (rd32(tx, 0x100) & ~0xfu) | 1);
     wr32(tx, 0x104, (rd32(tx, 0x104) & ~3u) | 1);
     wr32(tx, 0x404, (rd32(tx, 0x404) & ~(3u << 5 | 3u << 1)) | 2u << 5);
     wr32(tx, 0x400, (rd32(tx, 0x400) & ~0x3fu) | 4 | 0x10);
@@ -1404,14 +1408,23 @@ void halDiagRows() {
                                dg->loads != lastLoads || req != lastReq || dg->gaps != lastGaps ||
                                dg->io_pri != lastPri);
     if (!stateChanged) {
-        if (dg->writes == lastWrites) return;
-        if (++writesQuietTicks < 20u) return; // Throttle write-progress-only rows to every ~5 s (20 x 250 ms).
+        if (dg->writes == lastWrites && !gAudio.capturing) return;
+        if (++writesQuietTicks < 20u) return; // Throttle progress-only rows to every ~5 s (20 x 250 ms).
     }
     writesQuietTicks = 0;
     const uint32_t tbFix = &ml_timebase_user_fixups ? ml_timebase_user_fixups : 0u;
-    IOLog("fuxi hal: loads %u unknown %u trace %u writes %u frames %u gaps %u vol %u/%u peak %u clock %u/%d tbfix %u io pri %d tc %d req %u last %#llx\n",
-          dg->loads, dc, tc, dg->writes, dg->frames_total, dg->gaps, dg->volume_milli, dg->volume_sets, dg->mix_peak, dg->host_clock,
-          dg->host_clock_result, tbFix, dg->io_pri, dg->io_tc, req, (unsigned long long)native_audio_requests[(req + 15) % 16]);
+    const uint32_t curPeak = __atomic_exchange_n(const_cast<volatile uint32_t *>(&dg->cur_peak), 0u, __ATOMIC_RELAXED);
+    const uint32_t dspOut = __atomic_exchange_n(&gWinOutPeak, 0u, __ATOMIC_RELAXED);
+    const uint32_t dspIn = __atomic_exchange_n(&gWinInPeak, 0u, __ATOMIC_RELAXED);
+    const uint32_t outLate = gAudio.ctl ? gAudio.ctl->out_late : 0u;
+    const uint32_t outHoles = gAudio.ctl ? gAudio.ctl->out_holes : 0u;
+    char line[256];
+    snprintf(line, sizeof line,
+             "fuxi hal: loads %u unknown %u trace %u writes %u frames %u gaps %u vol %u/%u peak %u/%u dsp %u/%u late %u/%u clock %u/%d tbfix %u io pri %d tc %d req %u last %#llx",
+             dg->loads, dc, tc, dg->writes, dg->frames_total, dg->gaps, dg->volume_milli, dg->volume_sets, curPeak, dg->mix_peak,
+             dspOut, dspIn, outLate, outHoles, dg->host_clock, dg->host_clock_result, tbFix, dg->io_pri, dg->io_tc, req,
+             (unsigned long long)native_audio_requests[(req + 15) % 16]);
+    IOLog("%s\n", line);
     for (uint32_t i = lastDiag; i < dc && i < SHENG_AUDIO_DIAG_SLOTS; ++i) {
         const uint32_t v = dg->selector[i], w = dg->where[i];
         IOLog("fuxi hal: unknown #%u '%c%c%c%c' object %u scope '%c'\n", i, fourcc(v, 24), fourcc(v, 16), fourcc(v, 8), fourcc(v, 0), w >> 24,
