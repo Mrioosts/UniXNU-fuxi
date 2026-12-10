@@ -858,6 +858,7 @@ source = DEVICE / 'package/LegacyDisplayProbe.cpp'
 keystore_source = DEVICE / 'package/KeyStoreProbe.cpp'
 gpu_probe_source = DEVICE / 'package/GpuPowerProbe.cpp'
 thermal_probe_source = DEVICE / 'package/ThermalProbe.cpp'
+thermal_level_source = DEVICE / 'package/ThermalLevel.cpp'
 cpufreq_probe_source = DEVICE / 'package/CpuFreqProbe.cpp'
 compile_cpp(source, OUT / 'LegacyDisplayProbe.o', extra=['-I', str(ROOT / 'refer/QcomXnuUsbDebug/include')])
 
@@ -866,6 +867,7 @@ adreno_stubs = '' if native_adreno else '''
 // Strong stubs for optional GPU/trace weak imports referenced by NativeLegacyDisplay.cpp when
 // CONFIG_XNU_NATIVE_ADRENO is disabled so the arm64e chained-fixup link emits zero unresolved weak imports.
 extern "C" volatile uint32_t native_adreno_method_stats[20][4];
+extern "C" uint32_t native_adreno_submit_count(void) {return 0;}
 extern "C" volatile uint64_t native_adreno_fence_wake[8];
 extern "C" bool native_adreno_fences(uint32_t *,uint32_t *) {return false;}
 extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *) {return false;}
@@ -955,6 +957,10 @@ extern "C" kern_return_t iokit_physical_descriptor_close_notify(IOMemoryDescript
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 compile_cpp(keystore_source, OUT / 'KeyStoreProbe.o')
 compile_cpp(thermal_probe_source, OUT / 'ThermalProbe.o', extra=['-I', str(DEVICE / 'package')])
+compile_cpp(thermal_level_source, OUT / 'ThermalLevel.o', extra=['-I', str(DEVICE / 'package')])
+thermal_level_late = OUT / 'ThermalLevel.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_ThermalLevel.cpp',
+     OUT / 'ThermalLevel.o', thermal_level_late])
 compile_cpp(cpufreq_probe_source, OUT / 'CpuFreqProbe.o', extra=['-I', str(DEVICE / 'package')])
 compile_cpp(gpu_probe_source, OUT / 'GpuPowerProbe.o', extra=[
     '-I', str(DEVICE / 'package'),
@@ -1068,8 +1074,8 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
-     OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', OUT / 'ThermalProbe.o', OUT / 'CpuFreqProbe.o',
-     OUT / 'GpuPowerProbe.o', gop_late, OUT / 'KeyStoreProbe.o', keyevents_late,
+     OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', OUT / 'ThermalProbe.o', thermal_level_late,
+     OUT / 'CpuFreqProbe.o', OUT / 'GpuPowerProbe.o', gop_late, OUT / 'KeyStoreProbe.o', keyevents_late,
      aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o',
      netstack_late])
 
@@ -1092,6 +1098,10 @@ sources = [
     aes_probe_source,
     netstack_source,
     thermal_probe_source,
+    thermal_level_source,
+    DEVICE / 'package/ThermalProbe.h',
+    DEVICE / 'package/ThermalLevel.h',
+    DEVICE / 'package/ThermalPolicy.h',
     cpufreq_probe_source,
     gpu_probe_source,
     DEVICE / 'package/GpuPowerBoard.h',
