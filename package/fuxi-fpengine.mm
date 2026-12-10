@@ -916,6 +916,7 @@ static void run_http_server(uint16_t port) {
         if (n > 0) {
             req[n] = 0;
             AnisetteResult r = generate_anisette(-2);
+            printf("[fpengine] /anisette -> ok=%d err=%d\n", r.ok ? 1 : 0, r.adi_err);
             char body[1024];
             if (r.ok) {
                 snprintf(body, sizeof(body),

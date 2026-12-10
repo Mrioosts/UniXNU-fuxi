@@ -253,7 +253,9 @@ static NSDictionary *fuxi_fetch_unicorn_anisette(void) {
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(6969);
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        int err = errno;
         close(fd);
+        os_log(gLog, "FuxiAppleID: fpengine connect(127.0.0.1:6969) failed errno=%d", err);
         return nil;
     }
     const char *req = "GET /anisette HTTP/1.1\r\nHost: 127.0.0.1:6969\r\nConnection: close\r\n\r\n";
@@ -447,10 +449,12 @@ static id fuxi_aa_response_init(id self, SEL _cmd, NSHTTPURLResponse *httpResp, 
 // ============================================================================
 static IMP gOrigAkAniErr, gOrigAkAniComp, gOrigAkAniReqErr, gOrigAkAniReqComp;
 static IMP gOrigAkFetchErr, gOrigAkFetchComp, gOrigAkPrivFetchErr, gOrigAkPrivFetchComp;
+static IMP gOrigAkNativeRinfo, gOrigAkNativeDsid, gOrigAkNativeBaa;
 static IMP gOrigAkSessGenTask, gOrigAkSessGenReq;
 static IMP gOrigNsDataTask, gOrigNsDataTaskComp, gOrigAaDevProvAdd;
 static BOOL gHookedAkAniErr, gHookedAkAniComp, gHookedAkAniReqErr, gHookedAkAniReqComp;
 static BOOL gHookedAkFetchErr, gHookedAkFetchComp, gHookedAkPrivFetchErr, gHookedAkPrivFetchComp;
+static BOOL gHookedAkNativeRinfo, gHookedAkNativeDsid, gHookedAkNativeBaa;
 static BOOL gHookedAkSessGenTask, gHookedAkSessGenReq;
 static BOOL gHookedNsDataTask, gHookedNsDataTaskComp, gHookedAaDevProvAdd;
 
@@ -507,8 +511,7 @@ static id fuxi_make_ak_anisette_data(NSDictionary **outDict) {
     if (!ani) return nil;
     Class cls = objc_getClass("AKAnisetteData");
     if (!cls) return nil;
-    id obj = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
-    obj = ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName("init"));
+    id obj = [[cls alloc] init];
     if (!obj) return nil;
     NSString *mid = ani[@"X-Apple-I-MD-M"];
     NSString *otp = ani[@"X-Apple-I-MD"];
@@ -518,6 +521,33 @@ static id fuxi_make_ak_anisette_data(NSDictionary **outDict) {
     if (otp) ((void (*)(id, SEL, id))objc_msgSend)(obj, sel_registerName("setOneTimePassword:"), otp);
     ((void (*)(id, SEL, unsigned long long))objc_msgSend)(obj, sel_registerName("setRoutingInfo:"), rinfo);
     return obj;
+}
+
+static id fuxi_ak_native_rinfo(id self, SEL _cmd, NSError **err) {
+    id d = fuxi_make_ak_anisette_data(NULL);
+    if (d) {
+        if (err) *err = nil;
+        os_log(gLog, "FuxiAppleID: AKNativeAnisetteService(rinfo) -> Unicorn OK");
+        return d;
+    }
+    return ((id (*)(id, SEL, NSError **))gOrigAkNativeRinfo)(self, _cmd, err);
+}
+
+static id fuxi_ak_native_dsid(id self, SEL _cmd, uint64_t dsid, NSError **err) {
+    id d = fuxi_make_ak_anisette_data(NULL);
+    if (d) {
+        if (err) *err = nil;
+        os_log(gLog, "FuxiAppleID: AKNativeAnisetteService(dsid=%llu) -> Unicorn OK", (unsigned long long)dsid);
+        return d;
+    }
+    return ((id (*)(id, SEL, uint64_t, NSError **))gOrigAkNativeDsid)(self, _cmd, dsid, err);
+}
+
+static void fuxi_ak_native_should_baa(id self, SEL _cmd, void (^completion)(BOOL)) {
+    (void)self;
+    (void)_cmd;
+    os_log(gLog, "FuxiAppleID: AKNativeAnisetteService(_shouldAddBAAV1Headers) -> NO");
+    if (completion) completion(NO);
 }
 
 static id fuxi_ak_ani_err(id self, SEL _cmd, NSError **err) {
@@ -751,22 +781,32 @@ static void fuxi_install_hooks(void) {
         Class akSess = objc_getClass("AKAppleIDSession");
         fuxi_swizzle(akSess, "URLSession:task:getAppleIDHeadersForResponse:completionHandler:", (IMP)fuxi_ak_urlsess_hdrs, &gOrigAkUrlSessHdrs, &gHookedAkUrlSessHdrs, "-[AKAppleIDSession URLSession:task:getAppleIDHeadersForResponse:completionHandler:]");
 
-        /* AuthKit asks AKAnisetteProvisioningController for the ADI ticket before every GSA request.
-         * Without SEP the real ADI signing fails (AKAnisetteError -8025 / ADIErrors -45017), so the
-         * request goes out without X-Apple-I-MD and GSA answers ec=-22410. Serve the ticket from the
-         * on-device fuxi-fpengine (127.0.0.1:6969/anisette) instead. All signatures below are tried;
-         * fuxi_swizzle silently skips a selector the OS version does not have. */
+        /* Inside akd, every system-wide Anisette request (akd's own GSA SRP + XPC clients via
+         * com.apple.ak.anisette.xpc) converges on AKNativeAnisetteService on akd's background
+         * trafficQueue. Without SEP, _tq_anisetteDataWithRoutingInfoForLastKnownDSIDWithError:
+         * fails in ADIGetIDMSRouting (-45017 / AKAnisetteError -8025). Serve the real CoreADI
+         * ticket from on-device fuxi-fpengine (127.0.0.1:6969/anisette) instead and disable
+         * SEP-backed BAA V1 attestation headers cleanly. */
+        Class nativeAni = objc_getClass("AKNativeAnisetteService");
+        if (nativeAni) {
+            fuxi_swizzle(nativeAni, "_tq_anisetteDataWithRoutingInfoForLastKnownDSIDWithError:", (IMP)fuxi_ak_native_rinfo, &gOrigAkNativeRinfo, &gHookedAkNativeRinfo, "-[AKNativeAnisetteService _tq_anisetteDataWithRoutingInfoForLastKnownDSIDWithError:]");
+            fuxi_swizzle(nativeAni, "_tq_anisetteDataForDSID:withError:", (IMP)fuxi_ak_native_dsid, &gOrigAkNativeDsid, &gHookedAkNativeDsid, "-[AKNativeAnisetteService _tq_anisetteDataForDSID:withError:]");
+            fuxi_swizzle(nativeAni, "_shouldAddBAAV1HeadersWithCompletion:", (IMP)fuxi_ak_native_should_baa, &gOrigAkNativeBaa, &gHookedAkNativeBaa, "-[AKNativeAnisetteService _shouldAddBAAV1HeadersWithCompletion:]");
+        }
+
+        /* Also hook client-side AKAnisetteProvisioningController selectors (including iOS 27's
+         * withCompletion:/completion: names) as a fallback for direct callers. */
         Class ani = objc_getClass("AKAnisetteProvisioningController");
         if (ani) {
             struct { const char *sel; IMP imp; IMP *orig; BOOL *flag; } kAni[] = {
                 { "anisetteDataWithError:", (IMP)fuxi_ak_ani_err, &gOrigAkAniErr, &gHookedAkAniErr },
-                { "anisetteDataWithCompletionHandler:", (IMP)fuxi_ak_ani_comp, &gOrigAkAniComp, &gHookedAkAniComp },
+                { "anisetteDataWithCompletion:", (IMP)fuxi_ak_ani_comp, &gOrigAkAniComp, &gHookedAkAniComp },
                 { "anisetteDataForURLRequest:error:", (IMP)fuxi_ak_ani_req_err, &gOrigAkAniReqErr, &gHookedAkAniReqErr },
-                { "anisetteDataForURLRequest:completionHandler:", (IMP)fuxi_ak_ani_req_comp, &gOrigAkAniReqComp, &gHookedAkAniReqComp },
+                { "anisetteDataForURLRequest:completion:", (IMP)fuxi_ak_ani_req_comp, &gOrigAkAniReqComp, &gHookedAkAniReqComp },
                 { "fetchAnisetteDataAndProvisionIfNecessary:error:", (IMP)fuxi_ak_fetch_err, &gOrigAkFetchErr, &gHookedAkFetchErr },
-                { "fetchAnisetteDataAndProvisionIfNecessary:completionHandler:", (IMP)fuxi_ak_fetch_comp, &gOrigAkFetchComp, &gHookedAkFetchComp },
+                { "fetchAnisetteDataAndProvisionIfNecessary:withCompletion:", (IMP)fuxi_ak_fetch_comp, &gOrigAkFetchComp, &gHookedAkFetchComp },
                 { "_fetchAnisetteDataAndProvision:error:", (IMP)fuxi_ak_priv_fetch_err, &gOrigAkPrivFetchErr, &gHookedAkPrivFetchErr },
-                { "_fetchAnisetteDataAndProvision:completionHandler:", (IMP)fuxi_ak_priv_fetch_comp, &gOrigAkPrivFetchComp, &gHookedAkPrivFetchComp },
+                { "_fetchAnisetteDataAndProvision:withCompletion:", (IMP)fuxi_ak_priv_fetch_comp, &gOrigAkPrivFetchComp, &gHookedAkPrivFetchComp },
             };
             for (size_t i = 0; i < sizeof(kAni) / sizeof(kAni[0]); ++i) {
                 fuxi_swizzle(ani, kAni[i].sel, kAni[i].imp, kAni[i].orig, kAni[i].flag, kAni[i].sel);
