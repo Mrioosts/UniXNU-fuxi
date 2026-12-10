@@ -939,6 +939,7 @@ def main():
     parser.add_argument('--target', choices=('ios27', 'ios', 'macos27'), default='ios27')
     parser.add_argument('--wifi', action='store_true', help='Bundle signed unixnu-wpa_supplicant, WCN7850 firmware, and merged launchd cache')
     parser.add_argument('--audio', action='store_true', help='Bundle signed ShengAudio.driver (+ system BTAudioHALPlugin.driver) under audio/')
+    parser.add_argument('--camera', action='store_true', help='Bundle signed ISP.mediacapture under camera/MediaCapture/')
     parser.add_argument('--bluetooth', action='store_true', help='Bundle signed BlueTool, patched bluetoothd, QcaBTType0.dylib, and WCN7850 BT firmware')
     parser.add_argument('--appsync', action='store_true', help='Bundle UniXNU AppSync (UniXNUAppSync.dylib, libunixnu-ldid.dylib, patched installd/helper/SpringBoard)')
     parser.add_argument('--appleid', action='store_true', help='Bundle signed libFuxiAppleID.dylib (+ optional Absinthe relay config / fuxi-fpengine)')
@@ -1039,6 +1040,7 @@ def main():
     bluetooth_report = None
     appsync_report = None
     appleid_report = None
+    camera_report = None
     system_bundles = ()
     system_executables = {}
     with tempfile.TemporaryDirectory(prefix='fuxi-gpu-addon-', dir=out_addon.parent) as td:
@@ -1085,6 +1087,26 @@ def main():
                 check=True,
             )
             candidate_addon = audio_addon
+        if args.camera and args.target != 'macos27':
+            camera_dir = work / 'camera'
+            subprocess.run(
+                [sys.executable, str(device / 'scripts/build-camera-hal.py'), str(camera_dir), args.target],
+                cwd=device,
+                check=True,
+            )
+            camera_report = json.loads((camera_dir / 'report.json').read_text())
+            camera_dirs = []
+            for prefix, relative in camera_report.get('directories', {}).items():
+                camera_dirs += [prefix, str(camera_dir / relative)]
+            if camera_dirs:
+                camera_addon = work / 'gpuaddon-camera.bin'
+                subprocess.run(
+                    [sys.executable, str(unixnu / 'scripts/addon-add-dir.py'),
+                     str(candidate_addon), str(camera_addon), *camera_dirs],
+                    cwd=unixnu,
+                    check=True,
+                )
+                candidate_addon = camera_addon
         if args.bluetooth:
             bt_dir = work / 'bluetooth'
             subprocess.run(
@@ -1241,6 +1263,8 @@ def main():
         report['appsync'] = appsync_report
     if appleid_report is not None:
         report['appleid'] = appleid_report
+    if camera_report is not None:
+        report['camera_hal'] = camera_report
     out_addon.with_suffix('.json').write_text(json.dumps(report, indent=2) + '\n')
     print(f'PASS: fuxi GPU+WiFi+Audio+BT+AppSync addon ({out_addon.stat().st_size} bytes) + owner trust ({len(hashes)} CDHashes)')
 

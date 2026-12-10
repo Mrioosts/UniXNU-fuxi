@@ -242,6 +242,7 @@ jobs:
             --target ios27 \
             --wifi \
             --audio \
+            --camera \
             --bluetooth \
             --appsync \
             --appleid \
