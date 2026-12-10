@@ -901,6 +901,15 @@ bool micRail() {
     send(res.address, 1800);
     send(res.address + 4, 1);
     native_mic_stats[2] = 3;
+    // Xiaomi 13 (fuxi) DTBO routes BOB1 (bobb1, 3.30..3.96 V) to wcd938x-codec:cdc-vdd-mic-bias-supply.
+    // Without bobb1 enabled, WCD9385 MICBIAS1..4 have no input supply and ADC capture only returns noise floor.
+    QcomRpmhResource bob;
+    if (!qcom_cmd_db_find(db, kDbSize, "bobb1", &bob)) {
+        send(bob.address + 8, 3);   // pmic5-bob AUTO mode (supported: 0=PASS, 3=AUTO, 4=PWM)
+        send(bob.address, 3300);    // 3.30 V
+        send(bob.address + 4, 1);   // enable
+        native_mic_stats[2] = 7;
+    }
     return true;
 }
 
@@ -1306,6 +1315,7 @@ void audioThread(void *, wait_result_t) {
 }  // namespace
 
 // The plug-in's record of unanswered properties (ShengAudioDiag in the control page), for the log.
+extern "C" volatile uint32_t ml_timebase_user_fixups __attribute__((weak));
 extern "C" const ShengAudioDiag *sheng_audio_diag(void) {
     return gAudio.ctl ? reinterpret_cast<const ShengAudioDiag *>(reinterpret_cast<const uint8_t *>(gAudio.ctl) + SHENG_AUDIO_DIAG_OFFSET) : nullptr;
 }
@@ -1398,9 +1408,10 @@ void halDiagRows() {
         if (++writesQuietTicks < 20u) return; // Throttle write-progress-only rows to every ~5 s (20 x 250 ms).
     }
     writesQuietTicks = 0;
-    IOLog("fuxi hal: loads %u unknown %u trace %u writes %u frames %u gaps %u vol %u/%u peak %u clock %u/%d io pri %d tc %d req %u last %#llx\n",
+    const uint32_t tbFix = &ml_timebase_user_fixups ? ml_timebase_user_fixups : 0u;
+    IOLog("fuxi hal: loads %u unknown %u trace %u writes %u frames %u gaps %u vol %u/%u peak %u clock %u/%d tbfix %u io pri %d tc %d req %u last %#llx\n",
           dg->loads, dc, tc, dg->writes, dg->frames_total, dg->gaps, dg->volume_milli, dg->volume_sets, dg->mix_peak, dg->host_clock,
-          dg->host_clock_result, dg->io_pri, dg->io_tc, req, (unsigned long long)native_audio_requests[(req + 15) % 16]);
+          dg->host_clock_result, tbFix, dg->io_pri, dg->io_tc, req, (unsigned long long)native_audio_requests[(req + 15) % 16]);
     for (uint32_t i = lastDiag; i < dc && i < SHENG_AUDIO_DIAG_SLOTS; ++i) {
         const uint32_t v = dg->selector[i], w = dg->where[i];
         IOLog("fuxi hal: unknown #%u '%c%c%c%c' object %u scope '%c'\n", i, fourcc(v, 24), fourcc(v, 16), fourcc(v, 8), fourcc(v, 0), w >> 24,

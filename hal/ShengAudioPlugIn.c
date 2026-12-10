@@ -60,6 +60,8 @@ static const UInt32 kZeroPeriod = SHENG_AUDIO_RING_FRAMES;
 static uint64_t gOutZeroOrigin, gOutZeroSeed;
 static uint64_t gInZeroOrigin, gInZeroSeed;
 static uint64_t gActAnchorHost, gActZeroOrigin, gActZeroSeed;
+static bool gActStreaming;
+static UInt32 gActSilentFrames;
 
 enum {
     kShengDevicePropertyDataSource = 'ssrc',
@@ -155,9 +157,9 @@ static int connectService(void) {
 }
 static kern_return_t call(uint32_t selector) {return gConnect ? IOConnectCallScalarMethod(gConnect, selector, NULL, 0, NULL, NULL) : KERN_FAILURE;}
 
-// CoreAudio's host clock frequency is a constant of 24 MHz (Apple's timer) that its IO clock and IO thread read directly; this board's timer
-// runs at 19.2 MHz, so the audio server's IO cycles would come 25 % late without rewriting it. AudioGetHostClockFrequency loads it with adrp
-// and ldr d0: the address is taken from those two instructions and the service sets the constant (on the shared page it cannot be written from here).
+// CoreAudio's host clock frequency is Apple's native 24 MHz. With fuxi's 24 MHz virtual timebase
+// (exact 5/4 over the 19.2 MHz counter), kernel_hz == 24000000 and AudioGetHostClockFrequency is
+// already exact with zero patching. Keep the single-site fallback only if booted unscaled (timebase-hz=0).
 static void setHostClock(void) {
     ShengAudioDiag *diag = (ShengAudioDiag *)((uint8_t *)gControl + SHENG_AUDIO_DIAG_OFFSET);
 #if TARGET_OS_OSX
@@ -174,6 +176,13 @@ static void setHostClock(void) {
     Float64 (*frequency)(void) = (Float64 (*)(void))symbol;
 #endif
     if (!symbol) {diag->host_clock_result = -1; return;}
+    const uint64_t kernel_hz = (uint64_t)(gHostTicksPerFrame * kRate + 0.5);
+    const uint32_t cur_hz = (uint32_t)(frequency() + 0.5);
+    if (kernel_hz == cur_hz) {
+        diag->host_clock_result = 0;
+        diag->host_clock = cur_hz;
+        return;
+    }
     const uint32_t *code = (const uint32_t *)symbol, adrp = code[0], ldr = code[1];
     if ((adrp & 0x9f000000u) != 0x90000000u || (ldr & 0xffc00000u) != 0xfd400000u || ((ldr >> 5) & 31) != (adrp & 31)) {
         diag->host_clock_result = -1;
@@ -1026,6 +1035,8 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
             gActAnchorHost = mach_absolute_time();
             gActZeroOrigin = 0;
             gActZeroSeed++;
+            gActStreaming = false;
+            gActSilentFrames = 0u;
             os_log_error(OS_LOG_DEFAULT, "ShengAudio: StartIO Actuator");
         }
         gActUsers++;
@@ -1039,7 +1050,11 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cli
     pthread_mutex_lock(&gLock);
     if (o == kSpeakerDevice && gOutUsers && --gOutUsers == 0) call(ShengAudioStopOutput);
     else if (o == kMicDevice && gInUsers && --gInUsers == 0) call(ShengAudioStopInput);
-    else if (o == kActuatorDevice && gActUsers && --gActUsers == 0) sendHaptic(0, 0);
+    else if (o == kActuatorDevice && gActUsers && --gActUsers == 0) {
+        gActStreaming = false;
+        gActSilentFrames = 0u;
+        sendHaptic(0, 0);
+    }
     pthread_mutex_unlock(&gLock);
     return 0;
 }
@@ -1152,18 +1167,29 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         }
         if (peak > 0.015f) {
             /* Apple HapticSynth outputs normalized Float32 peaks typically in 0.02..0.50; map perceptually
-             * with sqrtf() into PM8550B WF_SINE 2's complement positive range 0x20..0x7F (32..127) at 2400 mV. */
+             * with sqrtf() into PM8550B WF_SINE 2's complement positive range 0x24..0x7F (36..127) at 2400 mV. */
+            gActSilentFrames = 0u;
+            gActStreaming = true;
             const Float32 norm = sqrtf(fminf(peak, 1.0f));
-            UInt32 amp = 32u + (UInt32)(norm * 95.0f + 0.5f);
+            UInt32 amp = 36u + (UInt32)(norm * 91.0f + 0.5f);
             if (amp > 0x7fu) amp = 0x7fu;
-            UInt32 dur_ms = (UInt32)(((uint64_t)frames * 1000ULL + SHENG_AUDIO_RATE - 1ULL) / SHENG_AUDIO_RATE) + 8u;
-            if (dur_ms < 14u) dur_ms = 14u;
+            UInt32 dur_ms = (UInt32)(((uint64_t)frames * 1000ULL + SHENG_AUDIO_RATE - 1ULL) / SHENG_AUDIO_RATE) + 4u;
+            if (dur_ms < 8u) dur_ms = 8u;
             static atomic_uint actLogCount = 0;
             const unsigned n = atomic_fetch_add(&actLogCount, 1u);
             if (n < 8u) {
                 os_log_error(OS_LOG_DEFAULT, "ShengAudio: Actuator haptic #%u frames=%u amp=%u dur=%ums", n, (unsigned)frames, (unsigned)amp, (unsigned)dur_ms);
             }
             sendHaptic(amp, dur_ms);
+        } else if (gActStreaming) {
+            /* Engage PM8550B closed-loop active braking after 4 ms (192 frames) of silence so crisp taps
+             * stop cleanly without trailing buzz while brief zero-crossings in 64-frame cycles stay smooth. */
+            gActSilentFrames += frames;
+            if (gActSilentFrames >= 192u) {
+                gActStreaming = false;
+                gActSilentFrames = 0u;
+                sendHaptic(0, 0);
+            }
         }
     } else if (op == kAudioServerPlugInIOOperationReadInput && (stream == kSpeakerTelemetryStream || stream == kSpeakerTapStream)) {
         memset(main, 0, (size_t)frames * 2u * sizeof(Float32));

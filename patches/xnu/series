@@ -26,3 +26,4 @@ fuxi-appsync-user-trust.patch
 fuxi-appsync-runtime.patch
 fuxi-vmm-present-proc-filter.patch
 fuxi-appleid-compat-inject.patch
+fuxi-virtual-timebase-24m.patch
