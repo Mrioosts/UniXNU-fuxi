@@ -8,6 +8,10 @@ on:
         type: choice
         options: ["ios-27.0.1-24A446-v57ap"]
         default: "ios-27.0.1-24A446-v57ap"
+      addresses:
+        description: "Unslid dyld_shared_cache hex addresses (space or comma separated)"
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -27,12 +31,15 @@ jobs:
       - name: tools
         run: |
           brew install blacktop/tap/ipsw
-      - name: inspect CoreAudio and AudioToolbox 24MHz host-time & HapticSynth render clock
+      - name: symbolicate dyld_shared_cache addresses
         working-directory: UniXNU-fuxi
+        env:
+          OS_PROFILE: ${{ inputs.os }}
+          ADDRESSES: ${{ inputs.addresses }}
         run: |
           set -o pipefail
-          python3 -u - <<'PY' 2>&1 | tee /tmp/v57ap-haptic-clock.txt
-          import json, plistlib, re, struct, subprocess, sys, tempfile
+          python3 -u - <<'PY' 2>&1 | tee /tmp/v57ap-symbolicate.txt
+          import os, plistlib, re, subprocess, sys, tempfile
           from pathlib import Path
 
           root = Path.cwd()
@@ -42,390 +49,32 @@ jobs:
           from unixnu.config import Context
           from unixnu.ipsw import Ipsw
 
-          cli = cli_parser().parse_args(['build', 'kernel', '--os', 'ios-27.0.1-24A446-v57ap', '-D', str(root)])
-          ctx = Context(cli)
-          src = Ipsw(ctx)
+          addrs = [a.strip() for a in re.split(r'[\s,]+', os.environ['ADDRESSES']) if a.strip()]
+          cli = cli_parser().parse_args(['build', 'kernel', '--os', os.environ['OS_PROFILE'], '-D', str(root)])
+          src = Ipsw(Context(cli))
 
-          def attach_dmg(dmg_path, mp):
-              mp.mkdir(parents=True, exist_ok=True)
+          with tempfile.TemporaryDirectory(prefix='fuxi-sym-') as td:
+              sysos_dmg = src.disk_image('Cryptex1,SystemOS')
+              mp = Path(td) / 'sysos'
+              mp.mkdir()
               att = plistlib.loads(subprocess.check_output([
                   'hdiutil', 'attach', '-readonly', '-nobrowse', '-noverify', '-noautofsck',
-                  '-mountpoint', str(mp), '-plist', str(dmg_path),
+                  '-mountpoint', str(mp), '-plist', str(sysos_dmg),
               ]))
-              return next((e['dev-entry'] for e in att['system-entities']
-                           if re.fullmatch(r'/dev/disk\d+', e.get('dev-entry', ''))),
-                          att['system-entities'][0]['dev-entry'])
-
-          def parse_macho_segments(raw):
-              magic, _, _, _, ncmds, _, _, _ = struct.unpack_from('<IIIIIIII', raw, 0)
-              assert magic == 0xfeedfacf
-              segs = []
-              off = 32
-              for _ in range(ncmds):
-                  cmd, cmdsize = struct.unpack_from('<II', raw, off)
-                  if cmd == 0x19:
-                      segname = raw[off+8:off+24].split(b'\0', 1)[0].decode('ascii', 'replace')
-                      vmaddr, vmsize, fileoff, filesize = struct.unpack_from('<QQQQ', raw, off + 24)
-                      segs.append((segname, vmaddr, vmsize, fileoff, filesize))
-                  off += cmdsize
-              return segs
-
-          def va_to_foff(segs, va):
-              for _, vmaddr, vmsize, fileoff, filesize in segs:
-                  if vmaddr <= va < vmaddr + min(vmsize, filesize):
-                      return fileoff + (va - vmaddr)
-              return None
-
-          def read_cstr_at_va(raw, segs, va, maxlen=160):
-              fo = va_to_foff(segs, va)
-              if fo is None:
-                  return None
-              chunk = raw[fo:fo+maxlen]
-              end = chunk.find(b'\0')
-              if end <= 0:
-                  return None
-              s = chunk[:end]
-              if all(32 <= b < 127 for b in s):
-                  return s.decode('ascii')
-              return None
-
-          def load_nm_syms(binary):
-              nm = subprocess.run(['xcrun', 'nm', '-n', str(binary)], text=True, capture_output=True).stdout
-              syms = {}
-              for line in nm.splitlines():
-                  parts = line.split()
-                  if len(parts) >= 3:
-                      try:
-                          syms[int(parts[0], 16)] = parts[2]
-                      except ValueError:
-                          pass
-              return syms
-
-          def text_bounds(segs):
-              for name, vmaddr, vmsize, _, _ in segs:
-                  if name == '__TEXT':
-                      return vmaddr, vmaddr + vmsize
-              return 0, 0
-
-          def disasm_range(binary, raw, segs, start_va, stop_va, title,
-                           extra_read_cstr=None, local_syms=None, resolve_stub=None):
-              t0, t1 = text_bounds(segs)
-              print(f'\n--- DISASM {title} ({hex(start_va)}..{hex(stop_va)}) ---', flush=True)
-              p = subprocess.run([
-                  'xcrun', 'objdump', '--disassemble',
-                  f'--start-address={hex(start_va)}', f'--stop-address={hex(stop_va)}',
-                  str(binary),
-              ], text=True, capture_output=True)
-              pages = {}
-              for line in (p.stdout or p.stderr).splitlines():
-                  m_adrp = re.search(r'adrp\s+(x\d+),\s+0x([0-9a-fA-F]+)', line)
-                  if m_adrp:
-                      pages[m_adrp.group(1)] = int(m_adrp.group(2), 16)
-                  note = ''
-                  m_ref = re.search(r'(?:add|ldr|str)\s+(?:[xwqdsv]\d+),\s+\[?(x\d+),\s+#0x([0-9a-fA-F]+)\]?', line)
-                  if m_ref and m_ref.group(1) in pages:
-                      va = pages[m_ref.group(1)] + int(m_ref.group(2), 16)
-                      cs = read_cstr_at_va(raw, segs, va)
-                      if not cs and extra_read_cstr:
-                          cs = extra_read_cstr(va)
-                      if cs and len(cs) >= 3:
-                          note = f'  ;; {hex(va)} "{cs[:120]}"'
-                  m_bl = re.search(r'\b(?:bl|b)\s+0x([0-9a-fA-F]+)', line)
-                  if m_bl:
-                      tgt = int(m_bl.group(1), 16)
-                      if local_syms and tgt in local_syms:
-                          note += f'  ;; LOCAL {local_syms[tgt]}'
-                      elif resolve_stub and not (t0 <= tgt < t1):
-                          sym = resolve_stub(tgt)
-                          if sym:
-                              note += f'  ;; {sym}'
-                  print(line + note, flush=True)
-
-          # === PART A: Cryptex1,SystemOS -> CoreAudio + AudioToolbox* 24 MHz host-time & HapticSynth clock ===
-          print('=== PART A: V57AP CoreAudio / AudioToolbox / AudioToolboxCore / libAudioToolboxUtility 24MHz Audit ===', flush=True)
-          with tempfile.TemporaryDirectory(prefix='fuxi-sysos-') as td:
-              td = Path(td)
-              sysos_dmg = src.disk_image('Cryptex1,SystemOS')
-              aea = sysos_dmg.with_suffix(sysos_dmg.suffix + '.aea')
-              if aea.is_file() and aea.with_suffix(aea.suffix + '.json').is_file():
-                  aea.unlink()
-              sysos_mp = td / 'sysos'
-              sysos_dev = attach_dmg(sysos_dmg, sysos_mp)
+              dev = next((e['dev-entry'] for e in att['system-entities']
+                          if re.fullmatch(r'/dev/disk\d+', e.get('dev-entry', ''))),
+                         att['system-entities'][0]['dev-entry'])
               try:
-                  dsc_dir = sysos_mp / 'System/Library/Caches/com.apple.dyld'
-                  if not (dsc_dir / 'dyld_shared_cache_arm64e').is_file():
-                      dsc_dir = next(sysos_mp.rglob('dyld_shared_cache_arm64e')).parent
-                  dsc = str(dsc_dir / 'dyld_shared_cache_arm64e')
-
-                  maps = []
-                  for f in sorted(dsc_dir.glob('dyld_shared_cache_arm64e*')):
-                      if not f.is_file() or f.name.endswith('.symbols') or f.name.endswith('.map'):
-                          continue
-                      with f.open('rb') as fp:
-                          hdr = fp.read(64)
-                          if len(hdr) < 24 or not hdr.startswith(b'dyld_v1'):
-                              continue
-                          moff, mcnt = struct.unpack_from('<II', hdr, 16)
-                          fp.seek(moff)
-                          for _ in range(mcnt):
-                              m = fp.read(32)
-                              if len(m) < 32:
-                                  break
-                              addr, sz, foff, _, _ = struct.unpack('<QQQII', m)
-                              maps.append((addr, addr + sz, f, foff))
-
-                  def dsc_read_bytes(va, n):
-                      for a0, a1, f, fo in maps:
-                          if a0 <= va and va + n <= a1:
-                              with f.open('rb') as fp:
-                                  fp.seek(fo + (va - a0))
-                                  return fp.read(n)
-                      return None
-
-                  def dsc_read_cstr(va, maxlen=160):
-                      b = dsc_read_bytes(va, maxlen)
-                      if not b:
-                          return None
-                      end = b.find(b'\0')
-                      if end > 0:
-                          s = b[:end]
-                          if all(32 <= c < 127 for c in s):
-                              return s.decode('ascii')
-                      return None
-
-                  def decode_dsc_stub(va):
-                      b = dsc_read_bytes(va, 16)
-                      if not b or len(b) < 12:
-                          return None
-                      i0, i1, i2 = struct.unpack_from('<III', b, 0)
-                      if (i0 & 0xfc000000) == 0x14000000:
-                          imm = i0 & 0x3ffffff
-                          if imm & (1 << 25):
-                              imm -= (1 << 26)
-                          return va + (imm << 2)
-                      if (i0 & 0x9f000000) == 0x90000000:
-                          immlo = (i0 >> 29) & 3
-                          immhi = (i0 >> 5) & 0x7ffff
-                          imm = (immhi << 2) | immlo
-                          if imm & (1 << 20):
-                              imm -= (1 << 21)
-                          page = (va & ~0xfff) + (imm << 12)
-                          if (i1 & 0xff800000) == 0x91000000:
-                              target = page + ((i1 >> 10) & 0xfff)
-                              if (i2 & 0xffc00000) == 0xf9400000:
-                                  pb = dsc_read_bytes(target, 8)
-                                  if pb:
-                                      q = struct.unpack('<Q', pb)[0]
-                                      return 0x180000000 + (q & 0xffffffff)
-                              return target
-                          elif (i1 & 0xffc00000) == 0xf9400000:
-                              imm12 = ((i1 >> 10) & 0xfff) << 3
-                              pb = dsc_read_bytes(page + imm12, 8)
-                              if pb:
-                                  q = struct.unpack('<Q', pb)[0]
-                                  return 0x180000000 + (q & 0xffffffff)
-                      return None
-
-                  stub_cache = {}
-                  def resolve_stub(va):
-                      if va in stub_cache:
-                          return stub_cache[va]
-                      tgt = decode_dsc_stub(va)
-                      if tgt:
-                          t2 = decode_dsc_stub(tgt)
-                          final = t2 if t2 else tgt
-                          p = subprocess.run(['ipsw', 'dyld', 'a2s', dsc, hex(final)], text=True, capture_output=True)
-                          sym = (p.stdout or '').strip().splitlines()
-                          res = f'STUB->{hex(final)} {sym[0] if sym else "?"}'
-                      else:
-                          p = subprocess.run(['ipsw', 'dyld', 'a2s', dsc, hex(va)], text=True, capture_output=True)
-                          sym = (p.stdout or '').strip().splitlines()
-                          res = f'DSC {hex(va)}: {sym[0] if sym else "?"}'
-                      stub_cache[va] = res
-                      return res
-
-                  def parse_uuid(raw):
-                      magic, _, _, _, ncmds, _, _, _ = struct.unpack_from('<IIIIIIII', raw, 0)
-                      off = 32
-                      for _ in range(ncmds):
-                          cmd, cmdsize = struct.unpack_from('<II', raw, off)
-                          if cmd == 0x1b and cmdsize >= 24:
-                              return raw[off+8:off+24].hex()
-                          off += cmdsize
-                      return '?'
-
-                  def sym_for_va(sorted_syms, va):
-                      import bisect
-                      idx = bisect.bisect_right(sorted_syms, (va, '\xff')) - 1
-                      if idx >= 0:
-                          sva, snm = sorted_syms[idx]
-                          if va - sva < 0x10000:
-                              return f'{snm}+{hex(va - sva)}'
-                      return '?'
-
-                  def find_adrp_xrefs(raw, segs, target_vas):
-                      tset = set(target_vas)
-                      tpages = {v & ~0xfff for v in tset}
-                      hits = {v: [] for v in tset}
-                      for sname, vmaddr, vmsize, foff, fsz in segs:
-                          if sname != '__TEXT':
-                              continue
-                          sz = min(vmsize, fsz)
-                          for i in range(0, sz - 4, 4):
-                              insn = struct.unpack_from('<I', raw, foff + i)[0]
-                              if (insn & 0x9f000000) == 0x90000000:
-                                  pc = vmaddr + i
-                                  imm = (((insn >> 5) & 0x7ffff) << 2) | ((insn >> 29) & 3)
-                                  if imm & (1 << 20):
-                                      imm -= (1 << 21)
-                                  page = (pc & ~0xfff) + (imm << 12)
-                                  if page not in tpages:
-                                      continue
-                                  rd = insn & 31
-                                  for k in range(1, 8):
-                                      if i + 4 * k >= sz:
-                                          break
-                                      n2 = struct.unpack_from('<I', raw, foff + i + 4 * k)[0]
-                                      if ((n2 >> 5) & 31) != rd:
-                                          continue
-                                      cand = None
-                                      if (n2 & 0xffc00000) in (0xfd400000, 0xf9400000):
-                                          cand = page + (((n2 >> 10) & 0xfff) * 8)
-                                      elif (n2 & 0xffc00000) in (0xbd400000, 0xb9400000):
-                                          cand = page + (((n2 >> 10) & 0xfff) * 4)
-                                      elif (n2 & 0xffc00000) == 0x91000000:
-                                          cand = page + ((n2 >> 10) & 0xfff)
-                                      if cand in tset:
-                                          hits[cand].append(pc)
-                                          break
-                      return hits
-
-                  def scan_image(img_name, dylib_filter):
-                      ext = td / f'ext_{img_name}'
-                      ext.mkdir(exist_ok=True)
-                      r = subprocess.run(['ipsw', 'dyld', 'extract', '--output', str(ext), dsc, dylib_filter],
-                                         text=True, capture_output=True)
-                      bins = [p for p in ext.rglob('*') if p.is_file()]
-                      if not bins:
-                          print(f'\n=== {img_name}: extract failed: {r.stderr[:200]} ===', flush=True)
-                          return None, None, None, None
-                      bpath = bins[0]
-                      raw = bpath.read_bytes()
-                      segs = parse_macho_segments(raw)
-                      syms = load_nm_syms(bpath)
-                      ssyms = sorted(syms.items())
-                      print(f'\n================ {img_name} ({bpath.name}) uuid={parse_uuid(raw)} ================', flush=True)
-                      for sname, vm, vsz, fo, fsz in segs:
-                          print(f'  SEG {sname:14s} vm={hex(vm)} sz={hex(vsz)}', flush=True)
-
-                      consts = {
-                          '24000000.0(f64)': struct.pack('<d', 24000000.0),
-                          '1/24000000.0(f64)': struct.pack('<d', 1.0 / 24000000.0),
-                          '0.024(f64)': struct.pack('<d', 24000000.0 / 1e9),
-                          '41.6667(f64)': struct.pack('<d', 1e9 / 24000000.0),
-                          '24000000.0(f32)': struct.pack('<f', 24000000.0),
-                      }
-                      const_vas = []
-                      for cname, pat in consts.items():
-                          found = []
-                          for sname, vm, vsz, fo, fsz in segs:
-                              blob = raw[fo:fo+min(vsz, fsz)]
-                              pos = 0
-                              while True:
-                                  p = blob.find(pat, pos)
-                                  if p < 0:
-                                      break
-                                  va = vm + p
-                                  found.append((sname, va))
-                                  const_vas.append(va)
-                                  pos = p + 4
-                          if found:
-                              print(f'  CONST {cname}: {[(sn, hex(v)) for sn, v in found[:24]]}', flush=True)
-
-                      if const_vas:
-                          xrefs = find_adrp_xrefs(raw, segs, const_vas)
-                          for cva in const_vas[:24]:
-                              xs = xrefs.get(cva, [])
-                              if xs:
-                                  print(f'    XREF {hex(cva)}: {[(hex(x), sym_for_va(ssyms, x)) for x in xs[:12]]}', flush=True)
-
-                      # Scan __TEXT for inlined 125/3 or 3/125 pairs
-                      i125 = []
-                      for sname, vm, vsz, fo, fsz in segs:
-                          if sname != '__TEXT':
-                              continue
-                          sz = min(vsz, fsz)
-                          for i in range(0, sz - 24, 4):
-                              insn = struct.unpack_from('<I', raw, fo + i)[0]
-                              if (insn & 0xffffffe0) == 0x52800fa0: # mov wN, #125
-                                  for k in range(-6, 8):
-                                      j = i + 4 * k
-                                      if j < 0 or j >= sz or k == 0:
-                                          continue
-                                      n2 = struct.unpack_from('<I', raw, fo + j)[0]
-                                      if (n2 & 0xffffffe0) == 0x52800060: # mov wM, #3
-                                          i125.append(vm + i)
-                                          break
-                      print(f'  INLINED 125/3 sites ({len(i125)}):', flush=True)
-                      for va in i125[:40]:
-                          print(f'    {hex(va)} {sym_for_va(ssyms, va)}', flush=True)
-
-                      return bpath, raw, segs, syms
-
-                  ca = scan_image('CoreAudio', 'CoreAudio')
-                  at = scan_image('AudioToolbox', 'AudioToolbox')
-                  atc = scan_image('AudioToolboxCore', 'AudioToolboxCore')
-                  atu = scan_image('libAudioToolboxUtility', 'libAudioToolboxUtility')
-
-                  # Disassemble CoreAudio HostTime APIs
-                  if ca[0]:
-                      bpath, raw, segs, syms = ca
-                      ssyms = sorted(syms.items())
-                      for i, (va, nm) in enumerate(ssyms):
-                          if any(k in nm for k in ('AudioGetHostClockFrequency', 'AudioConvertHostTimeToNanos',
-                                                   'AudioConvertNanosToHostTime', 'AudioGetHostClockMinimumTimeDelta',
-                                                   'CAHostTimeBase')):
-                              nxt = ssyms[i+1][0] if i + 1 < len(ssyms) else va + 0x80
-                              stop = min(nxt, va + 0x140)
-                              disasm_range(bpath, raw, segs, va, stop, f'CoreAudio {nm}',
-                                           extra_read_cstr=dsc_read_cstr, local_syms=syms, resolve_stub=resolve_stub)
-
-                  # Disassemble AudioToolbox / AudioToolboxCore / libAudioToolboxUtility HapticSynth / ClientEntry / SynthOutput / HostTime
-                  for label, tup in (('AudioToolbox', at), ('AudioToolboxCore', atc), ('libAudioToolboxUtility', atu)):
-                      if not tup[0]:
-                          continue
-                      bpath, raw, segs, syms = tup
-                      ssyms = sorted(syms.items())
-                      print(f'\n--- {label} relevant symbols ---', flush=True)
-                      targets = []
-                      for i, (va, nm) in enumerate(ssyms):
-                          if any(k in nm for k in ('ClientEntry', 'SynthOutput', 'MultiOutputHapticSynth',
-                                                   'HapticSynth', 'CAHostTimeBase', 'HostTime', 'TimelinesAreAligned',
-                                                   'DequeueOutput')):
-                              if any(k in nm for k in ('flush', 'DequeueOutput', 'TimelinesAreAligned', 'Render',
-                                                       'render', 'HostTime', 'Seconds', 'Nanos', 'Frequency',
-                                                       'StartRunning', 'Sync', 'Clock', 'Time')):
-                                  print(f'  SYM {hex(va)} {nm}', flush=True)
-                                  nxt = ssyms[i+1][0] if i + 1 < len(ssyms) else va + 0x200
-                                  targets.append((va, min(nxt, va + 0x380), nm))
-                      for va, stop, nm in targets[:24]:
-                          disasm_range(bpath, raw, segs, va, stop, f'{label} {nm}',
-                                       extra_read_cstr=dsc_read_cstr, local_syms=syms, resolve_stub=resolve_stub)
-
-                      # Also find callers of ClientEntry::flush (or xrefs to "ClientEntry.mm" / "SynthOutput.mm")
-                      for fn_str in (b'ClientEntry.mm\0', b'SynthOutput.mm\0'):
-                          for sname, vm, vsz, fo, fsz in segs:
-                              p = raw[fo:fo+min(vsz, fsz)].find(fn_str)
-                              if p >= 0:
-                                  sva = vm + p
-                                  xs = find_adrp_xrefs(raw, segs, [sva]).get(sva, [])
-                                  print(f'  FILE_XREF {label} {fn_str[:-1].decode()} ({hex(sva)}): {[(hex(x), sym_for_va(ssyms, x)) for x in xs[:20]]}', flush=True)
+                  dsc = str(next(mp.rglob('dyld_shared_cache_arm64e')))
+                  for addr in addrs:
+                      r = subprocess.run(['ipsw', 'dyld', 'a2s', dsc, addr], text=True, capture_output=True)
+                      print(f'{addr}: {(r.stdout or r.stderr).strip()}', flush=True)
               finally:
-                  subprocess.run(['hdiutil', 'detach', '-force', sysos_dev], check=False)
+                  subprocess.run(['hdiutil', 'detach', '-force', dev], check=False)
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: v57ap-haptic-clock
-          path: /tmp/v57ap-haptic-clock.txt
+          name: v57ap-symbolicate
+          path: /tmp/v57ap-symbolicate.txt
           retention-days: 3

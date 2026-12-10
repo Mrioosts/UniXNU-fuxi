@@ -1376,29 +1376,6 @@ char fourcc(uint32_t v, unsigned shift) {const char c = (char)(v >> shift); retu
 void halDiagRows() {
     const ShengAudioDiag *dg = sheng_audio_diag();
     if (!dg) return;
-    static uint32_t lastVaState, lastVaFlags, lastVaPid, lastVaAid, lastVaFlt, lastVaDevs,
-                    lastVaPorts, lastVaP0, lastVaP1, lastVaAvail, lastVaLists;
-    const uint32_t vs = dg->va_state, vf = dg->va_flags, vp = dg->va_pid, va = dg->va_aid,
-                   vflt = dg->va_hdm_filter, vd = dg->va_hdm_devs, vpm = dg->va_pm_ports,
-                   vp0 = dg->va_pm_p0, vp1 = dg->va_pm_p1, vav = dg->va_pm_avail, vl = dg->va_pm_lists;
-    if (vs && (vs != lastVaState || vf != lastVaFlags || vp != lastVaPid || va != lastVaAid ||
-               vflt != lastVaFlt || vd != lastVaDevs || vpm != lastVaPorts || vp0 != lastVaP0 ||
-               vp1 != lastVaP1 || vav != lastVaAvail || vl != lastVaLists)) {
-        const char p0s[5] = {fourcc(vp0, 24), fourcc(vp0, 16), fourcc(vp0, 8), fourcc(vp0, 0), '\0'};
-        const char p1s[5] = {fourcc(vp1, 24), fourcc(vp1, 16), fourcc(vp1, 8), fourcc(vp1, 0), '\0'};
-        IOLog("fuxi va: st %u fl %#x pid %u aid %u flt %u dev %u pm %u:%s/%s av %#x l %#x\n",
-              vs, vf, vp, va, vflt, vd, vpm, p0s, p1s, vav, vl);
-        lastVaState = vs; lastVaFlags = vf; lastVaPid = vp; lastVaAid = va;
-        lastVaFlt = vflt; lastVaDevs = vd; lastVaPorts = vpm; lastVaP0 = vp0;
-        lastVaP1 = vp1; lastVaAvail = vav; lastVaLists = vl;
-    }
-    static uint32_t lastVaCaInfo, lastVaCaSrzl, lastVaCaVain, lastVaCaDev;
-    const uint32_t vca = dg->va_ca_info, vsz = dg->va_ca_srzl, vvn = dg->va_ca_vain, vvd = dg->va_ca_dev;
-    if ((vca || vsz || vvn || vvd) &&
-        (vca != lastVaCaInfo || vsz != lastVaCaSrzl || vvn != lastVaCaVain || vvd != lastVaCaDev)) {
-        IOLog("fuxi va-ca: info %#x srzl %#x vain %#x dev %#x\n", vca, vsz, vvn, vvd);
-        lastVaCaInfo = vca; lastVaCaSrzl = vsz; lastVaCaVain = vvn; lastVaCaDev = vvd;
-    }
     const ShengAudioTrace *tr = reinterpret_cast<const ShengAudioTrace *>(reinterpret_cast<const uint8_t *>(dg) - SHENG_AUDIO_DIAG_OFFSET +
                                                                          SHENG_AUDIO_TRACE_OFFSET);
     static uint32_t lastDiag, lastTrace, lastWrites, lastVol, lastLoads, lastReq, lastGaps;
@@ -1458,7 +1435,11 @@ void audioLogThread(void *, wait_result_t) {
         for (unsigned i = 0; i < 8; ++i) c[i] = native_mic_capture[i];
         for (unsigned i = 0; i < CS35_AMPS; ++i) for (unsigned k = 0; k < 4; ++k) a[i][k] = native_audio_amps[i][k];
         halDiagRows();
-        bool changed = memcmp(lastAmps, a, sizeof a) || memcmp(lastMic, m, sizeof m) || memcmp(lastCap, c, sizeof c);
+        bool changed = memcmp(lastAmps, a, sizeof a) || memcmp(lastMic, m, sizeof m);
+        for (unsigned i = 0; i < 8; ++i) {
+            if (c[0] >= 7 && i == 3) continue; // Ignore steady-state capture packet counter once ready.
+            if (c[i] != lastCap[i]) changed = true;
+        }
         for (unsigned i = 0; i < 16; ++i) if (i != 2 && i != 4 && i != 5 && s[i] != last[i]) changed = true;
         if (!changed && (tick % 240) != 0) continue;
         memcpy(last, s, sizeof last); memcpy(lastMic, m, sizeof lastMic); memcpy(lastCap, c, sizeof lastCap); memcpy(lastAmps, a, sizeof lastAmps);

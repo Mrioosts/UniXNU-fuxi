@@ -23,11 +23,9 @@
 
 enum {ShengAudioMemoryControl = 0, ShengAudioMemoryOutput = 1, ShengAudioMemoryInput = 2};
 enum {ShengAudioStartOutput = 0, ShengAudioStopOutput = 1, ShengAudioStartInput = 2, ShengAudioStopInput = 3};
-/* Selector 4 rewrites a 24 MHz (or 1/24 MHz) double host-clock constant to this board's timer frequency (19.2 MHz).
- * Selector 5 triggers PM8550B haptics: (amp 0..255, duration_ms).
- * Selector 6 rewrites a whitelisted inlined 24 MHz 125/3 or 3/125 ARM64 instruction to exact 19.2 MHz (625/12 or 12/625):
- * scalarInput = (user_va, expected_insn, replacement_insn). */
-enum {ShengAudioSetHostClock = 4, ShengAudioSetHaptic = 5, ShengAudioPatchInsn = 6};
+/* Selector 4 rewrites CoreAudio's 24 MHz host-clock constant if booted unscaled (timebase-hz=0).
+ * Selector 5 triggers PM8550B haptics: (amp 0..255, duration_ms). */
+enum {ShengAudioSetHostClock = 4, ShengAudioSetHaptic = 5};
 enum {ShengAudioOutputRunning = 1u << 0, ShengAudioInputRunning = 1u << 1, ShengAudioOutputReady = 1u << 2, ShengAudioInputReady = 1u << 3};
 
 typedef struct {
@@ -77,22 +75,6 @@ typedef struct {
      * constant was not found, else the kernel's return). */
     volatile uint32_t host_clock;
     volatile int32_t host_clock_result;
-    /* fuxi: live VirtualAudio.plugin state sampled in-process by ShengAudioPlugIn (UUID-guarded for V57AP 24A446). */
-    volatile uint32_t va_state;                   /* 0=not found, 1=uuid/layout mismatch, 2=V57AP 24A446 matched */
-    volatile uint32_t va_flags;                   /* b0=virt b1=virt_g b2=pid_g b3=hdm_g b4=pm b5=definit b6=rtr b7=srzl b8=pm_lst b9=usb_sup */
-    volatile uint32_t va_pid;                     /* gProductType (+0x7544d0) */
-    volatile uint32_t va_aid;                     /* gAcousticID (+0x7545e0) */
-    volatile uint32_t va_hdm_filter;              /* HALDeviceManager.mDeviceFilter (+0x752d28) */
-    volatile uint32_t va_hdm_devs;                /* HALDeviceManager.mCachedDevices.size() (+0x752d20) */
-    volatile uint32_t va_pm_ports;                /* sPortManager->mPorts.size() ([pm+0x120..0x128]) */
-    volatile uint32_t va_pm_p0;                   /* first non-pnull (or first) port 4CC in sPortManager->mPorts */
-    volatile uint32_t va_pm_p1;                   /* second non-pnull (or second) port 4CC in sPortManager->mPorts */
-    volatile uint32_t va_pm_avail;                /* [15:0]=port avail mask, [23:16]=dev0 mPorts, [31:24]=dev1 mPorts */
-    volatile uint32_t va_pm_lists;                /* packed sPortManager list/map sizes: +168 | +208<<8 | +220<<16 | +258<<24 */
-    volatile uint32_t va_ca_info;                 /* [7:0]=vaPlugInID [15:8]=sysDevs [23:16]=custN [24]=hasSrzl [25]=setSrzl [26]=hasVain [27]=hasCust */
-    volatile uint32_t va_ca_srzl;                 /* 'srzl' size (16) or exact CoreAudio OSStatus error */
-    volatile uint32_t va_ca_vain;                 /* 'vain' value (0=Initialized, 1=NotInit) or exact CoreAudio OSStatus error */
-    volatile uint32_t va_ca_dev;                  /* [15:0]=defaultVADID ('duid') [31:16]=vaPlugIn 'dev#' count */
     volatile uint32_t cur_peak;                   /* fuxi: per-log-window output mix peak (reset by kernel halDiagRows) */
 } ShengAudioDiag;
 #if defined(__cplusplus)

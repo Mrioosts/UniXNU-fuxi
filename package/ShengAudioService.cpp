@@ -25,13 +25,9 @@ extern "C" uint64_t pmap_find_pa(void *pmap, uint64_t va);
 // address, 5 value), the caller's address, the physical address, the value the caller reads (bits).
 extern "C" {volatile uint64_t native_audio_clock[4];}
 static uint32_t gClockConstPatches = 0;
-static uint32_t gClockInsnPatches = 0;
 
-// CoreAudio, AudioToolbox, AudioToolboxCore, and VirtualAudio hardcode Apple's 24 MHz host timer in both float64 constants
-// (24000000.0 and 1.0/24000000.0) and inlined 125/3 (HostTimeToNanos) / 3/125 (NanosToHostTime) ARM64 instruction sequences.
-// On this board's 19.2 MHz timer (0.8000x), unpatched AudioToolbox HapticSynth/SynthOutput/SSPlayerSynchronizer clocks run at
-// 0.8x real time, delaying SpringBoard haptics by minutes and starving alert-tone/ringtone sync. These constants and instructions
-// live on read-only __TEXT pages (shared cache or HAL plugin), so the service patches their physical pages once via phystokv().
+// Fallback for unscaled 19.2 MHz boots (timebase-hz=0): CoreAudio's host clock constant lives on a read-only __TEXT
+// page (shared cache), so patch its physical page once via phystokv() when kernel timebase differs from 24 MHz.
 static IOReturn setHostClock(task_t task, uint64_t address) {
     constexpr uint64_t kApple = 0x4176e36000000000ULL;     // 24000000.0
     constexpr uint64_t kAppleInv = 0x3e665e9f80f29212ULL;  // 1.0 / 24000000.0
@@ -79,68 +75,6 @@ static IOReturn setHostClock(task_t task, uint64_t address) {
             }
             native_audio_clock[0] = 0;
             r = kIOReturnSuccess;
-        }
-    }
-    memory->complete();
-    memory->release();
-    return r;
-}
-
-// Strictly whitelist ONLY the 3 ARM64 instruction transforms that convert 24 MHz (125/3, 3/125) to exact 19.2 MHz (625/12, 12/625).
-static bool isAllowedClockInsnPatch(uint32_t expected, uint32_t replacement) {
-    // 1. mov wR/xR, #125 -> mov wR/xR, #625
-    if ((expected & 0x7fffffe0u) == 0x52800fa0u)
-        return replacement == ((expected & 0x8000001fu) | 0x52804e20u);
-    // 2. mov wR/xR, #3 -> mov wR/xR, #12
-    if ((expected & 0x7fffffe0u) == 0x52800060u)
-        return replacement == ((expected & 0x8000001fu) | 0x52800180u);
-    // 3. add xD, xS, xS, lsl #1 -> mul xD, xS, xR (for 3/125 NanosToHostTime low-64 multiply by #12)
-    if ((expected & 0xffe0fc00u) == 0x8b000400u) {
-        const uint32_t s = (expected >> 5) & 31u;
-        const uint32_t m = (expected >> 16) & 31u;
-        const uint32_t d = expected & 31u;
-        if (s != m || s == 31u || d == 31u) return false;
-        if ((replacement & 0xffe0fc00u) != 0x9b007c00u) return false;
-        const uint32_t r = (replacement >> 16) & 31u;
-        return ((replacement >> 5) & 31u) == s && (replacement & 31u) == d && r != 31u;
-    }
-    return false;
-}
-
-static IOReturn patchHostClockInsn(task_t task, uint64_t address, uint32_t expected, uint32_t replacement) {
-    if ((address & 3) || address < 0x100000000ULL || address >= 0x0001000000000000ULL) return kIOReturnBadArgument;
-    if (!isAllowedClockInsnPatch(expected, replacement)) return kIOReturnBadArgument;
-    mach_timebase_info_data_t tb;
-    clock_timebase_info(&tb);
-    const uint64_t hz = 1000000000ULL * tb.denom / tb.numer;
-    if (hz != 19200000ULL) return kIOReturnUnsupported;
-    IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(address, 4, kIODirectionOut, task);
-    if (!memory) return kIOReturnNoMemory;
-    IOReturn r = memory->prepare();
-    if (r != kIOReturnSuccess) {memory->release(); return r;}
-    uint32_t seen = 0;
-    r = copyin(address, &seen, 4) ? kIOReturnNotReadable : kIOReturnNoResources;
-    const uint64_t pa = r == kIOReturnNoResources ? pmap_find_pa(get_task_pmap(task), address) : 0;
-    if (pa) {
-        volatile uint32_t *insn = reinterpret_cast<volatile uint32_t *>(phystokv(pa));
-        if (*insn == seen && seen == replacement) {
-            r = kIOReturnSuccess;
-        } else if (*insn == seen && seen == expected) {
-            *insn = replacement;
-            __asm__ volatile(
-                "dc cvau, %0\n"
-                "dsb ish\n"
-                "ic ialluis\n"
-                "dsb ish\n"
-                "isb\n"
-                :: "r"(insn) : "memory");
-            const uint32_t n = __atomic_add_fetch(&gClockInsnPatches, 1u, __ATOMIC_RELAXED);
-            if (n == 1u || (n % 50u) == 0u) {
-                IOLog("[fuxi-audio-clk] insn #%u va=%#llx %08x->%08x\n", n, (unsigned long long)address, expected, replacement);
-            }
-            r = kIOReturnSuccess;
-        } else {
-            r = kIOReturnUnsupported;
         }
     }
     memory->complete();
@@ -197,8 +131,6 @@ public:
             return setHostClock(owner, args->scalarInput[0]);
         if (selector == ShengAudioSetHaptic && args->scalarInputCount == 2 && !args->structureInputSize)
             return fuxi_haptics_set((uint32_t)args->scalarInput[0], (uint32_t)args->scalarInput[1]) ? kIOReturnNotReady : kIOReturnSuccess;
-        if (selector == ShengAudioPatchInsn && args->scalarInputCount == 3 && !args->structureInputSize)
-            return patchHostClockInsn(owner, args->scalarInput[0], (uint32_t)args->scalarInput[1], (uint32_t)args->scalarInput[2]);
         if (selector > ShengAudioStopInput || args->scalarInputCount || args->structureInputSize) return kIOReturnBadArgument;
         native_audio_service[3] = native_audio_service[3] + 1;
         if (sheng_audio_request(selector)) {native_audio_service[4] = native_audio_service[4] + 1; return kIOReturnNotReady;}

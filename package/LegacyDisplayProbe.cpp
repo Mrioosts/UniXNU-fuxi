@@ -720,80 +720,21 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
         }
         {
             const ShengAudioDiag *dg = sheng_audio_diag();
-            const ShengAudioTrace *tr = dg ? reinterpret_cast<const ShengAudioTrace *>(
-                reinterpret_cast<const uint8_t *>(dg) - SHENG_AUDIO_DIAG_OFFSET + SHENG_AUDIO_TRACE_OFFSET) : nullptr;
-            auto va_fc = [](uint32_t x, unsigned sh) -> char {
-                const char c = (char)((x >> sh) & 0xffu);
-                return c >= 32 && c < 127 ? c : '.';
-            };
-            const uint32_t p0 = dg ? dg->va_pm_p0 : 0u;
-            const uint32_t p1 = dg ? dg->va_pm_p1 : 0u;
-            const char p0s[5] = {va_fc(p0, 24), va_fc(p0, 16), va_fc(p0, 8), va_fc(p0, 0), '\0'};
-            const char p1s[5] = {va_fc(p1, 24), va_fc(p1, 16), va_fc(p1, 8), va_fc(p1, 0), '\0'};
-            // Keep each kernel printf well under XNU's 256-byte OS_LOG_BUFFER_MAX_SIZE (<= 240 B payload):
-            // a single 49-arg printf hangs inside os_log_with_args() before _doprnt() reaches serial output.
-            char abuf[224], vbuf[224];
+            char abuf[256];
             snprintf(abuf, sizeof abuf,
-                     "[fuxi-audio t=%us] hal_mnt=%d/%d gestalt=%d fixup=%u/%u appsync=%d/%d,%d/%d | stage=%d dsp=%d amps=%#x svc=%d(o=%d m=%d mf=%d) | mic=%d(sl=%#x id=%#x cap=%d/%d pk=%d)",
+                     "[fuxi-audio t=%us] hal_mnt=%d/%d fixup=%u/%u appsync=%d/%d,%d/%d | stage=%d amps=%#x svc=%d(o=%d m=%d) | mic=%d(id=%#x cap=%d/%d pk=%d) | hal(ld=%u wr=%u vol=%u/%u clk=%u)",
                      sec, native_audio_hal_stage, native_audio_hal_status,
-                     native_gestalt_cache_status, cs_text_fixup_parsed, cs_text_fixup_applied,
+                     cs_text_fixup_parsed, cs_text_fixup_applied,
                      native_appsync_lib_stage, native_appsync_lib_status,
                      native_appsync_sb_stage, native_appsync_sb_status,
-                     (int)native_audio_stats[0], (int)native_audio_stats[1], (unsigned)native_audio_stats[6],
-                     (int)native_audio_service[0], (int)native_audio_service[1],
-                     (int)native_audio_service[5], (int)native_audio_service[8],
-                     (int)native_mic_stats[0], (unsigned)native_mic_stats[5], (unsigned)native_mic_stats[9],
-                     (int)native_mic_capture[0], (int)native_mic_capture[3], (int)native_mic_capture[5]);
-            printf("%s\n", abuf);
-            snprintf(vbuf, sizeof vbuf,
-                     "[fuxi-audio-va t=%us] hal(ld=%u unk=%u tr=%u wr=%u fr=%u vol=%u/%u clk=%u/%d) | va(st=%u fl=%#x pid=%u aid=%u flt=%u dev=%u pm=%u:%s/%s av=%#x l=%#x)",
-                     sec,
-                     dg ? (unsigned)dg->loads : 0u, dg ? (unsigned)dg->count : 0u,
-                     tr ? (unsigned)tr->count : 0u, dg ? (unsigned)dg->writes : 0u,
-                     dg ? (unsigned)dg->frames_total : 0u,
+                     (int)native_audio_stats[0], (unsigned)native_audio_stats[6],
+                     (int)native_audio_service[0], (int)native_audio_service[1], (int)native_audio_service[5],
+                     (int)native_mic_stats[0], (unsigned)native_mic_stats[9],
+                     (int)native_mic_capture[0], (int)native_mic_capture[3], (int)native_mic_capture[5],
+                     dg ? (unsigned)dg->loads : 0u, dg ? (unsigned)dg->writes : 0u,
                      dg ? (unsigned)dg->volume_milli : 0u, dg ? (unsigned)dg->volume_sets : 0u,
-                     dg ? (unsigned)dg->host_clock : 0u, dg ? (int)dg->host_clock_result : -99,
-                     dg ? (unsigned)dg->va_state : 0u, dg ? (unsigned)dg->va_flags : 0u,
-                     dg ? (unsigned)dg->va_pid : 0u, dg ? (unsigned)dg->va_aid : 0u,
-                     dg ? (unsigned)dg->va_hdm_filter : 0u, dg ? (unsigned)dg->va_hdm_devs : 0u,
-                     dg ? (unsigned)dg->va_pm_ports : 0u, p0s, p1s,
-                     dg ? (unsigned)dg->va_pm_avail : 0u, dg ? (unsigned)dg->va_pm_lists : 0u);
-            printf("%s\n", vbuf);
-            if (dg && (dg->va_ca_info || dg->va_ca_srzl || dg->va_ca_vain || dg->va_ca_dev)) {
-                printf("[fuxi-audio-ca t=%us] ca=%#x sz=%#x vn=%#x vd=%#x\n",
-                       sec, (unsigned)dg->va_ca_info, (unsigned)dg->va_ca_srzl,
-                       (unsigned)dg->va_ca_vain, (unsigned)dg->va_ca_dev);
-            }
-            if (dg) {
-                auto fc = [](uint32_t x, unsigned sh) -> char {
-                    const char c = (char)(x >> sh);
-                    return c >= 32 && c < 127 ? c : '.';
-                };
-                const uint32_t uc = dg->count < 8u ? dg->count : 8u;
-                if (uc) {
-                    char ubuf[160];
-                    int at = snprintf(ubuf, sizeof ubuf, "[fuxi-audio t=%us] unk:", sec);
-                    for (uint32_t i = 0; i < uc && at < (int)sizeof ubuf - 16; ++i) {
-                        const uint32_t v = dg->selector[i], w = dg->where[i];
-                        at += snprintf(ubuf + at, sizeof ubuf - (size_t)at, " %u:%c%c%c%c/%c",
-                                       w >> 24, fc(v, 24), fc(v, 16), fc(v, 8), fc(v, 0), fc(w, 0));
-                    }
-                    printf("%s\n", ubuf);
-                }
-                const uint32_t tc = (tr && tr->count) ? (tr->count < SHENG_AUDIO_TRACE_SLOTS ? tr->count : SHENG_AUDIO_TRACE_SLOTS) : 0u;
-                for (uint32_t base = 0; base < tc; base += 16u) {
-                    char tbuf[240];
-                    int at = snprintf(tbuf, sizeof tbuf, "[fuxi-audio t=%us] tr[%u]:", sec, base);
-                    const uint32_t end = (base + 16u < tc) ? (base + 16u) : tc;
-                    for (uint32_t i = base; i < end && at < (int)sizeof tbuf - 16; ++i) {
-                        const uint32_t v = tr->entry[i][0], w = tr->entry[i][1];
-                        at += snprintf(tbuf + at, sizeof tbuf - (size_t)at, " %u:%c%c%c%c/%c%c",
-                                       w >> 24, fc(v, 24), fc(v, 16), fc(v, 8), fc(v, 0),
-                                       fc(w, 16), (w & 2u) ? '!' : ((w & 1u) ? 's' : 'g'));
-                    }
-                    printf("%s\n", tbuf);
-                }
-            }
+                     dg ? (unsigned)dg->host_clock : 0u);
+            printf("%s\n", abuf);
         }
         IOSleep(interval * 1000u);
         sec += interval;
