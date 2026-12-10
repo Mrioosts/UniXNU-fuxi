@@ -212,38 +212,127 @@ typedef struct {
     void *timer;                 /* retained dispatch_source_t via CFBridgingRetain */
 } FuxiStreamStorage;
 
-static NSDictionary *fuxi_make_format_entry(int32_t w, int32_t h, OSType pixfmt, double minFps, double maxFps) {
+typedef struct {
+    int32_t sensorW;
+    int32_t sensorH;
+    int32_t fesW;       /* 0 if FES=false */
+    int32_t fesH;       /* 0 if FES=false */
+    int32_t maxFps;     /* exact VideoMaxFrameRate matched by csu_resolveFormatIndexForNamedStreamFormat */
+    uint8_t binned;
+    uint8_t sifr;
+    uint8_t sifrBin;    /* 1, 2, or 4 when sifr=1 */
+    uint8_t afSystem;   /* 2 = phase detection AF (matches both AutoFocusSystem=2 and omitted) */
+} FuxiStreamFormatSpec;
+
+/* Exact V57 (iPhone 17, 24A446) FigCaptureStreamFormats from CMCapture.framework/V57/AVCaptureSession.plist
+ * (Back Camera -> PortTypeBack) and FrontUltraWideCamera + FrontVirtualCamera DeviceInfoBase.plist
+ * (PortTypeFrontSuperWide). Every field matches CMCapture!csu_resolveFormatIndexForNamedStreamFormat. */
+static const FuxiStreamFormatSpec kFuxiBackFormats[] = {
+    /* Photo */                      { 4224, 3024,    0,    0,  60, 0, 1, 1, 2 },
+    /* Video-30 */                   { 4224, 2640,    0,    0,  30, 0, 1, 2, 2 },
+    /* Video-60 */                   { 4224, 2640,    0,    0,  60, 0, 1, 2, 2 },
+    /* Video-FullSensor-FES-30 */    { 4224, 3024, 2464, 1764,  30, 0, 1, 2, 2 },
+    /* Video-FullSensor-FES-60 / 4:3 Med */ { 4224, 3024, 2464, 1764,  60, 0, 1, 2, 2 },
+    /* Video-4by3-Low-Resolution */  { 4224, 3024, 1440, 1080,  60, 0, 1, 2, 2 },
+    /* Video-120 */                  { 4224, 2376, 2304, 1296, 120, 0, 0, 0, 2 },
+    /* Video-Binned-60 */            { 2112, 1512,    0,    0,  60, 1, 1, 2, 2 },
+    /* Video-Binned-FES-60 */        { 2112, 1512, 1440, 1080,  60, 1, 1, 2, 2 },
+    /* Video-16by9-Binned-60 */      { 2112, 1188,    0,    0,  60, 1, 1, 2, 2 },
+    /* Video-16by9-Binned-FES-60 */  { 2112, 1188, 1536,  864,  60, 1, 1, 2, 2 },
+    /* Video-Binned-240 */           { 2112, 1192,    0,    0, 240, 1, 0, 0, 2 },
+    /* Video-Binned-FES-240 */       { 2112, 1192, 1536,  864, 240, 1, 0, 0, 2 },
+};
+
+static const FuxiStreamFormatSpec kFuxiFrontFormats[] = {
+    /* FrontUltraWideCamera formats */
+    /* Photo */                      { 4896, 4896, 4608, 4608,  30, 0, 1, 1, 2 },
+    /* Video-10x16-30 / Video-30 */  { 4896, 4896, 4608, 4608,  30, 0, 1, 2, 2 },
+    /* Video-16x10-60 */             { 4896, 4896, 4608, 4608,  60, 0, 0, 0, 2 },
+    /* Video-10x16-60 */             { 3072, 4896, 2880, 4608,  60, 0, 0, 0, 2 },
+    /* Video-10x16-FES-30 / 3:4 Med */ { 4896, 4896, 2496, 2496,  30, 0, 1, 2, 2 },
+    /* Video-16x10-FES-60 */         { 4896, 4896, 2496, 2496,  60, 0, 0, 0, 2 },
+    /* Video-10x16-FES-60 */         { 3072, 4896, 1560, 2496,  60, 0, 0, 0, 2 },
+    /* Video-3by4-Low-Resolution */  { 4896, 4896, 1224, 1224,  60, 0, 0, 0, 2 },
+    /* Video-Binned-30 */            { 2448, 2448, 2448, 2448,  30, 1, 1, 2, 2 },
+    /* Video-Binned-SIFRDoubleBinned */ { 2448, 2448, 2448, 2448,  30, 1, 1, 4, 2 },
+    /* Video-16x9-Binned-30 / 1by1 */ { 2448, 2448,    0,    0,  30, 1, 1, 2, 2 },
+    /* Video-16x9-Binned-FES-30 */   { 2448, 2448, 1664, 1664,  30, 1, 1, 2, 2 },
+    /* Video-16x9-Binned-120 */      { 2448, 1392,    0,    0, 120, 1, 0, 0, 2 },
+    /* Video-9x16-Binned-120 */      { 1392, 2448,    0,    0, 120, 1, 0, 0, 2 },
+    /* FrontVirtualCamera formats (also backed by PortTypeFrontSuperWide) */
+    /* Photo / Photo-3088x2316 */    { 4896, 4896, 4032, 4032,  30, 0, 1, 1, 2 },
+    /* Video-30 */                   { 4896, 4896, 4032, 4032,  30, 0, 1, 2, 2 },
+    /* Video-FullSensor-FES-30 / 4:3 Med */ { 4896, 4896, 2112, 2112,  30, 0, 1, 2, 2 },
+    /* Video-60 */                   { 3072, 4896, 2520, 4032,  60, 0, 0, 0, 2 },
+    /* Video-FES-60 */               { 3072, 4896, 1320, 2112,  60, 0, 0, 0, 2 },
+    /* Video-4by3-Low-Resolution */  { 3680, 4896,  852, 1136,  60, 0, 0, 0, 2 },
+    /* Video-4by3-Binned-60 */       { 1840, 2448,    0,    0,  60, 1, 1, 2, 2 },
+    /* Video-4by3-Binned-FES-60 */   { 1840, 2448, 1080, 1440,  60, 1, 1, 2, 2 },
+    /* Video-Binned-FES-120 */       { 1392, 2448,  864, 1536, 120, 1, 0, 0, 2 },
+    /* Video-Binned-FES-SIFR-60 */   { 1392, 2448,  864, 1536,  60, 1, 1, 2, 2 },
+    /* Video-Binned-SIFR-60 */       { 1392, 2448,    0,    0,  60, 1, 1, 2, 2 },
+};
+
+static NSDictionary *fuxi_make_format_entry(const FuxiStreamFormatSpec *spec) {
+    const int32_t outW = (spec->fesW > 0) ? spec->fesW : spec->sensorW;
+    const int32_t outH = (spec->fesH > 0) ? spec->fesH : spec->sensorH;
     CMVideoFormatDescriptionRef desc = NULL;
-    OSStatus err = CMVideoFormatDescriptionCreate(kCFAllocatorDefault, pixfmt, w, h, NULL, &desc);
+    OSStatus err = CMVideoFormatDescriptionCreate(kCFAllocatorDefault, FUXI_PIXFMT_420F, outW, outH, NULL, &desc);
     if (err != noErr || !desc) return nil;
-    NSDictionary *primaryCaps = @{
+
+    NSArray<NSNumber *> *pixfmts = @[
+        @(FUXI_PIXFMT_420F),
+        @(FUXI_PIXFMT_420V),
+        @(FUXI_PIXFMT_X420),
+        @(FUXI_PIXFMT_XF20),
+        @(FUXI_PIXFMT_BGRA),
+    ];
+    NSDictionary *outCaps = @{
+        @"NativeWidth": @(outW),
+        @"NativeHeight": @(outH),
         @"OutputWidthMinimum": @160,
-        @"OutputWidthMaximum": @(w),
+        @"OutputWidthMaximum": @(outW),
         @"OutputHeightMinimum": @120,
-        @"OutputHeightMaximum": @(h),
-        @"SupportedPixelFormats": @[
-            @(FUXI_PIXFMT_420F),
-            @(FUXI_PIXFMT_420V),
-            @(FUXI_PIXFMT_BGRA),
-        ],
+        @"OutputHeightMaximum": @(outH),
+        @"MaxOutputDimensions": @{ @"Width": @(outW), @"Height": @(outH) },
+        @"MinScaleFactor": @1.0,
+        @"MaxScaleFactor": @16.0,
+        @"MaxDownscaleFactor": @16.0,
+        @"SupportedPixelFormats": pixfmts,
     };
-    NSDictionary *entry = @{
+
+    NSMutableDictionary *entry = [NSMutableDictionary dictionaryWithDictionary:@{
         @"FormatDescription": (__bridge id)desc,
-        @"VideoMinFrameRate": @(minFps),
-        @"VideoMaxFrameRate": @(maxFps),
+        @"PixelFormat": @(FUXI_PIXFMT_420F),
+        @"Experimental": @NO,
+        @"VideoMinFrameRate": @1.0,
+        @"VideoMaxFrameRate": @((double)spec->maxFps),
         @"VideoScaleFactor": @1.0,
-        @"VideoIsBinned": @NO,
-        @"VideoBinningFactorHorizontal": @1,
-        @"VideoBinningFactorVertical": @1,
-        @"VideoMaxWidth": @(w),
-        @"VideoMaxHeight": @(h),
+        @"VideoIsBinned": spec->binned ? @YES : @NO,
+        @"VideoBinningFactorHorizontal": spec->binned ? @2 : @1,
+        @"VideoBinningFactorVertical": spec->binned ? @2 : @1,
+        @"VideoMaxWidth": @(spec->sensorW),
+        @"VideoMaxHeight": @(spec->sensorH),
+        @"SensorHDRMode": @0,
+        @"AutoFocusSystem": @(spec->afSystem),
+        @"SIFREnabled": spec->sifr ? @YES : @NO,
+        @"OptimizedForMidFrameSynchronization": @NO,
+        @"SensorSigningEnabled": @NO,
         @"SupportedOutputs": @{
-            @"PrimaryScaler": primaryCaps,
-            @"StillImage": primaryCaps,
+            @"PrimaryScaler": outCaps,
+            @"SecondaryScaler": outCaps,
+            @"StillImage": outCaps,
         },
-    };
+    }];
+    if (spec->fesW > 0 && spec->fesH > 0) {
+        entry[@"FrontEndScalerOutputWidth"] = @(spec->fesW);
+        entry[@"FrontEndScalerOutputHeight"] = @(spec->fesH);
+    }
+    if (spec->sifr && spec->sifrBin > 0) {
+        entry[@"SIFRBinningFactor"] = @(spec->sifrBin);
+    }
     CFRelease(desc);
-    return entry;
+    return [entry copy];
 }
 
 static NSDictionary *fuxi_stream_supported_properties(void) {
@@ -274,8 +363,8 @@ static CVPixelBufferRef fuxi_create_filled_pixel_buffer(FuxiStreamStorage *st,
                                                         NSDictionary *cfg,
                                                         CVPixelBufferPoolRef pool) {
     (void)outputID;
-    uint32_t width = (st->formatIndex == 1) ? 1920u : 1280u;
-    uint32_t height = (st->formatIndex == 1) ? 1080u : 720u;
+    uint32_t width = 1280u;
+    uint32_t height = 720u;
     uint32_t pixfmt = FUXI_PIXFMT_420F;
     if ([cfg isKindOfClass:NSDictionary.class]) {
         id wObj = cfg[@"OutputWidth"];
@@ -283,11 +372,11 @@ static CVPixelBufferRef fuxi_create_filled_pixel_buffer(FuxiStreamStorage *st,
         id fObj = cfg[@"OutputPixelFormat"] ?: cfg[@"PixelFormat"];
         if ([wObj isKindOfClass:NSNumber.class]) {
             uint32_t w = [wObj unsignedIntValue];
-            if (w >= 64 && w <= 4096) width = w;
+            if (w >= 64 && w <= 4896) width = w;
         }
         if ([hObj isKindOfClass:NSNumber.class]) {
             uint32_t h = [hObj unsignedIntValue];
-            if (h >= 64 && h <= 4096) height = h;
+            if (h >= 64 && h <= 4896) height = h;
         }
         if ([fObj isKindOfClass:NSNumber.class]) {
             uint32_t f = [fObj unsignedIntValue];
@@ -325,8 +414,13 @@ static CVPixelBufferRef fuxi_create_filled_pixel_buffer(FuxiStreamStorage *st,
             size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
             uint8_t *uvPlane = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
             size_t uvStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
-            fuxi_camera_fill_nv12(yPlane, yStride, uvPlane, uvStride,
-                                  actualW, actualH, actualFmt, st->isFront ? 1 : 0);
+            if (fuxi_camera_is_10bit_biplanar(actualFmt)) {
+                fuxi_camera_fill_nv12_10bit(yPlane, yStride, uvPlane, uvStride,
+                                            actualW, actualH, actualFmt, st->isFront ? 1 : 0);
+            } else {
+                fuxi_camera_fill_nv12(yPlane, yStride, uvPlane, uvStride,
+                                      actualW, actualH, actualFmt, st->isFront ? 1 : 0);
+            }
         } else {
             uint8_t *base = (uint8_t *)CVPixelBufferGetBaseAddress(pb);
             size_t stride = CVPixelBufferGetBytesPerRow(pb);
@@ -756,18 +850,23 @@ static OSStatus fuxi_create_stream(CFAllocatorRef allocator, bool isFront, FuxiB
     st->minFps = 15.0;
     st->maxFps = 30.0;
     st->maxAllowedFps = 30.0;
-    st->portType = CFRetain(isFront ? CFSTR("PortTypeFront") : CFSTR("PortTypeBack"));
+    st->portType = CFRetain(isFront ? CFSTR("PortTypeFrontSuperWide") : CFSTR("PortTypeBack"));
     st->supportedProps = CFBridgingRetain(fuxi_stream_supported_properties());
 
-    NSMutableArray *fmts = [NSMutableArray array];
-    NSDictionary *f720 = fuxi_make_format_entry(1280, 720, FUXI_PIXFMT_420F, 1.0, 30.0);
-    NSDictionary *f1080 = fuxi_make_format_entry(1920, 1080, FUXI_PIXFMT_420F, 1.0, 30.0);
-    if (f720) [fmts addObject:f720];
-    if (f1080) [fmts addObject:f1080];
+    const FuxiStreamFormatSpec *table = isFront ? kFuxiFrontFormats : kFuxiBackFormats;
+    const size_t count = isFront ? (sizeof(kFuxiFrontFormats) / sizeof(kFuxiFrontFormats[0]))
+                                 : (sizeof(kFuxiBackFormats) / sizeof(kFuxiBackFormats[0]));
+    NSMutableArray *fmts = [NSMutableArray arrayWithCapacity:count];
+    for (size_t i = 0; i < count; ++i) {
+        NSDictionary *entry = fuxi_make_format_entry(&table[i]);
+        if (entry) [fmts addObject:entry];
+    }
     st->supportedFormats = CFBridgingRetain([fmts copy]);
     st->moduleInfo = CFBridgingRetain(@{
         @"ModuleManufacturer": @"Fuxi",
         @"SensorID": isFront ? @0x0855 : @0x0989,
+        @"SensorWidth": isFront ? @4896 : @4224,
+        @"SensorHeight": isFront ? @4896 : @3024,
     });
     dispatch_queue_t q = dispatch_queue_create(isFront ? "org.unixnu.fuxi.camera.front" : "org.unixnu.fuxi.camera.back",
                                                DISPATCH_QUEUE_SERIAL);

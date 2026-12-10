@@ -1007,6 +1007,36 @@ def main():
                 )
                 if old_fc in updated:
                     updated = updated.replace(old_fc, new_fc, 1)
+                # CoreImage +[CIKernel kernelWithString:fromMetalLibraryData:] (used by PortraitFilters in
+                # cameracaptured PrewarmThreadSafeSBPs) calls [[fn returnType] dataType] on stub NBFunction
+                # objects that lack AIR reflection metadata. NBObject's fallback returns nil -> dataType 0
+                # (MTLDataTypeNone), which CoreImage treats as a valid 0-arg reflection and then traps with
+                # brk #1 in CIKernelReflection::consolidate against the 2-arg CIKL reflection. Returning an
+                # invalid MTLDataType (0xffff) causes CIKernelReflection::parse to return false cleanly so
+                # CoreImage falls back to the CIKL string reflection without crashing.
+                old_fn_end = (
+                    '- (MTLPatchType)patchType {return _handle?(MTLPatchType)nmb_function_patch_type(_handle):MTLPatchTypeNone;}\n'
+                    '- (NSInteger)patchControlPointCount {return _handle?(NSInteger)nmb_function_patch_control_point_count(_handle):0;}\n'
+                    '@end'
+                )
+                new_fn_end = (
+                    '- (MTLPatchType)patchType {return _handle?(MTLPatchType)nmb_function_patch_type(_handle):MTLPatchTypeNone;}\n'
+                    '- (NSInteger)patchControlPointCount {return _handle?(NSInteger)nmb_function_patch_control_point_count(_handle):0;}\n'
+                    '- (id)returnType {\n'
+                    ' static id unknown;\n'
+                    ' static dispatch_once_t once;\n'
+                    ' dispatch_once(&once,^{unknown=[NSClassFromString(@"NBFunctionUnknownReturnType") new];});\n'
+                    ' return unknown;\n'
+                    '}\n'
+                    '@end\n'
+                    '@interface NBFunctionUnknownReturnType : MTLType\n'
+                    '@end\n'
+                    '@implementation NBFunctionUnknownReturnType\n'
+                    '- (MTLDataType)dataType {return (MTLDataType)0xffff;}\n'
+                    '@end'
+                )
+                if old_fn_end in updated:
+                    updated = updated.replace(old_fn_end, new_fn_end, 1)
                 if updated != text:
                     restores.append((frontend, text))
                     frontend.write_text(updated)
