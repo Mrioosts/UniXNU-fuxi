@@ -67,7 +67,6 @@ enum {
     kShengDevicePropertyDataSources = 'ssc#',
     kShengDevicePropertyDataSourceNameForIDCFString = 'lscn',
     kShengDevicePropertyBufferFrameSizeRange = 'fsz#',
-    kShengDevicePropertyCalcBufferFrameSize = 'cfsz',
     kShengSelectorControlClassID = 'slct',
     kShengDataSourceControlClassID = 'dsrc',
     kShengSelectorControlPropertyCurrentItem = 'scci',
@@ -379,10 +378,6 @@ static Boolean HasProperty(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t 
 
 static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a,
                                     UInt32 qs, const void *q, UInt32 *size) {
-    if (isDevice(o) && a->mSelector == kShengDevicePropertyCalcBufferFrameSize) {
-        *size = (UInt32)sizeof(UInt32);
-        return 0;
-    }
     if (o == kMicDataSource && a->mSelector == kShengSelectorControlPropertyItemNameForIDCFString) {
         *size = (UInt32)sizeof(CFStringRef);
         return 0;
@@ -522,18 +517,10 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioDevicePropertyClockIsStable: REPLY(UInt32, 1);
         case kAudioDevicePropertyClockAlgorithm: REPLY(UInt32, kAudioDeviceClockAlgorithmRaw);
         case kShengDevicePropertyBufferFrameSizeRange:
-            REPLY(AudioValueRange, ((AudioValueRange){64.0, 1024.0}));
-        case kShengDevicePropertyCalcBufferFrameSize: {
-            // Clamp requested buffer frame size (e.g. WebKit/Safari 4096 frames = 85.3 ms) to <= 1024 frames
-            // (21.3 ms) so CoreAudio's RT IOThread stays within XNU's 50 ms max_rt_quantum.
-            if (inDataSize < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-            UInt32 req = *(const UInt32 *)outData;
-            if (req < 64u) req = 64u;
-            if (req > 1024u) req = 1024u;
-            *(UInt32 *)outData = req;
-            *outDataSize = (UInt32)sizeof(UInt32);
-            return 0;
-        }
+            // Standard CoreAudio buffer frame size range: keep Speaker/DigitalMic in 256..1024 frames
+            // (5.33..21.33 ms, within XNU's 50 ms max_rt_quantum while preventing 64-frame underruns during
+            // heavy UI/App Switcher animations); keep Actuator down to 64 frames for crisp low-latency haptics.
+            REPLY(AudioValueRange, ((AudioValueRange){o == kActuatorDevice ? 64.0 : 256.0, 1024.0}));
         case kShengDevicePropertyDataSources: {
             if (o != kMicDevice || a->mScope == kAudioObjectPropertyScopeOutput) return kAudioHardwareUnknownPropertyError;
             if (inDataSize < sizeof(kMicDataSourceIDs)) return kAudioHardwareBadPropertySizeError;
@@ -865,7 +852,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         if (!diag->writes || ahead < diag->ahead_min) diag->ahead_min = ahead;
         if (!diag->writes || ahead > diag->ahead_max) diag->ahead_max = ahead;
         diag->io_frames = frames;
-        if (diag->writes % 256 == 0) noteThread(diag);
+        if (diag->writes < 4u || (diag->writes & 4095u) == 0u) noteThread(diag);
         diag->writes += 1;
         const Float32 *src = main;
         uint64_t t = (uint64_t)info->mOutputTime.mSampleTime;
