@@ -905,7 +905,7 @@ bool micRail() {
     // Without bobb1 enabled, WCD9385 MICBIAS1..4 have no input supply and ADC capture only returns noise floor.
     QcomRpmhResource bob;
     if (!qcom_cmd_db_find(db, kDbSize, "bobb1", &bob)) {
-        send(bob.address + 8, 3);   // pmic5-bob AUTO mode (supported: 0=PASS, 3=AUTO, 4=PWM)
+        send(bob.address + 8, 6);   // PMIC5_BOB_MODE_AUTO = 6 (PASS=2, PFM=4, AUTO=6, PWM=7)
         send(bob.address, 3300);    // 3.30 V
         send(bob.address + 4, 1);   // enable
         native_mic_stats[2] = 7;
