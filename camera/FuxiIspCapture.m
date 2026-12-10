@@ -136,12 +136,7 @@ static void fuxi_cam_log(const char *fmt, ...) {
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     if (gLog) {
-        os_log(gLog, "%{public}s", buf);
-    }
-    FILE *con = fopen("/dev/console", "w");
-    if (con) {
-        fprintf(con, "[fuxi-camera-hal] %s\n", buf);
-        fclose(con);
+        os_log(gLog, "[fuxi-camera-hal] %{public}s", buf);
     }
 }
 

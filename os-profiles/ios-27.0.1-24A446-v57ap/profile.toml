@@ -88,6 +88,19 @@ amfi-only-platform-code = 1
 "supports-3rd-party-haptics" = 1
 "power-control-features" = 2
 
+# /product/camera matching V57AP DeviceTree so MobileGestalt/SpringBoard exposes Camera.app
+# and basic front/rear still+video capabilities alongside IODeviceTree:/arm-io/isp.
+[adt.product.camera.u32]
+"auto-focus" = 1
+"camera-ui-version" = 2
+"front-max-video-fps-720p" = 30
+"front-max-video-fps-1080p" = 30
+"rear-max-video-fps-720p" = 30
+"rear-max-video-fps-1080p" = 30
+"rear-max-video-frame_rate" = 30
+"video-cap" = 2
+"video-stills" = 1
+
 [payload.adt]
 "chip_id" = "8150"
 root_match_volume_uuid = "A2237493-68A2-454A-BC51-E8F295BE13DF"

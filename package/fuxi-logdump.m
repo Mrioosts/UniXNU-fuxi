@@ -37,6 +37,7 @@ typedef bool (^fx_stream_block)(fx_stream_entry *entry, int error);
 static const char *const kDefaultProcesses[] = {
     "audiomxd", "VirtualAudio", "mediaserverd",
     "hapticd", "mediaplaybackd", "AudioConverterService", "voicememod",
+    "cameracaptured", "Camera",
 };
 static char gProcesses[64][48];
 static unsigned gProcessCount;
@@ -130,6 +131,7 @@ static bool urgent(const char *text)
         "ShengAudio:", "19.2MHz", "AHSFirmwareReadyNotifier",
         "AQMEIO", "AudioQueue", "-66681", "StartIO", "StartInput",
         "DigitalMic", "PlayAndRecord", "ClientEntry.mm:921", "SynthOutput.mm:725",
+        "fuxi-camera-hal", "ISPCapture", "ISP.mediacapture", "BWFigCapture", "FigCapture",
     };
     for (unsigned i = 0; i < sizeof words / sizeof words[0]; ++i) if (strstr(text, words[i])) return true;
     return false;

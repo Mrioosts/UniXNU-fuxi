@@ -6,6 +6,7 @@
 // FuxiCameraUserClient backed by SM8550 CCI/CSIPHY/IFE front-camera capture.
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 
 extern "C" {
@@ -19,6 +20,18 @@ public:
     bool startCamera() {
         setProperty("NativeSandboxGrantProcess", "cameracaptured,mediaserverd");
         setProperty("FuxiCameraPhase", "1-mock");
+        /* Publish IODeviceTree:/arm-io/isp (camera-front=1, camera-rear=1) matching real V57AP
+         * DeviceTree so MobileGestalt reports Front/Rear/Still camera capabilities and SpringBoard
+         * exposes Camera.app on the Home Screen. */
+        if (IORegistryEntry *armIo = IORegistryEntry::fromPath("/arm-io", gIODTPlane)) {
+            const uint32_t one = 1;
+            setProperty("camera-front", (void *)&one, sizeof(one));
+            setProperty("camera-rear", (void *)&one, sizeof(one));
+            setProperty("device_type", (void *)"isp", 4);
+            setName("isp", gIODTPlane);
+            attachToParent(armIo, gIODTPlane);
+            armIo->release();
+        }
         registerService();
         return true;
     }
