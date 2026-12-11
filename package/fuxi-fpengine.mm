@@ -14,12 +14,14 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -1032,14 +1034,21 @@ static void run_http_server(uint16_t port) {
         ssize_t n = recv(c, req, sizeof(req) - 1, 0);
         if (n > 0) {
             req[n] = 0;
-            AnisetteResult r = generate_anisette(-2);
-            printf("[fpengine] /anisette -> ok=%d err=%d rinfo=%s\n", r.ok ? 1 : 0, r.adi_err, r.rinfo.c_str());
+            bool isStore = (strstr(req, "GET /store") != nullptr);
+            AnisetteResult r = generate_anisette(isStore ? -1 : -2);
+            printf("[fpengine] %s -> ok=%d err=%d rinfo=%s\n", isStore ? "/store" : "/anisette", r.ok ? 1 : 0, r.adi_err, r.rinfo.c_str());
             char body[2048];
             if (r.ok) {
-                snprintf(body, sizeof(body),
-                         "{\"ok\":true,\"X-Apple-I-MD\":\"%s\",\"X-Apple-I-MD-M\":\"%s\",\"X-Apple-I-MD-RINFO\":\"%s\",\"X-Mme-Device-Id\":\"%s\",\"X-Apple-I-MD-LU\":\"%s\",\"X-MMe-Client-Info\":\"%s\",\"X-Apple-I-SRL-NO\":\"0\"}\n",
-                         r.otp_b64.c_str(), r.mid_b64.c_str(), r.rinfo.c_str(), r.device_id.c_str(),
-                         gMdLu.c_str(), gClientInfo.c_str());
+                if (isStore) {
+                    snprintf(body, sizeof(body),
+                             "{\"ok\":true,\"X-Apple-AMD\":\"%s\",\"X-Apple-AMD-M\":\"%s\",\"X-Apple-AMD-RINFO\":\"%s\",\"X-Mme-Device-Id\":\"%s\"}\n",
+                             r.otp_b64.c_str(), r.mid_b64.c_str(), r.rinfo.c_str(), r.device_id.c_str());
+                } else {
+                    snprintf(body, sizeof(body),
+                             "{\"ok\":true,\"X-Apple-I-MD\":\"%s\",\"X-Apple-I-MD-M\":\"%s\",\"X-Apple-I-MD-RINFO\":\"%s\",\"X-Mme-Device-Id\":\"%s\",\"X-Apple-I-MD-LU\":\"%s\",\"X-MMe-Client-Info\":\"%s\",\"X-Apple-I-SRL-NO\":\"0\"}\n",
+                             r.otp_b64.c_str(), r.mid_b64.c_str(), r.rinfo.c_str(), r.device_id.c_str(),
+                             gMdLu.c_str(), gClientInfo.c_str());
+                }
             } else {
                 snprintf(body, sizeof(body), "{\"ok\":false,\"error\":%d}\n", r.adi_err);
             }
@@ -1052,6 +1061,32 @@ static void run_http_server(uint16_t port) {
         }
         close(c);
     }
+}
+
+static void *sapd_supervisor(void *arg) {
+    (void)arg;
+    const char *sapd_path = "/usr/libexec/sapd";
+    if (access(sapd_path, X_OK) != 0) {
+        return nullptr;
+    }
+    for (;;) {
+        pid_t pid = 0;
+        char *argv_s[] = { (char *)sapd_path, nullptr };
+        char *envp_s[] = { (char *)"HOME=/private/var/ngpu/sapd-home", (char *)"PATH=/usr/bin:/bin:/usr/sbin:/sbin", nullptr };
+        int rc = posix_spawn(&pid, sapd_path, nullptr, nullptr, argv_s, envp_s);
+        if (rc != 0) {
+            fprintf(stderr, "[fpengine] posix_spawn(%s) failed: %d (%s)\n", sapd_path, rc, strerror(rc));
+            sleep(5);
+            continue;
+        }
+        fprintf(stderr, "[fpengine] spawned sapd pid=%d\n", (int)pid);
+        int st = 0;
+        waitpid(pid, &st, 0);
+        fprintf(stderr, "[fpengine] sapd pid=%d exited status=0x%x (exit=%d sig=%d)\n",
+                (int)pid, st, WIFEXITED(st) ? WEXITSTATUS(st) : -1, WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+        sleep(5);
+    }
+    return nullptr;
 }
 
 int main(int argc, char **argv) {
@@ -1079,6 +1114,10 @@ int main(int argc, char **argv) {
         printf("[fpengine] TEST ok=%d err=%d\n  X-Apple-I-MD: %s\n  X-Apple-I-MD-M: %s\n  X-Apple-I-MD-RINFO: %s\n",
                r.ok ? 1 : 0, r.adi_err, r.otp_b64.c_str(), r.mid_b64.c_str(), r.rinfo.c_str());
         return r.ok ? 0 : 2;
+    }
+    pthread_t sapd_th;
+    if (pthread_create(&sapd_th, nullptr, sapd_supervisor, nullptr) == 0) {
+        pthread_detach(sapd_th);
     }
     run_http_server(6969);
     return 0;
