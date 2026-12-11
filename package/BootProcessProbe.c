@@ -113,6 +113,16 @@ struct fuxi_watch_row {
 	int64_t hot_trap;
 	uint64_t hot_pc;
 	uint64_t hot_lr;
+	uint64_t hot_fp;
+	/* High-priority / mutex-blocked threads (for diagnosing backboardd render-server deadlocks) */
+	unsigned blk_count;
+	uint64_t blk_tid[4];
+	unsigned blk_state[4];
+	int blk_pri[4];
+	int64_t blk_trap[4];
+	uint64_t blk_pc[4];
+	uint64_t blk_lr[4];
+	uint64_t blk_fp[4];
 };
 
 struct fuxi_snap_ctx {
@@ -385,15 +395,28 @@ scan_proc(proc_t p, void *arg)
 				wr->main_opt = opt;
 				wr->main_dest_port = dest_port;
 				wr->main_rcv_port = rcv_port;
-			} else if (delta > wr->hot_delta_mach) {
-				wr->has_hot = 1;
-				wr->hot_tid = tid;
-				wr->hot_delta_mach = delta;
-				wr->hot_state = st;
-				wr->hot_pri = pri;
-				wr->hot_trap = trap;
-				wr->hot_pc = pc;
-				wr->hot_lr = lr;
+			} else {
+				if (delta > wr->hot_delta_mach) {
+					wr->has_hot = 1;
+					wr->hot_tid = tid;
+					wr->hot_delta_mach = delta;
+					wr->hot_state = st;
+					wr->hot_pri = pri;
+					wr->hot_trap = trap;
+					wr->hot_pc = pc;
+					wr->hot_lr = lr;
+					wr->hot_fp = fp;
+				}
+				if (widx == 1 && wr->blk_count < 4 && (trap == 301 || (pri >= 50 && trap != -47))) {
+					unsigned bi = wr->blk_count++;
+					wr->blk_tid[bi] = tid;
+					wr->blk_state[bi] = st;
+					wr->blk_pri[bi] = pri;
+					wr->blk_trap[bi] = trap;
+					wr->blk_pc[bi] = pc;
+					wr->blk_lr[bi] = lr;
+					wr->blk_fp[bi] = fp;
+				}
 			}
 		}
 	}
@@ -511,6 +534,21 @@ fuxi_stall_diag_tick(unsigned sec)
 				    w->hot_state, w->hot_pri, (unsigned long long)hot_ms,
 				    (long long)w->hot_trap, (unsigned long long)w->hot_pc,
 				    (unsigned long long)w->hot_lr);
+				if (w->hot_fp && (i == 1 || w->hot_trap == 301)) {
+					fuxi_print_user_stack(kWatchedProcs[i], w->pid, w->hot_fp);
+				}
+			}
+		}
+		if (i == 1 && w->blk_count && gSnap.watched[0].present &&
+		    gSnap.watched[0].main_trap == -47 && gSnap.watched[0].main_peer_pid == w->pid) {
+			for (unsigned bi = 0; bi < w->blk_count; ++bi) {
+				printf("[fuxi-ui]   backboardd[%d] blk#%u tid=%llu st=0x%x pri=%d trap=%lld pc=0x%llx lr=0x%llx\n",
+				    w->pid, bi, (unsigned long long)w->blk_tid[bi],
+				    w->blk_state[bi], w->blk_pri[bi], (long long)w->blk_trap[bi],
+				    (unsigned long long)w->blk_pc[bi], (unsigned long long)w->blk_lr[bi]);
+				if (w->blk_fp[bi]) {
+					fuxi_print_user_stack("backboardd-blk", w->pid, w->blk_fp[bi]);
+				}
 			}
 		}
 	}

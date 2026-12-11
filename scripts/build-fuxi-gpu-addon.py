@@ -849,8 +849,29 @@ static void fuxiHookMetalLayer(void) {
         fuxiOrigMetalLayerSetPF = (void (*)(id, SEL, NSUInteger))method_setImplementation(m, (IMP)fuxiMetalLayerSetPF);
     }
 }
+static id (*fuxiOrigHdrMetalCtxInit)(id, SEL);
+static id fuxiHdrMetalCtxInit(id self, SEL cmd) {
+    // ImageIO's HDRImageConverter_Metal only skips Metal when [MTLDevice name] contains
+    // "Paravirtual" or "Intel" (neither supports argument buffers). On AdrenoMetal,
+    // MTLArgumentEncoder is unimplemented so constantDataAtIndex:3 returns NULL -> SIGSEGV
+    // (far=0x20) on HDR/GainMap/HEIC thumbnails in Files/Photos. Returning nil from
+    // -[HDRMetalContext init] triggers ImageIO's built-in SIMD CPU fallback cleanly.
+    (void)cmd;
+    if (self) CFRelease((__bridge CFTypeRef)self);
+    return nil;
+}
+static void fuxiHookImageIOHdr(void) {
+    if (fuxiOrigHdrMetalCtxInit) return;
+    Class cls = objc_getClass("HDRMetalContext");
+    if (!cls) return;
+    Method m = class_getInstanceMethod(cls, sel_registerName("init"));
+    if (m && method_getNumberOfArguments(m) == 2) {
+        fuxiOrigHdrMetalCtxInit = (id (*)(id, SEL))method_setImplementation(m, (IMP)fuxiHdrMetalCtxInit);
+    }
+}
 __attribute__((constructor)) static void fuxiStatusBarLayout(void) {
     fuxiHookMetalLayer();
+    fuxiHookImageIOHdr();
     if (!strcmp(getprogname(), "backboardd")) {
         fuxiHookAod();
         for (int i = 1; i <= 20; ++i)
@@ -863,9 +884,9 @@ __attribute__((constructor)) static void fuxiStatusBarLayout(void) {
         if (!pthread_create(&thread, NULL, fuxiStatusBarReport, NULL)) pthread_detach(thread);
     }
     fuxiHookStatusBars();
-    // StatusKitUI may load after this plugin: retry a few times on the main queue (no work inside dyld callbacks).
+    // StatusKitUI / ImageIO may load after this plugin: retry a few times on the main queue (no work inside dyld callbacks).
     for (int i = 1; i <= 5; ++i)
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)i * 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ fuxiHookStatusBars(); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)i * 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ fuxiHookStatusBars(); fuxiHookImageIOHdr(); });
 }
 '''
     return source
@@ -1239,12 +1260,18 @@ def main():
             if wifi_report.get('firmware_prefix'):
                 extra += [wifi_report['firmware_prefix'], str(wifi_dir / 'firmware')]
             if args.target != 'macos27':
-                # CoreImage inside cameracaptured (PrewarmThreadSafeSBPs -> PortraitFilters) compiles CIKL
-                # fallback kernels on CI::MetalContext when NBFunction lacks full AIR return/arg reflection,
-                # hitting CI::MetalContext::vtable[+0x278] == return 0 and crashing at CoreImage+0x1a82c
-                # (FAR 0x28). Setting CI_ENABLE_METAL_GPU=0 for com.apple.cameracaptured routes CoreImage
-                # onto CI::SWContext (CPU) while leaving Metal GPU enabled for backboardd/Camera.app preview.
-                launchd_job_env = {'com.apple.cameracaptured': {'CI_ENABLE_METAL_GPU': '0'}} if args.camera else None
+                # CoreImage inside cameracaptured (PrewarmThreadSafeSBPs -> PortraitFilters / CCPortrait)
+                # compiles CIKL fallback kernels on CI::MetalContext (CoreImage+0x1a82c SIGSEGV) and
+                # prewarms CCPortrait SDOF (UniLibrary.m assert self.coreImageLibrary when CI Metal is
+                # disabled). Setting both CI_ENABLE_METAL_GPU=0 and CI_SKIP_PREWARMING_SDOF_RENDERING=1
+                # on com.apple.cameracaptured skips both while keeping Metal enabled for Camera.app/backboardd.
+                launchd_job_env = (
+                    {'com.apple.cameracaptured': {
+                        'CI_ENABLE_METAL_GPU': '0',
+                        'CI_SKIP_PREWARMING_SDOF_RENDERING': '1',
+                    }}
+                    if args.camera else None
+                )
                 wifi_cache_report = mod.merge_launchd_cache(
                     plist_path, wifi_dir / 'daemons', wifi_dir / 'xpc/launchd.plist',
                     launchd_job_env, bt_job_overrides,
@@ -1268,7 +1295,13 @@ def main():
             empty_daemons = work / 'empty-daemons'
             empty_daemons.mkdir(exist_ok=True)
             bt_xpc = work / 'bt-xpc/launchd.plist'
-            launchd_job_env = {'com.apple.cameracaptured': {'CI_ENABLE_METAL_GPU': '0'}} if args.camera else None
+            launchd_job_env = (
+                {'com.apple.cameracaptured': {
+                    'CI_ENABLE_METAL_GPU': '0',
+                    'CI_SKIP_PREWARMING_SDOF_RENDERING': '1',
+                }}
+                if args.camera else None
+            )
             wifi_cache_report = mod.merge_launchd_cache(plist_path, empty_daemons, bt_xpc, launchd_job_env, bt_job_overrides)
             wifi_cache_report.update(mod.sign_launchd_cache(bt_xpc))
             bt_cache_addon = work / 'gpuaddon-bt-cache.bin'
