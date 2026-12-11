@@ -5,8 +5,6 @@
 // and serves them over http://127.0.0.1:6969/anisette for libFuxiAppleID.dylib.
 
 #import <Foundation/Foundation.h>
-#include <CommonCrypto/CommonDigest.h>
-#include <os/log.h>
 #include <unicorn/unicorn.h>
 
 #include <arpa/inet.h>
@@ -14,14 +12,12 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
-#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -631,99 +627,11 @@ struct AnisetteResult {
     std::string device_id;
 };
 
-static os_log_t gFpLog = NULL;
-
-static void fp_log_msg(const char *msg) {
-    printf("%s\n", msg);
-    if (gFpLog) {
-        os_log(gFpLog, "%{public}s", msg);
-    }
-}
-
 static GuestEngine gEng;
 static LoadedElf *gStoreApi = nullptr;
 static pthread_mutex_t gEngLock = PTHREAD_MUTEX_INITIALIZER;
-static const char *kFuxiIdentityProfile = "v2-macos-akd";
 static std::string gDeviceId = "53B61E30-966E-FBBD-6F15-539294FF5FA7";
-static std::string gMdLu = "53B61E30966EFBBD6F15539294FF5FA753B61E30966EFBBD6F15539294FF5FA7";
-static std::string gAndroidId = "fuxi24A446001234";
-/* Use Mac OS X (with spaces) + com.apple.akd/1.0 (not lowercase macOS; and not Xcode, which
- * Apple's GSA edge rejects with HTTP 503) and keep the exact same Client-Info across
- * midStartProvisioning, midFinishProvisioning, and akd GsService2 requests to avoid ec=-22410. */
-static std::string gClientInfo = "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
-static std::string gUserAgent = "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0";
-
-static std::string sha256_upper_hex(const std::string &in) {
-    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256(in.data(), (CC_LONG)in.size(), digest);
-    static const char kHex[] = "0123456789ABCDEF";
-    std::string out;
-    out.reserve(CC_SHA256_DIGEST_LENGTH * 2);
-    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) {
-        out.push_back(kHex[(digest[i] >> 4) & 0xF]);
-        out.push_back(kHex[digest[i] & 0xF]);
-    }
-    return out;
-}
-
-static void load_or_create_identity(const std::string &adiDir) {
-    @autoreleasepool {
-        NSString *dirPath = [NSString stringWithUTF8String:adiDir.c_str()];
-        NSString *idPath = [dirPath stringByAppendingPathComponent:@"identity.plist"];
-        NSString *wantProfile = [NSString stringWithUTF8String:kFuxiIdentityProfile];
-        NSDictionary *saved = [NSDictionary dictionaryWithContentsOfFile:idPath];
-        NSString *devId = nil;
-        NSString *mdLu = nil;
-        NSString *androidId = nil;
-        BOOL needReset = YES;
-        if ([saved isKindOfClass:NSDictionary.class] &&
-            [saved[@"profile"] isKindOfClass:NSString.class] &&
-            [saved[@"profile"] isEqualToString:wantProfile] &&
-            [saved[@"device_id"] isKindOfClass:NSString.class] &&
-            [(NSString *)saved[@"device_id"] length] >= 16 &&
-            [saved[@"md_lu"] isKindOfClass:NSString.class] &&
-            [(NSString *)saved[@"md_lu"] length] == 64 &&
-            [saved[@"android_id"] isKindOfClass:NSString.class] &&
-            [(NSString *)saved[@"android_id"] length] == 16) {
-            devId = saved[@"device_id"];
-            mdLu = saved[@"md_lu"];
-            androidId = saved[@"android_id"];
-            needReset = NO;
-        }
-        if (needReset) {
-            /* Wipe stale ADI provisioning files whenever profile/identity changes so CoreADI
-             * re-provisions cleanly under the new Client-Info + per-device UUID. */
-            NSFileManager *fm = [NSFileManager defaultManager];
-            NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:dirPath error:nil];
-            for (NSString *item in items) {
-                [fm removeItemAtPath:[dirPath stringByAppendingPathComponent:item] error:nil];
-            }
-            devId = [[[NSUUID UUID] UUIDString] uppercaseString];
-            std::string lu = sha256_upper_hex(devId.UTF8String);
-            mdLu = [NSString stringWithUTF8String:lu.c_str()];
-            androidId = [mdLu substringToIndex:16];
-            NSDictionary *dict = @{
-                @"profile": wantProfile,
-                @"device_id": devId,
-                @"md_lu": mdLu,
-                @"android_id": androidId,
-            };
-            [dict writeToFile:idPath atomically:YES];
-            char buf[256];
-            snprintf(buf, sizeof(buf), "[fpengine] reset ADI dir for profile=%s dev=%s",
-                     kFuxiIdentityProfile, devId.UTF8String);
-            fp_log_msg(buf);
-        } else {
-            char buf[256];
-            snprintf(buf, sizeof(buf), "[fpengine] loaded identity profile=%s dev=%s",
-                     kFuxiIdentityProfile, devId.UTF8String);
-            fp_log_msg(buf);
-        }
-        gDeviceId = devId.UTF8String;
-        gMdLu = mdLu.UTF8String;
-        gAndroidId = androidId.UTF8String;
-    }
-}
+static std::string gClientInfo = "<Xiaomi 13> <Android;14;34> <com.apple.android.music/7.0.3 (com.apple.android.music/1516)>";
 
 static NSString *iso_utc_now(void) {
     NSDateFormatter *df = [[NSDateFormatter alloc] init];
@@ -741,14 +649,14 @@ static NSData *http_post_plist(NSString *urlStr, NSDictionary *bodyDict, NSDicti
     req.HTTPBody = body;
     [req setValue:@"application/x-apple-plist" forHTTPHeaderField:@"Content-Type"];
     [req setValue:@"*/*" forHTTPHeaderField:@"Accept"];
-    [req setValue:[NSString stringWithUTF8String:gUserAgent.c_str()] forHTTPHeaderField:@"User-Agent"];
+    [req setValue:@"akd/1.0 CFNetwork/1404.0.5 Darwin/22.3.0" forHTTPHeaderField:@"User-Agent"];
     [req setValue:[NSString stringWithUTF8String:gClientInfo.c_str()] forHTTPHeaderField:@"X-MMe-Client-Info"];
     [req setValue:[NSString stringWithUTF8String:gDeviceId.c_str()] forHTTPHeaderField:@"X-Mme-Device-Id"];
     [req setValue:iso_utc_now() forHTTPHeaderField:@"X-Apple-I-Client-Time"];
     [req setValue:@"UTC" forHTTPHeaderField:@"X-Apple-I-TimeZone"];
     [req setValue:@"en_US" forHTTPHeaderField:@"X-Apple-Locale"];
     [req setValue:@"0" forHTTPHeaderField:@"X-Apple-I-SRL-NO"];
-    [req setValue:[NSString stringWithUTF8String:gMdLu.c_str()] forHTTPHeaderField:@"X-Apple-I-MD-LU"];
+    [req setValue:@"53B61E30966EFBBD6F15539294FF5FA753B61E30966EFBBD6F15539294FF5FA7" forHTTPHeaderField:@"X-Apple-I-MD-LU"];
     for (NSString *k in headers) [req setValue:headers[k] forHTTPHeaderField:k];
 
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -774,7 +682,6 @@ static bool init_guest_engine(const std::string &libDir, const std::string &adiD
     gEng.lib_dir = libDir;
     gEng.adi_dir = adiDir;
     mkdir(adiDir.c_str(), 0755);
-    load_or_create_identity(adiDir);
 
     uc_err err = uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &gEng.uc);
     if (err != UC_ERR_OK) {
@@ -818,22 +725,14 @@ static bool init_guest_engine(const std::string &libDir, const std::string &adiD
     int32_t rc1 = (int32_t)gEng.call(fn_load, path_arg);
     printf("[fpengine] ADILoadLibraryWithPath(%s) -> %d\n", libDir.c_str(), rc1);
 
-    // Set 16-byte per-device persistent Android ID
-    uint64_t id_buf = gEng.alloc_cstr(gAndroidId);
+    // Set 16-byte deterministic Android ID
+    uint64_t id_buf = gEng.alloc_cstr("fuxi24A446001234");
     int32_t rc2 = (int32_t)gEng.call(fn_setid, id_buf, 16);
-    {
-        char lbuf[160];
-        snprintf(lbuf, sizeof(lbuf), "[fpengine] init ADILoad=%d ADISetAndroidID=%d", rc1, rc2);
-        fp_log_msg(lbuf);
-    }
+    printf("[fpengine] ADISetAndroidID -> %d\n", rc2);
 
     uint64_t adi_arg = gEng.alloc_cstr(adiDir);
     int32_t rc3 = (int32_t)gEng.call(fn_setp, adi_arg);
-    {
-        char lbuf[256];
-        snprintf(lbuf, sizeof(lbuf), "[fpengine] ADISetProvisioningPath(%s) -> %d", adiDir.c_str(), rc3);
-        fp_log_msg(lbuf);
-    }
+    printf("[fpengine] ADISetProvisioningPath(%s) -> %d\n", adiDir.c_str(), rc3);
 
     return (rc1 == 0 && rc2 == 0 && rc3 == 0);
 }
@@ -842,7 +741,7 @@ static bool provision_machine(int64_t dsid) {
     @autoreleasepool {
         // 1. Fetch URL bag from gsa.apple.com
         NSMutableURLRequest *bagReq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://gsa.apple.com/grandslam/GsService2/lookup"]];
-        [bagReq setValue:[NSString stringWithUTF8String:gUserAgent.c_str()] forHTTPHeaderField:@"User-Agent"];
+        [bagReq setValue:@"akd/1.0 CFNetwork/1568.300.101 Darwin/24.3.0" forHTTPHeaderField:@"User-Agent"];
         [bagReq setValue:[NSString stringWithUTF8String:gClientInfo.c_str()] forHTTPHeaderField:@"X-MMe-Client-Info"];
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         __block NSData *bagData = nil;
@@ -897,19 +796,9 @@ static bool provision_machine(int64_t dsid) {
         NSString *tkB64  = r[@"tk"];
         id rinfoObj = r[@"X-Apple-I-MD-RINFO"] ?: r[@"rinfo"] ?: endHdrs[@"X-Apple-I-MD-RINFO"] ?: endHdrs[@"x-apple-i-md-rinfo"];
         NSString *rinfoStr = rinfoObj ? [NSString stringWithFormat:@"%@", rinfoObj] : @"17106176";
-        {
-            char lbuf[320];
-            snprintf(lbuf, sizeof(lbuf), "[fpengine] midFinishProvisioning respKeys=%s rinfo=%s",
-                     [[r.allKeys componentsJoinedByString:@","] UTF8String], rinfoStr.UTF8String);
-            fp_log_msg(lbuf);
-        }
-        if (!ptmB64 || !tkB64) {
-            char lbuf[320];
-            snprintf(lbuf, sizeof(lbuf), "[fpengine] missing ptm/tk in midFinishProvisioning");
-            fp_log_msg(lbuf);
-            fprintf(stderr, "[fpengine] missing ptm/tk: %s\n", endResp.description.UTF8String);
-            return false;
-        }
+        printf("[fpengine] midFinishProvisioning respKeys=%s rinfo=%s\n",
+               [[r.allKeys componentsJoinedByString:@","] UTF8String], rinfoStr.UTF8String);
+        if (!ptmB64 || !tkB64) { fprintf(stderr, "[fpengine] missing ptm/tk: %s\n", endResp.description.UTF8String); return false; }
         NSData *ptm = [[NSData alloc] initWithBase64EncodedString:ptmB64 options:0];
         NSData *tk  = [[NSData alloc] initWithBase64EncodedString:tkB64 options:0];
 
@@ -920,14 +809,10 @@ static bool provision_machine(int64_t dsid) {
         uc_mem_write(gEng.uc, g_ptm, ptm.bytes, ptm.length);
         uc_mem_write(gEng.uc, g_tk, tk.bytes, tk.length);
         rc = (int32_t)gEng.call(fn_end, (uint64_t)session, g_ptm, ptm.length, g_tk, tk.length);
-        {
-            char lbuf[160];
-            snprintf(lbuf, sizeof(lbuf), "[fpengine] ADIProvisioningEnd -> %d", rc);
-            fp_log_msg(lbuf);
-        }
+        printf("[fpengine] ADIProvisioningEnd -> %d\n", rc);
         if (rc != 0) return false;
 
-        // 6. Persist routing info directly to adi_dir/rinfo.txt AND call ADISetIDMSRouting(dsid, rinfo)
+        // 6. Persist routing info directly to adi_dir/rinfo.txt AND call ADISetIDMSRouting
         std::string rinfoPath = gEng.adi_dir + "/rinfo.txt";
         if (FILE *rf = fopen(rinfoPath.c_str(), "wb")) {
             fprintf(rf, "%s\n", rinfoStr.UTF8String);
@@ -936,11 +821,7 @@ static bool provision_machine(int64_t dsid) {
         uint64_t fn_setr = gStoreApi->exports["gJa8aF901k"];
         if (fn_setr) {
             uint64_t rinfo = (uint64_t)strtoull(rinfoStr.UTF8String, nullptr, 10);
-            int32_t setr_rc = (int32_t)gEng.call(fn_setr, (uint64_t)dsid, rinfo);
-            char lbuf[160];
-            snprintf(lbuf, sizeof(lbuf), "[fpengine] ADISetIDMSRouting(dsid=%lld, rinfo=%llu) -> %d",
-                     (long long)dsid, (unsigned long long)rinfo, setr_rc);
-            fp_log_msg(lbuf);
+            gEng.call(fn_setr, rinfo, (uint64_t)dsid);
         }
         return true;
     }
@@ -1036,8 +917,7 @@ static void run_http_server(uint16_t port) {
             req[n] = 0;
             bool isStore = (strstr(req, "GET /store") != nullptr);
             AnisetteResult r = generate_anisette(isStore ? -1 : -2);
-            printf("[fpengine] %s -> ok=%d err=%d rinfo=%s\n", isStore ? "/store" : "/anisette", r.ok ? 1 : 0, r.adi_err, r.rinfo.c_str());
-            char body[2048];
+            char body[1024];
             if (r.ok) {
                 if (isStore) {
                     snprintf(body, sizeof(body),
@@ -1045,9 +925,8 @@ static void run_http_server(uint16_t port) {
                              r.otp_b64.c_str(), r.mid_b64.c_str(), r.rinfo.c_str(), r.device_id.c_str());
                 } else {
                     snprintf(body, sizeof(body),
-                             "{\"ok\":true,\"X-Apple-I-MD\":\"%s\",\"X-Apple-I-MD-M\":\"%s\",\"X-Apple-I-MD-RINFO\":\"%s\",\"X-Mme-Device-Id\":\"%s\",\"X-Apple-I-MD-LU\":\"%s\",\"X-MMe-Client-Info\":\"%s\",\"X-Apple-I-SRL-NO\":\"0\"}\n",
-                             r.otp_b64.c_str(), r.mid_b64.c_str(), r.rinfo.c_str(), r.device_id.c_str(),
-                             gMdLu.c_str(), gClientInfo.c_str());
+                             "{\"ok\":true,\"X-Apple-I-MD\":\"%s\",\"X-Apple-I-MD-M\":\"%s\",\"X-Apple-I-MD-RINFO\":\"%s\",\"X-Mme-Device-Id\":\"%s\"}\n",
+                             r.otp_b64.c_str(), r.mid_b64.c_str(), r.rinfo.c_str(), r.device_id.c_str());
                 }
             } else {
                 snprintf(body, sizeof(body), "{\"ok\":false,\"error\":%d}\n", r.adi_err);
@@ -1063,10 +942,13 @@ static void run_http_server(uint16_t port) {
     }
 }
 
-static void *sapd_supervisor(void *arg) {
-    (void)arg;
+#include <spawn.h>
+#include <sys/wait.h>
+
+static void *sapd_supervisor(void *) {
     const char *sapd_path = "/usr/libexec/sapd";
     if (access(sapd_path, X_OK) != 0) {
+        fprintf(stderr, "[fpengine] sapd not executable at %s (errno=%d)\n", sapd_path, errno);
         return nullptr;
     }
     for (;;) {
@@ -1098,7 +980,6 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--adi-dir") && i + 1 < argc) adiDir = argv[++i];
         else if (!strcmp(argv[i], "--test")) testOnly = true;
     }
-    gFpLog = os_log_create("org.unixnu.fuxi.fpengine", "adi");
     if (!testOnly) {
         int con = open("/dev/console", O_WRONLY | O_NOCTTY);
         if (con >= 0) { dup2(con, 1); dup2(con, 2); if (con > 2) close(con); }

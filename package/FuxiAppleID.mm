@@ -6,10 +6,7 @@
 #import <Security/Security.h>
 #include <arpa/inet.h>
 #include <dlfcn.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <netinet/in.h>
-#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <mach-o/dyld.h>
@@ -255,9 +252,7 @@ static NSDictionary *fuxi_fetch_unicorn_anisette(void) {
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(6969);
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        int err = errno;
         close(fd);
-        os_log(gLog, "FuxiAppleID: fpengine connect(127.0.0.1:6969) failed errno=%d", err);
         return nil;
     }
     const char *req = "GET /anisette HTTP/1.1\r\nHost: 127.0.0.1:6969\r\nConnection: close\r\n\r\n";
@@ -315,7 +310,9 @@ static NSURLRequest *fuxi_aa_url_request(id self, SEL _cmd) {
     return req;
 }
 
-static bool fuxi_load_absinthe_relay(char *hostOut, size_t hostCap, uint16_t *portOut) {
+static void fuxi_load_absinthe_relay(char *hostOut, size_t hostCap, uint16_t *portOut) {
+    strlcpy(hostOut, "192.168.1.25", hostCap);
+    *portOut = 16969;
     static const char *const kPaths[] = {
         "/private/var/db/fuxi-absinthe-relay.txt",
         "/private/var/ngpu/etc/absinthe-relay.txt",
@@ -339,47 +336,31 @@ static bool fuxi_load_absinthe_relay(char *hostOut, size_t hostCap, uint16_t *po
         if (!line[0]) continue;
         strlcpy(hostOut, line, hostCap);
         *portOut = port;
-        return true;
+        return;
     }
-    return false;
 }
 
 static NSData *fuxi_relay_absinthe_sign(NSData *payload) {
     if (!payload) return nil;
     char host[64] = {0};
     uint16_t port = 16969;
-    if (!fuxi_load_absinthe_relay(host, sizeof(host), &port)) {
-        return nil;
-    }
+    fuxi_load_absinthe_relay(host, sizeof(host), &port);
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return nil;
+    struct timeval tv = {10, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     struct sockaddr_in addr = {};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
     if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
+        close(fd);
         return nil;
     }
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return nil;
-    int fl = fcntl(fd, F_GETFL, 0);
-    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    int crc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
-    if (crc != 0) {
-        if (errno != EINPROGRESS) {
-            close(fd);
-            return nil;
-        }
-        struct pollfd pfd = { fd, POLLOUT, 0 };
-        int prc = poll(&pfd, 1, 3000);
-        int soerr = 0;
-        socklen_t solen = sizeof(soerr);
-        if (prc <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &solen) != 0 || soerr != 0) {
-            close(fd);
-            return nil;
-        }
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return nil;
     }
-    if (fl >= 0) fcntl(fd, F_SETFL, fl);
-    struct timeval tv = {8, 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     char hdr[256];
     int hl = snprintf(hdr, sizeof(hdr),
                       "POST /absinthe-sign HTTP/1.1\r\nHost: %s:%u\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
@@ -451,226 +432,29 @@ static id fuxi_aa_response_init(id self, SEL _cmd, NSHTTPURLResponse *httpResp, 
 // ============================================================================
 static IMP gOrigAkAniErr, gOrigAkAniComp, gOrigAkAniReqErr, gOrigAkAniReqComp;
 static IMP gOrigAkFetchErr, gOrigAkFetchComp, gOrigAkPrivFetchErr, gOrigAkPrivFetchComp;
-static IMP gOrigAkNativeRinfo, gOrigAkNativeDsid, gOrigAkNativeBaa;
 static IMP gOrigAkSessGenTask, gOrigAkSessGenReq;
-static IMP gOrigNsDataTask, gOrigNsDataTaskComp, gOrigNsLocalDataTask, gOrigNsLocalDataTaskComp, gOrigAaDevProvAdd;
+static IMP gOrigNsDataTask, gOrigNsDataTaskComp, gOrigAaDevProvAdd;
 static BOOL gHookedAkAniErr, gHookedAkAniComp, gHookedAkAniReqErr, gHookedAkAniReqComp;
 static BOOL gHookedAkFetchErr, gHookedAkFetchComp, gHookedAkPrivFetchErr, gHookedAkPrivFetchComp;
-static BOOL gHookedAkNativeRinfo, gHookedAkNativeDsid, gHookedAkNativeBaa;
 static BOOL gHookedAkSessGenTask, gHookedAkSessGenReq;
-static BOOL gHookedNsDataTask, gHookedNsDataTaskComp, gHookedNsLocalDataTask, gHookedNsLocalDataTaskComp, gHookedAaDevProvAdd;
-
-static IMP gOrigAkUrlSessHdrs, gOrigAkUrlSessReqOrHdrs, gOrigAkUrlSessReqOrHdrsComp;
-static BOOL gHookedAkUrlSessHdrs, gHookedAkUrlSessReqOrHdrs, gHookedAkUrlSessReqOrHdrsComp;
-
-static NSString *const kFuxiMdLuFallback = @"53B61E30966EFBBD6F15539294FF5FA753B61E30966EFBBD6F15539294FF5FA7";
-static NSString *const kFuxiClientInfoFallback = @"<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
-
-static void fuxi_strip_baa_keys(NSMutableDictionary *dict) {
-    if (!dict) return;
-    for (NSString *k in [dict.allKeys copy]) {
-        if (![k isKindOfClass:NSString.class]) continue;
-        NSString *lk = k.lowercaseString;
-        if ([lk hasPrefix:@"x-apple-baa"] || [lk isEqualToString:@"x-apple-i-device-type"]) {
-            [dict removeObjectForKey:k];
-        }
-    }
-}
-
-static void fuxi_set_ci_dict_value(NSMutableDictionary *dict, NSString *canonicalKey, id value) {
-    if (!dict || !canonicalKey || !value) return;
-    NSString *target = canonicalKey.lowercaseString;
-    for (id k in [dict.allKeys copy]) {
-        if ([k isKindOfClass:NSString.class] && [[(NSString *)k lowercaseString] isEqualToString:target] &&
-            ![(NSString *)k isEqualToString:canonicalKey]) {
-            [dict removeObjectForKey:k];
-        }
-    }
-    dict[canonicalKey] = value;
-}
-
-static id fuxi_get_ci_dict_value(NSDictionary *dict, NSString *key) {
-    if (!dict || !key) return nil;
-    id exact = dict[key];
-    if (exact) return exact;
-    NSString *target = key.lowercaseString;
-    for (id k in dict.allKeys) {
-        if ([k isKindOfClass:NSString.class] && [[(NSString *)k lowercaseString] isEqualToString:target]) {
-            return dict[k];
-        }
-    }
-    return nil;
-}
-
-static void fuxi_patch_gsa_header_dict(NSMutableDictionary *m, NSDictionary *ani, BOOL isGsa) {
-    if (!m) return;
-    fuxi_strip_baa_keys(m);
-    NSString *mdLu = ani[@"X-Apple-I-MD-LU"] ?: kFuxiMdLuFallback;
-    NSString *clientInfo = ani[@"X-MMe-Client-Info"] ?: kFuxiClientInfoFallback;
-    NSString *srlNo = ani[@"X-Apple-I-SRL-NO"] ?: @"0";
-    if (ani) {
-        if (ani[@"X-Apple-I-MD"]) fuxi_set_ci_dict_value(m, @"X-Apple-I-MD", ani[@"X-Apple-I-MD"]);
-        if (ani[@"X-Apple-I-MD-M"]) fuxi_set_ci_dict_value(m, @"X-Apple-I-MD-M", ani[@"X-Apple-I-MD-M"]);
-        if (ani[@"X-Apple-I-MD-RINFO"]) fuxi_set_ci_dict_value(m, @"X-Apple-I-MD-RINFO", ani[@"X-Apple-I-MD-RINFO"]);
-        if (ani[@"X-Mme-Device-Id"]) fuxi_set_ci_dict_value(m, @"X-Mme-Device-Id", ani[@"X-Mme-Device-Id"]);
-    }
-    fuxi_set_ci_dict_value(m, @"X-Apple-I-MD-LU", mdLu);
-    if (isGsa) {
-        fuxi_set_ci_dict_value(m, @"X-Apple-I-SRL-NO", srlNo);
-        fuxi_set_ci_dict_value(m, @"X-MMe-Client-Info", clientInfo);
-    }
-}
-
-static void fuxi_sapd_log(NSString *msg);
+static BOOL gHookedNsDataTask, gHookedNsDataTaskComp, gHookedAaDevProvAdd;
 
 static NSURLRequest *fuxi_apply_wire_headers(NSURLRequest *req) {
     if (!req || !req.URL) return req;
-    NSString *host = req.URL.host.lowercaseString ?: @"";
-    if ([host isEqualToString:@"127.0.0.1"] || [host isEqualToString:@"localhost"]) return req;
-
-    if ((gRoles & kRoleMescal) && [host isEqualToString:@"auth.itunes.apple.com"] &&
-        [req.URL.path isEqualToString:@"/auth/v1/native"]) {
-        const char *prog = getprogname();
-        if (prog && !strcmp(prog, "accountsd")) {
-            NSURLComponents *comps = [NSURLComponents componentsWithURL:req.URL resolvingAgainstBaseURL:NO];
-            if (comps) {
-                comps.path = @"/auth/v1/native/fast";
-                NSMutableURLRequest *rewritten = [req isKindOfClass:NSMutableURLRequest.class]
-                    ? (NSMutableURLRequest *)req : [req mutableCopy];
-                rewritten.URL = comps.URL;
-                fuxi_sapd_log([NSString stringWithFormat:@"REWRITE[%s] /auth/v1/native -> /auth/v1/native/fast", prog]);
-                req = rewritten;
-            }
-        }
-    }
-
     NSString *urlStr = req.URL.absoluteString ?: @"";
-
-    BOOL isGsa = [host hasSuffix:@"gsa.apple.com"] ||
-                 [host hasSuffix:@"idmsa.apple.com"] ||
-                 [host hasSuffix:@"appleid.apple.com"];
-    BOOL isSetup = [urlStr containsString:@"/setup/signin/v2/login"] ||
-                   [urlStr containsString:@"/setup/prefpane/"] ||
-                   [urlStr containsString:@"/setup/iosbuddy/"] ||
-                   [urlStr containsString:@"/setup/authenticate"] ||
-                   [urlStr containsString:@"absinthe"];
-    if (!isGsa && !isSetup) return req;
-
-    NSMutableURLRequest *mreq = [req isKindOfClass:NSMutableURLRequest.class]
-        ? (NSMutableURLRequest *)req : [req mutableCopy];
-
-    int cpdPatched = 0;
-    NSString *cpdKeysStr = @"";
-    NSDictionary *ani = (gRoles & kRoleAnisette) ? fuxi_fetch_unicorn_anisette() : nil;
-    if (ani) {
-        NSString *md = ani[@"X-Apple-I-MD"];
-        NSString *mdm = ani[@"X-Apple-I-MD-M"];
-        NSString *rinfo = ani[@"X-Apple-I-MD-RINFO"];
-        NSString *devId = ani[@"X-Mme-Device-Id"];
-        NSString *mdLu = ani[@"X-Apple-I-MD-LU"] ?: kFuxiMdLuFallback;
-        NSString *clientInfo = ani[@"X-MMe-Client-Info"] ?: kFuxiClientInfoFallback;
-        NSString *srlNo = ani[@"X-Apple-I-SRL-NO"] ?: @"0";
-
-        /* Strip BAA headers and force-align every Anisette-bound identity header (including
-         * Mac OS X + com.apple.akd/1.0 X-MMe-Client-Info) to match the exact profile that
-         * fuxi-fpengine provisioned with CoreADI (avoiding both WAF HTTP 503 on macOS;/Xcode
-         * and GSA backend ec=-22410 on Android/iOS27 identity mismatch). */
-        NSDictionary *existing = mreq.allHTTPHeaderFields ?: @{};
-        for (NSString *k in existing.allKeys) {
-            NSString *lk = k.lowercaseString;
-            if ([lk hasPrefix:@"x-apple-baa"] || [lk isEqualToString:@"x-apple-i-device-type"]) {
-                [mreq setValue:nil forHTTPHeaderField:k];
-            }
-        }
-        if (md) [mreq setValue:md forHTTPHeaderField:@"X-Apple-I-MD"];
-        if (mdm) [mreq setValue:mdm forHTTPHeaderField:@"X-Apple-I-MD-M"];
-        if (rinfo) [mreq setValue:rinfo forHTTPHeaderField:@"X-Apple-I-MD-RINFO"];
-        if (devId) [mreq setValue:devId forHTTPHeaderField:@"X-Mme-Device-Id"];
-        [mreq setValue:mdLu forHTTPHeaderField:@"X-Apple-I-MD-LU"];
-        if (isGsa) {
-            [mreq setValue:srlNo forHTTPHeaderField:@"X-Apple-I-SRL-NO"];
-            [mreq setValue:clientInfo forHTTPHeaderField:@"X-MMe-Client-Info"];
-        }
-
-        /* AppleIDAuthSupport SRP (gsa.apple.com/grandslam/GsService2) embeds a second copy of
-         * the Anisette + device-ID fields inside the XML plist POST body under Request.cpd, and
-         * akd can sit in APSTokenPopulate for 30 s before sending. Refresh Request.cpd in-place
-         * right before transmit so both HTTP headers and SRP cpd carry the exact same fresh OTP
-         * and provisioned X-Mme-Device-Id / X-Apple-I-MD-LU / X-MMe-Client-Info. */
-        if (isGsa && mreq.HTTPBody.length > 0 && mreq.HTTPBody.length < 65536) {
-            NSPropertyListFormat fmt = NSPropertyListXMLFormat_v1_0;
-            id plist = [NSPropertyListSerialization propertyListWithData:mreq.HTTPBody
-                                                                 options:NSPropertyListMutableContainersAndLeaves
-                                                                  format:&fmt
-                                                                   error:nil];
-            if ([plist isKindOfClass:NSMutableDictionary.class]) {
-                NSMutableDictionary *root = (NSMutableDictionary *)plist;
-                id reqDict = root[@"Request"];
-                if ([reqDict isKindOfClass:NSMutableDictionary.class]) {
-                    id cpdObj = reqDict[@"cpd"];
-                    if ([cpdObj isKindOfClass:NSMutableDictionary.class]) {
-                        NSMutableDictionary *cpd = (NSMutableDictionary *)cpdObj;
-                        fuxi_strip_baa_keys(cpd);
-                        if (md) fuxi_set_ci_dict_value(cpd, @"X-Apple-I-MD", md);
-                        if (mdm) fuxi_set_ci_dict_value(cpd, @"X-Apple-I-MD-M", mdm);
-                        if (rinfo) {
-                            id prevRinfo = fuxi_get_ci_dict_value(cpd, @"X-Apple-I-MD-RINFO");
-                            id rinfoVal = [prevRinfo isKindOfClass:NSNumber.class]
-                                ? @((unsigned long long)strtoull(rinfo.UTF8String, NULL, 10))
-                                : (id)rinfo;
-                            fuxi_set_ci_dict_value(cpd, @"X-Apple-I-MD-RINFO", rinfoVal);
-                        }
-                        if (devId) fuxi_set_ci_dict_value(cpd, @"X-Mme-Device-Id", devId);
-                        fuxi_set_ci_dict_value(cpd, @"X-Apple-I-MD-LU", mdLu);
-                        fuxi_set_ci_dict_value(cpd, @"X-Apple-I-SRL-NO", srlNo);
-                        fuxi_set_ci_dict_value(cpd, @"X-Apple-I-Client-Time", fuxi_iso_utc_now());
-                        if (fuxi_get_ci_dict_value(cpd, @"X-MMe-Client-Info") != nil) {
-                            fuxi_set_ci_dict_value(cpd, @"X-MMe-Client-Info", clientInfo);
-                        }
-                        NSArray *cks = [cpd.allKeys sortedArrayUsingSelector:@selector(compare:)];
-                        cpdKeysStr = [cks componentsJoinedByString:@","];
-                        cpdPatched = 1;
-                    }
-                }
-                if (cpdPatched) {
-                    NSData *newBody = [NSPropertyListSerialization dataWithPropertyList:root
-                                                                                 format:fmt
-                                                                                options:0
-                                                                                  error:nil];
-                    if (newBody.length > 0) {
-                        mreq.HTTPBody = newBody;
-                        for (NSString *k in (mreq.allHTTPHeaderFields ?: @{}).allKeys) {
-                            if ([k.lowercaseString isEqualToString:@"content-length"]) {
-                                [mreq setValue:[NSString stringWithFormat:@"%lu", (unsigned long)newBody.length]
-                                    forHTTPHeaderField:k];
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    NSDictionary *hdrs = mreq.allHTTPHeaderFields ?: @{};
-    NSArray *hks = [hdrs.allKeys sortedArrayUsingSelector:@selector(compare:)];
+    BOOL isTarget = [urlStr containsString:@"/setup/signin/v2/login"] ||
+                    [urlStr containsString:@"/setup/prefpane/"] ||
+                    [urlStr containsString:@"/setup/iosbuddy/"] ||
+                    [urlStr containsString:@"/setup/authenticate"] ||
+                    [urlStr containsString:@"absinthe"];
+    if (!isTarget) return req;
+    NSDictionary *hdrs = req.allHTTPHeaderFields ?: @{};
+    NSArray *ks = [hdrs.allKeys sortedArrayUsingSelector:@selector(compare:)];
     NSString *sig = hdrs[@"X-Apple-ActionSignature"];
-    os_log(gLog, "FuxiAppleID: WireReq(%s) method=%{public}@ bodyLen=%lu cpd=%d mdLen=%lu mdmLen=%lu rinfo=%{public}@ dev=%{public}@ ct=%{public}@ sigLen=%lu ci=%{public}@ url=%{public}@ keys=%{public}@ cpdKeys=%{public}@",
-           isGsa ? "gsa" : "setup",
-           mreq.HTTPMethod ?: @"GET",
-           (unsigned long)mreq.HTTPBody.length,
-           cpdPatched,
-           (unsigned long)[hdrs[@"X-Apple-I-MD"] length],
-           (unsigned long)[hdrs[@"X-Apple-I-MD-M"] length],
-           hdrs[@"X-Apple-I-MD-RINFO"] ?: @"",
-           hdrs[@"X-Mme-Device-Id"] ?: @"",
-           hdrs[@"X-Apple-I-Client-Time"] ?: @"",
-           (unsigned long)sig.length,
-           hdrs[@"X-MMe-Client-Info"] ?: @"",
-           urlStr,
-           [hks componentsJoinedByString:@","],
-           cpdKeysStr);
-    return mreq;
+    os_log(gLog, "FuxiAppleID: WireReq(native-abs) method=%{public}@ bodyLen=%lu sigLen=%lu url=%{public}@ hdrs=%{public}@",
+           req.HTTPMethod ?: @"GET", (unsigned long)req.HTTPBody.length, (unsigned long)sig.length,
+           urlStr, [ks componentsJoinedByString:@","]);
+    return req;
 }
 
 static NSURLSessionDataTask *fuxi_ns_data_task(id self, SEL _cmd, NSURLRequest *req) {
@@ -684,17 +468,6 @@ static NSURLSessionDataTask *fuxi_ns_data_task_comp(id self, SEL _cmd, NSURLRequ
     return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))gOrigNsDataTaskComp)(self, _cmd, patched, completion);
 }
 
-static NSURLSessionDataTask *fuxi_ns_local_data_task(id self, SEL _cmd, NSURLRequest *req) {
-    NSURLRequest *patched = fuxi_apply_wire_headers(req);
-    return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *))gOrigNsLocalDataTask)(self, _cmd, patched);
-}
-
-static NSURLSessionDataTask *fuxi_ns_local_data_task_comp(id self, SEL _cmd, NSURLRequest *req,
-                                                          void (^completion)(NSData *, NSURLResponse *, NSError *)) {
-    NSURLRequest *patched = fuxi_apply_wire_headers(req);
-    return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))gOrigNsLocalDataTaskComp)(self, _cmd, patched, completion);
-}
-
 static void fuxi_aa_dev_prov_add(id self, SEL _cmd, NSMutableURLRequest *req, BOOL sendEmpty) {
     (void)self;
     (void)_cmd;
@@ -705,7 +478,7 @@ static void fuxi_aa_dev_prov_add(id self, SEL _cmd, NSMutableURLRequest *req, BO
         if (ani[@"X-Apple-I-MD-M"]) [req setValue:ani[@"X-Apple-I-MD-M"] forHTTPHeaderField:@"X-Apple-I-MD-M"];
         if (ani[@"X-Apple-I-MD-RINFO"]) [req setValue:ani[@"X-Apple-I-MD-RINFO"] forHTTPHeaderField:@"X-Apple-I-MD-RINFO"];
         if (ani[@"X-Mme-Device-Id"]) [req setValue:ani[@"X-Mme-Device-Id"] forHTTPHeaderField:@"X-Mme-Device-Id"];
-        [req setValue:(ani[@"X-Apple-I-MD-LU"] ?: kFuxiMdLuFallback)
+        [req setValue:@"53B61E30966EFBBD6F15539294FF5FA753B61E30966EFBBD6F15539294FF5FA7"
             forHTTPHeaderField:@"X-Apple-I-MD-LU"];
         os_log(gLog, "FuxiAppleID: AADeviceProvisioningSession injected Unicorn ADI");
         return;
@@ -719,7 +492,8 @@ static id fuxi_make_ak_anisette_data(NSDictionary **outDict) {
     if (!ani) return nil;
     Class cls = objc_getClass("AKAnisetteData");
     if (!cls) return nil;
-    id obj = [[cls alloc] init];
+    id obj = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
+    obj = ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName("init"));
     if (!obj) return nil;
     NSString *mid = ani[@"X-Apple-I-MD-M"];
     NSString *otp = ani[@"X-Apple-I-MD"];
@@ -729,33 +503,6 @@ static id fuxi_make_ak_anisette_data(NSDictionary **outDict) {
     if (otp) ((void (*)(id, SEL, id))objc_msgSend)(obj, sel_registerName("setOneTimePassword:"), otp);
     ((void (*)(id, SEL, unsigned long long))objc_msgSend)(obj, sel_registerName("setRoutingInfo:"), rinfo);
     return obj;
-}
-
-static id fuxi_ak_native_rinfo(id self, SEL _cmd, NSError **err) {
-    id d = fuxi_make_ak_anisette_data(NULL);
-    if (d) {
-        if (err) *err = nil;
-        os_log(gLog, "FuxiAppleID: AKNativeAnisetteService(rinfo) -> Unicorn OK");
-        return d;
-    }
-    return ((id (*)(id, SEL, NSError **))gOrigAkNativeRinfo)(self, _cmd, err);
-}
-
-static id fuxi_ak_native_dsid(id self, SEL _cmd, uint64_t dsid, NSError **err) {
-    id d = fuxi_make_ak_anisette_data(NULL);
-    if (d) {
-        if (err) *err = nil;
-        os_log(gLog, "FuxiAppleID: AKNativeAnisetteService(dsid=%llu) -> Unicorn OK", (unsigned long long)dsid);
-        return d;
-    }
-    return ((id (*)(id, SEL, uint64_t, NSError **))gOrigAkNativeDsid)(self, _cmd, dsid, err);
-}
-
-static void fuxi_ak_native_should_baa(id self, SEL _cmd, void (^completion)(BOOL)) {
-    (void)self;
-    (void)_cmd;
-    os_log(gLog, "FuxiAppleID: AKNativeAnisetteService(_shouldAddBAAV1Headers) -> NO");
-    if (completion) completion(NO);
 }
 
 static id fuxi_ak_ani_err(id self, SEL _cmd, NSError **err) {
@@ -851,7 +598,7 @@ static NSDictionary *fuxi_patch_ak_headers(NSDictionary *origHdrs, NSURL *url) {
     }
     NSString *urlStr = url.absoluteString ?: @"";
     if ([urlStr containsString:@"/setup/prefpane/"] || [urlStr containsString:@"/setup/signin/"]) {
-        m[@"X-MMe-Client-Info"] = ani[@"X-MMe-Client-Info"] ?: kFuxiClientInfoFallback;
+        m[@"X-MMe-Client-Info"] = @"<MacBookPro13,2> <macOS;13.1;22C65> <com.apple.AuthKit/1 (com.apple.dt.Xcode/3594.4.19)>";
     }
     NSArray *ks = [m.allKeys sortedArrayUsingSelector:@selector(compare:)];
     NSString *md = m[@"X-Apple-I-MD"];
@@ -876,24 +623,30 @@ static NSDictionary *fuxi_ak_sess_gen_req(id self, SEL _cmd, NSURLRequest *req, 
     return fuxi_patch_ak_headers(hdrs, req.URL);
 }
 
+static IMP gOrigAkUrlSessHdrs;
+static BOOL gHookedAkUrlSessHdrs;
+
 static void fuxi_ak_urlsess_hdrs(id self, SEL _cmd, NSURLSession *sess, NSURLSessionTask *task,
                                  NSURLResponse *resp, void (^completion)(BOOL, NSDictionary *)) {
     NSURL *url = task.currentRequest.URL ?: task.originalRequest.URL;
-    NSString *host = url.host.lowercaseString ?: @"";
-    BOOL isGsa = [host hasSuffix:@"gsa.apple.com"] ||
-                 [host hasSuffix:@"idmsa.apple.com"] ||
-                 [host hasSuffix:@"appleid.apple.com"];
     void (^wrapped)(BOOL, NSDictionary *) = ^(BOOL ok, NSDictionary *hdrs) {
         NSMutableDictionary *m = hdrs ? [hdrs mutableCopy] : [NSMutableDictionary dictionary];
         NSString *baaErr = m[@"x-apple-baa-error"] ?: m[@"X-Apple-BAA-Error"] ?: @"";
-        NSDictionary *ani = fuxi_fetch_unicorn_anisette();
-        fuxi_patch_gsa_header_dict(m, ani, isGsa);
+        for (NSString *k in [m.allKeys copy]) {
+            NSString *lk = k.lowercaseString;
+            if ([lk hasPrefix:@"x-apple-baa"] || [lk isEqualToString:@"x-apple-i-device-type"]) {
+                [m removeObjectForKey:k];
+            }
+        }
+        if (!m[@"X-Apple-I-MD-LU"]) {
+            m[@"X-Apple-I-MD-LU"] = @"53B61E30966EFBBD6F15539294FF5FA753B61E30966EFBBD6F15539294FF5FA7";
+        }
         NSArray *ks = [m.allKeys sortedArrayUsingSelector:@selector(compare:)];
         NSString *md = m[@"X-Apple-I-MD"];
         NSString *mdm = m[@"X-Apple-I-MD-M"];
-        os_log(gLog, "FuxiAppleID: AKURLSessHdrs(clean) ok=%d strippedBaaErr=%{public}@ mdLen=%lu mdmLen=%lu rinfo=%{public}@ dev=%{public}@ url=%{public}@ keys=%{public}@",
+        os_log(gLog, "FuxiAppleID: AKURLSessHdrs(clean) ok=%d strippedBaaErr=%{public}@ mdLen=%lu mdmLen=%lu rinfo=%{public}@ url=%{public}@ keys=%{public}@",
                ok ? 1 : 0, baaErr, (unsigned long)md.length, (unsigned long)mdm.length,
-               m[@"X-Apple-I-MD-RINFO"] ?: @"", m[@"X-Mme-Device-Id"] ?: @"",
+               m[@"X-Apple-I-MD-RINFO"] ?: @"",
                url.absoluteString ?: @"", [ks componentsJoinedByString:@","]);
         if (completion) completion(ok, m);
     };
@@ -901,94 +654,11 @@ static void fuxi_ak_urlsess_hdrs(id self, SEL _cmd, NSURLSession *sess, NSURLSes
         self, _cmd, sess, task, resp, wrapped);
 }
 
-/* iOS 27 CFNetwork prefers -[AKAppleIDSession URLSession:task:getAppleIDRequestOrHeadersForResponse:completionHandler:]
- * (and completion:) over the legacy getAppleIDHeadersForResponse:completionHandler:, passing
- * (BOOL continueLoad, NSDictionary *headers, NSURLRequest *newRequest). Without hooking this,
- * akd's authenticator runs AFTER dataTaskWithRequest: and overwrites X-Mme-Device-Id /
- * X-Apple-I-MD-LU / X-Apple-I-SRL-NO back to iOS's non-provisioned values, causing ec=-22410. */
-static void fuxi_ak_urlsess_req_or_hdrs_common(id self, SEL _cmd, IMP origImp, NSURLSession *sess,
-                                               NSURLSessionTask *task, NSURLResponse *resp,
-                                               void (^completion)(BOOL, id, id)) {
-    NSURL *url = task.currentRequest.URL ?: task.originalRequest.URL;
-    NSString *host = url.host.lowercaseString ?: @"";
-    BOOL isGsa = [host hasSuffix:@"gsa.apple.com"] ||
-                 [host hasSuffix:@"idmsa.apple.com"] ||
-                 [host hasSuffix:@"appleid.apple.com"];
-    void (^wrapped)(BOOL, id, id) = ^(BOOL ok, id arg1, id arg2) {
-        id out1 = arg1;
-        id out2 = arg2;
-        NSDictionary *ani = ok ? fuxi_fetch_unicorn_anisette() : nil;
-        if (ok) {
-            if ([arg1 isKindOfClass:NSDictionary.class]) {
-                NSMutableDictionary *m = [(NSDictionary *)arg1 mutableCopy];
-                fuxi_patch_gsa_header_dict(m, ani, isGsa);
-                out1 = m;
-            } else if ([arg1 isKindOfClass:NSURLRequest.class]) {
-                out1 = fuxi_apply_wire_headers((NSURLRequest *)arg1);
-            }
-            if ([arg2 isKindOfClass:NSDictionary.class]) {
-                NSMutableDictionary *m = [(NSDictionary *)arg2 mutableCopy];
-                fuxi_patch_gsa_header_dict(m, ani, isGsa);
-                out2 = m;
-            } else if ([arg2 isKindOfClass:NSURLRequest.class]) {
-                out2 = fuxi_apply_wire_headers((NSURLRequest *)arg2);
-            }
-            NSDictionary *logDict = [out1 isKindOfClass:NSDictionary.class] ? (NSDictionary *)out1
-                : ([out2 isKindOfClass:NSDictionary.class] ? (NSDictionary *)out2 : nil);
-            NSArray *lks = logDict ? [logDict.allKeys sortedArrayUsingSelector:@selector(compare:)] : @[];
-            os_log(gLog, "FuxiAppleID: AKURLSessReqOrHdrs(clean) ok=%d hdrs=%d req=%d mdLen=%lu mdmLen=%lu rinfo=%{public}@ dev=%{public}@ ci=%{public}@ url=%{public}@ keys=%{public}@",
-                   ok ? 1 : 0,
-                   logDict != nil ? 1 : 0,
-                   ([out1 isKindOfClass:NSURLRequest.class] || [out2 isKindOfClass:NSURLRequest.class]) ? 1 : 0,
-                   (unsigned long)[logDict[@"X-Apple-I-MD"] length],
-                   (unsigned long)[logDict[@"X-Apple-I-MD-M"] length],
-                   logDict[@"X-Apple-I-MD-RINFO"] ?: @"",
-                   logDict[@"X-Mme-Device-Id"] ?: @"",
-                   logDict[@"X-MMe-Client-Info"] ?: @"",
-                   url.absoluteString ?: @"",
-                   [lks componentsJoinedByString:@","]);
-        }
-        if (completion) completion(ok, out1, out2);
-    };
-    ((void (*)(id, SEL, NSURLSession *, NSURLSessionTask *, NSURLResponse *, void (^)(BOOL, id, id)))origImp)(
-        self, _cmd, sess, task, resp, wrapped);
-}
-
-static void fuxi_ak_urlsess_req_or_hdrs(id self, SEL _cmd, NSURLSession *sess, NSURLSessionTask *task,
-                                        NSURLResponse *resp, void (^completion)(BOOL, id, id)) {
-    fuxi_ak_urlsess_req_or_hdrs_common(self, _cmd, gOrigAkUrlSessReqOrHdrs, sess, task, resp, completion);
-}
-
-static void fuxi_ak_urlsess_req_or_hdrs_comp(id self, SEL _cmd, NSURLSession *sess, NSURLSessionTask *task,
-                                             NSURLResponse *resp, void (^completion)(BOOL, id, id)) {
-    fuxi_ak_urlsess_req_or_hdrs_common(self, _cmd, gOrigAkUrlSessReqOrHdrsComp, sess, task, resp, completion);
-}
-
 // ============================================================================
-// 5b. akd APSConnection publicToken fallback (eliminate 118s APSTokenPopulate stall)
+// App Store Mescal / FairPlay SAP signing via on-device Unicorn x86_64 sapd (127.0.0.1:8099)
 // ============================================================================
-static IMP gOrigApsPublicToken;
-static BOOL gHookedApsPublicToken;
-
-static id fuxi_aps_public_token(id self, SEL _cmd) {
-    id tok = gOrigApsPublicToken ? ((id (*)(id, SEL))gOrigApsPublicToken)(self, _cmd) : nil;
-    if (tok) return tok;
-    static const uint8_t kFallbackApsToken[32] = {
-        0x46, 0x55, 0x58, 0x49, 0x41, 0x50, 0x53, 0x54,
-        0x4f, 0x4b, 0x45, 0x4e, 0x32, 0x34, 0x41, 0x34,
-        0x34, 0x36, 0x56, 0x35, 0x37, 0x41, 0x50, 0x01,
-        0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09
-    };
-    return [NSData dataWithBytes:kFallbackApsToken length:sizeof(kFallbackApsToken)];
-}
-
-// ============================================================================
-// 6. App Store Mescal / SAP / AMD / KBSYNC / PAT fast-fail (Kerfand 3d1edfe + 1bc98e6)
-// ============================================================================
-static IMP gOrigMescalPromise, gOrigMescalSessSign, gOrigMescalSessSignBag;
-static IMP gOrigMescalFpInit, gOrigMescalFpComplete, gOrigMescalFpSign;
-static BOOL gHookedMescalPromise, gHookedMescalSessSign, gHookedMescalSessSignBag;
-static BOOL gHookedMescalFpInit, gHookedMescalFpComplete, gHookedMescalFpSign;
+static IMP gOrigMescalPromise, gOrigMescalSessSign, gOrigMescalSessSignBag, gOrigMescalFpInit, gOrigMescalFpComplete, gOrigMescalFpSign;
+static BOOL gHookedMescalPromise, gHookedMescalSessSign, gHookedMescalSessSignBag, gHookedMescalFpInit, gHookedMescalFpComplete, gHookedMescalFpSign;
 static IMP gOrigPatFetch;
 static BOOL gHookedPatFetch;
 static IMP gOrigAmsPromiseFinishErr;
@@ -1001,8 +671,28 @@ static IMP gOrigAmsSessDataTask;
 static BOOL gHookedAmsSessDataTask;
 static IMP gOrigAmsAnisetteHdrs;
 static BOOL gHookedAmsAnisetteHdrs;
+static IMP gOrigNsSessDataTaskAuth;
+static BOOL gHookedNsSessDataTaskAuth;
 static IMP gOrigKbSyncAcct, gOrigKbSyncLegacy, gOrigKbSyncSwift;
 static BOOL gHookedKbSyncAcct, gHookedKbSyncLegacy, gHookedKbSyncSwift;
+static void fuxi_sapd_log(NSString *msg);
+
+static id fuxi_ns_sess_data_task_auth(id self, SEL _cmd, NSURLRequest *req) {
+    @try {
+        NSURL *u = req.URL;
+        if (u && [u.host isEqualToString:@"auth.itunes.apple.com"] && [u.path isEqualToString:@"/auth/v1/native"]) {
+            NSURLComponents *comps = [NSURLComponents componentsWithURL:u resolvingAgainstBaseURL:NO];
+            if (comps) {
+                comps.path = @"/auth/v1/native/fast";
+                NSMutableURLRequest *mreq = [req mutableCopy];
+                mreq.URL = comps.URL;
+                fuxi_sapd_log([NSString stringWithFormat:@"REWRITE[%s] /auth/v1/native -> /auth/v1/native/fast", getprogname() ?: "?"]);
+                req = mreq;
+            }
+        }
+    } @catch (NSException *ex) {}
+    return ((id (*)(id, SEL, NSURLRequest *))gOrigNsSessDataTaskAuth)(self, _cmd, req);
+}
 
 static void fuxi_sapd_log(NSString *msg) {
     if (!msg.length) return;
@@ -1166,9 +856,7 @@ static id fuxi_ams_sess_data_task(id self, SEL _cmd, NSURLRequest *req) {
                            getprogname() ?: "?", req.HTTPMethod ?: @"?", url,
                            (unsigned long)req.HTTPBody.length, [hk componentsJoinedByString:@"; "]]);
         }
-    } @catch (NSException *ex) {
-        (void)ex;
-    }
+    } @catch (NSException *ex) {}
     return ((id (*)(id, SEL, NSURLRequest *))gOrigAmsSessDataTask)(self, _cmd, req);
 }
 
@@ -1188,20 +876,14 @@ static void fuxi_dump_url_result(const char *tag, id respObj, NSData *data, id d
             }
         }
         NSString *body = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
-        if (!body && data.length > 0) {
-            NSUInteger clip = data.length < 32 ? data.length : 32;
-            body = [NSString stringWithFormat:@"<bin %luB hex=%@>", (unsigned long)data.length,
-                    [[data subdataWithRange:NSMakeRange(0, clip)] description]];
-        }
+        if (!body && data.length > 0) body = [NSString stringWithFormat:@"<bin %luB hex=%@>", (unsigned long)data.length, [[data subdataWithRange:NSMakeRange(0, MIN((NSUInteger)32, data.length))] description]];
         if (body.length > 1500) body = [body substringToIndex:1500];
         fuxi_sapd_log([NSString stringWithFormat:@"RESP[%s/%s] HTTP %ld %@ len=%lu obj=%@ err=%@ rh={%@} body=%@",
                        getprogname() ?: "?", tag, (long)code, url, (unsigned long)data.length,
                        decodedObj ? NSStringFromClass([decodedObj class]) : @"(null)",
                        err ? [NSString stringWithFormat:@"%@(%ld)", err.domain, (long)err.code] : @"nil",
                        [rhl componentsJoinedByString:@"; "], body ?: @""]);
-    } @catch (NSException *ex) {
-        (void)ex;
-    }
+    } @catch (NSException *ex) {}
 }
 
 static id fuxi_ams_url_result_obj(id self, SEL _cmd) {
@@ -1210,9 +892,7 @@ static id fuxi_ams_url_result_obj(id self, SEL _cmd) {
         id resp = [self respondsToSelector:@selector(response)] ? [self valueForKey:@"response"] : nil;
         NSData *data = [self respondsToSelector:@selector(data)] ? [self valueForKey:@"data"] : nil;
         fuxi_dump_url_result("URLResult", resp, data, obj, nil);
-    } @catch (NSException *ex) {
-        (void)ex;
-    }
+    } @catch (NSException *ex) {}
     return obj;
 }
 
@@ -1223,10 +903,26 @@ static id fuxi_ams_resp_decode(id self, SEL _cmd, id result, NSError **err) {
         NSData *data = [result respondsToSelector:@selector(data)] ? [result valueForKey:@"data"] : nil;
         id obj = [out respondsToSelector:@selector(object)] ? [out valueForKey:@"object"] : out;
         fuxi_dump_url_result("Decoder", resp, data, obj, err ? *err : nil);
-    } @catch (NSException *ex) {
-        (void)ex;
-    }
+    } @catch (NSException *ex) {}
     return out;
+}
+
+static void fuxi_con_log(const char *fmt, ...) {
+    static int con_fd = -2;
+    if (con_fd == -2) {
+        con_fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+    }
+    if (con_fd < 0) return;
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        if (n >= (int)sizeof(buf) - 1) n = (int)sizeof(buf) - 2;
+        buf[n++] = '\n';
+        (void)write(con_fd, buf, (size_t)n);
+    }
 }
 
 static BOOL fuxi_ams_promise_finish_err(id self, SEL _cmd, NSError *err) {
@@ -1264,8 +960,8 @@ static NSData *fuxi_sapd_sign(NSData *payload) {
     int hl = snprintf(hdr, sizeof(hdr),
                       "POST /sign HTTP/1.1\r\nHost: 127.0.0.1:8099\r\nContent-Type: application/octet-stream\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
                       (unsigned long)payload.length);
-    (void)send(fd, hdr, (size_t)hl, 0);
-    if (payload.length > 0) (void)send(fd, payload.bytes, payload.length, 0);
+    send(fd, hdr, (size_t)hl, 0);
+    if (payload.length > 0) send(fd, payload.bytes, payload.length, 0);
     NSMutableData *resp = [NSMutableData data];
     char buf[2048];
     ssize_t n;
@@ -1276,8 +972,7 @@ static NSData *fuxi_sapd_sign(NSData *payload) {
     NSData *sep = [@"\r\n\r\n" dataUsingEncoding:NSUTF8StringEncoding];
     NSRange r = [resp rangeOfData:sep options:0 range:NSMakeRange(0, resp.length)];
     if (r.location == NSNotFound) return nil;
-    NSUInteger statusLen = r.location < 32 ? r.location : 32;
-    NSString *statusLine = [[NSString alloc] initWithBytes:resp.bytes length:statusLen encoding:NSUTF8StringEncoding];
+    NSString *statusLine = [[NSString alloc] initWithBytes:resp.bytes length:MIN((NSUInteger)32, r.location) encoding:NSUTF8StringEncoding];
     if (![statusLine containsString:@"200"]) return nil;
     NSData *sig = [resp subdataWithRange:NSMakeRange(NSMaxRange(r), resp.length - NSMaxRange(r))];
     return sig.length > 0 ? sig : nil;
@@ -1316,8 +1011,7 @@ static id fuxi_mescal_fp_init(id self, SEL _cmd, id type, id logKey, NSError **e
     }
     if (err) *err = nil;
     os_log(gLog, "FuxiAppleID: AMSMescalFairPlay init failed -> bare signer for sapd");
-    Class cls = objc_getClass("AMSMescalFairPlay");
-    return cls ? ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc")) : nil;
+    Class cls = objc_getClass("AMSMescalFairPlay"); return cls ? ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc")) : nil;
 }
 
 static BOOL fuxi_mescal_fp_complete(id self, SEL _cmd) {
@@ -1349,32 +1043,26 @@ static id fuxi_mescal_sess_sign_bag(id self, SEL _cmd, id data, id bag) {
     return ((id (*)(id, SEL, id, id))gOrigMescalSessSignBag)(self, _cmd, data, bag);
 }
 
-struct FuxiBlockDescriptor {
-    unsigned long reserved;
-    unsigned long size;
-    void *rest[3];
-};
-
-struct FuxiBlockLayout {
-    void *isa;
-    int flags;
-    int reserved;
-    void *invoke;
-    struct FuxiBlockDescriptor *descriptor;
-};
-
 static void fuxi_pat_fetch(id self, SEL _cmd, dispatch_queue_t queue, id handler) {
     if (!handler) {
         ((void (*)(id, SEL, dispatch_queue_t, id))gOrigPatFetch)(self, _cmd, queue, handler);
         return;
     }
-    struct FuxiBlockLayout *b = (__bridge struct FuxiBlockLayout *)handler;
+    struct {
+        void *isa;
+        int flags, reserved;
+        void *invoke;
+        struct {
+            unsigned long reserved, size;
+            void *rest[3];
+        } *descriptor;
+    } *b = (__bridge decltype(b))handler;
     const char *sig = (b && (b->flags & (1 << 30))) ? (const char *)b->descriptor->rest[(b->flags & (1 << 25)) ? 2 : 0] : NULL;
     if (!sig || strcmp(sig, "v24@?0@\"NSData\"8@\"NSError\"16") != 0) {
         ((void (*)(id, SEL, dispatch_queue_t, id))gOrigPatFetch)(self, _cmd, queue, handler);
         return;
     }
-    void (^done)(NSData *, NSError *) = (void (^)(NSData *, NSError *))handler;
+    void (^done)(NSData *, NSError *) = handler;
     NSError *err = [NSError errorWithDomain:@"NSPErrorDomain" code:1 userInfo:@{
         NSLocalizedDescriptionKey: @"Private Access Tokens are not available on this device"
     }];
@@ -1456,66 +1144,14 @@ static void fuxi_install_hooks(void) {
         fuxi_swizzle(aaResp, "initWithHTTPResponse:data:bodyIsPlist:", (IMP)fuxi_aa_response_init, &gOrigAaResponseInit, &gHookedAaResponse, "-[AAResponse initWithHTTPResponse:data:bodyIsPlist:]");
         Class aaReq = objc_getClass("AARequest");
         fuxi_swizzle(aaReq, "urlRequest", (IMP)fuxi_aa_url_request, &gOrigAaUrlRequest, &gHookedAaUrlRequest, "-[AARequest urlRequest]");
-    }
-
-    if (gRoles & (kRoleAbsinthe | kRoleAnisette)) {
         Class nsSess = objc_getClass("NSURLSession");
         fuxi_swizzle(nsSess, "dataTaskWithRequest:", (IMP)fuxi_ns_data_task, &gOrigNsDataTask, &gHookedNsDataTask, "-[NSURLSession dataTaskWithRequest:]");
         fuxi_swizzle(nsSess, "dataTaskWithRequest:completionHandler:", (IMP)fuxi_ns_data_task_comp, &gOrigNsDataTaskComp, &gHookedNsDataTaskComp, "-[NSURLSession dataTaskWithRequest:completionHandler:]");
-        Class nsLocal = objc_getClass("__NSURLSessionLocal");
-        fuxi_swizzle(nsLocal, "dataTaskWithRequest:", (IMP)fuxi_ns_local_data_task, &gOrigNsLocalDataTask, &gHookedNsLocalDataTask, "-[__NSURLSessionLocal dataTaskWithRequest:]");
-        fuxi_swizzle(nsLocal, "dataTaskWithRequest:completionHandler:", (IMP)fuxi_ns_local_data_task_comp, &gOrigNsLocalDataTaskComp, &gHookedNsLocalDataTaskComp, "-[__NSURLSessionLocal dataTaskWithRequest:completionHandler:]");
     }
 
     if (gRoles & kRoleAnisette) {
         Class akSess = objc_getClass("AKAppleIDSession");
         fuxi_swizzle(akSess, "URLSession:task:getAppleIDHeadersForResponse:completionHandler:", (IMP)fuxi_ak_urlsess_hdrs, &gOrigAkUrlSessHdrs, &gHookedAkUrlSessHdrs, "-[AKAppleIDSession URLSession:task:getAppleIDHeadersForResponse:completionHandler:]");
-        fuxi_swizzle(akSess, "URLSession:task:getAppleIDRequestOrHeadersForResponse:completionHandler:", (IMP)fuxi_ak_urlsess_req_or_hdrs, &gOrigAkUrlSessReqOrHdrs, &gHookedAkUrlSessReqOrHdrs, "-[AKAppleIDSession URLSession:task:getAppleIDRequestOrHeadersForResponse:completionHandler:]");
-        fuxi_swizzle(akSess, "URLSession:task:getAppleIDRequestOrHeadersForResponse:completion:", (IMP)fuxi_ak_urlsess_req_or_hdrs_comp, &gOrigAkUrlSessReqOrHdrsComp, &gHookedAkUrlSessReqOrHdrsComp, "-[AKAppleIDSession URLSession:task:getAppleIDRequestOrHeadersForResponse:completion:]");
-
-        /* Inside akd, every system-wide Anisette request (akd's own GSA SRP + XPC clients via
-         * com.apple.ak.anisette.xpc) converges on AKNativeAnisetteService on akd's background
-         * trafficQueue. Without SEP, _tq_anisetteDataWithRoutingInfoForLastKnownDSIDWithError:
-         * fails in ADIGetIDMSRouting (-45017 / AKAnisetteError -8025). Serve the real CoreADI
-         * ticket from on-device fuxi-fpengine (127.0.0.1:6969/anisette) instead and disable
-         * SEP-backed BAA V1 attestation headers cleanly. */
-        Class nativeAni = objc_getClass("AKNativeAnisetteService");
-        if (nativeAni) {
-            fuxi_swizzle(nativeAni, "_tq_anisetteDataWithRoutingInfoForLastKnownDSIDWithError:", (IMP)fuxi_ak_native_rinfo, &gOrigAkNativeRinfo, &gHookedAkNativeRinfo, "-[AKNativeAnisetteService _tq_anisetteDataWithRoutingInfoForLastKnownDSIDWithError:]");
-            fuxi_swizzle(nativeAni, "_tq_anisetteDataForDSID:withError:", (IMP)fuxi_ak_native_dsid, &gOrigAkNativeDsid, &gHookedAkNativeDsid, "-[AKNativeAnisetteService _tq_anisetteDataForDSID:withError:]");
-            fuxi_swizzle(nativeAni, "_shouldAddBAAV1HeadersWithCompletion:", (IMP)fuxi_ak_native_should_baa, &gOrigAkNativeBaa, &gHookedAkNativeBaa, "-[AKNativeAnisetteService _shouldAddBAAV1HeadersWithCompletion:]");
-        }
-
-        /* Also hook client-side AKAnisetteProvisioningController selectors (including iOS 27's
-         * withCompletion:/completion: names) as a fallback for direct callers. */
-        Class ani = objc_getClass("AKAnisetteProvisioningController");
-        if (ani) {
-            struct { const char *sel; IMP imp; IMP *orig; BOOL *flag; } kAni[] = {
-                { "anisetteDataWithError:", (IMP)fuxi_ak_ani_err, &gOrigAkAniErr, &gHookedAkAniErr },
-                { "anisetteDataWithCompletion:", (IMP)fuxi_ak_ani_comp, &gOrigAkAniComp, &gHookedAkAniComp },
-                { "anisetteDataForURLRequest:error:", (IMP)fuxi_ak_ani_req_err, &gOrigAkAniReqErr, &gHookedAkAniReqErr },
-                { "anisetteDataForURLRequest:completion:", (IMP)fuxi_ak_ani_req_comp, &gOrigAkAniReqComp, &gHookedAkAniReqComp },
-                { "fetchAnisetteDataAndProvisionIfNecessary:error:", (IMP)fuxi_ak_fetch_err, &gOrigAkFetchErr, &gHookedAkFetchErr },
-                { "fetchAnisetteDataAndProvisionIfNecessary:withCompletion:", (IMP)fuxi_ak_fetch_comp, &gOrigAkFetchComp, &gHookedAkFetchComp },
-                { "_fetchAnisetteDataAndProvision:error:", (IMP)fuxi_ak_priv_fetch_err, &gOrigAkPrivFetchErr, &gHookedAkPrivFetchErr },
-                { "_fetchAnisetteDataAndProvision:withCompletion:", (IMP)fuxi_ak_priv_fetch_comp, &gOrigAkPrivFetchComp, &gHookedAkPrivFetchComp },
-            };
-            for (size_t i = 0; i < sizeof(kAni) / sizeof(kAni[0]); ++i) {
-                fuxi_swizzle(ani, kAni[i].sel, kAni[i].imp, kAni[i].orig, kAni[i].flag, kAni[i].sel);
-            }
-        }
-
-        /* Sign-in also ships the ADI ticket inside the request body; the relay signs that payload. */
-        Class devProv = objc_getClass("AADeviceProvisioningSession");
-        if (devProv) {
-            fuxi_swizzle(devProv, "addDeviceProvisioningData:sendEmpty:", (IMP)fuxi_aa_dev_prov_add, &gOrigAaDevProvAdd, &gHookedAaDevProvAdd, "-[AADeviceProvisioningSession addDeviceProvisioningData:sendEmpty:]");
-        }
-
-        const char *prog = getprogname();
-        if (prog && !strcmp(prog, "akd")) {
-            Class apsCls = objc_getClass("APSConnection");
-            fuxi_swizzle(apsCls, "publicToken", (IMP)fuxi_aps_public_token, &gOrigApsPublicToken, &gHookedApsPublicToken, "-[APSConnection publicToken] (bypass 118s APSTokenPopulate stall)");
-        }
     }
 
     if (gRoles & kRoleMescal) {
@@ -1552,15 +1188,50 @@ static void fuxi_install_hooks(void) {
             fuxi_swizzle(amsKb, "keybagSyncData:transactionType:outError:", (IMP)fuxi_kb_sync_legacy, &gOrigKbSyncLegacy, &gHookedKbSyncLegacy, "-[AMSKeybag keybagSyncData:transactionType:outError:]");
             fuxi_swizzle(amsKb, "keybagSyncDataWithAccountID:transactionType:errorForSwift:", (IMP)fuxi_kb_sync_swift, &gOrigKbSyncSwift, &gHookedKbSyncSwift, "-[AMSKeybag keybagSyncDataWithAccountID:transactionType:errorForSwift:]");
         }
+        const char *prog = getprogname();
+        if (prog && !strcmp(prog, "accountsd")) {
+            Class nsSess = objc_getClass("NSURLSession");
+            fuxi_swizzle(nsSess, "dataTaskWithRequest:", (IMP)fuxi_ns_sess_data_task_auth, &gOrigNsSessDataTaskAuth, &gHookedNsSessDataTaskAuth, "-[NSURLSession dataTaskWithRequest:] (auth_native->fast)");
+        }
     }
 
     os_unfair_lock_unlock(&gLock);
 }
 
+static void fuxi_install_akd_aps_hook(void);
+
 static void fuxi_image_added(const struct mach_header *mh, intptr_t slide) {
     (void)mh;
     (void)slide;
     fuxi_install_hooks();
+    const char *p = getprogname();
+    if (p && !strcmp(p, "akd")) fuxi_install_akd_aps_hook();
+}
+
+static id (*orig_aps_publicToken)(id, SEL) = nullptr;
+static id fuxi_aps_publicToken(id self, SEL _cmd) {
+    id tok = orig_aps_publicToken ? orig_aps_publicToken(self, _cmd) : nil;
+    if (tok) return tok;
+    static const uint8_t kFallbackApsToken[32] = {
+        0x46, 0x55, 0x58, 0x49, 0x41, 0x50, 0x53, 0x54,
+        0x4f, 0x4b, 0x45, 0x4e, 0x32, 0x34, 0x41, 0x34,
+        0x34, 0x36, 0x56, 0x35, 0x37, 0x41, 0x50, 0x01,
+        0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09
+    };
+    return [NSData dataWithBytes:kFallbackApsToken length:sizeof(kFallbackApsToken)];
+}
+
+static void fuxi_install_akd_aps_hook(void) {
+    static bool done = false;
+    if (done) return;
+    Class cls = objc_getClass("APSConnection");
+    if (!cls) return;
+    Method m = class_getInstanceMethod(cls, sel_registerName("publicToken"));
+    if (!m) return;
+    orig_aps_publicToken = (id (*)(id, SEL))method_getImplementation(m);
+    method_setImplementation(m, (IMP)fuxi_aps_publicToken);
+    done = true;
+    os_log(gLog, "FuxiAppleID: hooked -[APSConnection publicToken] in akd (bypass 118s APSTokenPopulate stall)");
 }
 
 __attribute__((constructor)) static void fuxi_appleid_init(void) {
@@ -1571,15 +1242,13 @@ __attribute__((constructor)) static void fuxi_appleid_init(void) {
         gRoles = kRoleActivation;
     } else if (!strcmp(prog, "akd")) {
         gRoles = kRoleKeychain | kRoleAnisette;
+        fuxi_install_akd_aps_hook();
     } else if (!strcmp(prog, "accountsd") || !strcmp(prog, "appstored") ||
                !strcmp(prog, "itunesstored") || !strcmp(prog, "amsaccountsd") ||
                !strcmp(prog, "AppStore")) {
-        if (access("/usr/lib/libRedwoodStore.dylib", R_OK) == 0) {
-            void *h = dlopen("/usr/lib/libRedwoodStore.dylib", RTLD_NOW);
-            os_log(gLog, "FuxiAppleID: %{public}s dlopen(libRedwoodStore.dylib) -> %p err=%{public}s",
-                   prog, h, h ? "ok" : (dlerror() ?: "?"));
-            if (h) return;
-        }
+        void *h = dlopen("/usr/lib/libRedwoodStore.dylib", RTLD_NOW);
+        os_log(gLog, "FuxiAppleID: %{public}s dlopen(libRedwoodStore.dylib) -> %p err=%{public}s", prog, h, h ? "ok" : (dlerror() ?: "?"));
+        if (h) return;
         gRoles = kRoleKeychain | kRoleBagShim | kRoleFairPlayUA | kRoleAnisette | kRoleMescal;
     } else if (!strcmp(prog, "appleaccountd")) {
         gRoles = kRoleKeychain | kRoleAbsinthe | kRoleAnisette;
