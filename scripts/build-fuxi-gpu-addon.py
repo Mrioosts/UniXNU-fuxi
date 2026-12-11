@@ -1075,7 +1075,7 @@ def main():
     system_executables = {}
     with tempfile.TemporaryDirectory(prefix='fuxi-gpu-addon-', dir=out_addon.parent) as td:
         work = Path(td)
-        need_launchd = args.target != 'macos27' and (args.wifi or args.bluetooth)
+        need_launchd = args.target != 'macos27' and (args.wifi or args.bluetooth or args.camera)
         need_bt_audio = args.target != 'macos27' and args.audio
         need_appsync = args.target != 'macos27' and args.appsync
         plist_path = ((args.os_launchd_plist.expanduser().resolve() if args.os_launchd_plist else (work / 'os-launchd.plist'))
@@ -1203,9 +1203,15 @@ def main():
             if wifi_report.get('firmware_prefix'):
                 extra += [wifi_report['firmware_prefix'], str(wifi_dir / 'firmware')]
             if args.target != 'macos27':
+                # CoreImage inside cameracaptured (PrewarmThreadSafeSBPs -> PortraitFilters) compiles CIKL
+                # fallback kernels on CI::MetalContext when NBFunction lacks full AIR return/arg reflection,
+                # hitting CI::MetalContext::vtable[+0x278] == return 0 and crashing at CoreImage+0x1a82c
+                # (FAR 0x28). Setting CI_ENABLE_METAL_GPU=0 for com.apple.cameracaptured routes CoreImage
+                # onto CI::SWContext (CPU) while leaving Metal GPU enabled for backboardd/Camera.app preview.
+                launchd_job_env = {'com.apple.cameracaptured': {'CI_ENABLE_METAL_GPU': '0'}} if args.camera else None
                 wifi_cache_report = mod.merge_launchd_cache(
                     plist_path, wifi_dir / 'daemons', wifi_dir / 'xpc/launchd.plist',
-                    None, bt_job_overrides,
+                    launchd_job_env, bt_job_overrides,
                 )
                 wifi_cache_report.update(mod.sign_launchd_cache(wifi_dir / 'xpc/launchd.plist'))
                 extra += ['xpc', str(wifi_dir / 'xpc')]
@@ -1222,11 +1228,12 @@ def main():
                 check=True,
             )
             candidate_addon = combined_addon
-        elif args.target != 'macos27' and bt_job_overrides:
+        elif args.target != 'macos27' and (bt_job_overrides or args.camera):
             empty_daemons = work / 'empty-daemons'
             empty_daemons.mkdir(exist_ok=True)
             bt_xpc = work / 'bt-xpc/launchd.plist'
-            wifi_cache_report = mod.merge_launchd_cache(plist_path, empty_daemons, bt_xpc, None, bt_job_overrides)
+            launchd_job_env = {'com.apple.cameracaptured': {'CI_ENABLE_METAL_GPU': '0'}} if args.camera else None
+            wifi_cache_report = mod.merge_launchd_cache(plist_path, empty_daemons, bt_xpc, launchd_job_env, bt_job_overrides)
             wifi_cache_report.update(mod.sign_launchd_cache(bt_xpc))
             bt_cache_addon = work / 'gpuaddon-bt-cache.bin'
             subprocess.run(

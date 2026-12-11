@@ -197,6 +197,7 @@ typedef struct {
     double minFps;
     double maxFps;
     double maxAllowedFps;
+    bool multiOutputEnabled;
     uint64_t framesSent;
     CFTypeRef portType;          /* CFStringRef */
     CFTypeRef supportedProps;    /* CFDictionaryRef */
@@ -311,9 +312,12 @@ static NSDictionary *fuxi_make_format_entry(const FuxiStreamFormatSpec *spec) {
         @"VideoIsBinned": spec->binned ? @YES : @NO,
         @"VideoBinningFactorHorizontal": spec->binned ? @2 : @1,
         @"VideoBinningFactorVertical": spec->binned ? @2 : @1,
-        @"VideoMaxWidth": @(spec->sensorW),
-        @"VideoMaxHeight": @(spec->sensorH),
+        @"SensorWidth": @(spec->sensorW),
+        @"SensorHeight": @(spec->sensorH),
         @"SensorHDRMode": @0,
+        @"QuadraBinningFactor": @0,
+        @"SubBandSplitEnabled": @NO,
+        @"FocusPixelDataSupported": (spec->afSystem == 2) ? @YES : @NO,
         @"AutoFocusSystem": @(spec->afSystem),
         @"SIFREnabled": spec->sifr ? @YES : @NO,
         @"OptimizedForMidFrameSynchronization": @NO,
@@ -352,7 +356,11 @@ static NSDictionary *fuxi_stream_supported_properties(void) {
         @"BufferPoolsByOutput": fuxi_prop_desc(@"Collection", @"ReadWrite"),
         @"StillImageCaptureNow": fuxi_prop_desc(@"Collection", @"WriteOnly"),
         @"StillImageBufferQueue": fuxi_prop_desc(@"BufferQueue", @"ReadWrite"),
-        @"MultipleOutputSupportEnabled": fuxi_prop_desc(@"Boolean", @"ReadOnly"),
+        @"MultipleOutputSupportEnabled": fuxi_prop_desc(@"Boolean", @"ReadWrite"),
+        @"FocalLength": fuxi_prop_desc(@"Number", @"ReadOnly"),
+        @"LensFNumber": fuxi_prop_desc(@"Number", @"ReadOnly"),
+        @"WhiteBalanceGain": fuxi_prop_desc(@"Collection", @"ReadOnly"),
+        @"SupportedColorSpaces": fuxi_prop_desc(@"Collection", @"ReadOnly"),
         @"ClientPriority": fuxi_prop_desc(@"Number", @"ReadWrite"),
         @"Clock": fuxi_prop_desc(@"Clock", @"ReadOnly"),
     };
@@ -625,7 +633,15 @@ static OSStatus fuxi_stream_copy_property(FuxiBaseObjectRef obj, CFStringRef key
     } else if ([k isEqualToString:@"ModuleInfo"]) {
         val = st->moduleInfo ? CFRetain(st->moduleInfo) : NULL;
     } else if ([k isEqualToString:@"SensorID"]) {
-        val = CFBridgingRetain(st->isFront ? @0x0855 : @0x0989);
+        val = CFBridgingRetain(st->isFront ? @0x0914 : @0x0904);
+    } else if ([k isEqualToString:@"FocalLength"]) {
+        val = CFBridgingRetain(st->isFront ? @(2.22f) : @(4.25f));
+    } else if ([k isEqualToString:@"LensFNumber"]) {
+        val = CFBridgingRetain(st->isFront ? @(1.9f) : @(1.6f));
+    } else if ([k isEqualToString:@"WhiteBalanceGain"]) {
+        val = CFBridgingRetain(@{ @"Red": @1.0f, @"Green": @1.0f, @"Blue": @1.0f });
+    } else if ([k isEqualToString:@"SupportedColorSpaces"]) {
+        val = CFBridgingRetain(@[ @0, @1 ]);
     } else if ([k isEqualToString:@"VideoOutputsEnabled"]) {
         val = st->outputsEnabled ? CFRetain(st->outputsEnabled) : CFBridgingRetain(@{});
     } else if ([k isEqualToString:@"VideoOutputConfigurations"]) {
@@ -637,7 +653,7 @@ static OSStatus fuxi_stream_copy_property(FuxiBaseObjectRef obj, CFStringRef key
     } else if ([k isEqualToString:@"StillImageBufferQueue"]) {
         val = st->stillBufferQueue ? CFRetain(st->stillBufferQueue) : NULL;
     } else if ([k isEqualToString:@"MultipleOutputSupportEnabled"]) {
-        val = CFRetain(kCFBooleanTrue);
+        val = CFRetain(st->multiOutputEnabled ? kCFBooleanTrue : kCFBooleanFalse);
     } else if ([k isEqualToString:@"Clock"]) {
         val = CFRetain(CMClockGetHostTimeClock());
     } else if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {
@@ -713,6 +729,10 @@ static OSStatus fuxi_stream_set_property(FuxiBaseObjectRef obj, CFStringRef key,
         fuxi_cf_replace(&st->stillBufferQueue, value);
     } else if ([k isEqualToString:@"StillImageCaptureNow"]) {
         triggerStill = true;
+    } else if ([k isEqualToString:@"MultipleOutputSupportEnabled"]) {
+        if (value && [(__bridge id)value respondsToSelector:@selector(boolValue)]) {
+            st->multiOutputEnabled = [(__bridge id)value boolValue];
+        }
     } else {
         if (!st->extraProps) {
             st->extraProps = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
@@ -850,6 +870,7 @@ static OSStatus fuxi_create_stream(CFAllocatorRef allocator, bool isFront, FuxiB
     st->minFps = 15.0;
     st->maxFps = 30.0;
     st->maxAllowedFps = 30.0;
+    st->multiOutputEnabled = true;
     st->portType = CFRetain(isFront ? CFSTR("PortTypeFrontSuperWide") : CFSTR("PortTypeBack"));
     st->supportedProps = CFBridgingRetain(fuxi_stream_supported_properties());
 
@@ -862,9 +883,14 @@ static OSStatus fuxi_create_stream(CFAllocatorRef allocator, bool isFront, FuxiB
         if (entry) [fmts addObject:entry];
     }
     st->supportedFormats = CFBridgingRetain([fmts copy]);
+    /* Exact V57AP (iPhone 17, 24A446) CMCapture.framework/V57/CameraSetup.plist DefaultSensorIDs:
+     *   PortTypeBack           -> 0x0904
+     *   PortTypeFrontSuperWide -> 0x0914
+     * CMCaptureDevice.framework (.54.dylddata 0x269504cd8) reads lowercase @"sensorID" inside ModuleInfo. */
     st->moduleInfo = CFBridgingRetain(@{
         @"ModuleManufacturer": @"Fuxi",
-        @"SensorID": isFront ? @0x0855 : @0x0989,
+        @"sensorID": isFront ? @0x0914 : @0x0904,
+        @"SensorID": isFront ? @0x0914 : @0x0904,
         @"SensorWidth": isFront ? @4896 : @4224,
         @"SensorHeight": isFront ? @4896 : @3024,
     });
