@@ -274,7 +274,7 @@ static const FuxiStreamFormatSpec kFuxiFrontFormats[] = {
     /* Video-Binned-SIFR-60 */       { 1392, 2448,    0,    0,  60, 1, 1, 2, 2 },
 };
 
-static NSDictionary *fuxi_make_format_entry(const FuxiStreamFormatSpec *spec) {
+static NSDictionary *fuxi_make_format_entry(const FuxiStreamFormatSpec *spec, bool isFront) {
     const int32_t outW = (spec->fesW > 0) ? spec->fesW : spec->sensorW;
     const int32_t outH = (spec->fesH > 0) ? spec->fesH : spec->sensorH;
     CMVideoFormatDescriptionRef desc = NULL;
@@ -286,6 +286,9 @@ static NSDictionary *fuxi_make_format_entry(const FuxiStreamFormatSpec *spec) {
         @(FUXI_PIXFMT_420V),
         @(FUXI_PIXFMT_X420),
         @(FUXI_PIXFMT_XF20),
+        @(FUXI_PIXFMT_X422),
+        @(FUXI_PIXFMT_L008),
+        @(FUXI_PIXFMT_JSPP),
         @(FUXI_PIXFMT_BGRA),
     ];
     NSDictionary *outCaps = @{
@@ -308,6 +311,11 @@ static NSDictionary *fuxi_make_format_entry(const FuxiStreamFormatSpec *spec) {
         @"Experimental": @NO,
         @"VideoMinFrameRate": @1.0,
         @"VideoMaxFrameRate": @((double)spec->maxFps),
+        @"VideoFieldOfView": isFront ? @112.0 : @77.0,
+        @"VideoMinIntegrationTime": @0.00001,
+        @"VideoMaxIntegrationTime": @1.0,
+        @"ISOBase": @50.0,
+        @"DefaultAEMaxGain": @16.0,
         @"VideoScaleFactor": @1.0,
         @"VideoIsBinned": spec->binned ? @YES : @NO,
         @"VideoBinningFactorHorizontal": spec->binned ? @2 : @1,
@@ -879,7 +887,7 @@ static OSStatus fuxi_create_stream(CFAllocatorRef allocator, bool isFront, FuxiB
                                  : (sizeof(kFuxiBackFormats) / sizeof(kFuxiBackFormats[0]));
     NSMutableArray *fmts = [NSMutableArray arrayWithCapacity:count];
     for (size_t i = 0; i < count; ++i) {
-        NSDictionary *entry = fuxi_make_format_entry(&table[i]);
+        NSDictionary *entry = fuxi_make_format_entry(&table[i], isFront);
         if (entry) [fmts addObject:entry];
     }
     st->supportedFormats = CFBridgingRetain([fmts copy]);

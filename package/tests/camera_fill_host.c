@@ -125,13 +125,14 @@ static void test_bgra_fill(int is_front, uint32_t expect_px) {
 
 static void test_nv12_10bit_fill(uint32_t pixfmt, int is_front, uint16_t expect_y) {
     const uint32_t w = 32, h = 24;
+    const uint32_t uv_h = (pixfmt == FUXI_PIXFMT_X422) ? h : (h / 2);
     const size_t y_stride = 80;  /* 40 uint16 > 32 */
     const size_t uv_stride = 80;
     uint8_t *y = calloc(h, y_stride);
-    uint8_t *uv = calloc(h / 2, uv_stride);
+    uint8_t *uv = calloc(uv_h, uv_stride);
     assert(y && uv);
     memset(y, 0x5A, h * y_stride);
-    memset(uv, 0x5A, (h / 2) * uv_stride);
+    memset(uv, 0x5A, uv_h * uv_stride);
 
     assert(fuxi_camera_is_10bit_biplanar(pixfmt) == 1);
     fuxi_camera_fill_nv12_10bit(y, y_stride, uv, uv_stride, w, h, pixfmt, is_front);
@@ -144,7 +145,7 @@ static void test_nv12_10bit_fill(uint32_t pixfmt, int is_front, uint16_t expect_
             assert(y[r * y_stride + b] == 0x5A);
         }
     }
-    for (uint32_t r = 0; r < h / 2; ++r) {
+    for (uint32_t r = 0; r < uv_h; ++r) {
         const uint16_t *row = (const uint16_t *)(uv + r * uv_stride);
         for (uint32_t c = 0; c < w; ++c) {
             assert(row[c] == 0x8000u);
@@ -167,8 +168,10 @@ int main(void) {
     test_nv12_10bit_fill(FUXI_PIXFMT_X420, 0, 0x1000u);
     test_nv12_10bit_fill(FUXI_PIXFMT_XF20, 1, 0xFFC0u);
     test_nv12_10bit_fill(FUXI_PIXFMT_XF20, 0, 0x0000u);
+    test_nv12_10bit_fill(FUXI_PIXFMT_X422, 1, 0xEB00u);
+    test_nv12_10bit_fill(FUXI_PIXFMT_X422, 0, 0x1000u);
     test_bgra_fill(1, 0xFFFFFFFFu);
     test_bgra_fill(0, 0xFF000000u);
-    printf("PASS: camera_fill_host (NV12 8/10-bit 420f/420v/x420/xf20 + BGRA + 24A446 vtable offsets)\n");
+    printf("PASS: camera_fill_host (NV12/422 8/10-bit 420f/420v/x420/xf20/x422 + BGRA + 24A446 vtable offsets)\n");
     return 0;
 }

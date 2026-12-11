@@ -28,3 +28,4 @@ fuxi-vmm-present-proc-filter.patch
 fuxi-appleid-compat-inject.patch
 fuxi-virtual-timebase-24m.patch
 fuxi-camera-hal-mount.patch
+fuxi-union-root-fsid.patch

@@ -15,15 +15,18 @@ enum {
     FUXI_PIXFMT_420V = 0x34323076u, /* '420v' kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange */
     FUXI_PIXFMT_X420 = 0x78343230u, /* 'x420' kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange */
     FUXI_PIXFMT_XF20 = 0x78663230u, /* 'xf20' kCVPixelFormatType_420YpCbCr10BiPlanarFullRange */
+    FUXI_PIXFMT_X422 = 0x78343232u, /* 'x422' kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange */
+    FUXI_PIXFMT_L008 = 0x4c303038u, /* 'L008' kCVPixelFormatType_OneComponent8 */
+    FUXI_PIXFMT_JSPP = 0x6a737070u, /* 'jspp' packed JPEG/still metadata format */
     FUXI_PIXFMT_BGRA = 0x42475241u, /* 'BGRA' kCVPixelFormatType_32BGRA */
 };
 
 static inline int fuxi_camera_is_10bit_biplanar(uint32_t pixfmt) {
-    return (pixfmt == FUXI_PIXFMT_X420 || pixfmt == FUXI_PIXFMT_XF20);
+    return (pixfmt == FUXI_PIXFMT_X420 || pixfmt == FUXI_PIXFMT_XF20 || pixfmt == FUXI_PIXFMT_X422);
 }
 
 static inline uint16_t fuxi_camera_luma10_for_role(uint32_t pixfmt, int is_front) {
-    if (pixfmt == FUXI_PIXFMT_X420) {
+    if (pixfmt == FUXI_PIXFMT_X420 || pixfmt == FUXI_PIXFMT_X422) {
         /* 10-bit video range in MSB-aligned 16-bit container: white=940<<6=0xEB00, black=64<<6=0x1000 */
         return is_front ? 0xEB00u : 0x1000u;
     }
@@ -45,7 +48,7 @@ static inline void fuxi_camera_fill_nv12_10bit(uint8_t *y_plane, size_t y_stride
             }
         }
     }
-    const uint32_t uv_h = (height + 1u) / 2u;
+    const uint32_t uv_h = (pixfmt == FUXI_PIXFMT_X422) ? height : ((height + 1u) / 2u);
     const uint32_t uv_samples = (width + 1u) & ~1u;
     if (uv_plane && uv_stride >= (size_t)uv_samples * 2u) {
         for (uint32_t row = 0; row < uv_h; ++row) {

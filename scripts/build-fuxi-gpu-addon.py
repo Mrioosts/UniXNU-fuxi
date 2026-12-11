@@ -832,7 +832,25 @@ static void *fuxiAodReport(void *unused) {
     }
     return NULL;
 }
+static void (*fuxiOrigMetalLayerSetPF)(id, SEL, NSUInteger);
+static void fuxiMetalLayerSetPF(id self, SEL cmd, NSUInteger pf) {
+    // AdrenoMetal reports supportsExtendedXR10Formats=NO; map Apple-proprietary XR10 extended-range
+    // formats (BGRA10_XR=552, BGRA10_XR_sRGB=553, BGR10_XR=554, BGR10_XR_sRGB=555) to RGBA16Float (115),
+    // which both QuartzCore and AdrenoMetal support natively, preventing Weather's CAMetalLayerInvalid crash.
+    if (pf >= 552 && pf <= 555) pf = 115;
+    fuxiOrigMetalLayerSetPF(self, cmd, pf);
+}
+static void fuxiHookMetalLayer(void) {
+    if (fuxiOrigMetalLayerSetPF) return;
+    Class cls = objc_getClass("CAMetalLayer");
+    if (!cls) return;
+    Method m = class_getInstanceMethod(cls, sel_registerName("setPixelFormat:"));
+    if (m && method_getNumberOfArguments(m) == 3) {
+        fuxiOrigMetalLayerSetPF = (void (*)(id, SEL, NSUInteger))method_setImplementation(m, (IMP)fuxiMetalLayerSetPF);
+    }
+}
 __attribute__((constructor)) static void fuxiStatusBarLayout(void) {
+    fuxiHookMetalLayer();
     if (!strcmp(getprogname(), "backboardd")) {
         fuxiHookAod();
         for (int i = 1; i <= 20; ++i)
@@ -1037,6 +1055,24 @@ def main():
                 )
                 if old_fn_end in updated:
                     updated = updated.replace(old_fn_end, new_fn_end, 1)
+                # Map Apple-proprietary XR10 extended-range pixel formats (BGRA10_XR=552..BGR10_XR_sRGB=555)
+                # to MTLPixelFormatRGBA16Float (115) in NBTexture and NBDevice render pipelines so apps
+                # like Weather (com.apple.weather) match the downgraded CAMetalLayer drawable format cleanly.
+                old_pvrtc = ' if(isPvrtc(out->format)) {'
+                new_pvrtc = (
+                    ' if(out->format>=552 && out->format<=555)out->format=MTLPixelFormatRGBA16Float;\n'
+                    ' if(isPvrtc(out->format)) {'
+                )
+                if old_pvrtc in updated:
+                    updated = updated.replace(old_pvrtc, new_pvrtc, 1)
+                old_rp_col = '  p->colors[i]={(uint64_t)a.pixelFormat,(uint64_t)a.writeMask,'
+                new_rp_col = (
+                    '  uint64_t fuxiPf=(uint64_t)a.pixelFormat;\n'
+                    '  if(fuxiPf>=552 && fuxiPf<=555)fuxiPf=MTLPixelFormatRGBA16Float;\n'
+                    '  p->colors[i]={fuxiPf,(uint64_t)a.writeMask,'
+                )
+                if old_rp_col in updated:
+                    updated = updated.replace(old_rp_col, new_rp_col, 1)
                 if updated != text:
                     restores.append((frontend, text))
                     frontend.write_text(updated)
