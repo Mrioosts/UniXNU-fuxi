@@ -1077,23 +1077,86 @@ def main():
                 if old_fn_end in updated:
                     updated = updated.replace(old_fn_end, new_fn_end, 1)
                 # Map Apple-proprietary XR10 extended-range pixel formats (BGRA10_XR=552..BGR10_XR_sRGB=555)
-                # to MTLPixelFormatRGBA16Float (115) in NBTexture and NBDevice render pipelines so apps
-                # like Weather (com.apple.weather) match the downgraded CAMetalLayer drawable format cleanly.
-                old_pvrtc = ' if(isPvrtc(out->format)) {'
-                new_pvrtc = (
-                    ' if(out->format>=552 && out->format<=555)out->format=MTLPixelFormatRGBA16Float;\n'
-                    ' if(isPvrtc(out->format)) {'
+                # to MTLPixelFormatRGBA16Float (115) for non-compositor apps (e.g. Weather) on standalone
+                # textures and render pipelines to match the downgraded CAMetalLayer drawable format.
+                # Do NOT remap inside textureDescriptor() globally: metal2vulkan-runtime natively supports
+                # 4bpp BGR10_XR (554/555) and 2-plane 'b3a8' IOSurfaces, and rewriting 554/555 -> 115 (8bpp)
+                # breaks IOSurface stride/format matching in backboardd.
+                old_tex_new = (
+                    '- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {\n'
+                    ' NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;'
                 )
-                if old_pvrtc in updated:
-                    updated = updated.replace(old_pvrtc, new_pvrtc, 1)
+                new_tex_new = (
+                    '- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {\n'
+                    ' NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;\n'
+                    ' if(!isRenderServer() && descriptor.format>=552 && descriptor.format<=555)descriptor.format=MTLPixelFormatRGBA16Float;'
+                )
+                if old_tex_new in updated:
+                    updated = updated.replace(old_tex_new, new_tex_new, 1)
                 old_rp_col = '  p->colors[i]={(uint64_t)a.pixelFormat,(uint64_t)a.writeMask,'
                 new_rp_col = (
                     '  uint64_t fuxiPf=(uint64_t)a.pixelFormat;\n'
-                    '  if(fuxiPf>=552 && fuxiPf<=555)fuxiPf=MTLPixelFormatRGBA16Float;\n'
+                    '  if(!isRenderServer() && fuxiPf>=552 && fuxiPf<=555)fuxiPf=MTLPixelFormatRGBA16Float;\n'
                     '  p->colors[i]={fuxiPf,(uint64_t)a.writeMask,'
                 )
                 if old_rp_col in updated:
                     updated = updated.replace(old_rp_col, new_rp_col, 1)
+                # Fix permanent MTLCommandQueue FIFO deadlock in backboardd when a command buffer is
+                # enqueued (QuartzCore calls [cb enqueue] on every CB) and then refused locally
+                # (self.encodeFailure != nil). metal2vulkan-runtime::WorkState::enqueue() pushes a strong
+                # Arc<CbInner> with pending=None into fifo.entries, and CommandBuffer has no Drop impl to
+                # unqueue it; when -[NBCommandBuffer submit] skips nmb_command_buffer_commit() and calls
+                # nmb_command_buffer_release(), the uncommitted entry stays at the FIFO head forever and
+                # permanently wedges every subsequent waitUntilScheduled() on that queue.
+                # Keeping enqueue state in ObjC (while still running encodeDrain()) lets WorkState::commit()
+                # push only valid committed CBs atomically, and ensures refused/abandoned CBs drop cleanly.
+                old_cb_props = '@property(atomic) BOOL committed,failedLocally;'
+                new_cb_props = '@property(atomic) BOOL committed,failedLocally,fuxiEnqueued;'
+                if old_cb_props in updated:
+                    updated = updated.replace(old_cb_props, new_cb_props, 1)
+                old_cb_refuse = (
+                    '- (void)refuse:(NSString *)what {\n'
+                    ' if(!self.encodeFailure){self.encodeFailure=what;NBLOG(@"native-metal: command buffer refused: %@",what);}'
+                )
+                new_cb_refuse = (
+                    '- (void)refuse:(NSString *)what {\n'
+                    ' if(!self.encodeFailure){\n'
+                    '  self.encodeFailure=what;\n'
+                    '  NBLOG(@"native-metal: command buffer refused: %@",what);\n'
+                    '  static std::atomic<uint32_t> fuxiRefuseCount{0};\n'
+                    '  const uint32_t n=fuxiRefuseCount.fetch_add(1,std::memory_order_relaxed)+1;\n'
+                    '  if(n<=16 || (n%64)==0)os_log_error(OS_LOG_DEFAULT,"[fuxi-metal-refuse] %s #%u: %{public}s",getprogname(),n,what.UTF8String?:"?");\n'
+                    ' }'
+                )
+                if old_cb_refuse in updated:
+                    updated = updated.replace(old_cb_refuse, new_cb_refuse, 1)
+                old_cb_status = (
+                    '- (MTLCommandBufferStatus)status {\n'
+                    ' if(self.failedLocally)return MTLCommandBufferStatusError;'
+                )
+                new_cb_status = (
+                    '- (MTLCommandBufferStatus)status {\n'
+                    ' if(self.failedLocally)return MTLCommandBufferStatusError;\n'
+                    ' if(!self.committed && self.fuxiEnqueued)return MTLCommandBufferStatusEnqueued;'
+                )
+                if old_cb_status in updated:
+                    updated = updated.replace(old_cb_status, new_cb_status, 1)
+                old_cb_enqueue = (
+                    '- (void)enqueue {\n'
+                    ' if(self.committed){[self refuse:@"enqueue after commit"];return;}\n'
+                    ' encodeDrain();\n'
+                    ' if(!nmb_command_buffer_enqueue(_handle))[self refuse:[@"enqueue: " stringByAppendingString:lastError()]];\n'
+                    '}'
+                )
+                new_cb_enqueue = (
+                    '- (void)enqueue {\n'
+                    ' if(self.committed){[self refuse:@"enqueue after commit"];return;}\n'
+                    ' encodeDrain();\n'
+                    ' self.fuxiEnqueued=YES;\n'
+                    '}'
+                )
+                if old_cb_enqueue in updated:
+                    updated = updated.replace(old_cb_enqueue, new_cb_enqueue, 1)
                 # ImageIO's -[HDRMetalContext init] triggers dlopen(NativeAdrenoMetalPlugin) via
                 # MTLCreateSystemDefaultDevice() while the first init call is already on the stack,
                 # so swizzling -[HDRMetalContext init] inside our plugin constructor is too late for

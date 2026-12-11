@@ -54,10 +54,10 @@ enum {
 };
 static const char *const thermal_level_name[5] = {"nominal", "moderate", "heavy", "trapping", "sleeping"};
 
-/* The mapping. The inputs are the hottest core sensor of each CPU frequency domain and the hottest GPU sensor; the thresholds are the
- * trip points of those sensors' thermal zones in sm8550.dtsi, each with the zone's own hysteresis:
- *   CPU cores  90 (2) passive   95 (2) passive   110 (1) critical
- *   GPU        85 (1) passive   90 (1) hot       110 (1) critical      degrees Celsius (hysteresis)
+/* The mapping. The inputs are the hottest core sensor of each CPU frequency domain and the hottest GPU sensor; the thresholds are
+ * tightened from sm8550.dtsi tablet trips for Xiaomi 13 (fuxi) handheld thermal comfort, each with hysteresis:
+ *   CPU cores  80 (2) passive   86 (2) passive   100 (1) critical
+ *   GPU        76 (1) passive   82 (1) hot       100 (1) critical      degrees Celsius (hysteresis)
  * An input's level is the number of its trip points crossed: the first gives moderate, the second heavy, the critical one trapping.
  * The two lower trips are where Linux starts and then tightens its own cooling on this chip, which is what moderate and heavy ask
  * of macOS; the critical trip is where Linux shuts down, and trapping is the strongest level that asks processes to shed load.
@@ -70,8 +70,8 @@ struct thermal_level_trip {int32_t mc, hysteresis_mc;};
 static const uint8_t thermal_level_input_group[THERMAL_LEVEL_INPUTS] SHENG_THERMAL_RO_CONST = {
     THERMAL_GROUP_CPU_D0, THERMAL_GROUP_CPU_D1, THERMAL_GROUP_CPU_D2, THERMAL_GROUP_GPU
 };
-static const struct thermal_level_trip thermal_level_cpu_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{90000, 2000}, {95000, 2000}, {110000, 1000}};
-static const struct thermal_level_trip thermal_level_gpu_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{85000, 1000}, {90000, 1000}, {110000, 1000}};
+static const struct thermal_level_trip thermal_level_cpu_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{80000, 2000}, {86000, 2000}, {100000, 1000}};
+static const struct thermal_level_trip thermal_level_gpu_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{76000, 1000}, {82000, 1000}, {100000, 1000}};
 static inline const struct thermal_level_trip *thermal_level_trips_of(unsigned input)
 {
     return thermal_level_input_group[input] == THERMAL_GROUP_GPU ? thermal_level_gpu_trips : thermal_level_cpu_trips;
@@ -236,16 +236,16 @@ enum {
     THERMAL_LEVEL_EXT_BATT = 2,
     THERMAL_LEVEL_EXT_CHG = 3,
     THERMAL_LEVEL_EXT_SOURCES = 4,
-    THERMAL_LEVEL_SOC_CRIT_MC = 108000,
-    THERMAL_LEVEL_SOC_CRIT_RESUME_MC = 105000,
-    THERMAL_LEVEL_BATT_CRIT_MC = 52000,
-    THERMAL_LEVEL_BATT_CRIT_RESUME_MC = 50000
+    THERMAL_LEVEL_SOC_CRIT_MC = 100000,
+    THERMAL_LEVEL_SOC_CRIT_RESUME_MC = 97000,
+    THERMAL_LEVEL_BATT_CRIT_MC = 47000,
+    THERMAL_LEVEL_BATT_CRIT_RESUME_MC = 45000
 };
 #define THERMAL_LEVEL_CRIT_HOLD_NS UINT64_C(3000000000)
 
-static const struct thermal_level_trip thermal_level_cpuss_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{90000, 2000}, {95000, 2000}, {108000, 2000}};
-static const struct thermal_level_trip thermal_level_other_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{85000, 2000}, {92000, 2000}, {105000, 2000}};
-static const struct thermal_level_trip thermal_level_batt_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{42000, 1500}, {45000, 1500}, {48000, 1500}};
+static const struct thermal_level_trip thermal_level_cpuss_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{80000, 2000}, {86000, 2000}, {98000, 2000}};
+static const struct thermal_level_trip thermal_level_other_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{76000, 2000}, {83000, 2000}, {95000, 2000}};
+static const struct thermal_level_trip thermal_level_batt_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{39000, 1500}, {42000, 1500}, {45000, 1500}};
 static const struct thermal_level_trip thermal_level_chg_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{8, 2}, {12, 2}, {15, 2}};
 
 struct thermal_level_ext_input {
@@ -302,7 +302,7 @@ static inline uint32_t thermal_level_iopm_warning(unsigned level)
 }
 
 /* Multi-source step: updates base CPU/GPU thermal_level_state plus CPUSS/OTHER/Battery/Charger fusion
- * and sustained critical overtemp (SoC >= 108 C or Battery >= 52 C for >= 3 s -> THERMAL_LEVEL_SLEEPING). */
+ * and sustained critical overtemp (SoC >= 100 C or Battery >= 47 C for >= 3 s -> THERMAL_LEVEL_SLEEPING). */
 static inline unsigned thermal_level_step_multi(
     struct thermal_level_state *s,
     struct thermal_level_ext_state *ext,

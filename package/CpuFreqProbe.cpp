@@ -651,7 +651,7 @@ bool boostAdmitted(unsigned d, uint64_t nowNs, uint32_t stateKHz, uint32_t voted
             return false;
         }
     } else {
-        if (gMemThermalActive || (snap.mem_mc != kThermalNone && snap.mem_mc >= 90000)) return false;
+        if (gMemThermalActive || (snap.mem_mc != kThermalNone && snap.mem_mc >= 85000)) return false;
         // Clear pending HW LMh IRQ and skip boost this window without sticky thermal latch; ignore unmapped GIC (2).
         if (snap.lmh_pending[d] == 1u) {
             if (gDomain[d].va) wr32(gDomain[d].va, kRegIntrClr, kIntrClrLmh);

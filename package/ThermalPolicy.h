@@ -27,26 +27,26 @@ static inline int sheng_thermal_snapshot_fresh(
     return (sample_ns - now_ns) <= 100000000ull;
 }
 
-/* Update DDR/mem-thermal hysteresis state (ACK kalama-thermal.dtsi ddr0-config: trip 90 C, clear < 85 C). */
+/* Update DDR/mem-thermal hysteresis state (Xiaomi 13 handheld envelope: trip 85 C, clear < 80 C). */
 static inline void sheng_thermal_mem_update(int *active, int32_t mem_mc)
 {
     if (!active) return;
     if (mem_mc == THERMAL_NONE) {
         *active = 0;
-    } else if (mem_mc >= 90000) {
+    } else if (mem_mc >= 85000) {
         *active = 1;
-    } else if (mem_mc < 85000) {
+    } else if (mem_mc < 80000) {
         *active = 0;
     }
 }
 
-/* Domain-aware active thermal cap (% of non-turbo max):
+/* Domain-aware active thermal cap (% of non-turbo max), tuned for Xiaomi 13 (fuxi) compact handheld chassis:
  * - PR #171 board safety overrides always win: SLEEPING (4) -> E floor / P 50%; TRAPPING (3) -> E floor / P 65%.
- * - E-cluster (d0, 3xA510) sheds power FIRST when P clusters are warm (>= 85 C) or under HW LMh, freeing SoC power
+ * - E-cluster (d0, 3xA510) sheds power FIRST (80/84/88 C domain or 85/88/92 C p_hot), freeing SoC thermal
  *   budget for Gold (d1) and Prime X3 (d2) instead of letting A510 stay pinned at 2.016 GHz while P throttles.
- * - Gold (d1) stays 100% below 98 C and ramps smoothly 100% -> 65% across 98..106 C (HW LMh regulates sub-ms).
- * - Prime (d2) stays 100% below 100 C and ramps smoothly 100% -> 65% across 100..107 C.
- * - DDR mem-thermal active (>= 90 C, clears < 85 C) bounds d1/d2 to <= 85% and d0 to <= 66%. */
+ * - Gold (d1) stays 100% below 88 C and ramps smoothly 100% -> 65% across 88..96 C (HW LMh regulates sub-ms).
+ * - Prime (d2) stays 100% below 90 C and ramps smoothly 100% -> 65% across 90..97 C.
+ * - DDR mem-thermal active (>= 85 C, clears < 80 C) bounds d1/d2 to <= 85% and d0 to <= 66%. */
 static inline uint32_t sheng_thermal_domain_cap_pct(
     unsigned domain,
     int32_t domain_mc,
@@ -62,38 +62,37 @@ static inline uint32_t sheng_thermal_domain_cap_pct(
     uint32_t pct = 100u;
     if (domain == 0u) {
         if (e_shed_enabled) {
-            /* R10: A510 (d0) sits on separate VDD_APC0 rail: decouple from VDD_APC1 p_lmh_active and mild
-             * p_hot_mc (85-94 C) so spilled GC/C2/Sound/chunk workers run at 1785-2016 MHz instead of 1344-1459 MHz.
-             * Shed progressively at high d0/package soak; PR #171 TRAPPING/SLEEPING (-> gEFloorKHz >= 768 MHz)
-             * and DDR mem_thermal_active (<= 66%) remain unchanged. */
+            /* A510 (d0) sits on separate VDD_APC0 rail: decouple from VDD_APC1 p_lmh_active and mild
+             * p_hot_mc (< 85 C) so spilled workers stay snappy when cool, then shed progressively on
+             * Xiaomi 13 handheld soak (80/84/88 C d0 or 85/88/92 C p_hot). */
             (void)p_lmh_active;
-            if ((domain_mc != THERMAL_NONE && domain_mc >= 98000) ||
-                (p_hot_mc != THERMAL_NONE && p_hot_mc >= 102000)) {
+            if ((domain_mc != THERMAL_NONE && domain_mc >= 88000) ||
+                (p_hot_mc != THERMAL_NONE && p_hot_mc >= 92000)) {
                 pct = 73u; /* >= 1459.2 MHz on 2016 MHz LUT */
-            } else if ((domain_mc != THERMAL_NONE && domain_mc >= 94000) ||
-                       (p_hot_mc != THERMAL_NONE && p_hot_mc >= 98000)) {
+            } else if ((domain_mc != THERMAL_NONE && domain_mc >= 84000) ||
+                       (p_hot_mc != THERMAL_NONE && p_hot_mc >= 88000)) {
                 pct = 83u; /* >= 1670.4 MHz on 2016 MHz LUT */
-            } else if ((domain_mc != THERMAL_NONE && domain_mc >= 90000) ||
-                       (p_hot_mc != THERMAL_NONE && p_hot_mc >= 95000)) {
+            } else if ((domain_mc != THERMAL_NONE && domain_mc >= 80000) ||
+                       (p_hot_mc != THERMAL_NONE && p_hot_mc >= 85000)) {
                 pct = 89u; /* >= 1785.6 MHz on 2016 MHz LUT */
             }
-        } else if (domain_mc != THERMAL_NONE && domain_mc >= 98000) {
-            if (domain_mc >= 106000) pct = 65u;
-            else pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 98000) * 35ull) / 8000ull);
+        } else if (domain_mc != THERMAL_NONE && domain_mc >= 88000) {
+            if (domain_mc >= 96000) pct = 65u;
+            else pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 88000) * 35ull) / 8000ull);
         }
         if (mem_thermal_active && pct > 66u) pct = 66u;
         return pct;
     }
 
     if (domain == 1u) {
-        if (domain_mc != THERMAL_NONE && domain_mc >= 98000) {
-            if (domain_mc >= 106000) pct = 65u;
-            else pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 98000) * 35ull) / 8000ull);
+        if (domain_mc != THERMAL_NONE && domain_mc >= 88000) {
+            if (domain_mc >= 96000) pct = 65u;
+            else pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 88000) * 35ull) / 8000ull);
         }
     } else {
-        if (domain_mc != THERMAL_NONE && domain_mc >= 100000) {
-            if (domain_mc >= 107000) pct = 65u;
-            else pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 100000) * 35ull) / 7000ull);
+        if (domain_mc != THERMAL_NONE && domain_mc >= 90000) {
+            if (domain_mc >= 97000) pct = 65u;
+            else pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 90000) * 35ull) / 7000ull);
         }
     }
 
@@ -322,7 +321,7 @@ static inline uint32_t sheng_gold_shed_update(
     return SHENG_CPU_MASK_ALL;
 }
 
-/* GPU DCVS thermal ceiling state with 2 C hysteresis (SM8550 Adreno 740 OPP 1..8: 220..680 MHz). */
+/* GPU DCVS thermal ceiling state with 2 C hysteresis (Xiaomi 13 handheld Adreno 740 OPP 1..8: 220..680 MHz). */
 struct sheng_gpu_thermal_state {
     uint8_t tier;
 };
@@ -336,7 +335,7 @@ static inline unsigned sheng_gpu_thermal_cap_level(
 {
     unsigned cap = top_level < 1u ? 1u : top_level;
     if (thermal_enabled && st) {
-        static const int32_t kTrips[3] SHENG_THERMAL_RO_CONST = {88000, 92000, 96000};
+        static const int32_t kTrips[3] SHENG_THERMAL_RO_CONST = {78000, 82000, 86000};
         static const uint8_t kTierCap[4] SHENG_THERMAL_RO_CONST = {8u, 7u, 6u, 4u};
         static const int32_t kHyst = 2000;
         unsigned tier = 0u;

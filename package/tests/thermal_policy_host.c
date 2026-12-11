@@ -8,21 +8,21 @@
 
 static void test_cpu_thermal_caps(void)
 {
-    /* SM8550 non-turbo max kHz: d0=2016000, d1=2803200, d2=2956800, e_floor=768000. */
+    /* SM8550 non-turbo max kHz: d0=2016000, d1=2803200, d2=2956800, e_floor=768000 (Xiaomi 13 handheld curves). */
     assert(sheng_thermal_domain_cap_pct(0, 70000, 79999, 0, 0, 1, 0) == 100u);
-    assert(sheng_thermal_domain_cap_pct(1, 97999, 97999, 0, 0, 1, 0) == 100u);
-    assert(sheng_thermal_domain_cap_pct(2, 99999, 99999, 0, 0, 1, 0) == 100u);
+    assert(sheng_thermal_domain_cap_pct(1, 87999, 87999, 0, 0, 1, 0) == 100u);
+    assert(sheng_thermal_domain_cap_pct(2, 89999, 89999, 0, 0, 1, 0) == 100u);
 
-    /* R10: E-cluster (d0, separate VDD_APC0 rail) decoupled from VDD_APC1 p_lmh_active and mild p_hot_mc < 95 C. */
-    assert(sheng_thermal_domain_cap_pct(0, 65000, 84999, 0, 0, 1, 0) == 100u);
-    assert(sheng_thermal_domain_cap_pct(0, 65000, 94999, 0, 1, 1, 0) == 100u);
-    assert(sheng_thermal_domain_cap_pct(0, 89999, 94999, 0, 1, 1, 0) == 100u);
-    assert(sheng_thermal_domain_cap_pct(0, 90000, 75000, 0, 0, 1, 0) == 89u);
-    assert(sheng_thermal_domain_cap_pct(0, 65000, 95000, 0, 0, 1, 0) == 89u);
-    assert(sheng_thermal_domain_cap_pct(0, 94000, 75000, 0, 0, 1, 0) == 83u);
-    assert(sheng_thermal_domain_cap_pct(0, 65000, 98000, 0, 0, 1, 0) == 83u);
-    assert(sheng_thermal_domain_cap_pct(0, 98000, 75000, 0, 0, 1, 0) == 73u);
-    assert(sheng_thermal_domain_cap_pct(0, 65000, 102000, 0, 0, 1, 0) == 73u);
+    /* E-cluster (d0, separate VDD_APC0 rail) decoupled from VDD_APC1 p_lmh_active and mild p_hot_mc < 85 C. */
+    assert(sheng_thermal_domain_cap_pct(0, 65000, 79999, 0, 0, 1, 0) == 100u);
+    assert(sheng_thermal_domain_cap_pct(0, 65000, 84999, 0, 1, 1, 0) == 100u);
+    assert(sheng_thermal_domain_cap_pct(0, 79999, 84999, 0, 1, 1, 0) == 100u);
+    assert(sheng_thermal_domain_cap_pct(0, 80000, 75000, 0, 0, 1, 0) == 89u);
+    assert(sheng_thermal_domain_cap_pct(0, 65000, 85000, 0, 0, 1, 0) == 89u);
+    assert(sheng_thermal_domain_cap_pct(0, 84000, 75000, 0, 0, 1, 0) == 83u);
+    assert(sheng_thermal_domain_cap_pct(0, 65000, 88000, 0, 0, 1, 0) == 83u);
+    assert(sheng_thermal_domain_cap_pct(0, 88000, 75000, 0, 0, 1, 0) == 73u);
+    assert(sheng_thermal_domain_cap_pct(0, 65000, 92000, 0, 0, 1, 0) == 73u);
 
     /* Monotonicity across 60..115 C for d1 and d2. */
     uint32_t prev1 = 100u, prev2 = 100u;
@@ -34,23 +34,23 @@ static void test_cpu_thermal_caps(void)
         prev1 = p1;
         prev2 = p2;
     }
-    assert(sheng_thermal_domain_cap_pct(1, 98000, 98000, 0, 0, 1, 0) == 100u);
-    assert(sheng_thermal_domain_cap_pct(1, 106000, 106000, 0, 0, 1, 0) == 65u);
-    assert(sheng_thermal_domain_cap_pct(2, 100000, 100000, 0, 0, 1, 0) == 100u);
-    assert(sheng_thermal_domain_cap_pct(2, 107000, 107000, 0, 0, 1, 0) == 65u);
+    assert(sheng_thermal_domain_cap_pct(1, 88000, 88000, 0, 0, 1, 0) == 100u);
+    assert(sheng_thermal_domain_cap_pct(1, 96000, 96000, 0, 0, 1, 0) == 65u);
+    assert(sheng_thermal_domain_cap_pct(2, 90000, 90000, 0, 0, 1, 0) == 100u);
+    assert(sheng_thermal_domain_cap_pct(2, 97000, 97000, 0, 0, 1, 0) == 65u);
 
-    /* DDR mem-thermal hysteresis (90 C trip, < 85 C clear). */
+    /* DDR mem-thermal hysteresis (85 C trip, < 80 C clear). */
     int mem_active = 0;
-    sheng_thermal_mem_update(&mem_active, 89999);
+    sheng_thermal_mem_update(&mem_active, 84999);
     assert(mem_active == 0);
-    sheng_thermal_mem_update(&mem_active, 90000);
-    assert(mem_active == 1);
     sheng_thermal_mem_update(&mem_active, 85000);
     assert(mem_active == 1);
-    assert(sheng_thermal_domain_cap_pct(1, 80000, 80000, 0, 0, 1, mem_active) == 85u);
-    assert(sheng_thermal_domain_cap_pct(2, 80000, 80000, 0, 0, 1, mem_active) == 85u);
+    sheng_thermal_mem_update(&mem_active, 80000);
+    assert(mem_active == 1);
+    assert(sheng_thermal_domain_cap_pct(1, 75000, 75000, 0, 0, 1, mem_active) == 85u);
+    assert(sheng_thermal_domain_cap_pct(2, 75000, 75000, 0, 0, 1, mem_active) == 85u);
     assert(sheng_thermal_domain_cap_pct(0, 70000, 75000, 0, 0, 1, mem_active) == 66u);
-    sheng_thermal_mem_update(&mem_active, 84999);
+    sheng_thermal_mem_update(&mem_active, 79999);
     assert(mem_active == 0);
 
     /* E-cluster never drops below spinlock-safe gEFloorKHz even under TRAPPING (3) or SLEEPING (4). */
@@ -61,11 +61,11 @@ static void test_cpu_thermal_caps(void)
     assert(sheng_thermal_domain_cap_pct(1, 80000, 80000, 4, 0, 1, 0) == 50u);
     assert(sheng_thermal_domain_cap_pct(2, 80000, 80000, 4, 0, 1, 0) == 50u);
 
-    /* Verify d0 kHz headroom on 2016 MHz LUT: 100% < 95 C, 89% -> 1794.24 (>= 1785.6), 83% -> 1673.28 (>= 1670.4), 73% -> 1471.68 (>= 1459.2). */
-    assert(sheng_thermal_domain_cap_khz(0, 2016000, 768000, 65000, 90000, 0, 1, 1, 0) == 2016000u);
-    assert(sheng_thermal_domain_cap_khz(0, 2016000, 768000, 65000, 95000, 0, 0, 1, 0) == 1794240u);
-    assert(sheng_thermal_domain_cap_khz(0, 2016000, 768000, 65000, 98000, 0, 0, 1, 0) == 1673280u);
-    assert(sheng_thermal_domain_cap_khz(0, 2016000, 768000, 65000, 102000, 0, 0, 1, 0) == 1471680u);
+    /* Verify d0 kHz headroom on 2016 MHz LUT: 100% < 85 C, 89% -> 1794.24 (>= 1785.6), 83% -> 1673.28 (>= 1670.4), 73% -> 1471.68 (>= 1459.2). */
+    assert(sheng_thermal_domain_cap_khz(0, 2016000, 768000, 65000, 80000, 0, 1, 1, 0) == 2016000u);
+    assert(sheng_thermal_domain_cap_khz(0, 2016000, 768000, 65000, 85000, 0, 0, 1, 0) == 1794240u);
+    assert(sheng_thermal_domain_cap_khz(0, 2016000, 768000, 65000, 88000, 0, 0, 1, 0) == 1673280u);
+    assert(sheng_thermal_domain_cap_khz(0, 2016000, 768000, 65000, 92000, 0, 0, 1, 0) == 1471680u);
 }
 
 static void test_gpu_thermal_and_dcvs(void)
@@ -73,15 +73,15 @@ static void test_gpu_thermal_and_dcvs(void)
     static const uint32_t kGpuMHz[9] = {0, 220, 295, 348, 401, 475, 550, 615, 680};
     struct sheng_gpu_thermal_state st = {0};
 
-    /* Progressive GPU thermal ceiling with 2 C hysteresis: 88/92/96 C. */
-    assert(sheng_gpu_thermal_cap_level(&st, 87999, 0, 8, 1) == 8u && st.tier == 0u);
-    assert(sheng_gpu_thermal_cap_level(&st, 88000, 0, 8, 1) == 7u && st.tier == 1u);
-    assert(sheng_gpu_thermal_cap_level(&st, 86500, 0, 8, 1) == 7u && st.tier == 1u);
-    assert(sheng_gpu_thermal_cap_level(&st, 92000, 0, 8, 1) == 6u && st.tier == 2u);
-    assert(sheng_gpu_thermal_cap_level(&st, 96000, 0, 8, 1) == 4u && st.tier == 3u);
-    assert(sheng_gpu_thermal_cap_level(&st, 94500, 0, 8, 1) == 4u && st.tier == 3u);
-    assert(sheng_gpu_thermal_cap_level(&st, 93900, 0, 8, 1) == 6u && st.tier == 2u);
-    assert(sheng_gpu_thermal_cap_level(&st, 85900, 0, 8, 1) == 8u && st.tier == 0u);
+    /* Progressive GPU thermal ceiling with 2 C hysteresis: 78/82/86 C (Xiaomi 13 handheld). */
+    assert(sheng_gpu_thermal_cap_level(&st, 77999, 0, 8, 1) == 8u && st.tier == 0u);
+    assert(sheng_gpu_thermal_cap_level(&st, 78000, 0, 8, 1) == 7u && st.tier == 1u);
+    assert(sheng_gpu_thermal_cap_level(&st, 76500, 0, 8, 1) == 7u && st.tier == 1u);
+    assert(sheng_gpu_thermal_cap_level(&st, 82000, 0, 8, 1) == 6u && st.tier == 2u);
+    assert(sheng_gpu_thermal_cap_level(&st, 86000, 0, 8, 1) == 4u && st.tier == 3u);
+    assert(sheng_gpu_thermal_cap_level(&st, 84500, 0, 8, 1) == 4u && st.tier == 3u);
+    assert(sheng_gpu_thermal_cap_level(&st, 83900, 0, 8, 1) == 6u && st.tier == 2u);
+    assert(sheng_gpu_thermal_cap_level(&st, 75900, 0, 8, 1) == 8u && st.tier == 0u);
 
     /* TRAPPING -> level 4; SLEEPING -> level 1 even when progressive thermal_enabled=0. */
     assert(sheng_gpu_thermal_cap_level(&st, 70000, 3, 8, 1) == 4u);
