@@ -458,8 +458,10 @@ static BOOL gHookedAkNativeRinfo, gHookedAkNativeDsid, gHookedAkNativeBaa;
 static BOOL gHookedAkSessGenTask, gHookedAkSessGenReq;
 static BOOL gHookedNsDataTask, gHookedNsDataTaskComp, gHookedNsLocalDataTask, gHookedNsLocalDataTaskComp, gHookedAaDevProvAdd;
 
+static IMP gOrigAkUrlSessHdrs, gOrigAkUrlSessReqOrHdrs, gOrigAkUrlSessReqOrHdrsComp;
+static BOOL gHookedAkUrlSessHdrs, gHookedAkUrlSessReqOrHdrs, gHookedAkUrlSessReqOrHdrsComp;
+
 static NSString *const kFuxiMdLu = @"53B61E30966EFBBD6F15539294FF5FA753B61E30966EFBBD6F15539294FF5FA7";
-static NSString *const kFuxiGsaClientInfo = @"<MacBookPro13,2> <macOS;13.1;22C65> <com.apple.AuthKit/1 (com.apple.dt.Xcode/3594.4.19)>";
 
 static void fuxi_strip_baa_keys(NSMutableDictionary *dict) {
     if (!dict) return;
@@ -469,6 +471,21 @@ static void fuxi_strip_baa_keys(NSMutableDictionary *dict) {
         if ([lk hasPrefix:@"x-apple-baa"] || [lk isEqualToString:@"x-apple-i-device-type"]) {
             [dict removeObjectForKey:k];
         }
+    }
+}
+
+static void fuxi_patch_gsa_header_dict(NSMutableDictionary *m, NSDictionary *ani, BOOL isGsa) {
+    if (!m) return;
+    fuxi_strip_baa_keys(m);
+    if (ani) {
+        if (ani[@"X-Apple-I-MD"]) m[@"X-Apple-I-MD"] = ani[@"X-Apple-I-MD"];
+        if (ani[@"X-Apple-I-MD-M"]) m[@"X-Apple-I-MD-M"] = ani[@"X-Apple-I-MD-M"];
+        if (ani[@"X-Apple-I-MD-RINFO"]) m[@"X-Apple-I-MD-RINFO"] = ani[@"X-Apple-I-MD-RINFO"];
+        if (ani[@"X-Mme-Device-Id"]) m[@"X-Mme-Device-Id"] = ani[@"X-Mme-Device-Id"];
+    }
+    m[@"X-Apple-I-MD-LU"] = kFuxiMdLu;
+    if (isGsa) {
+        m[@"X-Apple-I-SRL-NO"] = @"0";
     }
 }
 
@@ -500,7 +517,9 @@ static NSURLRequest *fuxi_apply_wire_headers(NSURLRequest *req) {
         NSString *devId = ani[@"X-Mme-Device-Id"];
 
         /* Strip BAA headers and force-align every Anisette-bound identity header to match
-         * the machine provisioned by fuxi-fpengine (otherwise GSA returns ec=-22410). */
+         * the machine provisioned by fuxi-fpengine. Keep iOS 27's native X-MMe-Client-Info
+         * intact: Apple's GSA edge rejects spoofed macOS/Xcode Client-Info strings with
+         * HTTP 503 (190-byte HTML -> AppleIDAuthSupport Code=6 / AKAuthenticationError -7005). */
         NSDictionary *existing = mreq.allHTTPHeaderFields ?: @{};
         for (NSString *k in existing.allKeys) {
             NSString *lk = k.lowercaseString;
@@ -515,7 +534,6 @@ static NSURLRequest *fuxi_apply_wire_headers(NSURLRequest *req) {
         [mreq setValue:kFuxiMdLu forHTTPHeaderField:@"X-Apple-I-MD-LU"];
         if (isGsa) {
             [mreq setValue:@"0" forHTTPHeaderField:@"X-Apple-I-SRL-NO"];
-            [mreq setValue:kFuxiGsaClientInfo forHTTPHeaderField:@"X-MMe-Client-Info"];
         }
 
         /* AppleIDAuthSupport SRP (gsa.apple.com/grandslam/GsService2) embeds a second copy of
@@ -554,9 +572,12 @@ static NSURLRequest *fuxi_apply_wire_headers(NSURLRequest *req) {
                                                                                   error:nil];
                     if (newBody.length > 0) {
                         mreq.HTTPBody = newBody;
-                        if (mreq.allHTTPHeaderFields[@"Content-Length"]) {
-                            [mreq setValue:[NSString stringWithFormat:@"%lu", (unsigned long)newBody.length]
-                                forHTTPHeaderField:@"Content-Length"];
+                        for (NSString *k in (mreq.allHTTPHeaderFields ?: @{}).allKeys) {
+                            if ([k.lowercaseString isEqualToString:@"content-length"]) {
+                                [mreq setValue:[NSString stringWithFormat:@"%lu", (unsigned long)newBody.length]
+                                    forHTTPHeaderField:k];
+                                break;
+                            }
                         }
                     }
                 }
@@ -566,7 +587,7 @@ static NSURLRequest *fuxi_apply_wire_headers(NSURLRequest *req) {
 
     NSDictionary *hdrs = mreq.allHTTPHeaderFields ?: @{};
     NSString *sig = hdrs[@"X-Apple-ActionSignature"];
-    os_log(gLog, "FuxiAppleID: WireReq(%s) method=%{public}@ bodyLen=%lu cpd=%d mdLen=%lu mdmLen=%lu rinfo=%{public}@ dev=%{public}@ sigLen=%lu url=%{public}@",
+    os_log(gLog, "FuxiAppleID: WireReq(%s) method=%{public}@ bodyLen=%lu cpd=%d mdLen=%lu mdmLen=%lu rinfo=%{public}@ dev=%{public}@ sigLen=%lu ci=%{public}@ url=%{public}@",
            isGsa ? "gsa" : "setup",
            mreq.HTTPMethod ?: @"GET",
            (unsigned long)mreq.HTTPBody.length,
@@ -576,6 +597,7 @@ static NSURLRequest *fuxi_apply_wire_headers(NSURLRequest *req) {
            hdrs[@"X-Apple-I-MD-RINFO"] ?: @"",
            hdrs[@"X-Mme-Device-Id"] ?: @"",
            (unsigned long)sig.length,
+           hdrs[@"X-MMe-Client-Info"] ?: @"",
            urlStr);
     return mreq;
 }
@@ -783,35 +805,89 @@ static NSDictionary *fuxi_ak_sess_gen_req(id self, SEL _cmd, NSURLRequest *req, 
     return fuxi_patch_ak_headers(hdrs, req.URL);
 }
 
-static IMP gOrigAkUrlSessHdrs;
-static BOOL gHookedAkUrlSessHdrs;
-
 static void fuxi_ak_urlsess_hdrs(id self, SEL _cmd, NSURLSession *sess, NSURLSessionTask *task,
                                  NSURLResponse *resp, void (^completion)(BOOL, NSDictionary *)) {
     NSURL *url = task.currentRequest.URL ?: task.originalRequest.URL;
+    NSString *host = url.host.lowercaseString ?: @"";
+    BOOL isGsa = [host hasSuffix:@"gsa.apple.com"] ||
+                 [host hasSuffix:@"idmsa.apple.com"] ||
+                 [host hasSuffix:@"appleid.apple.com"];
     void (^wrapped)(BOOL, NSDictionary *) = ^(BOOL ok, NSDictionary *hdrs) {
         NSMutableDictionary *m = hdrs ? [hdrs mutableCopy] : [NSMutableDictionary dictionary];
         NSString *baaErr = m[@"x-apple-baa-error"] ?: m[@"X-Apple-BAA-Error"] ?: @"";
-        fuxi_strip_baa_keys(m);
         NSDictionary *ani = fuxi_fetch_unicorn_anisette();
-        if (ani) {
-            if (ani[@"X-Apple-I-MD"]) m[@"X-Apple-I-MD"] = ani[@"X-Apple-I-MD"];
-            if (ani[@"X-Apple-I-MD-M"]) m[@"X-Apple-I-MD-M"] = ani[@"X-Apple-I-MD-M"];
-            if (ani[@"X-Apple-I-MD-RINFO"]) m[@"X-Apple-I-MD-RINFO"] = ani[@"X-Apple-I-MD-RINFO"];
-            if (ani[@"X-Mme-Device-Id"]) m[@"X-Mme-Device-Id"] = ani[@"X-Mme-Device-Id"];
-        }
-        m[@"X-Apple-I-MD-LU"] = kFuxiMdLu;
+        fuxi_patch_gsa_header_dict(m, ani, isGsa);
         NSArray *ks = [m.allKeys sortedArrayUsingSelector:@selector(compare:)];
         NSString *md = m[@"X-Apple-I-MD"];
         NSString *mdm = m[@"X-Apple-I-MD-M"];
-        os_log(gLog, "FuxiAppleID: AKURLSessHdrs(clean) ok=%d strippedBaaErr=%{public}@ mdLen=%lu mdmLen=%lu rinfo=%{public}@ url=%{public}@ keys=%{public}@",
+        os_log(gLog, "FuxiAppleID: AKURLSessHdrs(clean) ok=%d strippedBaaErr=%{public}@ mdLen=%lu mdmLen=%lu rinfo=%{public}@ dev=%{public}@ url=%{public}@ keys=%{public}@",
                ok ? 1 : 0, baaErr, (unsigned long)md.length, (unsigned long)mdm.length,
-               m[@"X-Apple-I-MD-RINFO"] ?: @"",
+               m[@"X-Apple-I-MD-RINFO"] ?: @"", m[@"X-Mme-Device-Id"] ?: @"",
                url.absoluteString ?: @"", [ks componentsJoinedByString:@","]);
         if (completion) completion(ok, m);
     };
     ((void (*)(id, SEL, NSURLSession *, NSURLSessionTask *, NSURLResponse *, void (^)(BOOL, NSDictionary *)))gOrigAkUrlSessHdrs)(
         self, _cmd, sess, task, resp, wrapped);
+}
+
+/* iOS 27 CFNetwork prefers -[AKAppleIDSession URLSession:task:getAppleIDRequestOrHeadersForResponse:completionHandler:]
+ * (and completion:) over the legacy getAppleIDHeadersForResponse:completionHandler:, passing
+ * (BOOL continueLoad, NSDictionary *headers, NSURLRequest *newRequest). Without hooking this,
+ * akd's authenticator runs AFTER dataTaskWithRequest: and overwrites X-Mme-Device-Id /
+ * X-Apple-I-MD-LU / X-Apple-I-SRL-NO back to iOS's non-provisioned values, causing ec=-22410. */
+static void fuxi_ak_urlsess_req_or_hdrs_common(id self, SEL _cmd, IMP origImp, NSURLSession *sess,
+                                               NSURLSessionTask *task, NSURLResponse *resp,
+                                               void (^completion)(BOOL, id, id)) {
+    NSURL *url = task.currentRequest.URL ?: task.originalRequest.URL;
+    NSString *host = url.host.lowercaseString ?: @"";
+    BOOL isGsa = [host hasSuffix:@"gsa.apple.com"] ||
+                 [host hasSuffix:@"idmsa.apple.com"] ||
+                 [host hasSuffix:@"appleid.apple.com"];
+    void (^wrapped)(BOOL, id, id) = ^(BOOL ok, id arg1, id arg2) {
+        id out1 = arg1;
+        id out2 = arg2;
+        NSDictionary *ani = ok ? fuxi_fetch_unicorn_anisette() : nil;
+        if (ok) {
+            if ([arg1 isKindOfClass:NSDictionary.class]) {
+                NSMutableDictionary *m = [(NSDictionary *)arg1 mutableCopy];
+                fuxi_patch_gsa_header_dict(m, ani, isGsa);
+                out1 = m;
+            } else if ([arg1 isKindOfClass:NSURLRequest.class]) {
+                out1 = fuxi_apply_wire_headers((NSURLRequest *)arg1);
+            }
+            if ([arg2 isKindOfClass:NSDictionary.class]) {
+                NSMutableDictionary *m = [(NSDictionary *)arg2 mutableCopy];
+                fuxi_patch_gsa_header_dict(m, ani, isGsa);
+                out2 = m;
+            } else if ([arg2 isKindOfClass:NSURLRequest.class]) {
+                out2 = fuxi_apply_wire_headers((NSURLRequest *)arg2);
+            }
+            NSDictionary *logDict = [out1 isKindOfClass:NSDictionary.class] ? (NSDictionary *)out1
+                : ([out2 isKindOfClass:NSDictionary.class] ? (NSDictionary *)out2 : nil);
+            os_log(gLog, "FuxiAppleID: AKURLSessReqOrHdrs(clean) ok=%d hdrs=%d req=%d mdLen=%lu mdmLen=%lu rinfo=%{public}@ dev=%{public}@ url=%{public}@",
+                   ok ? 1 : 0,
+                   logDict != nil ? 1 : 0,
+                   ([out1 isKindOfClass:NSURLRequest.class] || [out2 isKindOfClass:NSURLRequest.class]) ? 1 : 0,
+                   (unsigned long)[logDict[@"X-Apple-I-MD"] length],
+                   (unsigned long)[logDict[@"X-Apple-I-MD-M"] length],
+                   logDict[@"X-Apple-I-MD-RINFO"] ?: @"",
+                   logDict[@"X-Mme-Device-Id"] ?: @"",
+                   url.absoluteString ?: @"");
+        }
+        if (completion) completion(ok, out1, out2);
+    };
+    ((void (*)(id, SEL, NSURLSession *, NSURLSessionTask *, NSURLResponse *, void (^)(BOOL, id, id)))origImp)(
+        self, _cmd, sess, task, resp, wrapped);
+}
+
+static void fuxi_ak_urlsess_req_or_hdrs(id self, SEL _cmd, NSURLSession *sess, NSURLSessionTask *task,
+                                        NSURLResponse *resp, void (^completion)(BOOL, id, id)) {
+    fuxi_ak_urlsess_req_or_hdrs_common(self, _cmd, gOrigAkUrlSessReqOrHdrs, sess, task, resp, completion);
+}
+
+static void fuxi_ak_urlsess_req_or_hdrs_comp(id self, SEL _cmd, NSURLSession *sess, NSURLSessionTask *task,
+                                             NSURLResponse *resp, void (^completion)(BOOL, id, id)) {
+    fuxi_ak_urlsess_req_or_hdrs_common(self, _cmd, gOrigAkUrlSessReqOrHdrsComp, sess, task, resp, completion);
 }
 
 // ============================================================================
@@ -901,6 +977,8 @@ static void fuxi_install_hooks(void) {
     if (gRoles & kRoleAnisette) {
         Class akSess = objc_getClass("AKAppleIDSession");
         fuxi_swizzle(akSess, "URLSession:task:getAppleIDHeadersForResponse:completionHandler:", (IMP)fuxi_ak_urlsess_hdrs, &gOrigAkUrlSessHdrs, &gHookedAkUrlSessHdrs, "-[AKAppleIDSession URLSession:task:getAppleIDHeadersForResponse:completionHandler:]");
+        fuxi_swizzle(akSess, "URLSession:task:getAppleIDRequestOrHeadersForResponse:completionHandler:", (IMP)fuxi_ak_urlsess_req_or_hdrs, &gOrigAkUrlSessReqOrHdrs, &gHookedAkUrlSessReqOrHdrs, "-[AKAppleIDSession URLSession:task:getAppleIDRequestOrHeadersForResponse:completionHandler:]");
+        fuxi_swizzle(akSess, "URLSession:task:getAppleIDRequestOrHeadersForResponse:completion:", (IMP)fuxi_ak_urlsess_req_or_hdrs_comp, &gOrigAkUrlSessReqOrHdrsComp, &gHookedAkUrlSessReqOrHdrsComp, "-[AKAppleIDSession URLSession:task:getAppleIDRequestOrHeadersForResponse:completion:]");
 
         /* Inside akd, every system-wide Anisette request (akd's own GSA SRP + XPC clients via
          * com.apple.ak.anisette.xpc) converges on AKNativeAnisetteService on akd's background
