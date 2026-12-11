@@ -1094,6 +1094,37 @@ def main():
                 )
                 if old_rp_col in updated:
                     updated = updated.replace(old_rp_col, new_rp_col, 1)
+                # ImageIO's -[HDRMetalContext init] triggers dlopen(NativeAdrenoMetalPlugin) via
+                # MTLCreateSystemDefaultDevice() while the first init call is already on the stack,
+                # so swizzling -[HDRMetalContext init] inside our plugin constructor is too late for
+                # that first call. Immediately afterward, -[HDRMetalContext init] loads ImageIO's
+                # archive.metallib via newBinaryArchiveWithDescriptor:error: (and/or newLibraryWithFile:).
+                # AdrenoMetal lacks MTLArgumentEncoder (causing constantDataAtIndex:3 -> NULL ->
+                # SIGSEGV far=0x20 at ImageIO+0x107650 in Files/Photos). Rejecting ImageIO.framework's
+                # binary archive / metallib here makes even the very first -[HDRMetalContext init]
+                # return nil cleanly and fall back to ImageIO's built-in SIMD CPU converter.
+                old_lib_file = (
+                    '- (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)error {\n'
+                    ' NSData *bytes=path?[NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:error]:nil;'
+                )
+                new_lib_file = (
+                    '- (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)error {\n'
+                    ' if(path && [path containsString:@"/ImageIO.framework/"]){if(error)*error=nbError(@"ImageIO HDR Metal disabled on AdrenoMetal");return nil;}\n'
+                    ' NSData *bytes=path?[NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:error]:nil;'
+                )
+                if old_lib_file in updated:
+                    updated = updated.replace(old_lib_file, new_lib_file, 1)
+                old_bin_arch = (
+                    '- (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)d error:(NSError **)error {\n'
+                    ' if(d.url && !d.url.isFileURL){if(error)*error=nbError(@"a file URL is required");return nil;}'
+                )
+                new_bin_arch = (
+                    '- (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)d error:(NSError **)error {\n'
+                    ' if(d.url && !d.url.isFileURL){if(error)*error=nbError(@"a file URL is required");return nil;}\n'
+                    ' if(d.url && d.url.path && [d.url.path containsString:@"/ImageIO.framework/"]){if(error)*error=nbError(@"ImageIO HDR Metal disabled on AdrenoMetal");return nil;}'
+                )
+                if old_bin_arch in updated:
+                    updated = updated.replace(old_bin_arch, new_bin_arch, 1)
                 if updated != text:
                     restores.append((frontend, text))
                     frontend.write_text(updated)

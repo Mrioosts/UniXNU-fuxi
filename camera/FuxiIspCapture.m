@@ -367,8 +367,12 @@ static NSDictionary *fuxi_stream_supported_properties(void) {
         @"MultipleOutputSupportEnabled": fuxi_prop_desc(@"Boolean", @"ReadWrite"),
         @"FocalLength": fuxi_prop_desc(@"Number", @"ReadOnly"),
         @"LensFNumber": fuxi_prop_desc(@"Number", @"ReadOnly"),
+        @"PixelSize": fuxi_prop_desc(@"Number", @"ReadOnly"),
+        @"SensorDimensions": fuxi_prop_desc(@"Collection", @"ReadOnly"),
+        @"AEMaxGain": fuxi_prop_desc(@"Number", @"ReadOnly"),
         @"WhiteBalanceGain": fuxi_prop_desc(@"Collection", @"ReadOnly"),
         @"SupportedColorSpaces": fuxi_prop_desc(@"Collection", @"ReadOnly"),
+        @"VideoOutputsColorInfo": fuxi_prop_desc(@"Collection", @"ReadOnly"),
         @"ClientPriority": fuxi_prop_desc(@"Number", @"ReadWrite"),
         @"Clock": fuxi_prop_desc(@"Clock", @"ReadOnly"),
     };
@@ -646,10 +650,37 @@ static OSStatus fuxi_stream_copy_property(FuxiBaseObjectRef obj, CFStringRef key
         val = CFBridgingRetain(st->isFront ? @(2.22f) : @(4.25f));
     } else if ([k isEqualToString:@"LensFNumber"]) {
         val = CFBridgingRetain(st->isFront ? @(1.9f) : @(1.6f));
+    } else if ([k isEqualToString:@"PixelSize"]) {
+        /* Required by BWFigVideoCaptureStream init (0.0 < pixelSize < 100.0 microns). */
+        val = CFBridgingRetain(st->isFront ? @(1.0f) : @(1.22f));
+    } else if ([k isEqualToString:@"SensorDimensions"]) {
+        val = CFBridgingRetain(st->isFront
+                                   ? @{ @"width": @4896, @"height": @4896 }
+                                   : @{ @"width": @4224, @"height": @3024 });
+    } else if ([k isEqualToString:@"AEMaxGain"]) {
+        val = CFBridgingRetain(@(16.0f));
     } else if ([k isEqualToString:@"WhiteBalanceGain"]) {
         val = CFBridgingRetain(@{ @"Red": @1.0f, @"Green": @1.0f, @"Blue": @1.0f });
     } else if ([k isEqualToString:@"SupportedColorSpaces"]) {
         val = CFBridgingRetain(@[ @0, @1 ]);
+    } else if ([k isEqualToString:@"VideoOutputsColorInfo"]) {
+        NSDictionary *colorInfo = @{
+            (__bridge NSString *)kCVImageBufferYCbCrMatrixKey: (__bridge NSString *)kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+            (__bridge NSString *)kCVImageBufferColorPrimariesKey: (__bridge NSString *)kCVImageBufferColorPrimaries_ITU_R_709_2,
+            (__bridge NSString *)kCVImageBufferTransferFunctionKey: (__bridge NSString *)kCVImageBufferTransferFunction_ITU_R_709_2,
+        };
+        val = CFBridgingRetain(@{
+            @"PrimaryScaler": colorInfo,
+            @"SecondaryScaler": colorInfo,
+            @"StillImage": colorInfo,
+        });
+    } else if ([k isEqualToString:@"ClientPriority"]) {
+        if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {
+            CFTypeRef found = CFDictionaryGetValue((CFDictionaryRef)st->extraProps, key);
+            val = found ? CFRetain(found) : CFBridgingRetain(@0);
+        } else {
+            val = CFBridgingRetain(@0);
+        }
     } else if ([k isEqualToString:@"VideoOutputsEnabled"]) {
         val = st->outputsEnabled ? CFRetain(st->outputsEnabled) : CFBridgingRetain(@{});
     } else if ([k isEqualToString:@"VideoOutputConfigurations"]) {
