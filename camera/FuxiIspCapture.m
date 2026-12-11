@@ -294,15 +294,63 @@ static NSDictionary *fuxi_make_format_entry(const FuxiStreamFormatSpec *spec, bo
     NSDictionary *outCaps = @{
         @"NativeWidth": @(outW),
         @"NativeHeight": @(outH),
+        @"NativeWidthPostGeometricDistortionCorrection": @(outW),
+        @"NativeHeightPostGeometricDistortionCorrection": @(outH),
         @"OutputWidthMinimum": @160,
         @"OutputWidthMaximum": @(outW),
         @"OutputHeightMinimum": @120,
         @"OutputHeightMaximum": @(outH),
-        @"MaxOutputDimensions": @{ @"Width": @(outW), @"Height": @(outH) },
+        @"MaxOutputDimensions": @{
+            @"Width": @(outW),
+            @"Height": @(outH),
+            @"width": @(outW),
+            @"height": @(outH),
+        },
         @"MinScaleFactor": @1.0,
         @"MaxScaleFactor": @16.0,
         @"MaxDownscaleFactor": @16.0,
         @"SupportedPixelFormats": pixfmts,
+        @"StabilizationSupported": @YES,
+        @"GeometricDistortionCorrectionSupported": @YES,
+        @"StyleEngineSupported": @YES,
+        @"FaceTrackingSupported": @YES,
+        @"StreamingForegroundSegmentationSupported": @YES,
+        @"VisionDataConfigurationSupported": @YES,
+        @"BufferPoolBytesPerRowAlignmentRequirement": @64,
+        @"BufferPoolPlaneAlignmentRequirement": @4096,
+    };
+    /* Metadata sub-capabilities verified from CMCapture!BWMultiStreamCameraSourceNode:
+     *   - line 5313/5318/5335: SupportedOutputs[@"Metadata"][@"LightSourceMask" / @"KeypointDescriptorData" / semanticMaskType]
+     *   - line 8656: SupportedOutputs[@"Metadata"][@"LTMThumbnail"][@"PostLTMThumbnailSupported" / @"MaxOutputDimensions" (lowercase width/height)] */
+    NSDictionary *maskCaps = @{
+        @"Supported": @YES,
+        @"MaxOutputDimensions": @{ @"width": @1024, @"height": @1024, @"Width": @1024, @"Height": @1024 },
+        @"SupportedPixelFormats": @[ @(FUXI_PIXFMT_L008), @(FUXI_PIXFMT_BGRA), @(FUXI_PIXFMT_420F) ],
+        @"BufferPoolBytesPerRowAlignmentRequirement": @64,
+        @"BufferPoolPlaneAlignmentRequirement": @4096,
+    };
+    NSDictionary *ltmCaps = @{
+        @"Supported": @YES,
+        @"PostLTMThumbnailSupported": @YES,
+        @"MaxOutputDimensions": @{ @"width": @512, @"height": @512, @"Width": @512, @"Height": @512 },
+        @"SupportedPixelFormats": @[ @(FUXI_PIXFMT_BGRA), @(FUXI_PIXFMT_420F), @(FUXI_PIXFMT_L008) ],
+        @"BufferPoolBytesPerRowAlignmentRequirement": @64,
+        @"BufferPoolPlaneAlignmentRequirement": @4096,
+    };
+    NSDictionary *metadataCaps = @{
+        @"HumanFullBodiesMask": maskCaps,
+        @"HumanSkinsMask": maskCaps,
+        @"HumanHairMask": maskCaps,
+        @"SkyMask": maskCaps,
+        @"FocusSegmentationMask": maskCaps,
+        @"LightSourceMask": maskCaps,
+        @"KeypointDescriptorData": maskCaps,
+        @"WeightSegmentMap": maskCaps,
+        @"LTMThumbnail": ltmCaps,
+        @"PreLTMThumbnail": ltmCaps,
+        @"PostColorProcessingThumbnail": ltmCaps,
+        @"BufferPoolBytesPerRowAlignmentRequirement": @64,
+        @"BufferPoolPlaneAlignmentRequirement": @4096,
     };
 
     NSMutableDictionary *entry = [NSMutableDictionary dictionaryWithDictionary:@{
@@ -333,7 +381,11 @@ static NSDictionary *fuxi_make_format_entry(const FuxiStreamFormatSpec *spec, bo
         @"SupportedOutputs": @{
             @"PrimaryScaler": outCaps,
             @"SecondaryScaler": outCaps,
+            @"IntermediateTap": outCaps,
             @"StillImage": outCaps,
+            @"StillImageIntermediateTap": outCaps,
+            @"Depth": outCaps,
+            @"Metadata": metadataCaps,
         },
     }];
     if (spec->fesW > 0 && spec->fesH > 0) {
@@ -373,6 +425,7 @@ static NSDictionary *fuxi_stream_supported_properties(void) {
         @"WhiteBalanceGain": fuxi_prop_desc(@"Collection", @"ReadOnly"),
         @"SupportedColorSpaces": fuxi_prop_desc(@"Collection", @"ReadOnly"),
         @"VideoOutputsColorInfo": fuxi_prop_desc(@"Collection", @"ReadOnly"),
+        @"StyleEngineConfigurations": fuxi_prop_desc(@"Collection", @"ReadWrite"),
         @"ClientPriority": fuxi_prop_desc(@"Number", @"ReadWrite"),
         @"Clock": fuxi_prop_desc(@"Clock", @"ReadOnly"),
     };
@@ -387,9 +440,9 @@ static CVPixelBufferRef fuxi_create_filled_pixel_buffer(FuxiStreamStorage *st,
     uint32_t height = 720u;
     uint32_t pixfmt = FUXI_PIXFMT_420F;
     if ([cfg isKindOfClass:NSDictionary.class]) {
-        id wObj = cfg[@"OutputWidth"];
-        id hObj = cfg[@"OutputHeight"];
-        id fObj = cfg[@"OutputPixelFormat"] ?: cfg[@"PixelFormat"];
+        id wObj = cfg[@"Width"] ?: cfg[@"OutputWidth"];
+        id hObj = cfg[@"Height"] ?: cfg[@"OutputHeight"];
+        id fObj = cfg[@"PixelFormat"] ?: cfg[@"OutputPixelFormat"];
         if ([wObj isKindOfClass:NSNumber.class]) {
             uint32_t w = [wObj unsignedIntValue];
             if (w >= 64 && w <= 4896) width = w;
@@ -444,7 +497,11 @@ static CVPixelBufferRef fuxi_create_filled_pixel_buffer(FuxiStreamStorage *st,
         } else {
             uint8_t *base = (uint8_t *)CVPixelBufferGetBaseAddress(pb);
             size_t stride = CVPixelBufferGetBytesPerRow(pb);
-            fuxi_camera_fill_bgra(base, stride, actualW, actualH, st->isFront ? 1 : 0);
+            if (actualFmt == FUXI_PIXFMT_BGRA && stride >= (size_t)actualW * 4u) {
+                fuxi_camera_fill_bgra(base, stride, actualW, actualH, st->isFront ? 1 : 0);
+            } else if (base && stride > 0 && actualH > 0) {
+                memset(base, st->isFront ? 0xFF : 0x00, stride * (size_t)actualH);
+            }
         }
         CVPixelBufferUnlockBaseAddress(pb, 0);
     }
@@ -482,8 +539,15 @@ static void fuxi_deliver_frame(FuxiStreamStorage *st, bool stillOnly) {
     bool delivered = false;
     if (handlers && handlers.count > 0) {
         for (NSString *outID in handlers) {
-            if (stillOnly && ![outID isEqualToString:@"StillImage"]) continue;
-            if (!stillOnly && [outID isEqualToString:@"StillImage"]) continue;
+            if (stillOnly) {
+                if (![outID isEqualToString:@"StillImage"]) continue;
+            } else {
+                if (![outID isEqualToString:@"PrimaryScaler"] &&
+                    ![outID isEqualToString:@"SecondaryScaler"] &&
+                    ![outID isEqualToString:@"IntermediateTap"]) {
+                    continue;
+                }
+            }
             if (!stillOnly && enabled && enabled[outID]) {
                 id enObj = enabled[outID];
                 if ([enObj respondsToSelector:@selector(boolValue)] && ![enObj boolValue]) continue;
@@ -672,8 +736,17 @@ static OSStatus fuxi_stream_copy_property(FuxiBaseObjectRef obj, CFStringRef key
         val = CFBridgingRetain(@{
             @"PrimaryScaler": colorInfo,
             @"SecondaryScaler": colorInfo,
+            @"IntermediateTap": colorInfo,
             @"StillImage": colorInfo,
+            @"StillImageIntermediateTap": colorInfo,
         });
+    } else if ([k isEqualToString:@"StyleEngineConfigurations"]) {
+        if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {
+            CFTypeRef found = CFDictionaryGetValue((CFDictionaryRef)st->extraProps, key);
+            val = found ? CFRetain(found) : CFBridgingRetain(@{});
+        } else {
+            val = CFBridgingRetain(@{});
+        }
     } else if ([k isEqualToString:@"ClientPriority"]) {
         if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {
             CFTypeRef found = CFDictionaryGetValue((CFDictionaryRef)st->extraProps, key);
@@ -716,6 +789,67 @@ static void fuxi_cf_replace(CFTypeRef *slot, CFTypeRef value) {
     *slot = value ? CFRetain(value) : NULL;
 }
 
+static NSDictionary *fuxi_merge_output_configs(CFTypeRef existingRef, CFTypeRef incomingRef) {
+    NSMutableDictionary *merged = nil;
+    if (existingRef && [(__bridge id)existingRef isKindOfClass:NSDictionary.class]) {
+        merged = [(__bridge NSDictionary *)existingRef mutableCopy];
+    } else {
+        merged = [NSMutableDictionary dictionary];
+    }
+    if (!incomingRef || ![(__bridge id)incomingRef isKindOfClass:NSDictionary.class]) {
+        return [merged copy];
+    }
+    NSDictionary *incoming = (__bridge NSDictionary *)incomingRef;
+    for (id rawOutID in incoming) {
+        if (![rawOutID isKindOfClass:NSString.class]) continue;
+        NSString *outID = (NSString *)rawOutID;
+        id newVal = incoming[outID];
+        if ([newVal isKindOfClass:NSDictionary.class]) {
+            NSMutableDictionary *outDict = [merged[outID] isKindOfClass:NSDictionary.class]
+                                               ? [merged[outID] mutableCopy]
+                                               : [NSMutableDictionary dictionary];
+            NSDictionary *inDict = (NSDictionary *)newVal;
+            const bool isMetadata = [outID isEqualToString:@"Metadata"];
+            for (id rawSubKey in inDict) {
+                if (![rawSubKey isKindOfClass:NSString.class]) continue;
+                NSString *subKey = (NSString *)rawSubKey;
+                id subVal = inDict[subKey];
+                if (isMetadata && [subKey hasSuffix:@"Configuration"] && [subVal isKindOfClass:NSDictionary.class]) {
+                    NSMutableDictionary *cfg = [outDict[subKey] isKindOfClass:NSDictionary.class]
+                                                   ? [outDict[subKey] mutableCopy]
+                                                   : [NSMutableDictionary dictionary];
+                    [cfg addEntriesFromDictionary:(NSDictionary *)subVal];
+                    if (!cfg[@"BufferPoolBytesPerRowAlignmentRequirement"]) {
+                        cfg[@"BufferPoolBytesPerRowAlignmentRequirement"] = @64;
+                    }
+                    if (!cfg[@"BufferPoolPlaneAlignmentRequirement"]) {
+                        cfg[@"BufferPoolPlaneAlignmentRequirement"] = @4096;
+                    }
+                    if (!cfg[@"Width"]) cfg[@"Width"] = @256;
+                    if (!cfg[@"Height"]) cfg[@"Height"] = @256;
+                    if (!cfg[@"PixelFormat"]) {
+                        const BOOL isThumb = [subKey containsString:@"Thumbnail"];
+                        cfg[@"PixelFormat"] = @(isThumb ? FUXI_PIXFMT_BGRA : FUXI_PIXFMT_L008);
+                    }
+                    outDict[subKey] = [cfg copy];
+                } else {
+                    outDict[subKey] = subVal;
+                }
+            }
+            if (!outDict[@"BufferPoolBytesPerRowAlignmentRequirement"]) {
+                outDict[@"BufferPoolBytesPerRowAlignmentRequirement"] = @64;
+            }
+            if (!outDict[@"BufferPoolPlaneAlignmentRequirement"]) {
+                outDict[@"BufferPoolPlaneAlignmentRequirement"] = @4096;
+            }
+            merged[outID] = [outDict copy];
+        } else {
+            merged[outID] = newVal;
+        }
+    }
+    return [merged copy];
+}
+
 static OSStatus fuxi_stream_set_property(FuxiBaseObjectRef obj, CFStringRef key, CFTypeRef value) {
     if (!obj || !key) return kFuxiErrParam;
     FuxiStreamStorage *st = (FuxiStreamStorage *)gCMBaseObjectGetDerivedStorage(obj);
@@ -753,7 +887,13 @@ static OSStatus fuxi_stream_set_property(FuxiBaseObjectRef obj, CFStringRef key,
                      st->isFront ? "Front" : "Back",
                      value ? [(__bridge id)value description].UTF8String : "(null)");
     } else if ([k isEqualToString:@"VideoOutputConfigurations"]) {
-        fuxi_cf_replace(&st->outputConfigs, value);
+        if (!value) {
+            fuxi_cf_replace(&st->outputConfigs, NULL);
+        } else {
+            NSDictionary *merged = fuxi_merge_output_configs(st->outputConfigs, value);
+            if (st->outputConfigs) CFRelease(st->outputConfigs);
+            st->outputConfigs = CFBridgingRetain(merged);
+        }
     } else if ([k isEqualToString:@"VideoOutputHandlers"]) {
         fuxi_cf_replace(&st->outputHandlers, value);
         if (value && [(__bridge id)value isKindOfClass:NSDictionary.class]) {
@@ -973,6 +1113,7 @@ static NSDictionary *fuxi_device_supported_properties(void) {
         @"UniqueID": fuxi_prop_desc(@"String", @"ReadOnly"),
         @"LocalizedName": fuxi_prop_desc(@"String", @"ReadOnly"),
         @"NonLocalizedName": fuxi_prop_desc(@"String", @"ReadOnly"),
+        @"SupportedISPProcessionSessionTypes": fuxi_prop_desc(@"Collection", @"ReadOnly"),
         @"ClientPriority": fuxi_prop_desc(@"Number", @"ReadWrite"),
     };
 }
@@ -1026,6 +1167,8 @@ static OSStatus fuxi_device_copy_property(FuxiBaseObjectRef obj, CFStringRef key
         val = CFRetain(CFSTR("FuxiISPCameraDevice"));
     } else if ([k isEqualToString:@"LocalizedName"] || [k isEqualToString:@"NonLocalizedName"]) {
         val = CFRetain(CFSTR("Fuxi Camera"));
+    } else if ([k isEqualToString:@"SupportedISPProcessionSessionTypes"]) {
+        val = CFBridgingRetain(@[]);
     } else if ([k isEqualToString:@"ClientPriority"]) {
         val = CFBridgingRetain(@(st->clientPriority));
     } else if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {
