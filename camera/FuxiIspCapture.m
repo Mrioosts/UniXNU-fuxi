@@ -925,11 +925,22 @@ static OSStatus fuxi_create_stream(CFAllocatorRef allocator, bool isFront, FuxiB
     /* Exact V57AP (iPhone 17, 24A446) CMCapture.framework/V57/CameraSetup.plist DefaultSensorIDs:
      *   PortTypeBack           -> 0x0904
      *   PortTypeFrontSuperWide -> 0x0914
-     * CMCaptureDevice.framework (.54.dylddata 0x269504cd8) reads lowercase @"sensorID" inside ModuleInfo. */
+     * CMCaptureCore.framework (.48 0x256d8a7f2..0x256d8a810) defines the ModuleInfo keys required by
+     * FigMotionProcessingUtilities.c:1893 (lensIDcf && actuatorIDcf && integratorIDcf -> -12783 if missing):
+     *   ModuleActuatorID, ModuleLensID, ModuleIntegratorID (0 matches V57 FocalLengthCharacterization [0]). */
     st->moduleInfo = CFBridgingRetain(@{
         @"ModuleManufacturer": @"Fuxi",
         @"sensorID": isFront ? @0x0914 : @0x0904,
         @"SensorID": isFront ? @0x0914 : @0x0904,
+        @"ModuleActuatorID": @0,
+        @"ModuleLensID": @0,
+        @"ModuleIntegratorID": @0,
+        @"ModuleFocusID": @0,
+        @"ModuleIRFilterID": @0,
+        @"ModuleSerialNumberString": isFront ? @"FUXIFCAM0001" : @"FUXIBCAM0001",
+        @"SensorSerialNumberString": isFront ? @"FUXIFS0001" : @"FUXIBS0001",
+        @"SensorDieSerialNumberString": isFront ? @"FUXIFD0001" : @"FUXIBD0001",
+        @"ModuleBuildNumberString": @"1",
         @"SensorWidth": isFront ? @4896 : @4224,
         @"SensorHeight": isFront ? @4896 : @3024,
     });
