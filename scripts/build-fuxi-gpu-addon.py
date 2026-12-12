@@ -870,10 +870,10 @@ static void fuxiHookImageIOHdr(void) {
     }
 }
 // Xiaomi 13 (fuxi) has a physically smaller screen corner radius (~92 px on 1080x2400) than
-// iPhone 17 V57AP (55 pt = 165 px on 1206x2622). Clamping iOS display corner radius getters to
-// 26.0 pt keeps Apple's continuous squircle mask tucked behind fuxi's physical glass bezel so
-// app transitions/sheets stop exposing flickering black corner triangles while staying rounded.
-static const CGFloat kFuxiDisplayCornerRadiusMax = 26.0;
+// iPhone 17 V57AP (62 pt = 186 px on 1206x2622). Alongside native /product/display-corner-radius
+// (24/1 = 24.0 pt in board.toml for MobileGestalt), clamping UIKit/FrontBoard display corner
+// radius getters to 24.0 pt ensures even hardcoded screen-type tables stay behind fuxi's bezel.
+static const CGFloat kFuxiDisplayCornerRadiusMax = 24.0;
 static void fuxiCapDisplayCornerRadius(const char *clsName, const char *selName) {
     Class cls = objc_getClass(clsName);
     if (!cls) return;

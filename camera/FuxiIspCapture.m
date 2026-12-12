@@ -288,8 +288,21 @@ static NSDictionary *fuxi_make_format_entry(const FuxiStreamFormatSpec *spec, bo
         @(FUXI_PIXFMT_XF20),
         @(FUXI_PIXFMT_X422),
         @(FUXI_PIXFMT_L008),
+        @(FUXI_PIXFMT_L016),
         @(FUXI_PIXFMT_JSPP),
         @(FUXI_PIXFMT_BGRA),
+        @(FUXI_PIXFMT_HDEP),
+        @(FUXI_PIXFMT_FDEP),
+        @(FUXI_PIXFMT_HDIS),
+        @(FUXI_PIXFMT_FDIS),
+        @(FUXI_PIXFMT_BGG4),
+        @(FUXI_PIXFMT_RGG4),
+        @(FUXI_PIXFMT_GRB4),
+        @(FUXI_PIXFMT_GBR4),
+        @(FUXI_PIXFMT_BP10),
+        @(FUXI_PIXFMT_BP12),
+        @(FUXI_PIXFMT_BP14),
+        @(FUXI_PIXFMT_RGGB),
     ];
     NSDictionary *outCaps = @{
         @"NativeWidth": @(outW),
@@ -313,6 +326,7 @@ static NSDictionary *fuxi_make_format_entry(const FuxiStreamFormatSpec *spec, bo
         @"StabilizationSupported": @YES,
         @"GeometricDistortionCorrectionSupported": @YES,
         @"StyleEngineSupported": @YES,
+        @"CompressedStillImageCaptureSupported": @YES,
         @"FaceTrackingSupported": @YES,
         @"StreamingForegroundSegmentationSupported": @YES,
         @"VisionDataConfigurationSupported": @YES,
@@ -384,7 +398,17 @@ static NSDictionary *fuxi_make_format_entry(const FuxiStreamFormatSpec *spec, bo
             @"IntermediateTap": outCaps,
             @"StillImage": outCaps,
             @"StillImageIntermediateTap": outCaps,
+            @"StillImageRaw": outCaps,
+            @"Raw": outCaps,
+            @"ProResRaw": outCaps,
+            @"HueMap": outCaps,
             @"Depth": outCaps,
+            @"PointCloud": outCaps,
+            @"SynthRefFusMap": outCaps,
+            @"SensorInterfaceRaw": outCaps,
+            @"SashimiRaw": outCaps,
+            @"SushiRaw": outCaps,
+            @"FocusPixelData": outCaps,
             @"Metadata": metadataCaps,
         },
     }];
@@ -741,6 +765,10 @@ static OSStatus fuxi_stream_copy_property(FuxiBaseObjectRef obj, CFStringRef key
             @"IntermediateTap": colorInfo,
             @"StillImage": colorInfo,
             @"StillImageIntermediateTap": colorInfo,
+            @"StillImageRaw": colorInfo,
+            @"Raw": colorInfo,
+            @"ProResRaw": colorInfo,
+            @"HueMap": colorInfo,
         });
     } else if ([k isEqualToString:@"StyleEngineConfigurations"]) {
         if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {
@@ -791,19 +819,23 @@ static void fuxi_cf_replace(CFTypeRef *slot, CFTypeRef value) {
     *slot = value ? CFRetain(value) : NULL;
 }
 
-static NSDictionary *fuxi_default_meta_cfg(uint32_t pixfmt, bool isLtm) {
+static NSDictionary *fuxi_default_meta_cfg(uint32_t pixfmt, bool isLtm, bool isDataBuf) {
     const uint32_t bpp = (pixfmt == FUXI_PIXFMT_BGRA) ? 4u : 1u;
     NSMutableDictionary *d = [NSMutableDictionary dictionaryWithDictionary:@{
         @"Width": @256,
         @"Height": @256,
         @"PixelFormat": @(pixfmt),
         @"BytesPerRow": @(256u * bpp),
+        @"BufferPoolCountForCaptureStream": @4,
         @"BufferPoolBytesPerRowAlignmentRequirement": @64,
         @"BufferPoolPlaneAlignmentRequirement": @4096,
     }];
     if (isLtm) {
         d[@"PreLTMThumbnailEnabled"] = @NO;
         d[@"PostLTMThumbnailEnabled"] = @YES;
+    }
+    if (isDataBuf) {
+        d[@"DataBufferSize"] = @65536;
     }
     return [d copy];
 }
@@ -813,11 +845,12 @@ static NSDictionary *fuxi_default_output_configs(void) {
         @"BufferPoolBytesPerRowAlignmentRequirement": @64,
         @"BufferPoolPlaneAlignmentRequirement": @4096,
     };
-    NSDictionary *maskCfg = fuxi_default_meta_cfg(FUXI_PIXFMT_L008, false);
-    NSDictionary *thumbCfg = fuxi_default_meta_cfg(FUXI_PIXFMT_BGRA, false);
-    NSDictionary *ltmCfg = fuxi_default_meta_cfg(FUXI_PIXFMT_BGRA, true);
+    NSDictionary *maskCfg = fuxi_default_meta_cfg(FUXI_PIXFMT_L008, false, false);
+    NSDictionary *kpCfg = fuxi_default_meta_cfg(FUXI_PIXFMT_L008, false, true);
+    NSDictionary *thumbCfg = fuxi_default_meta_cfg(FUXI_PIXFMT_BGRA, false, false);
+    NSDictionary *ltmCfg = fuxi_default_meta_cfg(FUXI_PIXFMT_BGRA, true, false);
     /* Pre-populated hardware output configurations matching Apple H16ISP.mediacapture:
-     * BWMultiStreamCameraSourceNode (0x1b0482494, 0x1b0a0862c, 0x1b04a10f8) queries
+     * BWMultiStreamCameraSourceNode (0x1b0482494, 0x1b061061c, 0x1b06107a0, 0x1b0a0862c) queries
      * copyProperty("VideoOutputConfigurations")["Metadata"][*Configuration] BEFORE setProperty. */
     return @{
         @"PrimaryScaler": alignOnly,
@@ -825,7 +858,17 @@ static NSDictionary *fuxi_default_output_configs(void) {
         @"IntermediateTap": alignOnly,
         @"StillImage": alignOnly,
         @"StillImageIntermediateTap": alignOnly,
+        @"StillImageRaw": alignOnly,
+        @"Raw": alignOnly,
+        @"ProResRaw": alignOnly,
+        @"HueMap": alignOnly,
         @"Depth": alignOnly,
+        @"PointCloud": alignOnly,
+        @"SynthRefFusMap": alignOnly,
+        @"SensorInterfaceRaw": alignOnly,
+        @"SashimiRaw": alignOnly,
+        @"SushiRaw": alignOnly,
+        @"FocusPixelData": alignOnly,
         @"Metadata": @{
             @"HumanFullBodiesMaskConfiguration": maskCfg,
             @"HumanSkinsMaskConfiguration": maskCfg,
@@ -833,7 +876,7 @@ static NSDictionary *fuxi_default_output_configs(void) {
             @"SkyMaskConfiguration": maskCfg,
             @"FocusSegmentationMaskConfiguration": maskCfg,
             @"LightSourceMaskConfiguration": maskCfg,
-            @"KeypointDescriptorDataConfiguration": maskCfg,
+            @"KeypointDescriptorDataConfiguration": kpCfg,
             @"WeightSegmentMapConfiguration": maskCfg,
             @"LTMThumbnailConfiguration": ltmCfg,
             @"PreLTMThumbnailConfiguration": thumbCfg,
@@ -874,6 +917,9 @@ static NSDictionary *fuxi_merge_output_configs(CFTypeRef existingRef, CFTypeRef 
                                                    ? [outDict[subKey] mutableCopy]
                                                    : [NSMutableDictionary dictionary];
                     [cfg addEntriesFromDictionary:(NSDictionary *)subVal];
+                    if (!cfg[@"BufferPoolCountForCaptureStream"]) {
+                        cfg[@"BufferPoolCountForCaptureStream"] = @4;
+                    }
                     if (!cfg[@"BufferPoolBytesPerRowAlignmentRequirement"]) {
                         cfg[@"BufferPoolBytesPerRowAlignmentRequirement"] = @64;
                     }
@@ -885,6 +931,9 @@ static NSDictionary *fuxi_merge_output_configs(CFTypeRef existingRef, CFTypeRef 
                     if (!cfg[@"PixelFormat"]) {
                         const BOOL isThumb = [subKey containsString:@"Thumbnail"];
                         cfg[@"PixelFormat"] = @(isThumb ? FUXI_PIXFMT_BGRA : FUXI_PIXFMT_L008);
+                    }
+                    if ([subKey isEqualToString:@"KeypointDescriptorDataConfiguration"] && !cfg[@"DataBufferSize"]) {
+                        cfg[@"DataBufferSize"] = @65536;
                     }
                     outDict[subKey] = [cfg copy];
                 } else {
