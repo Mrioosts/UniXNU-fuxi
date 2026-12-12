@@ -1242,6 +1242,35 @@ def main():
                 )
                 if old_bin_arch in updated:
                     updated = updated.replace(old_bin_arch, new_bin_arch, 1)
+                # Camera: CMImaging -[FigMetalContext initRangeVertex] (24A446 0x1d42eab74) calls
+                # [device newBufferWithBytes:<stack verts> length:0x20 options:0]. The bridge copied the caller's bytes with
+                # mach_vm_read_overwrite(mach_task_self) (NativeMetalHostMapping.rs copy_readable), a task-port kobject RPC that
+                # cameracaptured's sandbox kobject filter refuses, so every FigMetalContext came back without _fullRangeVertexBuf
+                # (FigMetalContext.m:408 -> BWSmartStyleLearningNode.m:450 -12786 -> graph build failure). Metal itself memcpy's the
+                # caller's bytes: do the same for CPU-visible (Shared) buffers and keep the runtime's checked copy for the rest.
+                old_nbwb = (
+                    '- (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length options:(MTLResourceOptions)options {\n'
+                    ' if(!bytes)return nil;\n'
+                    ' NmbBuffer *handle=nmb_buffer_new(gDevice,length,options,bytes);\n'
+                )
+                new_nbwb = (
+                    '- (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length options:(MTLResourceOptions)options {\n'
+                    ' if(!bytes)return nil;\n'
+                    ' if(length && (options&MTLResourceStorageModeMask)==MTLResourceStorageModeShared) {\n'
+                    '  NmbBuffer *fuxiHandle=nmb_buffer_new(gDevice,length,options,nullptr);\n'
+                    '  void *fuxiDst=fuxiHandle?nmb_buffer_contents(fuxiHandle):nullptr;\n'
+                    '  if(fuxiDst && nmb_buffer_length(fuxiHandle)>=length) {\n'
+                    '   memcpy(fuxiDst,bytes,length);\n'
+                    '   NBBuffer *buffer=[NBBuffer new];buffer.handle=fuxiHandle;buffer.options=options;return (id<MTLBuffer>)buffer;\n'
+                    '  }\n'
+                    '  if(fuxiHandle)nmb_buffer_release(fuxiHandle);\n'
+                    ' }\n'
+                    ' NmbBuffer *handle=nmb_buffer_new(gDevice,length,options,bytes);\n'
+                )
+                if old_nbwb in updated:
+                    updated = updated.replace(old_nbwb, new_nbwb, 1)
+                else:
+                    raise SystemExit('fuxi gpu addon: NativeBridgeMetalFrontend newBufferWithBytes anchor not found')
                 if updated != text:
                     restores.append((frontend, text))
                     frontend.write_text(updated)
