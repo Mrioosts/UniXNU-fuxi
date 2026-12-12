@@ -249,11 +249,11 @@ last_lba = 124331002
 lba_bytes = 4096
 
 [adt.root.string]
-"serial-number" = "HPXHP9DMWR"
+"serial-number" = "LQPF2FPNR6"
 "mlb-serial-number" = "HPX244600QXFUXI17"
-"model-number" = "MG6X4"
-"region-info" = "CH/A"
-"regulatory-model-number" = "A3521"
+"model-number" = "MG484"
+"region-info" = "LL/A"
+"regulatory-model-number" = "A3258"
 
 [adt.chosen.u32]
 # SM8550 has no Apple CTRR.
