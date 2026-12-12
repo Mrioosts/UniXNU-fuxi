@@ -678,6 +678,8 @@ static CFStringRef fuxi_stream_copy_debug(FuxiBaseObjectRef obj) {
                                     obj, (st && st->isFront) ? "Front-WHITE" : "Back-BLACK");
 }
 
+static NSDictionary *fuxi_default_output_configs(void);
+
 static OSStatus fuxi_stream_copy_property(FuxiBaseObjectRef obj, CFStringRef key, CFAllocatorRef alloc, void *valueOut) {
     (void)alloc;
     if (!obj || !key || !valueOut) return kFuxiErrParam;
@@ -757,7 +759,7 @@ static OSStatus fuxi_stream_copy_property(FuxiBaseObjectRef obj, CFStringRef key
     } else if ([k isEqualToString:@"VideoOutputsEnabled"]) {
         val = st->outputsEnabled ? CFRetain(st->outputsEnabled) : CFBridgingRetain(@{});
     } else if ([k isEqualToString:@"VideoOutputConfigurations"]) {
-        val = st->outputConfigs ? CFRetain(st->outputConfigs) : CFBridgingRetain(@{});
+        val = st->outputConfigs ? CFRetain(st->outputConfigs) : CFBridgingRetain(fuxi_default_output_configs());
     } else if ([k isEqualToString:@"VideoOutputHandlers"]) {
         val = st->outputHandlers ? CFRetain(st->outputHandlers) : CFBridgingRetain(@{});
     } else if ([k isEqualToString:@"BufferPoolsByOutput"]) {
@@ -789,12 +791,65 @@ static void fuxi_cf_replace(CFTypeRef *slot, CFTypeRef value) {
     *slot = value ? CFRetain(value) : NULL;
 }
 
+static NSDictionary *fuxi_default_meta_cfg(uint32_t pixfmt, bool isLtm) {
+    const uint32_t bpp = (pixfmt == FUXI_PIXFMT_BGRA) ? 4u : 1u;
+    NSMutableDictionary *d = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"Width": @256,
+        @"Height": @256,
+        @"PixelFormat": @(pixfmt),
+        @"BytesPerRow": @(256u * bpp),
+        @"BufferPoolBytesPerRowAlignmentRequirement": @64,
+        @"BufferPoolPlaneAlignmentRequirement": @4096,
+    }];
+    if (isLtm) {
+        d[@"PreLTMThumbnailEnabled"] = @NO;
+        d[@"PostLTMThumbnailEnabled"] = @YES;
+    }
+    return [d copy];
+}
+
+static NSDictionary *fuxi_default_output_configs(void) {
+    NSDictionary *alignOnly = @{
+        @"BufferPoolBytesPerRowAlignmentRequirement": @64,
+        @"BufferPoolPlaneAlignmentRequirement": @4096,
+    };
+    NSDictionary *maskCfg = fuxi_default_meta_cfg(FUXI_PIXFMT_L008, false);
+    NSDictionary *thumbCfg = fuxi_default_meta_cfg(FUXI_PIXFMT_BGRA, false);
+    NSDictionary *ltmCfg = fuxi_default_meta_cfg(FUXI_PIXFMT_BGRA, true);
+    /* Pre-populated hardware output configurations matching Apple H16ISP.mediacapture:
+     * BWMultiStreamCameraSourceNode (0x1b0482494, 0x1b0a0862c, 0x1b04a10f8) queries
+     * copyProperty("VideoOutputConfigurations")["Metadata"][*Configuration] BEFORE setProperty. */
+    return @{
+        @"PrimaryScaler": alignOnly,
+        @"SecondaryScaler": alignOnly,
+        @"IntermediateTap": alignOnly,
+        @"StillImage": alignOnly,
+        @"StillImageIntermediateTap": alignOnly,
+        @"Depth": alignOnly,
+        @"Metadata": @{
+            @"HumanFullBodiesMaskConfiguration": maskCfg,
+            @"HumanSkinsMaskConfiguration": maskCfg,
+            @"HumanHairMaskConfiguration": maskCfg,
+            @"SkyMaskConfiguration": maskCfg,
+            @"FocusSegmentationMaskConfiguration": maskCfg,
+            @"LightSourceMaskConfiguration": maskCfg,
+            @"KeypointDescriptorDataConfiguration": maskCfg,
+            @"WeightSegmentMapConfiguration": maskCfg,
+            @"LTMThumbnailConfiguration": ltmCfg,
+            @"PreLTMThumbnailConfiguration": thumbCfg,
+            @"PostColorProcessingThumbnailConfiguration": thumbCfg,
+            @"BufferPoolBytesPerRowAlignmentRequirement": @64,
+            @"BufferPoolPlaneAlignmentRequirement": @4096,
+        },
+    };
+}
+
 static NSDictionary *fuxi_merge_output_configs(CFTypeRef existingRef, CFTypeRef incomingRef) {
     NSMutableDictionary *merged = nil;
     if (existingRef && [(__bridge id)existingRef isKindOfClass:NSDictionary.class]) {
         merged = [(__bridge NSDictionary *)existingRef mutableCopy];
     } else {
-        merged = [NSMutableDictionary dictionary];
+        merged = [fuxi_default_output_configs() mutableCopy];
     }
     if (!incomingRef || ![(__bridge id)incomingRef isKindOfClass:NSDictionary.class]) {
         return [merged copy];
@@ -888,7 +943,8 @@ static OSStatus fuxi_stream_set_property(FuxiBaseObjectRef obj, CFStringRef key,
                      value ? [(__bridge id)value description].UTF8String : "(null)");
     } else if ([k isEqualToString:@"VideoOutputConfigurations"]) {
         if (!value) {
-            fuxi_cf_replace(&st->outputConfigs, NULL);
+            if (st->outputConfigs) CFRelease(st->outputConfigs);
+            st->outputConfigs = CFBridgingRetain(fuxi_default_output_configs());
         } else {
             NSDictionary *merged = fuxi_merge_output_configs(st->outputConfigs, value);
             if (st->outputConfigs) CFRelease(st->outputConfigs);
@@ -1052,6 +1108,7 @@ static OSStatus fuxi_create_stream(CFAllocatorRef allocator, bool isFront, FuxiB
     st->multiOutputEnabled = true;
     st->portType = CFRetain(isFront ? CFSTR("PortTypeFrontSuperWide") : CFSTR("PortTypeBack"));
     st->supportedProps = CFBridgingRetain(fuxi_stream_supported_properties());
+    st->outputConfigs = CFBridgingRetain(fuxi_default_output_configs());
 
     const FuxiStreamFormatSpec *table = isFront ? kFuxiFrontFormats : kFuxiBackFormats;
     const size_t count = isFront ? (sizeof(kFuxiFrontFormats) / sizeof(kFuxiFrontFormats[0]))
