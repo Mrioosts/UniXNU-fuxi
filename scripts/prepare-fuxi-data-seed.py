@@ -161,8 +161,9 @@ def main() -> None:
                     (data_mount / 'tmp').chmod(0o1777)
                     if args.skip_setup:
                         buddy_done = dict(
+                            ForceNoBuddy=True,
                             SetupDone=True, SetupFinishedAllSteps=True, SetupVersion=27,
-                            SetupState=4, UserChoseLanguage=True,
+                            UserChoseLanguage=True,
                             SetupLastExit=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
                             daemonizeNeedsToRun=False)
                         for home in ('mobile', 'root'):

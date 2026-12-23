@@ -45,8 +45,8 @@ static const char *const kDefaultProcesses[] = {
     "akd", "Preferences", "accountsd", "appleaccountd", "familycircled", "Family", "cdpd",
     "amsaccountsd", "adid", "absd", "fuxi-anisetted", "fuxi-sapd", "installd", "fairplayd.H2",
     "locationd", "fuxi-sensord", "Measure", "GeneralMapsWidget", "Maps",
-    "wifid", "wifip2pd", "rapportd", "PerfPowerServices", "powerd", "bluetoothd", "sharingd",
-    "audioaccessoryd", "SharingViewService",
+    "wifid", "wifip2pd", "mDNSResponder", "rapportd", "PerfPowerServices", "powerd", "bluetoothd", "sharingd",
+    "audioaccessoryd", "SharingViewService", "AirDrop",
     "NativeAdrenoMetalPlugin.dylib",
 };
 static char gProcesses[96][48];
@@ -155,7 +155,8 @@ static bool urgent(const char *text)
         "AppStore", "appstored", "itunesstored", "jetpackassetd", "Music", "amsengagementd", "storekitd", "itunescloudd", "Weather", "weatherd", "kbsync", "Mescal", "FairPlay",
         "AutoJoin", "autojoin", "auto-join", "Auto-Join", "KnownNetwork", "WiFiAutoJoin", "FirstAutoJoin",
         "AppleSmartBattery", "BatteryHealth", "PLBatteryAgent", "AirPods",
-        "awdl0", "AWDL", "AirDrop", "wifip2pd",
+        "awdl0", "AWDL", "AirDrop", "wifip2pd", "Bonjour", "8770", "[Prox]", "ProxCard",
+        "SharingViewService", "[fuxi-buddy]", "RemoteAlert",
     };
     for (unsigned i = 0; i < sizeof words / sizeof words[0]; ++i) if (strstr(text, words[i])) return true;
     return false;
@@ -210,7 +211,12 @@ int main(void)
             if (!text) return true;
             ++kept;
             const bool isSb = !strcmp(name, "SpringBoard");
-            const bool sbAllowed = !isSb || strstr(text, "FuxiAutoLock") || strstr(text, "IdleTimer") || strstr(text, "AutoLock");
+            const bool sbAllowed = !isSb || strstr(text, "FuxiAutoLock") || strstr(text, "IdleTimer") ||
+                                   strstr(text, "AutoLock") || strstr(text, "RemoteAlert") ||
+                                   strstr(text, "SharingViewService") || strstr(text, "ProxCard");
+            const bool isAudiomxdSpam = !strcmp(name, "audiomxd") &&
+                                        (strstr(text, "failed to do a bootstrap look-up") ||
+                                         strstr(text, "invalidated after a failed init"));
             const bool isWifi = !strcmp(name, "wifid");
             const bool wifiAllowed = !isWifi || strstr(text, "AutoJoin") || strstr(text, "autojoin") ||
                                      strstr(text, "auto-join") || strstr(text, "Auto-Join") ||
@@ -222,7 +228,7 @@ int main(void)
                                      strstr(text, "{IP") || strstr(text, "Primary") || strstr(text, "routable") ||
                                      strstr(text, "fail") || strstr(text, "Fail") ||
                                      strstr(text, "error") || strstr(text, "Error");
-            if (sbAllowed && wifiAllowed && !noisy(text) && (urgent(text) || isWifi)) {
+            if (sbAllowed && wifiAllowed && !isAudiomxdSpam && !noisy(text) && (urgent(text) || isWifi)) {
                 const double t = now();
                 const double at = t - started;
                 if (t - windowStart >= 1.0) {

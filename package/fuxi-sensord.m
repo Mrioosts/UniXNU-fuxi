@@ -19,6 +19,8 @@
 #include <notify.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
 #include "SensorsCompass.h"
@@ -626,7 +628,7 @@ static void gnssBridgeStart(void)
 
 void fxSensorsStart(void)
 {
-    gSensordLog = os_log_create("org.unixnu.fuxi.sensord", "sensors");
+    if (!gSensordLog) gSensordLog = os_log_create("org.unixnu.fuxi.sensord", "sensors");
     gnssBridgeStart();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{@autoreleasepool {askBrightness();}});
     void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
@@ -657,24 +659,72 @@ void fxSensorsStart(void)
 }
 
 #ifdef FUXI_SENSORD_STANDALONE
-/* Ensure bluetoothd / sharingd do not stay stuck in buddyHasNotCompleted=true on
- * persistent Data volumes seeded with older SetupVersion=11 (missing SetupLastExit). */
+/* Ensure bluetoothd / audioaccessoryd / sharingd do not stay stuck in
+ * BYSetupAssistantNeedsToRun()==true / buddyHasNotCompleted==true on persistent
+ * Data volumes seeded without ForceNoBuddy / SetupLastExit. */
+static int queryBuddyNeedsToRun(void)
+{
+    static int (*fn)(void);
+    static bool resolved;
+    if (!resolved) {
+        resolved = true;
+        void *h = dlopen("/System/Library/PrivateFrameworks/SetupAssistant.framework/SetupAssistant", RTLD_LAZY);
+        if (h) *(void **)&fn = dlsym(h, "BYSetupAssistantNeedsToRun");
+    }
+    return fn ? (fn() ? 1 : 0) : -1;
+}
+
+static bool bootArgWantsSetup(void)
+{
+    char bootargs[1024] = {0};
+    size_t len = sizeof(bootargs) - 1;
+    if (sysctlbyname("kern.bootargs", bootargs, &len, NULL, 0) != 0) return false;
+    return strstr(bootargs, "setup=1") != NULL || strstr(bootargs, "data-reset=2") != NULL;
+}
+
+static void syncPurpleBuddyPrefs(NSDate *exitDate)
+{
+    const CFStringRef domain = CFSTR("com.apple.purplebuddy");
+    const CFStringRef users[2] = {CFSTR("mobile"), kCFPreferencesCurrentUser};
+    for (int i = 0; i < 2; i++) {
+        CFStringRef user = users[i];
+        CFPreferencesSetValue(CFSTR("ForceNoBuddy"), kCFBooleanTrue, domain, user, kCFPreferencesAnyHost);
+        CFPreferencesSetValue(CFSTR("SetupDone"), kCFBooleanTrue, domain, user, kCFPreferencesAnyHost);
+        CFPreferencesSetValue(CFSTR("SetupFinishedAllSteps"), kCFBooleanTrue, domain, user, kCFPreferencesAnyHost);
+        CFPreferencesSetValue(CFSTR("SetupVersion"), (__bridge CFNumberRef)@27, domain, user, kCFPreferencesAnyHost);
+        CFPreferencesSetValue(CFSTR("UserChoseLanguage"), kCFBooleanTrue, domain, user, kCFPreferencesAnyHost);
+        CFPreferencesSetValue(CFSTR("SetupLastExit"), (__bridge CFDateRef)exitDate, domain, user, kCFPreferencesAnyHost);
+        CFPreferencesSetValue(CFSTR("daemonizeNeedsToRun"), kCFBooleanFalse, domain, user, kCFPreferencesAnyHost);
+        CFPreferencesSetValue(CFSTR("SetupState"), NULL, domain, user, kCFPreferencesAnyHost);
+        CFPreferencesSynchronize(domain, user, kCFPreferencesAnyHost);
+    }
+}
+
 static void ensurePurpleBuddyComplete(void)
 {
+    if (bootArgWantsSetup()) {
+        sdlog("[fuxi-buddy] skipped (setup=1 boot-arg)");
+        return;
+    }
+    const int before = queryBuddyNeedsToRun();
     NSString *mobilePath = @"/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist";
     NSMutableDictionary *d = [NSMutableDictionary dictionaryWithContentsOfFile:mobilePath];
-    if (!d || ![d[@"SetupDone"] boolValue]) return;
+    if (!d) d = [NSMutableDictionary dictionary];
     NSNumber *ver = d[@"SetupVersion"];
-    BOOL needsUpdate = (!ver || [ver integerValue] < 27 || !d[@"SetupLastExit"] ||
-                        ![d[@"SetupFinishedAllSteps"] boolValue]);
-    if (needsUpdate) {
+    BOOL badState = [d[@"SetupState"] isKindOfClass:[NSNumber class]];
+    BOOL needsUpdate = (![d[@"ForceNoBuddy"] boolValue] || ![d[@"SetupDone"] boolValue] ||
+                        ![d[@"SetupFinishedAllSteps"] boolValue] || !ver ||
+                        [ver integerValue] < 27 || !d[@"SetupLastExit"] || badState);
+    NSDate *exitDate = [d[@"SetupLastExit"] isKindOfClass:[NSDate class]] ? d[@"SetupLastExit"] : [NSDate date];
+    if (needsUpdate || before == 1) {
+        d[@"ForceNoBuddy"] = @YES;
         d[@"SetupDone"] = @YES;
         d[@"SetupFinishedAllSteps"] = @YES;
         d[@"SetupVersion"] = @27;
-        d[@"SetupState"] = @4;
         d[@"UserChoseLanguage"] = @YES;
-        d[@"SetupLastExit"] = [NSDate date];
+        d[@"SetupLastExit"] = exitDate;
         d[@"daemonizeNeedsToRun"] = @NO;
+        if (badState) [d removeObjectForKey:@"SetupState"];
         NSData *bin = [NSPropertyListSerialization dataWithPropertyList:d
                                                                  format:NSPropertyListBinaryFormat_v1_0
                                                                 options:0
@@ -682,30 +732,29 @@ static void ensurePurpleBuddyComplete(void)
         if (bin) {
             if ([bin writeToFile:mobilePath atomically:YES]) {
                 (void)chown([mobilePath fileSystemRepresentation], 501, 501);
+                (void)chmod([mobilePath fileSystemRepresentation], 0644);
             }
             NSString *rootPath = @"/private/var/root/Library/Preferences/com.apple.purplebuddy.plist";
-            [bin writeToFile:rootPath atomically:YES];
+            if ([bin writeToFile:rootPath atomically:YES]) {
+                (void)chmod([rootPath fileSystemRepresentation], 0644);
+            }
         }
-        CFPreferencesSetValue(CFSTR("SetupDone"), kCFBooleanTrue, CFSTR("com.apple.purplebuddy"),
-                              CFSTR("mobile"), kCFPreferencesAnyHost);
-        CFPreferencesSetValue(CFSTR("SetupFinishedAllSteps"), kCFBooleanTrue, CFSTR("com.apple.purplebuddy"),
-                              CFSTR("mobile"), kCFPreferencesAnyHost);
-        CFPreferencesSetValue(CFSTR("SetupVersion"), (__bridge CFNumberRef)@27, CFSTR("com.apple.purplebuddy"),
-                              CFSTR("mobile"), kCFPreferencesAnyHost);
-        CFPreferencesSetValue(CFSTR("SetupLastExit"), (__bridge CFDateRef)d[@"SetupLastExit"],
-                              CFSTR("com.apple.purplebuddy"), CFSTR("mobile"), kCFPreferencesAnyHost);
-        CFPreferencesSynchronize(CFSTR("com.apple.purplebuddy"), CFSTR("mobile"), kCFPreferencesAnyHost);
-        CFPreferencesSetValue(CFSTR("SetupDone"), kCFBooleanTrue, CFSTR("com.apple.purplebuddy"),
-                              kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-        CFPreferencesSetValue(CFSTR("SetupFinishedAllSteps"), kCFBooleanTrue, CFSTR("com.apple.purplebuddy"),
-                              kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-        CFPreferencesSetValue(CFSTR("SetupVersion"), (__bridge CFNumberRef)@27, CFSTR("com.apple.purplebuddy"),
-                              kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-        CFPreferencesSetValue(CFSTR("SetupLastExit"), (__bridge CFDateRef)d[@"SetupLastExit"],
-                              CFSTR("com.apple.purplebuddy"), kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-        CFPreferencesSynchronize(CFSTR("com.apple.purplebuddy"), kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        syncPurpleBuddyPrefs(exitDate);
         notify_post("com.apple.purplebuddy.setupdone");
-        sdlog("[fuxi-buddy] upgraded com.apple.purplebuddy SetupVersion=27 + SetupLastExit");
+    }
+    const int after = queryBuddyNeedsToRun();
+    sdlog("[fuxi-buddy] ensure updated=%d needsToRun before=%d after=%d",
+          needsUpdate || before == 1, before, after);
+    /* Re-post once after cfprefsd and bluetoothd have registered their setupdone listeners. */
+    const int delays[2] = {15, 50};
+    for (int i = 0; i < 2; i++) {
+        int sec = delays[i];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)sec * NSEC_PER_SEC),
+                       dispatch_get_global_queue(0, 0), ^{@autoreleasepool {
+            syncPurpleBuddyPrefs(exitDate);
+            notify_post("com.apple.purplebuddy.setupdone");
+            sdlog("[fuxi-buddy] recheck t=%ds needsToRun=%d", sec, queryBuddyNeedsToRun());
+        }});
     }
 }
 
@@ -713,6 +762,7 @@ int main(void)
 {
     @autoreleasepool {
         setvbuf(stdout, NULL, _IOLBF, 0);
+        gSensordLog = os_log_create("org.unixnu.fuxi.sensord", "sensors");
         ensurePurpleBuddyComplete();
         fxSensorsStart();
         dispatch_main();
