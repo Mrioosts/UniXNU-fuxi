@@ -41,6 +41,7 @@ static const char *const kDefaultProcesses[] = {
     "fuxi-anisetted", "fuxi-sapd", "installd", "fuxi-sensord", "cameracaptured",
     "wifid", "wifip2pd", "mDNSResponder", "rapportd", "PerfPowerServices", "powerd",
     "bluetoothd", "sharingd", "audioaccessoryd", "SharingViewService", "AirDrop",
+    "AegirPoster", "PosterBoard", "ReportCrash", "ReportCrashService", "osanalyticshelper",
     "NativeAdrenoMetalPlugin.dylib",
 };
 static char gProcesses[96][48];
@@ -153,6 +154,7 @@ static bool urgent(const char *text)
         "SharingViewService", "[fuxi-buddy]", "RemoteAlert",
         "BLE Prox", "SFBLEDevice", "ProximityEstimator", "Bubble", "Type 5", "type 5",
         "Bonjour Server", "Removing up ticks", "CBAdvertiser", "Identities resolve",
+        "Aegir", "NanoUniverse", "MTL", "EXC_", "SIGABRT", "SIGSEGV", "Crash", "corpse",
     };
     for (unsigned i = 0; i < sizeof words / sizeof words[0]; ++i) if (strstr(text, words[i])) return true;
     return false;
@@ -210,6 +212,12 @@ int main(void)
             const bool sbAllowed = !isSb || strstr(text, "FuxiAutoLock") || strstr(text, "IdleTimer") ||
                                    strstr(text, "AutoLock") || strstr(text, "RemoteAlert") ||
                                    strstr(text, "SharingViewService") || strstr(text, "ProxCard");
+            const bool isAegir = !strcmp(name, "AegirPoster");
+            const bool isPosterBoard = !strcmp(name, "PosterBoard");
+            const bool posterAllowed = !isPosterBoard || strstr(text, "Aegir") || strstr(text, "crash") ||
+                                       strstr(text, "Crash") || strstr(text, "error") || strstr(text, "Error") ||
+                                       strstr(text, "fail") || strstr(text, "Fail") || strstr(text, "snapshot") ||
+                                       strstr(text, "Snapshot");
             const bool isMdns = !strcmp(name, "mDNSResponder");
             const bool mdnsAllowed = !isMdns || strstr(text, "awdl0") || strstr(text, "AWDL") ||
                                      strstr(text, "DNSServiceRegister") || strstr(text, "DNSServiceResolve") ||
@@ -226,7 +234,7 @@ int main(void)
                                      strstr(text, "{IP") || strstr(text, "Primary") || strstr(text, "routable") ||
                                      strstr(text, "fail") || strstr(text, "Fail") ||
                                      strstr(text, "error") || strstr(text, "Error");
-            if (sbAllowed && mdnsAllowed && wifiAllowed && !noisy(text) && (urgent(text) || isWifi)) {
+            if (sbAllowed && posterAllowed && mdnsAllowed && wifiAllowed && !noisy(text) && (urgent(text) || isWifi || isAegir)) {
                 const double t = now();
                 const double at = t - started;
                 if (t - windowStart >= 1.0) {
