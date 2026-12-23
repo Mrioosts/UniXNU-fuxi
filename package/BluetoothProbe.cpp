@@ -66,7 +66,7 @@ struct Bluetooth {
     uint32_t awdl_coex_want,awdl_coex_applied;
     unsigned log,baud;
     uint8_t address[6];
-    bool resources,powered,gated,clocked,serial_irq,wake_irq,service,initializing,loopback;
+    bool resources,powered,gated,clocked,serial_irq,wake_irq,service,initializing,loopback,coex_enabled,usb_debug;
     uint8_t loop_rx[16];unsigned loop_length;
 } bt;
 constexpr unsigned kRx=79,kBtEnable=81,kSwCtrl=82;
@@ -462,14 +462,17 @@ void worker(void *,wait_result_t) {
     }
     e=powerOn();if(e)(void)powerOff();powerResult(true,e);
     uint64_t health=nowNs(nullptr)+1000000000ULL,closeAt=0;
+    uint32_t healthTicks=0;
     for(;;) {
         uint32_t command=__atomic_exchange_n(&bt.power_request,0u,__ATOMIC_ACQ_REL);
         if(command){e=command==1?powerOn():powerOff();if(e && command==1)(void)powerOff();powerResult(command==1,e);}
         if(bt.powered) {
             pump(nullptr);bool active=qbt_transport_active();
             if(active!=bt.service){qbt_set_service(bt.core,active);bt.service=active;closeAt=active?0:nowNs(nullptr)+500000000ULL;}
-            uint32_t wantCoex=__atomic_load_n(&bt.awdl_coex_want,__ATOMIC_ACQUIRE);
-            if(wantCoex!=bt.awdl_coex_applied){bt.awdl_coex_applied=wantCoex;qbt_set_wifi_coex(bt.core,wantCoex!=0);}
+            if(bt.coex_enabled) {
+                uint32_t wantCoex=__atomic_load_n(&bt.awdl_coex_want,__ATOMIC_ACQUIRE);
+                if(wantCoex!=bt.awdl_coex_applied){bt.awdl_coex_applied=wantCoex;qbt_set_wifi_coex(bt.core,wantCoex!=0);}
+            }
             uint8_t tx[2048];size_t room=qbt_transmit_capacity(bt.core);
             if(room>sizeof(tx))room=sizeof(tx);
             if(room){uint32_t n=qbt_transport_tx_take(tx,(uint32_t)room);if(n && qbt_transmit(bt.core,tx,n))e=-EIO;}
@@ -504,6 +507,18 @@ void worker(void *,wait_result_t) {
             native_bluetooth_discovery[15]=stats.discovery.inquiry_results;
             native_bluetooth_discovery[16]=stats.discovery.le_reports;
             native_bluetooth_discovery[17]=stats.discovery.le_extended_reports;
+            if (bt.usb_debug && (++healthTicks % 30u) == 0u) {
+                printf("[fuxi-bt] tx=%llu rx=%llu p=%u/%u(0x%x) e=%u/%u(0x%x) le=%u/%u hwerr=%u coex=%u\n",
+                       (unsigned long long)stats.tx_bytes, (unsigned long long)stats.rx_bytes,
+                       stats.discovery.sent[QBT_LE_EXT_SCAN_PARAMS],
+                       stats.discovery.replied[QBT_LE_EXT_SCAN_PARAMS],
+                       stats.discovery.status[QBT_LE_EXT_SCAN_PARAMS],
+                       stats.discovery.sent[QBT_LE_EXT_SCAN_ENABLE],
+                       stats.discovery.replied[QBT_LE_EXT_SCAN_ENABLE],
+                       stats.discovery.status[QBT_LE_EXT_SCAN_ENABLE],
+                       stats.discovery.le_reports, stats.discovery.le_extended_reports,
+                       stats.hardware_errors, bt.awdl_coex_applied);
+            }
             health=t+1000000000ULL;
         }
         uint64_t deadline=bt.powered?qbt_deadline(bt.core):UINT64_MAX;
@@ -552,6 +567,10 @@ extern "C" void sheng_bluetooth_probe(void) {
     if(!address()){native_bluetooth_stats[0]=3;native_bluetooth_stats[1]=(uint64_t)(int64_t)-ENOENT;printf("[bluetooth] no unique-chip-id address\n");return;}
     printf("[bluetooth] probe start\n");
     PE_parse_boot_argn("log-bluetooth",&bt.log,sizeof(bt.log));
+    unsigned coexArg=0;
+    if(PE_parse_boot_argn("bt-awdl-coex",&coexArg,sizeof(coexArg)) && coexArg)bt.coex_enabled=true;
+    unsigned usbDbg=0;
+    if(PE_parse_boot_argn("qcom-usb-debug",&usbDbg,sizeof(usbDbg)) && usbDbg)bt.usb_debug=true;
     if(bt.log>=2)native_bluetooth_boot_text=static_cast<char *>(IOMallocData(8192));
     thread_t thread=nullptr;
     if(kernel_thread_start(worker,nullptr,&thread)==KERN_SUCCESS)thread_deallocate(thread);

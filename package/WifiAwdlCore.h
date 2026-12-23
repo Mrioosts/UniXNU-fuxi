@@ -401,9 +401,11 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_country_defaults(const char cc
   uint32_t m = 149u;
   uint32_t s = 6u;
   if (sheng_awdl_cc_is_alpha2(cc) && cc[0] == 'C' && cc[1] == 'N') {
+    /* Match real CN iPhone social schedule (6, 0, 149, ..., 6, 0, 149) so ch 6 has
+     * both slot 0 and slot 8 alongside ch 149 slots 2 and 10 for fast peer discovery. */
     m = 149u;
     s = 6u;
-    seq[0] = 149u;
+    seq[0] = 6u;
     seq[2] = 149u;
     seq[8] = 6u;
     seq[10] = 149u;
@@ -1154,12 +1156,16 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_refresh_country(struct sheng_a
       cc[1] = live[1];
       uint32_t m = st->master_chan, s = st->sec_master_chan;
       uint8_t seq[16];
-      sheng_awdl_country_defaults(cc, &m, &s, seq, NULL);
+      uint16_t freqs[16];
+      sheng_awdl_country_defaults(cc, &m, &s, seq, freqs);
       if (!st->custom_master_chan) {
         st->master_chan = m;
         st->sec_master_chan = s;
       }
-      if (!st->custom_chanseq) memcpy(st->chanseq, seq, sizeof(seq));
+      if (!st->custom_chanseq) {
+        memcpy(st->chanseq, seq, sizeof(seq));
+        if (st->sync_enabled && ops->set_chanseq) (void)ops->set_chanseq(ops->ctx, freqs, 16u);
+      }
     }
   }
   if (!sheng_awdl_cc_is_alpha2(cc)) {
@@ -1231,6 +1237,14 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_sync_hardware(struct sheng_awd
    * (0=AUTO, 1=MANUAL, 2=SUSPENDED) separate from the driver enable flag. */
   uint32_t drv_mode = want ? 1u : 0u;
   if (ops->configure) ops->configure(ops->ctx, want, drv_mode, st->mac);
+  if (want) {
+    sheng_awdl_refresh_country(st, ops, NULL);
+    if (!st->custom_chanseq && ops->set_chanseq) {
+      uint16_t freqs[16];
+      for (size_t i = 0; i < 16u; i++) freqs[i] = sheng_awdl_chan_to_freq_mhz(st->chanseq[i]);
+      (void)ops->set_chanseq(ops->ctx, freqs, 16u);
+    }
+  }
   if (want && (st->service_tlvs_len > 0u || st->service_params_len >= 12u)) {
     sheng_awdl_push_service_tlvs(st, ops);
   }

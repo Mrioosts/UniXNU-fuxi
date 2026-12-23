@@ -126,7 +126,8 @@ static void testMacAndCountry() {
   uint16_t freqs[16] = {};
   sheng_awdl_country_defaults("CN", &master, &sec, seq, freqs);
   CHECK(master == 149u && sec == 6u);
-  CHECK(freqs[0] == 2437u || freqs[0] == 5745u);
+  CHECK(seq[0] == 6u && seq[2] == 149u && seq[8] == 6u && seq[10] == 149u);
+  CHECK(freqs[0] == 2437u && freqs[2] == 5745u && freqs[8] == 2437u && freqs[10] == 5745u);
   sheng_awdl_country_defaults("DE", &master, &sec, seq, freqs);
   CHECK(master == 44u && sec == 6u);
   sheng_awdl_country_defaults("US", &master, &sec, seq, freqs);
