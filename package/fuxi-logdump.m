@@ -46,6 +46,7 @@ static const char *const kDefaultProcesses[] = {
     "amsaccountsd", "adid", "absd", "fuxi-anisetted", "fuxi-sapd", "installd", "fairplayd.H2",
     "locationd", "fuxi-sensord", "Measure", "GeneralMapsWidget", "Maps",
     "wifid", "wifip2pd", "rapportd", "PerfPowerServices", "powerd", "bluetoothd", "sharingd",
+    "audioaccessoryd", "SharingViewService",
     "NativeAdrenoMetalPlugin.dylib",
 };
 static char gProcesses[96][48];

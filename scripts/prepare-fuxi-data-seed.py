@@ -7,6 +7,7 @@ packed). With --reuse, an existing cached seed at --output is preserved byte-for
 seedHash and APFS volume UUID stay stable across kernel rebuilds.
 """
 import argparse
+import datetime
 import hashlib
 import json
 import os
@@ -159,8 +160,13 @@ def main() -> None:
                         (data_mount / name).mkdir(parents=True, exist_ok=True)
                     (data_mount / 'tmp').chmod(0o1777)
                     if args.skip_setup:
-                        merge(data_mount, 'mobile', 'com.apple.purplebuddy', dict(
-                            SetupDone=True, SetupFinishedAllSteps=True, SetupVersion=11, daemonizeNeedsToRun=False))
+                        buddy_done = dict(
+                            SetupDone=True, SetupFinishedAllSteps=True, SetupVersion=27,
+                            SetupState=4, UserChoseLanguage=True,
+                            SetupLastExit=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+                            daemonizeNeedsToRun=False)
+                        for home in ('mobile', 'root'):
+                            merge(data_mount, home, 'com.apple.purplebuddy', buddy_done)
                         merge(data_mount, 'mobile', 'com.apple.purplebuddy.notbackedup', {name: False for name in (
                             'ShouldRunDiagnosticsMiniBuddy', 'ShouldRunHSA2MiniBuddy', 'ShouldRunKeychainSyncMiniBuddy',
                             'ShouldRunMesaMiniBuddy', 'ShouldRunPaymentMiniBuddy', 'ShouldRunStandardMiniBuddy',
