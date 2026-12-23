@@ -61,6 +61,12 @@ struct apple80211req_awdl {
 };
 static_assert(sizeof(apple80211req_awdl) == 40 && __builtin_offsetof(apple80211req_awdl, req_data) == 32,
               "apple80211req layout");
+static_assert(sizeof(sheng_a80211_driver_available_data) == SHENG_AWDL_DRIVER_AVAILABLE_BYTES &&
+                  __builtin_offsetof(sheng_a80211_driver_available_data, flags) == 0x04 &&
+                  __builtin_offsetof(sheng_a80211_driver_available_data, available) == 0x08 &&
+                  __builtin_offsetof(sheng_a80211_driver_available_data, reason_string) == 0x1c &&
+                  __builtin_offsetof(sheng_a80211_driver_available_data, trap_info_seq_num) == 0xf4,
+              "apple80211_driver_available_data layout");
 
 IOLock *gAwdlLock;
 bool gAwdlStarted;
@@ -74,6 +80,8 @@ constexpr uint32_t kAwdlDiagLogLimit = 64u;
 uint32_t gAwdlLogged[1024 / 32];
 uint32_t gAwdlCtrlLogCount;
 uint32_t gAwdlStateLogCount;
+uint32_t gAwdlDpLogCount;
+uint32_t gAwdlLastDpActive;
 uint32_t gAwdlTxCount, gAwdlTxDrop, gAwdlRxCount, gAwdlRxDrop;
 uint32_t gAwdlAfRxCount, gAwdlAfRxDrop;
 
@@ -297,10 +305,22 @@ void onAwdlRx(const uint8_t *eth, size_t len) {
 
 void onAwdlStateChanged(const struct nw_wifi_awdl_status *status) {
   if (!status) return;
+  struct nw_awdl_dp_stats dp{};
+  nw_awdl_get_dp_stats(&dp);
+  const uint32_t dpActive = dp.vdev_active ? 1u : 0u;
+  const bool dpChanged = (__atomic_exchange_n(&gAwdlLastDpActive, dpActive, __ATOMIC_RELAXED) != dpActive);
   uint32_t cur = __atomic_load_n(&gAwdlStateLogCount, __ATOMIC_RELAXED);
-  if (cur < kAwdlDiagLogLimit &&
-      __atomic_compare_exchange_n(&gAwdlStateLogCount, &cur, cur + 1u, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-    awdlLog(6, "wifi-awdl: state enabled=%u is_master=%u peers=%u tx_psf=%u rx_psf=%u tx_mif=%u rx_mif=%u tx_data=%u rx_data=%u",
+  bool emitState = (cur < kAwdlDiagLogLimit &&
+                    __atomic_compare_exchange_n(&gAwdlStateLogCount, &cur, cur + 1u, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+  if (!emitState && dpChanged) {
+    uint32_t dpCur = __atomic_load_n(&gAwdlDpLogCount, __ATOMIC_RELAXED);
+    if (dpCur < 32u &&
+        __atomic_compare_exchange_n(&gAwdlDpLogCount, &dpCur, dpCur + 1u, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+      emitState = true;
+    }
+  }
+  if (emitState) {
+    awdlLog(6, "wifi-awdl: st en=%u m=%u p=%u psf=%u/%u mif=%u/%u d=%u/%u dp=%u:%u@%u/%u ack=%llu/%llu ba=%u/%u",
             static_cast<unsigned>(status->enabled),
             static_cast<unsigned>(status->is_master),
             static_cast<unsigned>(status->peer_count),
@@ -309,7 +329,15 @@ void onAwdlStateChanged(const struct nw_wifi_awdl_status *status) {
             static_cast<unsigned>(status->tx_mif),
             static_cast<unsigned>(status->rx_mif),
             static_cast<unsigned>(status->tx_data),
-            static_cast<unsigned>(status->rx_data));
+            static_cast<unsigned>(status->rx_data),
+            static_cast<unsigned>(dp.dp_mode),
+            static_cast<unsigned>(dpActive),
+            static_cast<unsigned>(dp.vdev_freq_mhz),
+            static_cast<unsigned>(dp.vdev_bw_mhz),
+            static_cast<unsigned long long>(dp.tcl_compl_ok),
+            static_cast<unsigned long long>(dp.tcl_compl_fail),
+            static_cast<unsigned>(dp.ba_req_tx + dp.ba_req_rx),
+            static_cast<unsigned>(dp.ba_resp_tx + dp.ba_resp_rx));
   }
   uint32_t ev = status->enabled ? (status->is_master ? 2u : 1u) : 0u;
   postAwdlEvent(nullptr, SHENG_A80211_EV_AWDL_SYNC_STATE, &ev, sizeof ev);
@@ -573,6 +601,16 @@ extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
     memcpy(gAwdlState->mac, ethMac, 6);
   }
 
+  // Enable Ath12kWifi STA+AWDL on-demand hardware datapath (dp_mode=4: VHT80 HW vdev
+  // with HW 802.11 ACKs + bidirectional Block Ack during AirDrop unicast sessions,
+  // auto-releasing after 8s idle so en0 has zero MCC penalty). Overridable via awdl-dp-mode=0..4.
+  uint32_t dpMode = 4u;
+  unsigned parsedDpMode = 4u;
+  if (PE_parse_boot_argn("awdl-dp-mode", &parsedDpMode, sizeof parsedDpMode)) {
+    dpMode = (parsedDpMode <= 4u) ? parsedDpMode : 4u;
+  }
+  nw_awdl_set_dp_mode(dpMode);
+
   nw_wifi_awdl_set_events(&kAwdlDriverEvents);
   if (!sheng_ethernet_awdl_attach(awdlOutput, awdlIoctlRequest, awdlKernelRequest)) {
     if (gAwdlNodes) IOFreeData(gAwdlNodes, sizeof(*gAwdlNodes));
@@ -592,9 +630,9 @@ extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
     (void)registerSleepWakeInterest(awdlSleepInterest, nullptr, nullptr);
   }
 #endif
-  uint32_t avail = 1u;
-  postAwdlEvent(nullptr, SHENG_A80211_EV_DRIVER_AVAILABLE, &avail, sizeof avail);
-  awdlLog(6, "wifi-awdl: started awdl0 mac=%02x:%02x:%02x:%02x:%02x:%02x",
+  sheng_awdl_post_driver_available(&kAwdlOps, 1);
+  awdlLog(6, "wifi-awdl: started awdl0 mac=%02x:%02x:%02x:%02x:%02x:%02x dp_mode=%u",
           gAwdlState->mac[0], gAwdlState->mac[1], gAwdlState->mac[2],
-          gAwdlState->mac[3], gAwdlState->mac[4], gAwdlState->mac[5]);
+          gAwdlState->mac[3], gAwdlState->mac[4], gAwdlState->mac[5],
+          static_cast<unsigned>(nw_awdl_get_dp_mode()));
 }
