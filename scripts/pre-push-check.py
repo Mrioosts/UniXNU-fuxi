@@ -538,6 +538,15 @@ def check_symbol_hygiene():
                    'kVirtualIfCreate = 94', 'kVirtualIfState = 503'):
         if needle not in wifi_net_src:
             raise CheckFailure(f'package/WifiNet.cpp missing AWDL invariant: {needle}')
+    disp_idx = wifi_net_src.find('void fuxi_wifi_display_power(bool on)')
+    if disp_idx != -1 and 'sheng_wifi_awdl_radio_power' in wifi_net_src[disp_idx:]:
+        raise CheckFailure('package/WifiNet.cpp: fuxi_wifi_display_power must not tear down awdl0 on display sleep')
+    awdl_dp_patch = DEVICE / 'patches/drivers/ath12k-awdl-dp4-coex.patch'
+    if not awdl_dp_patch.is_file():
+        raise CheckFailure(f'Missing Ath12kWifi AWDL dp_mode=4 coex patch: {awdl_dp_patch}')
+    res = subprocess.run(['git', 'apply', '--stat', str(awdl_dp_patch)], cwd=DEVICE, text=True, capture_output=True)
+    if res.returncode != 0:
+        raise CheckFailure(f'Driver patch failed git apply --stat: {awdl_dp_patch}\n{res.stdout}{res.stderr}')
     if 'qbt_set_wifi_coex(' not in bt_src or 'sheng_bt_set_awdl_coex(' not in bt_src:
         raise CheckFailure('package/BluetoothProbe.cpp missing WCN7850 AWDL/BT coexistence hook')
     spec_re = re.compile(r'%(?!%)[#0\- +]*\d*(?:\.\d+)?(?:ll|l|h|hh|z)?[duxXcsfp]')

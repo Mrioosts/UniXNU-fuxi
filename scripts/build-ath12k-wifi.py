@@ -9,12 +9,22 @@ from kernel_target import TRIPLE
 
 module = Path(sys.argv[1]).resolve()
 out = Path(sys.argv[2]).resolve()
+device = Path(__file__).resolve().parent.parent
 out.mkdir(parents=True, exist_ok=True)
 (out / 'build-report.json').unlink(missing_ok=True)
 raw = out / 'raw'
 raw.mkdir(exist_ok=True)
 subprocess.run(['bash', str(module / 'tools/fetch-sources.sh')], check=True, stdout=subprocess.DEVNULL)
 subprocess.run(['bash', str(module / 'tools/prepare.sh')], check=True, stdout=subprocess.DEVNULL)
+staged_awdl = None
+awdl_patch = device / 'patches/drivers/ath12k-awdl-dp4-coex.patch'
+if awdl_patch.is_file():
+    staged_root = out / 'staged'
+    staged_src = staged_root / 'src'
+    staged_src.mkdir(parents=True, exist_ok=True)
+    staged_awdl = staged_src / 'nw_awdl_bridge.c'
+    shutil.copyfile(module / 'src/nw_awdl_bridge.c', staged_awdl)
+    subprocess.run(['patch', '-p1', '--batch', '--forward', '-i', str(awdl_patch)], cwd=staged_root, check=True)
 clang = subprocess.run(['xcrun', '-f', 'clang'], check=True, capture_output=True, text=True).stdout.strip()
 resource = subprocess.run([clang, '-print-resource-dir'], check=True, capture_output=True, text=True).stdout.strip() + '/include'
 flags = ['-target', TRIPLE, '-mkernel', '-Oz', '-g0', '-ffreestanding', '-fno-builtin', '-fno-common', '-fno-strict-aliasing', '-fwrapv',
@@ -48,7 +58,7 @@ for line in (module / 'tools/sources.txt').read_text().splitlines():
     elif tree == 'generated':
         src = module / 'out' / name
     else:
-        src = module / name
+        src = staged_awdl if (staged_awdl is not None and name == 'src/nw_awdl_bridge.c') else (module / name)
     obj = out / (('w7_' if '/wifi7/' in str(src) else tree + '_' if tree else '') + src.stem + '.o')
     extra = trees.get(tree, trees['ath12k'] if name.startswith('src/') else [])
     if name.startswith('src/nw_cfg80211_') or name == 'src/nw_awdl_bridge.c': extra = trees['cfg80211']

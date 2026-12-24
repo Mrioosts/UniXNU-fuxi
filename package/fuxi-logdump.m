@@ -40,7 +40,7 @@ static const char *const kDefaultProcesses[] = {
     "AppStore", "appstored", "itunesstored", "familycircled",
     "fuxi-anisetted", "fuxi-sapd", "installd", "fuxi-sensord", "cameracaptured",
     "wifid", "wifip2pd", "mDNSResponder", "rapportd", "PerfPowerServices", "powerd",
-    "bluetoothd", "sharingd", "audioaccessoryd", "SharingViewService", "AirDrop",
+    "bluetoothd", "sharingd", "audioaccessoryd", "SharingViewService", "HeadphoneProxService", "AirDrop",
     "AegirPoster", "PosterBoard", "ReportCrash", "ReportCrashService", "osanalyticshelper",
     "NativeAdrenoMetalPlugin.dylib",
 };
@@ -124,6 +124,7 @@ static bool noisy(const char *text)
         "discoveryManager_updateDiscoveryModeForType", "figXPCConnection_validateReplyType",
         "com.apple.coremedia.endpointmanager.xpc", "exceeded 60 renewals per 60.0 minutes",
         "CILoadBinaryArchive Failed loading", "loadArchiveWithURL:",
+        "NIERROR_SESSION_FAILED_DESCRIPTION", "com.apple.NearbyInteraction",
     };
     for (unsigned i = 0; i < sizeof skip / sizeof skip[0]; ++i) if (strstr(text, skip[i])) return true;
     return false;
@@ -151,9 +152,10 @@ static bool urgent(const char *text)
         "AutoJoin", "autojoin", "auto-join", "Auto-Join", "KnownNetwork", "WiFiAutoJoin", "FirstAutoJoin",
         "AppleSmartBattery", "BatteryHealth", "PLBatteryAgent", "AirPods",
         "awdl0", "AWDL", "AirDrop", "wifip2pd", "Bonjour", "8770", "[Prox]", "ProxCard",
-        "SharingViewService", "[fuxi-buddy]", "RemoteAlert",
-        "BLE Prox", "SFBLEDevice", "ProximityEstimator", "Bubble", "Type 5", "type 5",
+        "SharingViewService", "HeadphoneProxService", "[fuxi-buddy]", "RemoteAlert",
+        "BLE Prox", "SFBLEDevice", "ProximityEstimator", "PRProximity", "Bubble", "Type 5", "type 5",
         "Bonjour Server", "Removing up ticks", "CBAdvertiser", "Identities resolve",
+        "estimatedProximity", "didEstimate", "WxSetup", "WxStatus", "Headphone", "headphone",
         "Aegir", "NanoUniverse", "MTL", "EXC_", "SIGABRT", "SIGSEGV", "Crash", "corpse",
     };
     for (unsigned i = 0; i < sizeof words / sizeof words[0]; ++i) if (strstr(text, words[i])) return true;
@@ -190,8 +192,8 @@ int main(void)
         printf("FXLOG start: LoggingSupport %d stream %d resume %d format %d processes %u (default/error/fault only)\n",
                ls != NULL, forPid != NULL, resume != NULL, formatted != NULL, gProcessCount);
         if (!forPid || !resume || !formatted) {sleep(3600); return 1;}
-        static double windowStart;
-        static unsigned windowLines, dropped, seen, kept, printed;
+        static double windowStart, bleProxLastPrint;
+        static unsigned windowLines, dropped, seen, kept, printed, bleProxSuppressed;
         const double started = now();
         // flags=0: stream Default/Error/Fault ONLY (omit 0x100 OS_ACTIVITY_STREAM_INFO and 0x20 OS_ACTIVITY_STREAM_DEBUG,
         // which flooded diagnosticd + fuxi-logdump with ~500k messages and ~10.7 s CPU during boot).
@@ -211,7 +213,10 @@ int main(void)
             const bool isSb = !strcmp(name, "SpringBoard");
             const bool sbAllowed = !isSb || strstr(text, "FuxiAutoLock") || strstr(text, "IdleTimer") ||
                                    strstr(text, "AutoLock") || strstr(text, "RemoteAlert") ||
-                                   strstr(text, "SharingViewService") || strstr(text, "ProxCard");
+                                   strstr(text, "SharingViewService") || strstr(text, "HeadphoneProxService") ||
+                                   strstr(text, "ProxCard");
+            const bool isSharing = !strcmp(name, "sharingd") || !strcmp(name, "HeadphoneProxService") ||
+                                   !strcmp(name, "SharingViewService");
             const bool isAegir = !strcmp(name, "AegirPoster");
             const bool isPosterBoard = !strcmp(name, "PosterBoard");
             const bool posterAllowed = !isPosterBoard || strstr(text, "Aegir") || strstr(text, "crash") ||
@@ -234,9 +239,23 @@ int main(void)
                                      strstr(text, "{IP") || strstr(text, "Primary") || strstr(text, "routable") ||
                                      strstr(text, "fail") || strstr(text, "Fail") ||
                                      strstr(text, "error") || strstr(text, "Error");
-            if (sbAllowed && posterAllowed && mdnsAllowed && wifiAllowed && !noisy(text) && (urgent(text) || isWifi || isAegir)) {
+            if (sbAllowed && posterAllowed && mdnsAllowed && wifiAllowed && !noisy(text) && (urgent(text) || isWifi || isAegir || isSharing)) {
                 const double t = now();
                 const double at = t - started;
+                // Sample repetitive 40 Hz aggressive-scan BLE Prox lines to <= 1/s so they never
+                // saturate the 60 lines/s cap and throttle proximity-estimator or popup errors.
+                if (isSharing && (strstr(text, "BLE Prox changed ") || strstr(text, "Sending device to proximity estimator:"))) {
+                    if (t - bleProxLastPrint < 1.0) {
+                        ++bleProxSuppressed;
+                        free(text);
+                        return true;
+                    }
+                    bleProxLastPrint = t;
+                    if (bleProxSuppressed) {
+                        printf("FXLOG %9.3f sharingd (%u repetitive BLE Prox/estimator lines sampled)\n", at, bleProxSuppressed);
+                        bleProxSuppressed = 0;
+                    }
+                }
                 if (t - windowStart >= 1.0) {
                     if (dropped) printf("FXLOG %9.3f (%u critical lines throttled)\n", at, dropped);
                     windowStart = t; windowLines = 0; dropped = 0;

@@ -2324,6 +2324,10 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
 }
 
 // Display sleep/wake coordination from LegacyDisplayProbe / FuxiBacklight / FuxiButtonProbe.
+// Match native iPhone 17 behavior: display sleep must NOT tear down awdl0 in the Wi-Fi driver,
+// because active AirDrop transfers hold PreventUserIdleSystemSleep while the display dims/sleeps;
+// sharingd/wifip2pd itself stops idle discovery advertising and disables AWDL sync via
+// AWDL_SYNC_ENABLED=0 once transfers finish. AWDL radio power follows only en0 Wi-Fi power.
 extern "C" void fuxi_wifi_display_power(bool on) {
   __atomic_store_n(&gDisplayAsleep, on ? 0u : 1u, __ATOMIC_RELEASE);
   if (gStateLock) {
@@ -2331,5 +2335,4 @@ extern "C" void fuxi_wifi_display_power(bool on) {
     wifi_sm_set_display_power(&gSm, on);
     state_unlock();
   }
-  if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(on ? 1 : 0);
 }
