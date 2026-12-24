@@ -500,8 +500,8 @@ def check_host_tests():
             print(f'  {msg}')
 
 
-def check_symbol_hygiene():
-    step('6. Cross-archive symbol & source reference hygiene')
+def check_symbol_hygiene(unixnu):
+    step('6. Cross-archive symbol, submodule patch & source reference hygiene')
     # Verify Sm8550Gcc.c vs build-fuxi-legacy-display-27.py do not both define strong sm8550_gcc_update32.
     legacy = (DEVICE / 'scripts/build-fuxi-legacy-display-27.py').read_text()
     qbt = (DEVICE / 'scripts/build-qca-bluetooth.py').read_text()
@@ -563,7 +563,41 @@ def check_symbol_hygiene():
                         too_many.append(f'{src_path.relative_to(DEVICE)}:{lineno}: printf/IOLog has {n} format specifiers (> 32 XNU os_log limit)')
     if too_many:
         raise CheckFailure('\n'.join(too_many))
-    print('  OK: no duplicate GCC/SMMU locks, all package/ sources exist, and kernel printf/IOLog arg counts <= 32')
+    # Verify fuxi patches & anchors against synced UniXNU submodules (DarwinBoot, Adreno740, GopFramebuffer).
+    db_repo = unixnu / 'drivers/DarwinBoot'
+    db_patch = DEVICE / 'patches/darwinboot/01-entry-poc-clean.patch'
+    if (db_repo / 'DarwinBootPkg/Driver/Entry.S').is_file() and db_patch.is_file():
+        res = subprocess.run(['git', '-C', str(db_repo), 'apply', '--check', str(db_patch)], text=True, capture_output=True)
+        if res.returncode != 0:
+            raise CheckFailure(f'DarwinBoot patch failed apply --check against {db_repo}:\n{res.stdout}{res.stderr}')
+    a740_repo = unixnu / 'drivers/Adreno740'
+    a740_patch = DEVICE / 'patches/adreno740/cpu-table-replay.patch'
+    if (a740_repo / 'NativeAdrenoSubmit.cpp').is_file() and a740_patch.is_file():
+        res = subprocess.run(['patch', '-d', str(a740_repo), '-p1', '-f', '-F', '0', '--dry-run', '-i', str(a740_patch)],
+                             text=True, capture_output=True)
+        if res.returncode != 0:
+            raise CheckFailure(f'Adreno740 patch failed dry-run against {a740_repo}:\n{res.stdout}{res.stderr}')
+    gop_cpp = unixnu / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
+    disp_script = DEVICE / 'scripts/build-fuxi-legacy-display-27.py'
+    if gop_cpp.is_file() and disp_script.is_file():
+        tree = ast.parse(disp_script.read_text())
+        def _req(v, why):
+            if not v:
+                raise CheckFailure(f'build-fuxi-legacy-display-27.py anchor mismatch: {why}')
+        ns = {'require': _req}
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name == 'adapt_fuxi_legacy_display':
+                exec(compile(ast.Module(body=[node], type_ignores=[]), str(disp_script), 'exec'), ns)
+                break
+        if 'adapt_fuxi_legacy_display' not in ns:
+            raise CheckFailure('adapt_fuxi_legacy_display() missing from build-fuxi-legacy-display-27.py')
+        adapted = ns['adapt_fuxi_legacy_display'](gop_cpp.read_text())
+        for lineno, line in enumerate(adapted.splitlines(), 1):
+            code = line.split('//', 1)[0]
+            if re.search(r'\b(kVig|kCtlFlush|kBootIova|kBootStride)\b', code):
+                raise CheckFailure(f'Adapted NativeLegacyDisplay.cpp still references removed constant at line {lineno}: {line.strip()}')
+
+    print('  OK: no duplicate GCC/SMMU locks, submodule patches/anchors verified, all package/ sources exist, and kernel printf/IOLog arg counts <= 32')
 
 
 def check_porting_record(unixnu, base):
@@ -588,7 +622,7 @@ def main():
         check_python_scripts()
         check_dts(unixnu)
         check_host_tests()
-        check_symbol_hygiene()
+        check_symbol_hygiene(unixnu)
         if not args.skip_porting_record:
             check_porting_record(unixnu, args.base)
     except CheckFailure as exc:

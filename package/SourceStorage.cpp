@@ -55,6 +55,28 @@ extern "C" bool ml_static_mfree_prepare(vm_offset_t vaddr, vm_size_t size)
 	return false;
 }
 
+// NativeRamBlock@847e720 weak-imports native_ufs_store_readv for scatter-gather reads.
+// qusno1/ShengUfs@3475e76 provides single-run native_ufs_store_read, so forward each run
+// sequentially while keeping zero unresolved weak imports on arm64e.
+struct NativeUfsStoreRun {
+	uint64_t rel;
+	uint32_t blocks;
+	void *dst;
+};
+extern "C" int native_ufs_store_read(uint64_t, uint32_t, void *);
+extern "C" int native_ufs_store_readv(const NativeUfsStoreRun *runs, uint32_t count)
+{
+	if (!runs) {
+		return 0;
+	}
+	for (uint32_t i = 0; i < count; ++i) {
+		if (!native_ufs_store_read(runs[i].rel, runs[i].blocks, runs[i].dst)) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
 namespace {
 
 const OSMetaClass *storageParent;

@@ -1,182 +1,16 @@
 --- a/bsd/miscfs/bindfs/bind_vfsops.c
 +++ b/bsd/miscfs/bindfs/bind_vfsops.c
-@@ -78,6 +78,99 @@
- 
- #include "bindfs.h"
- 
- volatile int native_bindfs_boot_mount = 0;
-+
-+/*
-+ * fuxi: deterministic f_fsid and ATTR_VOL_UUID derivation for bindfs mounts so
-+ * LaunchServices' persisted com.apple.LaunchServices-*.csstore resolves bindfs-backed
-+ * system bundles (SpringBoard.app under /System/Library/CoreServices, staged apps
-+ * under /Applications, WebKit ExtensionKit plugins under /private/preboot/Cryptexes)
-+ * identically across reboots without colliding with the underlying APFS Data/OS UUIDs.
-+ */
-+static uint32_t
-+bindfs_fnv1a32_update(uint32_t h, const void *data, size_t len)
-+{
-+	const uint8_t *p = (const uint8_t *)data;
-+	for (size_t i = 0; i < len; ++i) {
-+		h ^= p[i];
-+		h *= 16777619U;
+@@ -120,6 +120,10 @@
+ static void
+ bindfs_stable_boot_uuid(const char *mntonname, uuid_t out)
+ {
++	/* fuxi: cryptex binds under /private/preboot/Cryptexes/ share /private/preboot's UUID, matching native_reported_fsid(). */
++	if (strncmp(mntonname, "/private/preboot/Cryptexes/", 27) == 0) {
++		mntonname = "/private/preboot";
 +	}
-+	return h;
-+}
-+
-+static uint64_t
-+bindfs_fnv1a64_update(uint64_t h, const void *data, size_t len)
-+{
-+	const uint8_t *p = (const uint8_t *)data;
-+	for (size_t i = 0; i < len; ++i) {
-+		h ^= p[i];
-+		h *= 1099511628211ULL;
-+	}
-+	return h;
-+}
-+
-+static uint32_t
-+bindfs_stable_minor_seed(const char *mnton, const char *mntfrom)
-+{
-+	uint32_t h = 2166136261U;
-+	const uint8_t sep = 0;
-+	h = bindfs_fnv1a32_update(h, mnton, strlen(mnton));
-+	h = bindfs_fnv1a32_update(h, &sep, 1);
-+	h = bindfs_fnv1a32_update(h, mntfrom, strlen(mntfrom));
-+	/* Deterministic minors live in 0x100000..0x1fffff, well clear of vfs_getnewfsid()'s counter. */
-+	return 0x100000U | (h & 0x0fffffU);
-+}
-+
-+static void
-+bindfs_derive_vol_uuid(const uuid_t lower_uuid, const char *mnton, const char *mntfrom, uint32_t fsid0, uuid_t out)
-+{
-+	static const char preboot_domain[] = "fuxi.bindfs.preboot.v1";
-+	static const char mount_domain[] = "fuxi.bindfs.mount.v1";
-+	const uint8_t sep = 0;
-+	const uint8_t fsid_le[4] = {
-+		(uint8_t)(fsid0 & 0xffU),
-+		(uint8_t)((fsid0 >> 8) & 0xffU),
-+		(uint8_t)((fsid0 >> 16) & 0xffU),
-+		(uint8_t)((fsid0 >> 24) & 0xffU),
-+	};
-+	uint64_t lo = 14695981039346656037ULL;
-+	uint64_t hi = 0x9e3779b97f4a7c15ULL ^ 14695981039346656037ULL;
-+
-+	if (strcmp(mnton, "/private/preboot") == 0 || strncmp(mnton, "/private/preboot/Cryptexes/", 27) == 0) {
-+		lo = bindfs_fnv1a64_update(lo, preboot_domain, sizeof(preboot_domain));
-+		lo = bindfs_fnv1a64_update(lo, "/private/preboot", 16);
-+		hi = bindfs_fnv1a64_update(hi, "/private/preboot", 16);
-+		hi = bindfs_fnv1a64_update(hi, preboot_domain, sizeof(preboot_domain));
-+	} else {
-+		lo = bindfs_fnv1a64_update(lo, mount_domain, sizeof(mount_domain));
-+		lo = bindfs_fnv1a64_update(lo, lower_uuid, sizeof(uuid_t));
-+		lo = bindfs_fnv1a64_update(lo, mnton, strlen(mnton));
-+		lo = bindfs_fnv1a64_update(lo, &sep, 1);
-+		lo = bindfs_fnv1a64_update(lo, mntfrom, strlen(mntfrom));
-+		lo = bindfs_fnv1a64_update(lo, fsid_le, sizeof(fsid_le));
-+
-+		hi = bindfs_fnv1a64_update(hi, lower_uuid, sizeof(uuid_t));
-+		hi = bindfs_fnv1a64_update(hi, mntfrom, strlen(mntfrom));
-+		hi = bindfs_fnv1a64_update(hi, &sep, 1);
-+		hi = bindfs_fnv1a64_update(hi, mnton, strlen(mnton));
-+		hi = bindfs_fnv1a64_update(hi, fsid_le, sizeof(fsid_le));
-+		hi = bindfs_fnv1a64_update(hi, mount_domain, sizeof(mount_domain));
-+	}
-+
-+	lo ^= lo >> 30; lo *= 0xbf58476d1ce4e5b9ULL;
-+	lo ^= lo >> 27; lo *= 0x94d049bb133111ebULL;
-+	lo ^= lo >> 31;
-+	hi ^= hi >> 30; hi *= 0xbf58476d1ce4e5b9ULL;
-+	hi ^= hi >> 27; hi *= 0x94d049bb133111ebULL;
-+	hi ^= hi >> 31;
-+
-+	for (int i = 0; i < 8; ++i) {
-+		out[i] = (uint8_t)(lo >> (56 - i * 8));
-+		out[8 + i] = (uint8_t)(hi >> (56 - i * 8));
-+	}
-+	/* RFC 4122 version 5 (name-based) and variant 1 (10xxxxxx). */
-+	out[6] = (uint8_t)((out[6] & 0x0fU) | 0x50U);
-+	out[8] = (uint8_t)((out[8] & 0x3fU) | 0x80U);
-+}
- 
- #define BINDFS_ENTITLEMENT "com.apple.private.bindfs-allow"
-@@ -96,6 +189,7 @@
- 	VFSATTR_WANTED(vfap, f_files);
- 	VFSATTR_WANTED(vfap, f_ffree);
- 	VFSATTR_WANTED(vfap, f_capabilities);
-+	VFSATTR_WANTED(vfap, f_uuid);   /* fuxi round 264 */
- 
- 	return vfs_getattr(mp, vfap, ctx);
- }
-@@ -232,6 +326,20 @@
- 	xmp->bindm_flags = BINDM_CASEINSENSITIVE; /* default to case insensitive */
- 	if (native_bindfs_boot_mount) {
- 		xmp->bindm_flags |= BINDM_FORCE_ROOT;
-+		if (sp->f_mntonname[0] == '/') {
-+			uint32_t major_bits = (uint32_t)sp->f_fsid.val[0] & 0xff000000U;
-+			uint32_t base_minor = bindfs_stable_minor_seed(sp->f_mntonname, sp->f_mntfromname);
-+			for (uint32_t probe = 0; probe < 256; ++probe) {
-+				uint32_t minor = 0x100000U | ((base_minor + probe) & 0x0fffffU);
-+				fsid_t cand;
-+				cand.val[0] = (int32_t)(major_bits | minor);
-+				cand.val[1] = sp->f_fsid.val[1];
-+				if (vfs_getvfs(&cand) == NULL) {
-+					sp->f_fsid = cand;
-+					break;
-+				}
-+			}
-+		}
- 	}
- 
- 	error = bindfs_vfs_getlowerattr(vnode_mount(lowerrootvp), &vfa, ctx);
-@@ -412,7 +520,19 @@
- 	capabilities.capabilities[VOL_CAPABILITIES_FORMAT] = VOL_CAP_FMT_FAST_STATFS | VOL_CAP_FMT_HIDDEN_FILES;
- 	capabilities.valid[VOL_CAPABILITIES_FORMAT]        = VOL_CAP_FMT_FAST_STATFS | VOL_CAP_FMT_HIDDEN_FILES;
- 
-+	/* fuxi round 264/266 + LaunchServices persistence: derive a unique, deterministic
-+	 * RFC 4122 ATTR_VOL_UUID per bindfs mount so LaunchServices' persisted .csstore resolves
-+	 * /System/Library/CoreServices, /Applications, and /private/preboot across reboots without
-+	 * colliding with APFS Data or OS volume UUIDs. Binds under /private/preboot/Cryptexes/
-+	 * share /private/preboot's derived UUID, matching native_reported_fsid() in vfs_syscalls.c. */
-+	bool lower_uuid = false;
-+	uuid_t uuid = {0};
- 	if (bindfs_vfs_getlowerattr(vnode_mount(bind_mp->bindm_lowerrootvp), &vfa, ctx) == 0) {
-+		if (VFSATTR_IS_SUPPORTED(&vfa, f_uuid)) {
-+			bindfs_derive_vol_uuid(vfa.f_uuid, sp->f_mntonname, sp->f_mntfromname,
-+			    (uint32_t)sp->f_fsid.val[0], uuid);
-+			lower_uuid = true;
-+		}
- 		if (VFSATTR_IS_SUPPORTED(&vfa, f_capabilities)) {
- 			memcpy(&capabilities, &vfa.f_capabilities, sizeof(capabilities));
- 			/* File IDs are the lower file system's and bindfs_vget resolves them, so its persistent object IDs and paths
-@@ -493,13 +613,13 @@
- 		vol_attributes_attr_t * volattr = &vfap->f_attributes;
- 
- 		volattr->validattr.commonattr = 0;
--		volattr->validattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_ATTRIBUTES;
-+		volattr->validattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_ATTRIBUTES | (lower_uuid ? ATTR_VOL_UUID : 0);
- 		volattr->validattr.dirattr    = 0;
- 		volattr->validattr.fileattr   = 0;
- 		volattr->validattr.forkattr   = 0;
- 
- 		volattr->nativeattr.commonattr = 0;
--		volattr->nativeattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_ATTRIBUTES;
-+		volattr->nativeattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_ATTRIBUTES | (lower_uuid ? ATTR_VOL_UUID : 0);
- 		volattr->nativeattr.dirattr    = 0;
- 		volattr->nativeattr.fileattr   = 0;
- 		volattr->nativeattr.forkattr   = 0;
-@@ -507,6 +627,11 @@
- 		VFSATTR_SET_SUPPORTED(vfap, f_attributes);
- 	}
- 
-+	if (VFSATTR_IS_ACTIVE(vfap, f_uuid) && lower_uuid) {
-+		memcpy(vfap->f_uuid, uuid, sizeof(uuid));
-+		VFSATTR_SET_SUPPORTED(vfap, f_uuid);
-+	}
-+
- 	if (VFSATTR_IS_ACTIVE(vfap, f_vol_name)) {
- 		/* The name of the volume is the same as the directory we mounted on */
- 		coveredvp = vfs_vnodecovered(mp);
+ 	const uint64_t hi = bindfs_fnv1a64("unixnu-bindfs-vol-uuid-hi:", mntonname);
+ 	const uint64_t lo = bindfs_fnv1a64("unixnu-bindfs-vol-uuid-lo:", mntonname);
+ 	for (int i = 0; i < 8; ++i) {
 --- a/bsd/miscfs/bindfs/bind_vnops.c
 +++ b/bsd/miscfs/bindfs/bind_vnops.c
 @@ -85,6 +85,8 @@
@@ -227,9 +61,9 @@
  		ab.actual.commonattr |= ATTR_CMN_FSID;
  	}
  	if (alp->commonattr & ATTR_CMN_OBJTYPE) {
-@@ -1766,15 +1768,13 @@
- 	}
- 	if (alp->commonattr & ATTR_CMN_DEVID) {
+@@ -1793,15 +1795,13 @@
+ 		} else
+ #endif
  		if (mp) { /* caller needs real devid */
 -			ATTR_PACK4((*abp),
 -			    mp->mnt_vfsstat.f_fsid.val[0]);
@@ -245,9 +79,9 @@
  			abp->actual.commonattr |= ATTR_CMN_DEVID;
  		} else if (VATTR_IS_SUPPORTED(vap, va_devid)) {
  			ATTR_PACK4((*abp), vap->va_devid);
-@@ -1785,15 +1785,13 @@
- 	}
- 	if (alp->commonattr & ATTR_CMN_FSID) {
+@@ -1818,15 +1818,13 @@
+ 		} else
+ #endif
  		if (mp) { /* caller needs real fsid */
 -			ATTR_PACK8((*abp),
 -			    mp->mnt_vfsstat.f_fsid);
@@ -263,9 +97,9 @@
  			abp->actual.commonattr |= ATTR_CMN_FSID;
  		} else if (!return_valid || pack_invalid) {
  			fsid_t fsid = {{0}};
-@@ -2495,12 +2493,10 @@
- 
- 	if (alp->forkattr & ATTR_CMNEXT_REALDEVID) {
+@@ -2537,12 +2535,10 @@
+ 		} else
+ #endif
  		if (mp) {
 -			ATTR_PACK4((*abp),
 -			    mp->mnt_vfsstat.f_fsid.val[0]);
@@ -278,9 +112,9 @@
  			abp->actual.forkattr |= ATTR_CMNEXT_REALDEVID;
  		} else if (VATTR_IS_SUPPORTED(vap, va_fsid)) {
  			ATTR_PACK4((*abp), vap->va_fsid);
-@@ -2512,12 +2508,10 @@
- 
- 	if (alp->forkattr & ATTR_CMNEXT_REALFSID) {
+@@ -2560,12 +2556,10 @@
+ 		} else
+ #endif
  		if (mp) {
 -			ATTR_PACK8((*abp),
 -			    mp->mnt_vfsstat.f_fsid);

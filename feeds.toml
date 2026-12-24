@@ -3,7 +3,7 @@ name = "sm8550"
 kind = "soc"
 git = "https://github.com/UniXNU/UniXNU-sm8550-common"
 # Replace with a reviewed 40-character commit from the selected SoC repository.
-commit = "2dc650ca76ae38715cd0712e60a44b14fe251745"
+commit = "e595ea04228e89752c1081a75bdcdbc513c473d9"
 
 # Fork of ShengUfs that selects the root GPT partition at runtime via the
 # vermeer-root-partition boot argument (defaulting to "userdata") and exports
