@@ -25,7 +25,7 @@ static const char lite_jobs[] =
  "com.apple.perfpowermetricd,com.apple.siriinferenced,"
  "com.apple.siriknowledged,com.apple.modelcatalogd,"
  "com.apple.coresymbolicationd,com.apple.fairplayd.H2,com.apple.aonsensed,"
- "com.apple.filesystems.fskitd,com.apple.pfd,com.apple.nearbyd,com.apple.mobile.backupd,"
+ "com.apple.filesystems.fskitd,com.apple.pfd,com.apple.mobile.backupd,"
  "com.apple.lskdd,com.apple.airplayd";
 
 static char policy[4096], jobs[200], enable_jobs[200];

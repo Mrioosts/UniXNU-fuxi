@@ -40,7 +40,7 @@ static const char *const kDefaultProcesses[] = {
     "AppStore", "appstored", "itunesstored", "familycircled",
     "fuxi-anisetted", "fuxi-sapd", "installd", "fuxi-sensord", "cameracaptured",
     "wifid", "wifip2pd", "mDNSResponder", "rapportd", "PerfPowerServices", "powerd",
-    "bluetoothd", "sharingd", "audioaccessoryd", "SharingViewService", "HeadphoneProxService", "AirDrop",
+    "bluetoothd", "sharingd", "nearbyd", "audioaccessoryd", "SharingViewService", "HeadphoneProxService", "AirDrop",
     "AegirPoster", "PosterBoard", "ReportCrash", "ReportCrashService", "osanalyticshelper",
     "NativeAdrenoMetalPlugin.dylib",
 };
@@ -124,7 +124,6 @@ static bool noisy(const char *text)
         "discoveryManager_updateDiscoveryModeForType", "figXPCConnection_validateReplyType",
         "com.apple.coremedia.endpointmanager.xpc", "exceeded 60 renewals per 60.0 minutes",
         "CILoadBinaryArchive Failed loading", "loadArchiveWithURL:",
-        "NIERROR_SESSION_FAILED_DESCRIPTION", "com.apple.NearbyInteraction",
     };
     for (unsigned i = 0; i < sizeof skip / sizeof skip[0]; ++i) if (strstr(text, skip[i])) return true;
     return false;
@@ -156,6 +155,7 @@ static bool urgent(const char *text)
         "BLE Prox", "SFBLEDevice", "ProximityEstimator", "PRProximity", "Bubble", "Type 5", "type 5",
         "Bonjour Server", "Removing up ticks", "CBAdvertiser", "Identities resolve",
         "estimatedProximity", "didEstimate", "WxSetup", "WxStatus", "Headphone", "headphone",
+        "#ni_estimator", "ni_estimator", "devicePresence", "PRDaemon", "nearbyd",
         "Aegir", "NanoUniverse", "MTL", "EXC_", "SIGABRT", "SIGSEGV", "Crash", "corpse",
     };
     for (unsigned i = 0; i < sizeof words / sizeof words[0]; ++i) if (strstr(text, words[i])) return true;
