@@ -534,19 +534,23 @@ def main():
         object_symbols, object_vtable, discriminator, require,
     )
 
-    # 7. Pure-kernel QcomQshSensors (ADSP/SSC QSH FastRPC + QRTR + AppleSPU 'ashd' + real Compass).
+    # 7. QcomQshSensors (ADSP/SSC QSH FastRPC + QRTR + AppleSPU 'ashd' selector 7 ring for fuxi-motiond).
     qsh_out = OUT / 'qcom-qsh-sensors'
     qsh_out.mkdir(parents=True, exist_ok=True)
     qsh_inc = ['-I', pkg, '-I', qsh_dir, '-I', plat / 'sensors', '-Wno-error', '-w']
     compile_from_record(cxx_rec, qsh_dir / 'FuxiSensorsRpc.cpp', qsh_out / 'FuxiSensorsRpc.o', extra=qsh_inc, is_cpp=True)
-    compile_from_record(cxx_rec, qsh_dir / 'FuxiSpuClient.cpp', qsh_out / 'FuxiSpuClient.o', extra=qsh_inc, is_cpp=True)
+    compile_from_record(cxx_rec, pkg / 'FuxiSpuClient.cpp', qsh_out / 'FuxiSpuClient.o', extra=qsh_inc, is_cpp=True)
     strip_mod_init(llvm, qsh_out / 'FuxiSpuClient.o', qsh_out / 'FuxiSpuClient.late.o', 'FuxiSpuClient.cpp')
     compile_from_record(bsd_rec, qsh_dir / 'fuxi_sensors.c', qsh_out / 'fuxi_sensors.o', extra=qsh_inc, is_cpp=False)
-    qsh_objects = [qsh_out / 'FuxiSensorsRpc.o', qsh_out / 'FuxiSpuClient.late.o', qsh_out / 'fuxi_sensors.o']
+    compile_from_record(c_rec, pkg / 'FuxiCompassRing.c', qsh_out / 'FuxiCompassRing.o', extra=qsh_inc, is_cpp=False)
+    qsh_objects = [
+        qsh_out / 'FuxiSensorsRpc.o', qsh_out / 'FuxiSpuClient.late.o',
+        qsh_out / 'fuxi_sensors.o', qsh_out / 'FuxiCompassRing.o',
+    ]
     for name in (
         'SensorsRpc.c', 'SensorsPack.c', 'SensorsSsc.c', 'SensorsPb.c',
         'SensorsCore.c', 'SensorsFixed.c', 'SensorsOrient.c', 'SensorsHid.c',
-        'SensorsCompass.c', 'FuxiSensorsHidLog.c',
+        'FuxiSensorsHidLog.c',
     ):
         dst = qsh_out / (Path(name).stem + '.o')
         compile_from_record(c_rec, qsh_dir / name, dst, extra=qsh_inc, is_cpp=False)

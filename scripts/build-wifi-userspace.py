@@ -178,6 +178,54 @@ def main():
         }
         (out / 'daemons/org.unixnu.fuxi.logdump.plist').write_bytes(plistlib.dumps(logdump_job))
 
+    if not macos and (DEVICE / 'package/fuxi-motiond.m').is_file():
+        qsh_dir = DEVICE / 'drivers/QcomQshSensors'
+        if not (qsh_dir / 'SensorsCompass.c').is_file():
+            raise SystemExit(f'Missing QcomQshSensors checkout at {qsh_dir}')
+        sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+        motiond_bin = out / 'bin/fuxi-motiond'
+        subprocess.run([
+            'xcrun', 'clang',
+            '-target', 'arm64e-apple-ios27.0',
+            '-isysroot', sdk,
+            '-O2', '-g0', '-fobjc-arc',
+            '-I', str(qsh_dir),
+            '-I', str(DEVICE / 'package'),
+            '-framework', 'Foundation',
+            '-framework', 'IOKit',
+            str(DEVICE / 'package/fuxi-motiond.m'),
+            str(qsh_dir / 'SensorsCompass.c'),
+            str(qsh_dir / 'SensorsFixed.c'),
+            '-o', str(motiond_bin),
+        ], check=True)
+        motiond_bin.chmod(0o755)
+        motiond_ent = out / 'motiond-entitlements.plist'
+        motiond_ent.write_bytes(plistlib.dumps({
+            'com.apple.private.security.no-container': True,
+            'platform-application': True,
+            'com.apple.private.hid.client.event-dispatch': True,
+            'com.apple.private.hid.client.event-monitor': True,
+            'com.apple.private.hid.client.service-protected': True,
+            'com.apple.private.hid.client.admin': True,
+            'com.apple.security.iokit-user-client-class': ['FuxiSpuClient'],
+        }))
+        subprocess.run([
+            'codesign', '--force', '--sign', '-', '--pagesize', str(args.pagesize),
+            '--identifier', 'org.unixnu.fuxi.motiond',
+            '--entitlements', str(motiond_ent), str(motiond_bin),
+        ], check=True)
+        subprocess.run(['codesign', '--verify', '--strict', str(motiond_bin)], check=True)
+        motiond_job = {
+            'Label': 'org.unixnu.fuxi.motiond',
+            'ProgramArguments': ['/usr/libexec/fuxi-motiond'],
+            'RunAtLoad': True,
+            'KeepAlive': True,
+            'ThrottleInterval': 3,
+            'UserName': 'root',
+            'ProcessType': 'Interactive',
+        }
+        (out / 'daemons/org.unixnu.fuxi.motiond.plist').write_bytes(plistlib.dumps(motiond_job))
+
     files = [
         path for name in ('bin', 'etc/wifi', 'daemons', 'firmware')
         for path in sorted((out / name).rglob('*')) if path.is_file()

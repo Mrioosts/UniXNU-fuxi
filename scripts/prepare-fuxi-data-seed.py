@@ -168,7 +168,8 @@ def main() -> None:
                     (data_mount / 'vm').chmod(0o755)
                     if args.skip_setup:
                         merge(data_mount, 'mobile', 'com.apple.purplebuddy', dict(
-                            SetupDone=True, SetupFinishedAllSteps=True, SetupVersion=11, daemonizeNeedsToRun=False))
+                            ForceNoBuddy=True, SetupDone=True, SetupFinishedAllSteps=True,
+                            SetupVersion=27, UserChoseLanguage=True, daemonizeNeedsToRun=False))
                         merge(data_mount, 'mobile', 'com.apple.purplebuddy.notbackedup', {name: False for name in (
                             'ShouldRunDiagnosticsMiniBuddy', 'ShouldRunHSA2MiniBuddy', 'ShouldRunKeychainSyncMiniBuddy',
                             'ShouldRunMesaMiniBuddy', 'ShouldRunPaymentMiniBuddy', 'ShouldRunStandardMiniBuddy',
