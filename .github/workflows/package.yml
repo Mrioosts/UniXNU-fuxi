@@ -11,7 +11,7 @@ on:
       use_github_hosted:
         description: "Run on GitHub-hosted macos-26 instead of the self-hosted unixnu-32g runner"
         type: boolean
-        default: false
+        default: true
       ram:
         description: "UEFI RAM memory-map target (default: 12gb for 12+256GB Xiaomi 13)"
         type: choice
@@ -30,7 +30,7 @@ on:
         type: boolean
         default: true
       data_size_gib:
-        description: "Optional Data partition size in GiB (empty: board.toml default 195)"
+        description: "Optional Data partition size in GiB (empty: board.toml default 119 for 140 GiB unixnu partition)"
         type: string
         default: ""
       unique_chip_id:
@@ -358,7 +358,7 @@ jobs:
           path: |
             ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
             ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
-          key: ${{ steps.seed-key.outputs.key }}-16k
+          key: ${{ steps.seed-key.outputs.key }}-16k-unixnu-119gib
 
       - name: unlink out for data seed bootstrap
         if: runner.environment == 'self-hosted' && steps.local-cache.outputs.has_data_seed != 'true'
@@ -371,7 +371,7 @@ jobs:
           path: |
             ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
             ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
-          key: ${{ steps.seed-key.outputs.key }}-16k
+          key: ${{ steps.seed-key.outputs.key }}-16k-unixnu-119gib
 
       - name: persist self-hosted data seed cache
         if: runner.environment == 'self-hosted' && steps.local-cache.outputs.has_data_seed != 'true'
@@ -541,7 +541,7 @@ jobs:
           path: |
             ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
             ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
-          key: ${{ steps.seed-key.outputs.key }}-16k
+          key: ${{ steps.seed-key.outputs.key }}-16k-unixnu-119gib
 
       - name: images
         uses: actions/upload-artifact@v4

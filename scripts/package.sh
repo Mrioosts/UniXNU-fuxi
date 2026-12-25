@@ -197,6 +197,34 @@ if [ "$SKIP_EXTRACT" = 0 ]; then
   python3 "$DEVICE/scripts/extract-fuxi-firmware.py" --device "$DEVICE" --delete-archive
 fi
 
+# Dual-boot safety lock: bind kernel-side ShengUfs strictly to the dedicated "unixnu"
+# GPT partition so Android's "userdata" partition can never be opened or written, while
+# keeping host unit tests (compiled without -DKERNEL) targeting "userdata".
+python3 - "$DEVICE/drivers/ShengUfs/RootLayout.h" <<'PY'
+from pathlib import Path
+import sys
+
+p = Path(sys.argv[1])
+if not p.is_file():
+    raise SystemExit(f'error: missing ShengUfs RootLayout.h at {p}')
+text = p.read_text()
+locked = (
+    '#ifdef KERNEL\n'
+    '  static const char wanted[] = "unixnu";\n'
+    '#else\n'
+    '  static const char wanted[] = "userdata";\n'
+    '#endif'
+)
+orig = '  static const char wanted[] = "userdata";'
+if locked in text:
+    print('[fuxi-dualboot] ShengUfs/RootLayout.h already locked to GPT partition "unixnu" under KERNEL')
+elif text.count(orig) == 1:
+    p.write_text(text.replace(orig, locked, 1))
+    print('[fuxi-dualboot] Patched ShengUfs/RootLayout.h: kernel hard-locked to GPT partition "unixnu"')
+else:
+    raise SystemExit(f'error: could not locate unique userdata anchor in {p}')
+PY
+
 python3 "$ROOT/unixnu" "${RELEASE_ARGS[@]}"
 
 WORK_DIR="$ROOT/out/fuxi/$OS_PROFILE/fuxi"
