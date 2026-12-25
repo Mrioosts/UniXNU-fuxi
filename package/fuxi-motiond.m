@@ -107,6 +107,7 @@ static uint8_t gReport[kReportBytes];
 static FuxiFusion6 gFusion6;
 static FuxiSpuFusionV3 gLastFusion;
 static int32_t gSavedBias[3];
+static bool gHasSavedBias;
 static const char kBiasPath[] = "/private/var/db/fuxi-mag-bias.bin";
 static os_log_t gMotionLog;
 
@@ -277,7 +278,10 @@ static void updateDemand(void)
         sns_compass_init(&gCompass);
         sns_compass_set_mode(&gCompass, SNS_COMPASS_MODE_FUSION);
         const bool ok = f && fread(b, 1, sizeof b, f) == sizeof b && !sns_compass_decode_persisted_bias(b, gSavedBias);
-        if (ok) sns_compass_load_persisted_mag_bias(&gCompass, gSavedBias);
+        if (ok) {
+            sns_compass_load_persisted_mag_bias(&gCompass, gSavedBias);
+            gHasSavedBias = true;
+        }
         if (f) fclose(f);
         gHaveReport = false;
         mlog("[fuxi-motiond] compass on, %u us, saved bias %d", wantCompass, ok);
@@ -415,14 +419,17 @@ static void saveBias(void)
     const uint64_t t = clock_gettime_nsec_np(CLOCK_MONOTONIC) / NSEC_PER_SEC;
     if (t < gSavedAt + 10) return;
     gSavedAt = t;
-    if (sns_compass_get_persistable_bias(&gCompass, b) ||
-        sns_compass_bias_drift_mut(b, gSavedBias) < 2000u ||
-        sns_compass_encode_persisted_bias(b, out)) {
+    if (!sns_compass_get_persistable_bias(&gCompass, b) ||
+        (gHasSavedBias && sns_compass_bias_drift_mut(b, gSavedBias) < 2000u) ||
+        sns_compass_encode_persisted_bias(b, out) != 0) {
         return;
     }
     FILE *f = fopen(kBiasPath, "wb");
     if (!f) return;
-    if (fwrite(out, 1, sizeof out, f) == sizeof out) memcpy(gSavedBias, b, sizeof b);
+    if (fwrite(out, 1, sizeof out, f) == sizeof out) {
+        memcpy(gSavedBias, b, sizeof b);
+        gHasSavedBias = true;
+    }
     fclose(f);
 }
 
