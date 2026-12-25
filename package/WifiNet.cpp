@@ -2244,16 +2244,19 @@ extern "C" unsigned sheng_wifi_rx_rows(char rows[][120], unsigned max) {
 
 static thread_call_t gDisplayPowerCall;
 static volatile uint32_t gDisplayPowerWant = 1u;
-static void wifiDisplayPowerApply(bool on) {
+static void wifiDisplayPowerApply(bool on, bool includeAwdl) {
   if (gStateLock) {
     state_lock();
     wifi_sm_set_display_power(&gSm, on);
     state_unlock();
   }
-  if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(on ? 1 : 0);
+  if (includeAwdl && sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(on ? 1 : 0);
 }
 static void wifiDisplayPowerAsync(thread_call_param_t, thread_call_param_t) {
-  wifiDisplayPowerApply(__atomic_load_n(&gDisplayPowerWant, __ATOMIC_ACQUIRE) != 0u);
+  // Match native iPhone 17 behavior: display sleep must NOT tear down awdl0 in the Wi-Fi driver,
+  // because active AirDrop transfers hold PreventUserIdleSystemSleep while the display dims/sleeps;
+  // sharingd/wifip2pd itself disables AWDL sync via AWDL_SYNC_ENABLED=0 once transfers finish.
+  wifiDisplayPowerApply(__atomic_load_n(&gDisplayPowerWant, __ATOMIC_ACQUIRE) != 0u, false);
 }
 
 // Called once the module has a station interface and a hardware address.
@@ -2344,18 +2347,19 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
 }
 
 // Display sleep/wake coordination from LegacyDisplayProbe / FuxiBacklight / FuxiButtonProbe.
+// Keep awdl0 alive across screen-off so active AirDrop transfers never drop on auto-lock.
 extern "C" void fuxi_wifi_display_power(bool on) {
   __atomic_store_n(&gDisplayAsleep, on ? 0u : 1u, __ATOMIC_RELEASE);
   __atomic_store_n(&gDisplayPowerWant, on ? 1u : 0u, __ATOMIC_RELEASE);
   if (thread_call_t call = __atomic_load_n(&gDisplayPowerCall, __ATOMIC_ACQUIRE)) {
     thread_call_enter(call);
   } else {
-    wifiDisplayPowerApply(on);
+    wifiDisplayPowerApply(on, false);
   }
 }
 extern "C" void sheng_wifi_sleep_radio(int sleeping) {
   const bool on = !sleeping;
   __atomic_store_n(&gDisplayAsleep, on ? 0u : 1u, __ATOMIC_RELEASE);
   __atomic_store_n(&gDisplayPowerWant, on ? 1u : 0u, __ATOMIC_RELEASE);
-  wifiDisplayPowerApply(on);
+  wifiDisplayPowerApply(on, true);
 }

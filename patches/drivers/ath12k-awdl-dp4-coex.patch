@@ -1,0 +1,232 @@
+diff --git a/src/nw_awdl_bridge.c b/src/nw_awdl_bridge.c
+--- a/src/nw_awdl_bridge.c
++++ b/src/nw_awdl_bridge.c
+@@ -283,6 +283,11 @@
+   uint8_t hwdp_bw_mhz;
+   uint64_t hwdp_last_switch_ms;
+   uint64_t hwdp_coex_hold_until_ms;
++  uint64_t hwdp_coex_enter_ms;
++  uint64_t hwdp_coex_last_ok_ms;
++  uint64_t hwdp_coex_last_ack;
++  uint64_t hwdp_coex_backoff_until_ms;
++  uint64_t hwdp_last_bulk_ms;
+   uint64_t hwdp_xfer_start_ms;
+   uint64_t hwdp_xfer_pause_until_ms;
+   uint64_t last_mgmt_rx_ms;
+@@ -961,6 +966,7 @@
+     if (act == 0u) {
+       uint16_t ssc = (uint16_t)frame[31] | ((uint16_t)frame[32] << 8);
+       ev->ssn = (uint16_t)(ssc >> 4);
++      rt->hwdp_coex_backoff_until_ms = 0u;
+       if (rt->hwdp_coex_hold_until_ms < ev->received_ms + 4000u)
+         rt->hwdp_coex_hold_until_ms = ev->received_ms + 4000u;
+     }
+@@ -1216,8 +1222,11 @@
+     rt->active_peer_boost_until_ms = now_ms + 6000ULL;
+     if (awdl_is_xfer_trigger_eth(eth, eth_len)) {
+       uint32_t dp_mode_now = __atomic_load_n(&g_awdl_dp_mode, __ATOMIC_RELAXED);
++      rt->hwdp_last_bulk_ms = now_ms;
+       if (rt->hwdp_active || dp_mode_now == 4u) {
+-        rt->hwdp_coex_hold_until_ms = now_ms + 8000ULL;
++        rt->hwdp_coex_backoff_until_ms = 0u;
++        rt->hwdp_coex_hold_until_ms = now_ms + 4000ULL;
++        if (rt->hwdp_active) rt->hwdp_coex_last_ok_ms = now_ms;
+       }
+     }
+   }
+@@ -1755,8 +1764,10 @@
+     const uint8_t *tcp = ip6 + 40u;
+     uint16_t sport = (uint16_t)(((uint16_t)tcp[0] << 8) | tcp[1]);
+     uint16_t dport = (uint16_t)(((uint16_t)tcp[2] << 8) | tcp[3]);
+-    uint8_t flags = tcp[13];
+-    if ((flags & 0x02u) != 0u || sport == 8770u || dport == 8770u || len > 512u) return true;
++    /* Do not pull up HWDP vdev=2 (rx_mode=0) on arbitrary discovery-phase TCP SYNs
++     * (e.g. rapportd _appsvcprepair._tcp probes), which blinds mDNS & PSF/MIF RX.
++     * Trigger HWDP only for AirDrop port 8770 or bulk TCP segments (> 512 B). */
++    if (sport == 8770u || dport == 8770u || len > 512u) return true;
+   } else if (ip6[6] == 17u && len > 512u) {
+     return true;
+   }
+@@ -2279,13 +2290,54 @@
+   void *dp_ctx = READ_ONCE(g_awdl_dp_ctx);
+   uint32_t dp_mode = __atomic_load_n(&g_awdl_dp_mode, __ATOMIC_RELAXED);
+   bool hwdp_coex_active = false;
++  bool hwdp_coex_stalled = false;
+   if (dp_mode == 4u && coex.connected) {
++    uint64_t ack_now = __atomic_load_n(&g_awdl_dp_stats.tcl_compl_ok, __ATOMIC_RELAXED);
+     lx_shared_spin_lock(&g_awdl_lock);
+-    if (rt->proto.xfer_lock_until_ms > now_ms) {
+-      rt->hwdp_coex_hold_until_ms = now_ms + 8000ULL;
++    bool recent_bulk = (rt->hwdp_last_bulk_ms > 0u && now_ms >= rt->hwdp_last_bulk_ms &&
++                        (now_ms - rt->hwdp_last_bulk_ms) < 2000ULL);
++    if (rt->hwdp_active) {
++      if (ack_now > rt->hwdp_coex_last_ack || drained_rx > 0u ||
++          (rt->last_mgmt_rx_ms > rt->hwdp_coex_enter_ms &&
++           rt->last_mgmt_rx_ms > rt->hwdp_coex_last_ok_ms)) {
++        rt->hwdp_coex_last_ack = ack_now;
++        rt->hwdp_coex_last_ok_ms = now_ms;
++        /* Only extend HWDP hold during real bulk/AirDrop traffic (> 512 B or port 8770),
++         * never on idle ~60 B QUIC keepalives or PSF/MIF mgmt frames (prevents 5-min xl=1 lock). */
++        if (recent_bulk && rt->hwdp_coex_hold_until_ms < now_ms + 4000ULL) {
++          rt->hwdp_coex_hold_until_ms = now_ms + 4000ULL;
++        }
++      } else {
++        uint64_t ref_ms = (rt->hwdp_coex_last_ok_ms > rt->hwdp_coex_enter_ms)
++                              ? rt->hwdp_coex_last_ok_ms
++                              : rt->hwdp_coex_enter_ms;
++        bool initial_unacked = (rt->hwdp_coex_last_ok_ms == 0u);
++        bool tx_stalled = (rt->tx_count > 0u);
++        if ((initial_unacked || tx_stalled) && ref_ms > 0u &&
++            now_ms >= ref_ms && (now_ms - ref_ms) >= 2000ULL) {
++          /* Peer has not ACKed a single TCL frame or sent RX/PSF/MIF within 2 s while vdev=2 is up:
++           * release BOTH vdev=2 and xfer_lock for a 1.5 s mon_vdev/ROC discovery breath so mDNS/PSF/MIF
++           * & HELLO complete without hitting peer expiry or HELLO timeout. */
++          rt->hwdp_coex_hold_until_ms = 0u;
++          rt->proto.xfer_lock_until_ms = 0u;
++          rt->hwdp_xfer_start_ms = 0u;
++          rt->hwdp_coex_backoff_until_ms = now_ms + 1500ULL;
++          hwdp_coex_stalled = true;
++        }
++      }
+     }
+-    hwdp_coex_active = (now_ms < rt->hwdp_coex_hold_until_ms);
++    if (!hwdp_coex_stalled && rt->proto.xfer_lock_until_ms > now_ms) {
++      rt->hwdp_coex_backoff_until_ms = 0u;
++      if (rt->hwdp_coex_hold_until_ms < now_ms + 4000ULL) {
++        rt->hwdp_coex_hold_until_ms = now_ms + 4000ULL;
++      }
++    }
++    hwdp_coex_active = (now_ms < rt->hwdp_coex_hold_until_ms) &&
++                       (now_ms >= rt->hwdp_coex_backoff_until_ms);
+     lx_shared_spin_unlock(&g_awdl_lock);
++    if (hwdp_coex_stalled) {
++      lx_log(6, "awdl: hwdp coex unacked 2000ms -> discovery breath 1500ms");
++    }
+   }
+   /* STA+AWDL 共存模式（dp_mode=4）：仅在真实单播会话期间按需拉起硬件数据面，静默 8 秒后自动释放 vdev，
+    * 既保证 AirDrop 发现/传输瞬时满血，又避免空闲或后台控制包触发异频 MCC 拖垮 en0。 */
+@@ -2378,13 +2430,15 @@
+       xfer_locked_now = false;
+     }
+     if (now_ms >= rt->hwdp_xfer_pause_until_ms) {
+-      bool want_enter = (drained_rx >= 4u || rt->tx_count >= 4u) && any_ba_ready;
+-      bool want_renew = xfer_locked_now && (drained_rx > 0u || rt->tx_count > 0u);
++      bool recent_bulk = (rt->hwdp_last_bulk_ms > 0u && now_ms >= rt->hwdp_last_bulk_ms &&
++                          (now_ms - rt->hwdp_last_bulk_ms) < 2000ULL);
++      bool want_enter = recent_bulk && (drained_rx >= 4u || rt->tx_count >= 4u) && any_ba_ready;
++      bool want_renew = xfer_locked_now && recent_bulk && (drained_rx > 0u || rt->tx_count > 0u);
+       if (want_enter || want_renew) {
+         if (!xfer_locked_now) rt->hwdp_xfer_start_ms = now_ms;
+         rt->proto.xfer_lock_until_ms = now_ms + 2500ULL;
+-        if (dp_mode == 4u && coex.connected) {
+-          rt->hwdp_coex_hold_until_ms = now_ms + 8000ULL;
++        if (dp_mode == 4u && coex.connected && rt->hwdp_coex_hold_until_ms < now_ms + 4000ULL) {
++          rt->hwdp_coex_hold_until_ms = now_ms + 4000ULL;
+         }
+       }
+     }
+@@ -2407,10 +2461,16 @@
+ 
+     int dp_rc = dp_ops->sync_vdev ? dp_ops->sync_vdev(dp_ctx, self_mac, dp_freq, dp_bw) : -EOPNOTSUPP;
+     if (dp_rc == 0) {
++      bool hwdp_just_started = !rt->hwdp_active;
+       if (!rt->hwdp_active || rt->hwdp_freq_mhz != dp_freq) {
+         rt->hwdp_last_switch_ms = now_ms;
+       }
+       lx_shared_spin_lock(&g_awdl_lock);
++      if (hwdp_just_started) {
++        rt->hwdp_coex_enter_ms = now_ms;
++        rt->hwdp_coex_last_ok_ms = 0u;
++        rt->hwdp_coex_last_ack = __atomic_load_n(&g_awdl_dp_stats.tcl_compl_ok, __ATOMIC_RELAXED);
++      }
+       rt->hwdp_active = true;
+       rt->hwdp_freq_mhz = dp_freq;
+       rt->hwdp_bw_mhz = dp_bw;
+@@ -2518,6 +2578,7 @@
+       bool tx_more = false;
+       bool in_xfer_lock = false;
+       uint32_t hwdp_uc_tx_n = 0u;
++      uint32_t hwdp_uc_bulk_tx_n = 0u;
+       lx_shared_spin_lock(&g_awdl_lock);
+       in_xfer_lock = (rt->proto.xfer_lock_until_ms > now_ms);
+       lx_shared_spin_unlock(&g_awdl_lock);
+@@ -2527,6 +2588,7 @@
+           size_t dlen = 0u;
+           int erc = -ENOENT;
+           bool is_uc = false;
++          bool is_bulk = false;
+           uint8_t da[6] = {0};
+           uint64_t step_us = lx_now_ns() / 1000ULL;
+ 
+@@ -2545,6 +2607,7 @@
+             struct nw_awdl_eth_slot *slot = &rt->tx_slots[pidx];
+             memcpy(da, slot->frame, 6u);
+             is_uc = (da[0] & 0x01u) == 0u;
++            is_bulk = is_uc && awdl_is_xfer_trigger_eth(slot->frame, slot->len);
+             if (is_uc) {
+               erc = nw_awdl_data_encap_qos(&rt->proto, slot->frame, slot->len, 0u,
+                                            rt->dot11_scratch, sizeof(rt->dot11_scratch), &dlen);
+@@ -2608,6 +2671,7 @@
+             int txrc = dp_ops->tx_data(dp_ctx, rt->dot11_scratch, dlen, 0u, (dp_mode == 2u) ? 1 : 0);
+             if (txrc == 0) {
+               hwdp_uc_tx_n++;
++              if (is_bulk) hwdp_uc_bulk_tx_n++;
+               __atomic_add_fetch(&g_awdl_dp_stats.tcl_tx_ok, 1ULL, __ATOMIC_RELAXED);
+               lx_shared_spin_lock(&g_awdl_lock);
+               rt->ua.txd_uc++;
+@@ -2630,12 +2694,18 @@
+         uint64_t rearm_us = lx_now_ns() / 1000ULL;
+         uint64_t rearm_ms = rearm_us / 1000ULL;
+         lx_shared_spin_lock(&g_awdl_lock);
+-        if (hwdp_uc_tx_n > 0u) {
++        (void)hwdp_uc_tx_n;
++        if (hwdp_uc_bulk_tx_n > 0u) {
++          rt->hwdp_last_bulk_ms = rearm_ms;
+           if (rt->proto.xfer_lock_until_ms > rearm_ms && rearm_ms >= rt->hwdp_xfer_pause_until_ms) {
+             rt->proto.xfer_lock_until_ms = rearm_ms + 2500ULL;
+           }
+-          if (dp_mode == 4u && coex.connected) {
+-            rt->hwdp_coex_hold_until_ms = rearm_ms + 8000ULL;
++          bool recent_ok = (rt->hwdp_coex_last_ok_ms > 0u && rearm_ms >= rt->hwdp_coex_last_ok_ms &&
++                            (rearm_ms - rt->hwdp_coex_last_ok_ms) < 2500ULL);
++          if (dp_mode == 4u && coex.connected &&
++              (recent_ok || rt->proto.xfer_lock_until_ms > rearm_ms) &&
++              rt->hwdp_coex_hold_until_ms < rearm_ms + 4000ULL) {
++            rt->hwdp_coex_hold_until_ms = rearm_ms + 4000ULL;
+           }
+         }
+         uint32_t rem_scan = rt->tx_count < 64u ? rt->tx_count : 64u;
+@@ -2666,6 +2736,9 @@
+     rt->hwdp_active = false;
+     rt->hwdp_freq_mhz = 0u;
+     rt->hwdp_bw_mhz = 0u;
++    rt->hwdp_coex_enter_ms = 0u;
++    rt->hwdp_coex_last_ok_ms = 0u;
++    rt->hwdp_last_bulk_ms = 0u;
+     memset(rt->hwdp_peers, 0, sizeof(rt->hwdp_peers));
+     lx_shared_spin_unlock(&g_awdl_lock);
+     __atomic_store_n(&g_awdl_dp_stats.vdev_active, 0u, __ATOMIC_RELAXED);
+@@ -3219,9 +3292,20 @@
+   }
+   if (awdl_is_xfer_trigger_eth(eth, len)) {
+     uint32_t dp_mode_now = __atomic_load_n(&g_awdl_dp_mode, __ATOMIC_RELAXED);
+-    if (rt->hwdp_active || dp_mode_now == 4u) {
+-      /* 仅刷新按需 HWDP 保活（在 5745 社交信道完成握手与 ADDBA），绝不抢跑触发 xfer_lock 切离 5745！ */
+-      rt->hwdp_coex_hold_until_ms = tx_enq_ms + 8000ULL;
++    rt->hwdp_last_bulk_ms = tx_enq_ms;
++    if (rt->hwdp_active) {
++      bool recent_ok = (rt->hwdp_coex_last_ok_ms > 0u && tx_enq_ms >= rt->hwdp_coex_last_ok_ms &&
++                        (tx_enq_ms - rt->hwdp_coex_last_ok_ms) < 2500ULL);
++      if ((recent_ok || rt->proto.xfer_lock_until_ms > tx_enq_ms) &&
++          rt->hwdp_coex_hold_until_ms < tx_enq_ms + 4000ULL) {
++        rt->hwdp_coex_hold_until_ms = tx_enq_ms + 4000ULL;
++      }
++    } else if (dp_mode_now == 4u && tx_enq_ms >= rt->hwdp_coex_backoff_until_ms) {
++      /* Initial outbound trigger uses a 3 s probe window (extended to 4 s on bulk HW ACK/RX);
++       * during unacked discovery backoff, let HELLO retries use mon_vdev/ROC with full PSF/MIF. */
++      if (rt->hwdp_coex_hold_until_ms < tx_enq_ms + 3000ULL) {
++        rt->hwdp_coex_hold_until_ms = tx_enq_ms + 3000ULL;
++      }
+     }
+   }
+   struct nw_awdl_eth_slot *slot = &rt->tx_slots[rt->tx_tail];

@@ -36,6 +36,7 @@ struct MockAwdl {
   int serviceTlvCalls = 0;
   std::vector<uint8_t> lastServiceTlvs;
   std::vector<uint32_t> events;
+  std::vector<std::vector<uint8_t>> eventPayloads;
   int presenceCalls = 0;
   uint8_t lastPresenceMac[6] = {};
 };
@@ -80,8 +81,12 @@ static void mSleepQuiesce(void *ctx) {
   d->st.sync_enabled = 0u;
   d->st.oper_mode = 0u;
 }
-static void mPostEvent(void *ctx, uint32_t code, const void *, size_t) {
-  static_cast<MockAwdl *>(ctx)->events.push_back(code);
+static void mPostEvent(void *ctx, uint32_t code, const void *payload, size_t len) {
+  auto *d = static_cast<MockAwdl *>(ctx);
+  d->events.push_back(code);
+  const auto *bytes = static_cast<const uint8_t *>(payload);
+  d->eventPayloads.emplace_back(bytes && len ? std::vector<uint8_t>(bytes, bytes + len)
+                                             : std::vector<uint8_t>{});
 }
 static void mSetLink(void *ctx, int up) { static_cast<MockAwdl *>(ctx)->linkUp = up; }
 static void mWake(void *ctx) { static_cast<MockAwdl *>(ctx)->wakeCalls++; }
@@ -126,7 +131,8 @@ static void testMacAndCountry() {
   uint16_t freqs[16] = {};
   sheng_awdl_country_defaults("CN", &master, &sec, seq, freqs);
   CHECK(master == 149u && sec == 6u);
-  CHECK(freqs[0] == 2437u || freqs[0] == 5745u);
+  CHECK(seq[0] == 6u && seq[2] == 149u && seq[8] == 6u && seq[10] == 149u);
+  CHECK(freqs[0] == 2437u && freqs[2] == 5745u && freqs[8] == 2437u && freqs[10] == 5745u);
   sheng_awdl_country_defaults("DE", &master, &sec, seq, freqs);
   CHECK(master == 44u && sec == 6u);
   sheng_awdl_country_defaults("US", &master, &sec, seq, freqs);
@@ -182,8 +188,72 @@ static void testIoctlAndSleep() {
   auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
   CHECK(ms < 50);
   CHECK(d.sleepCalls == 1 && d.linkUp == 0);
+  CHECK(!d.events.empty() && d.events.back() == SHENG_A80211_EV_DRIVER_AVAILABLE);
+  CHECK(d.eventPayloads.back().size() == SHENG_AWDL_DRIVER_AVAILABLE_BYTES);
+  struct sheng_a80211_driver_available_data da{};
+  std::memcpy(&da, d.eventPayloads.back().data(), sizeof da);
+  CHECK(da.version == 1u && da.flags == 0u && da.available == 0u);
+
   sheng_awdl_handle_wake(&st, &ops);
   CHECK(d.lastEnable == 1);
+  bool sawWakeAvail = false;
+  for (size_t i = 0; i < d.events.size(); ++i) {
+    if (d.events[i] == SHENG_A80211_EV_DRIVER_AVAILABLE && d.eventPayloads[i].size() == sizeof da) {
+      std::memcpy(&da, d.eventPayloads[i].data(), sizeof da);
+      if (da.available == 1u && da.version == 1u && da.flags == SHENG_A80211_DRIVER_AVAIL_FLAG_FW_LOADED) {
+        sawWakeAvail = true;
+      }
+    }
+  }
+  CHECK(sawWakeAvail);
+
+  d.events.clear();
+  d.eventPayloads.clear();
+  sheng_awdl_handle_radio_power(&st, &ops, 0);
+  CHECK(!d.events.empty() && d.events.back() == SHENG_A80211_EV_DRIVER_AVAILABLE);
+  CHECK(d.eventPayloads.back().size() == SHENG_AWDL_DRIVER_AVAILABLE_BYTES);
+  std::memcpy(&da, d.eventPayloads.back().data(), sizeof da);
+  CHECK(da.version == 1u && da.flags == 0u && da.available == 0u);
+
+  d.events.clear();
+  d.eventPayloads.clear();
+  sheng_awdl_handle_radio_power(&st, &ops, 1);
+  bool sawRadioOnAvail = false;
+  for (size_t i = 0; i < d.events.size(); ++i) {
+    if (d.events[i] == SHENG_A80211_EV_DRIVER_AVAILABLE) {
+      CHECK(d.eventPayloads[i].size() == SHENG_AWDL_DRIVER_AVAILABLE_BYTES);
+      std::memcpy(&da, d.eventPayloads[i].data(), sizeof da);
+      CHECK(da.version == 1u && da.flags == SHENG_A80211_DRIVER_AVAIL_FLAG_FW_LOADED && da.available == 1u);
+      sawRadioOnAvail = true;
+    }
+  }
+  CHECK(sawRadioOnAvail);
+}
+
+static void testDriverAvailableWireLayout() {
+  static_assert(sizeof(struct sheng_a80211_driver_available_data) == 0xf8u,
+                "apple80211_driver_available_data wire size");
+  static_assert(__builtin_offsetof(struct sheng_a80211_driver_available_data, version) == 0x00u, "version");
+  static_assert(__builtin_offsetof(struct sheng_a80211_driver_available_data, flags) == 0x04u, "flags");
+  static_assert(__builtin_offsetof(struct sheng_a80211_driver_available_data, available) == 0x08u, "available");
+  static_assert(__builtin_offsetof(struct sheng_a80211_driver_available_data, event_id) == 0x0cu, "event_id");
+  static_assert(__builtin_offsetof(struct sheng_a80211_driver_available_data, reason) == 0x10u, "reason");
+  static_assert(__builtin_offsetof(struct sheng_a80211_driver_available_data, sub_reason) == 0x14u, "sub_reason");
+  static_assert(__builtin_offsetof(struct sheng_a80211_driver_available_data, minor_reason) == 0x18u, "minor_reason");
+  static_assert(__builtin_offsetof(struct sheng_a80211_driver_available_data, reason_string) == 0x1cu, "reason_string");
+  static_assert(__builtin_offsetof(struct sheng_a80211_driver_available_data, trap_info_seq_num) == 0xf4u,
+                "trap_info_seq_num");
+
+  MockAwdl d{};
+  struct sheng_awdl_ops ops = makeOps(&d);
+  sheng_awdl_post_driver_available(&ops, 1);
+  CHECK(d.events.size() == 1u && d.events[0] == SHENG_A80211_EV_DRIVER_AVAILABLE);
+  CHECK(d.eventPayloads[0].size() == SHENG_AWDL_DRIVER_AVAILABLE_BYTES);
+  struct sheng_a80211_driver_available_data da{};
+  std::memcpy(&da, d.eventPayloads[0].data(), sizeof da);
+  CHECK(da.version == 1u && da.flags == 0x20u && da.available == 1u);
+  CHECK(da.event_id == 0u && da.reason == 0 && da.sub_reason == 0u && da.minor_reason == 0u);
+  CHECK(da.reason_string[0] == '\0' && da.trap_info_seq_num == 0u);
 }
 
 static void testActionFrameAndNodes() {
@@ -287,6 +357,7 @@ static void testIoucEventRing() {
 int main() {
   testMacAndCountry();
   testIoctlAndSleep();
+  testDriverAvailableWireLayout();
   testActionFrameAndNodes();
   testIoucEventRing();
   std::printf("wifi_awdl_host: PASS (%d checks)\n", gChecks);

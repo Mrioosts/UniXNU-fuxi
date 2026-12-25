@@ -61,6 +61,8 @@ static const uint8_t kShengAwdlBssid[6] SHENG_AWDL_DC = { 0x00u, 0x25u, 0x00u, 0
 #define SHENG_AWDL_STATISTICS_MAX_BYTES     3752u /* 0xea8 */
 #define SHENG_AWDL_PEER_DB_MAX_BYTES        11872u /* 0x2e60 */
 #define SHENG_AWDL_VIRTUAL_IF_STATE_BYTES   20u   /* 0x14: apple80211_virtual_if_state */
+#define SHENG_AWDL_DRIVER_AVAILABLE_BYTES   248u  /* 0xf8: apple80211_driver_available_data */
+#define SHENG_A80211_DRIVER_AVAIL_FLAG_FW_LOADED 0x20u /* bit 5: availabilityFlagFwLoaded */
 
 #define SHENG_AWDL_TRAFFIC_SLOTS            16u
 #define SHENG_AWDL_TRAFFIC_NAME_MAX         48u
@@ -204,6 +206,20 @@ struct sheng_awdl_act_frm_hdr {
   uint64_t tsf;                 /* +0x38: 64-bit TSF / rx_ts_us */
   int32_t  chain_rssi_present;  /* +0x40: >= 0 required by wifip2pd (0 = absent) */
   int32_t  chain_rssi;          /* +0x44: per-chain RSSI (0 when absent) */
+};
+
+/* Exact 0xf8-byte struct apple80211_driver_available_data (event 55 / 0x37) verified
+ * against iOS 27 (24A446) CoreWiFi -[CWFDriverAvailabilityMessage initWithDriverAvailabiltyData:]. */
+struct sheng_a80211_driver_available_data {
+  uint32_t version;             /* +0x00: 1 (APPLE80211_VERSION) */
+  uint32_t flags;               /* +0x04: bit0=Retry..bit5(0x20)=FwLoaded */
+  uint32_t available;           /* +0x08: 0 or 1 */
+  uint32_t event_id;            /* +0x0c: 0 */
+  int32_t  reason;              /* +0x10: 0 */
+  uint32_t sub_reason;          /* +0x14: 0 */
+  uint32_t minor_reason;        /* +0x18: 0 */
+  char     reason_string[216];  /* +0x1c..+0xf3 (0xd8 B, NUL-terminated UTF-8) */
+  uint32_t trap_info_seq_num;   /* +0xf4: 0 */
 };
 
 /* Bounded membership check on small __DATA_CONST tables (avoids sparse jump tables in __TEXT). */
@@ -401,9 +417,11 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_country_defaults(const char cc
   uint32_t m = 149u;
   uint32_t s = 6u;
   if (sheng_awdl_cc_is_alpha2(cc) && cc[0] == 'C' && cc[1] == 'N') {
+    /* Match real CN iPhone social schedule (6, 0, 149, ..., 6, 0, 149) so ch 6 has
+     * both slot 0 and slot 8 alongside ch 149 slots 2 and 10 for fast peer discovery. */
     m = 149u;
     s = 6u;
-    seq[0] = 149u;
+    seq[0] = 6u;
     seq[2] = 149u;
     seq[8] = 6u;
     seq[10] = 149u;
@@ -1154,12 +1172,16 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_refresh_country(struct sheng_a
       cc[1] = live[1];
       uint32_t m = st->master_chan, s = st->sec_master_chan;
       uint8_t seq[16];
-      sheng_awdl_country_defaults(cc, &m, &s, seq, NULL);
+      uint16_t freqs[16];
+      sheng_awdl_country_defaults(cc, &m, &s, seq, freqs);
       if (!st->custom_master_chan) {
         st->master_chan = m;
         st->sec_master_chan = s;
       }
-      if (!st->custom_chanseq) memcpy(st->chanseq, seq, sizeof(seq));
+      if (!st->custom_chanseq) {
+        memcpy(st->chanseq, seq, sizeof(seq));
+        if (st->sync_enabled && ops->set_chanseq) (void)ops->set_chanseq(ops->ctx, freqs, 16u);
+      }
     }
   }
   if (!sheng_awdl_cc_is_alpha2(cc)) {
@@ -1172,6 +1194,17 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_refresh_country(struct sheng_a
     out_cc[1] = cc[1];
     out_cc[2] = '\0';
   }
+}
+
+static inline SHENG_AWDL_NOINLINE void sheng_awdl_post_driver_available(
+    const struct sheng_awdl_ops *ops, int available) {
+  if (!ops || !ops->post_event) return;
+  struct sheng_a80211_driver_available_data ev;
+  memset(&ev, 0, sizeof(ev));
+  ev.version = 1u;
+  ev.flags = available ? SHENG_A80211_DRIVER_AVAIL_FLAG_FW_LOADED : 0u;
+  ev.available = available ? 1u : 0u;
+  ops->post_event(ops->ctx, SHENG_A80211_EV_DRIVER_AVAILABLE, &ev, sizeof(ev));
 }
 
 /* Immediate synchronous sleep quiesce (< 1 ms): tears down AWDL schedule/ROC,
@@ -1194,9 +1227,8 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_handle_sleep(struct sheng_awdl
   if (ops->wake_worker) ops->wake_worker(ops->ctx);
   if (ops->set_link) ops->set_link(ops->ctx, 0);
   if (ops->post_event) {
-    uint32_t avail = 0u;
     ops->post_event(ops->ctx, SHENG_A80211_EV_POWER_CHANGED, NULL, 0u);
-    ops->post_event(ops->ctx, SHENG_A80211_EV_DRIVER_AVAILABLE, &avail, sizeof(avail));
+    sheng_awdl_post_driver_available(ops, 0);
   }
 }
 
@@ -1231,6 +1263,14 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_sync_hardware(struct sheng_awd
    * (0=AUTO, 1=MANUAL, 2=SUSPENDED) separate from the driver enable flag. */
   uint32_t drv_mode = want ? 1u : 0u;
   if (ops->configure) ops->configure(ops->ctx, want, drv_mode, st->mac);
+  if (want) {
+    sheng_awdl_refresh_country(st, ops, NULL);
+    if (!st->custom_chanseq && ops->set_chanseq) {
+      uint16_t freqs[16];
+      for (size_t i = 0; i < 16u; i++) freqs[i] = sheng_awdl_chan_to_freq_mhz(st->chanseq[i]);
+      (void)ops->set_chanseq(ops->ctx, freqs, 16u);
+    }
+  }
   if (want && (st->service_tlvs_len > 0u || st->service_params_len >= 12u)) {
     sheng_awdl_push_service_tlvs(st, ops);
   }
@@ -1250,8 +1290,7 @@ static inline void sheng_awdl_handle_wake(struct sheng_awdl_ioctl_state *st,
     st->power_on = 1u;
   }
   if (ops->post_event) {
-    uint32_t avail = 1u;
-    ops->post_event(ops->ctx, SHENG_A80211_EV_DRIVER_AVAILABLE, &avail, sizeof(avail));
+    sheng_awdl_post_driver_available(ops, 1);
   }
   sheng_awdl_sync_hardware(st, ops);
 }
@@ -1269,9 +1308,8 @@ static inline void sheng_awdl_handle_radio_power(struct sheng_awdl_ioctl_state *
   st->power_on = 1u;
   st->power_before_sleep = 1u;
   if (ops->post_event) {
-    uint32_t avail = 1u;
     ops->post_event(ops->ctx, SHENG_A80211_EV_POWER_CHANGED, NULL, 0u);
-    ops->post_event(ops->ctx, SHENG_A80211_EV_DRIVER_AVAILABLE, &avail, sizeof(avail));
+    sheng_awdl_post_driver_available(ops, 1);
   }
   sheng_awdl_sync_hardware(st, ops);
 }

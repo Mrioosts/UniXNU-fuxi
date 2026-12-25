@@ -59,6 +59,28 @@ struct nw_wifi_awdl_action_meta {
   uint64_t rx_ts_us;
 };
 
+struct nw_awdl_dp_stats {
+  uint32_t dp_mode;
+  uint32_t vdev_active;
+  uint32_t vdev_freq_mhz;
+  uint32_t vdev_bw_mhz;
+  uint32_t peers;
+  uint64_t tcl_tx_ok;
+  uint64_t tcl_tx_err;
+  uint64_t tcl_compl_ok;
+  uint64_t tcl_compl_fail;
+  uint32_t last_pkt_type;
+  uint32_t last_mcs;
+  uint32_t last_sgi;
+  uint32_t ba_req_rx;
+  uint32_t ba_resp_tx;
+  uint32_t ba_req_tx;
+  uint32_t ba_resp_rx;
+};
+void nw_awdl_set_dp_mode(uint32_t mode);
+uint32_t nw_awdl_get_dp_mode(void);
+void nw_awdl_get_dp_stats(struct nw_awdl_dp_stats *out);
+
 #ifdef __cplusplus
 }
 #endif
