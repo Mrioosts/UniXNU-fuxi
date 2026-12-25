@@ -1000,6 +1000,12 @@ void publishMac() {
     }
     if (IORegistryEntry *wlan = IORegistryEntry::fromPath("/arm-io/wlan", gIODTPlane)) {
         if (!wlan->getProperty("local-mac-address")) wlan->setProperty("local-mac-address", m, sizeof m);
+        // Native Apple DeviceTree /arm-io/wlan/wifi-antenna-sku-info read by libMobileGestalt
+        // (gD8SNRcHQeIxCAvsp+2vjA -> WSKU): 16-byte { uint64 version=1; char sku[8]="M" }
+        // matching board.toml US LL/A A3258 so nearbyd ConstructRegulatoryTxPowerTableMap
+        // resolves the device baseband type cleanly instead of aborting on UNKNOWN.
+        uint8_t sku[16] = {0x01, 0, 0, 0, 0, 0, 0, 0, 'M', 0, 0, 0, 0, 0, 0, 0};
+        if (!wlan->getProperty("wifi-antenna-sku-info")) wlan->setProperty("wifi-antenna-sku-info", sku, sizeof sku);
         wlan->release();
     }
 }

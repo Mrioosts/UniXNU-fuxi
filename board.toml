@@ -149,6 +149,17 @@ text_fixups = [
   # TapStreamPolicy (0x449284) is left at Apple's native V57AP value (0 = enabled) now that
   # ShengAudio.driver's Speaker exposes Telemetry (idx 0) + Tap (idx 1, 'taps'=1) input streams.
   "VirtualAudio,31caac,f80a0994,000080d2",
+  # V57AP (24A446) nearbyd non-UWB surrogate mode (sub_1002af4f4, 0x2af500 b.ne +0x10 -> nop):
+  # SM8550 has no Apple U2/Rose UWB hardware; force supportsUWB=0 so nearbyd instantiates Apple's
+  # native RoseServiceProviderSurrogate and runs BLE proximity estimation for AirPods popups.
+  "nearbyd,2af500,81000054,1f2003d5",
+  # V57AP (24A446) sharingd AirPodsProxNiAsSampleProvider=0 (0x279a8 in
+  # -[SDProximityController sender:_notifyBluetoothSample:withId:forType:] and 0xae4f8 in
+  # -[SDProximityController _runSession]: bl _os_feature_enabled_impl -> mov w0, #0):
+  # SM8550 has no Apple AOP (AONSense.isAvailable=false), so use Apple's native non-AOP path
+  # where sharingd forwards AirPods BLE samples directly to nearbyd's NINearbyUpdatesEngine.
+  "sharingd,279a8,09501a94,00008052",
+  "sharingd,ae4f8,35351894,00008052",
 ]
 kernel_args = [
   "debug=0x14e",
