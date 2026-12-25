@@ -70,10 +70,20 @@ def check_configs():
     if board.get('userdata', {}).get('first_lba', 0) < 87630592:
         raise CheckFailure('board.toml [userdata].first_lba overlaps Android userdata (< 87630592)')
 
-    fixup_re = re.compile(r'^[A-Za-z0-9._-]+,[0-9a-fA-F]+,[0-9a-fA-F]{8},[0-9a-fA-F]{8}$')
-    for fx in board['payload'].get('text_fixups', []):
-        if not fixup_re.fullmatch(fx):
+    fixup_re = re.compile(
+        r'^([A-Za-z0-9_.\-]{1,63}),([0-9a-fA-F]{1,16}),((?:[0-9a-fA-F]{2}){1,16}),((?:[0-9a-fA-F]{2}){1,16})$'
+    )
+    text_fixups = board['payload'].get('text_fixups', [])
+    if len(text_fixups) > 32:
+        raise CheckFailure(f'Too many text_fixups in board.toml: {len(text_fixups)} (CS_TEXT_FIXUP_MAX=32)')
+    for fx in text_fixups:
+        m = fixup_re.fullmatch(fx)
+        if not m or len(fx) >= 160 or len(m.group(3)) != len(m.group(4)):
             raise CheckFailure(f'Malformed text_fixup in board.toml: {fx!r}')
+        off = int(m.group(2), 16)
+        nbytes = len(m.group(3)) // 2
+        if (off & 0xfff) + nbytes > 0x1000:
+            raise CheckFailure(f'text_fixup crosses 4 KiB page boundary: {fx!r}')
 
     for item in board['kernel'].get('archives', []):
         if item.startswith('device:'):

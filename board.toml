@@ -160,6 +160,23 @@ text_fixups = [
   # where sharingd forwards AirPods BLE samples directly to nearbyd's NINearbyUpdatesEngine.
   "sharingd,279a8,09501a94,00008052",
   "sharingd,ae4f8,35351894,00008052",
+  # V57AP (24A446) HeadphoneProxService videoView(.intro) player-leak fix during pairing:
+  # HeadphonePresenter.makeAssets (0x10010bf08) caches batteryVideoView for battery popups, but
+  # creates a fresh ProductKit.HeadphonePairing2.Assets.videoView(.intro) on every BLE-driven
+  # updateCurrentCard() (0x1000f7fe0 -> makeViewModel 0x100101818 -> makeAssets), while
+  # HeadphoneConnectViewController.update(viewModel) drops old players without stop() — spawning
+  # 262+ AVQueuePlayers in 12s, saturating videocodecd/mediaplaybackd, and hitting XNU's 512
+  # workqueue thread cap (UI hang). Zero-init unused struct padding byte self+0x52 in
+  # HeadphonePresenter.init (0xf8238), repurpose updateCurrentCard()'s main-queue precondition
+  # assert block (0xf8040..0xf806c) to bracket makeViewModel (0xf8198) with self+0x52=1/0, and
+  # skip redundant videoView(.intro) creation in makeAssets (0x10eff0) during card updates while
+  # keeping initial card creation and assets.features intact.
+  "HeadphoneProxService,f8238,88a20079,885200b9",
+  "HeadphoneProxService,f8040,000080d213830094f60300aae90300aa,3b00001429008052a94a0139f3250094",
+  "HeadphoneProxService,f8050,288d5ff8f00308aaf10309aaf1c7e5f2,bf4a01395200001474840bb4a82308d1",
+  "HeadphoneProxService,f8060,301ac1daf10310aaf147c1da1f0211eb,080150f808494139e8830b35e25b0014",
+  "HeadphoneProxService,f8198,a0250094,abffff17",
+  "HeadphoneProxService,10eff0,b40700b4,1aa4ff17",
 ]
 kernel_args = [
   "debug=0x14e",
