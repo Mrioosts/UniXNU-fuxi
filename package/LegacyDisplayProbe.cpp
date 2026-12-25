@@ -1171,13 +1171,18 @@ void native_legacy_display_late_probe(void) {
                     OSData *data = OSData::withBytes(type, sizeof(type));
                     if (displayTreeParent && data && nub->setProperty("device_type", data)) {
                         // Xiaomi 13 (fuxi) 6.36" panel active width is 66.28 mm (1080x2400 -> 414 ppi,
-                        // 1125x2436 -> 431 ppi, 1206x2622 V57AP virtual canvas -> 462 ppi). Derive
-                        // dot-pitch from the actual active console width (video.v_width, overridable
-                        // via fuxi-canvas=) so IOMFB, MobileGestalt main-screen-pitch, and
-                        // UIScreen._nativePointsPerMillimeter match hardware.
-                        unsigned canvasW = static_cast<unsigned>(video.v_width);
+                        // 1125x2436 -> 431 ppi, 1170x2532 -> 448 ppi, 1206x2622 V57AP virtual canvas -> 462 ppi).
+                        // Match NativeLegacyDisplay's default V57AP 1206x2622 canvas (overridable via fuxi-canvas=)
+                        // so IOMFB, MobileGestalt main-screen-pitch, and UIScreen._nativePointsPerMillimeter stay aligned.
+                        unsigned canvasW = (video.v_width == 1080u && video.v_height == 2400u)
+                                               ? 1206u
+                                               : static_cast<unsigned>(video.v_width);
                         PE_parse_boot_argn("fuxi-canvas", &canvasW, sizeof(canvasW));
-                        if (!canvasW || canvasW > 16384u) canvasW = static_cast<unsigned>(video.v_width);
+                        if (canvasW != 1080u && canvasW != 1125u && canvasW != 1170u && canvasW != 1206u) {
+                            canvasW = (video.v_width == 1080u && video.v_height == 2400u)
+                                          ? 1206u
+                                          : static_cast<unsigned>(video.v_width);
+                        }
                         const uint32_t dotPitch = (canvasW * 254u + 331u) / 663u;
                         if (OSData *pitchData = OSData::withBytes(&dotPitch, sizeof(dotPitch))) {
                             nub->setProperty("dot-pitch", pitchData);
