@@ -86,9 +86,13 @@ def check_configs():
     if 'vsync-fixed=0' in kernel_args:
         raise CheckFailure('board.toml kernel_args must not force vsync-fixed=0 (must use locked vsync-fixed=1)')
 
-    fixup_re = re.compile(r'^[A-Za-z0-9._-]+,[0-9a-fA-F]+,[0-9a-fA-F]{8},[0-9a-fA-F]{8}$')
-    for fx in board['payload'].get('text_fixups', []):
-        if not fixup_re.fullmatch(fx):
+    fixups = board['payload'].get('text_fixups', [])
+    if len(fixups) > 32:
+        raise CheckFailure(f'board.toml text_fixups has {len(fixups)} entries (XNU CS_TEXT_FIXUP_MAX is 32)')
+    fixup_re = re.compile(r'^[A-Za-z0-9._-]+,[0-9a-fA-F]+,([0-9a-fA-F]{8,32}),([0-9a-fA-F]{8,32})$')
+    for fx in fixups:
+        m = fixup_re.fullmatch(fx)
+        if not m or len(m.group(1)) != len(m.group(2)) or len(m.group(1)) % 8 != 0:
             raise CheckFailure(f'Malformed text_fixup in board.toml: {fx!r}')
 
     for item in board['kernel'].get('archives', []):

@@ -40,7 +40,7 @@ static const char policy_tail[] __attribute__((section("__DATA_CONST,__const")))
 // and centaurid, which loops every 10 s after Chip::hasHardware: no, builtIn: no); individual
 // labels remain overridable via enable-jobs=.
 static const char always_disabled_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
-    "com.apple.fairplayd.H2,com.apple.fairplayd.A2,com.apple.lskdd,com.apple.nearbyd,"
+    "com.apple.fairplayd.H2,com.apple.fairplayd.A2,com.apple.lskdd,"
     "com.apple.filesystems.fskitd,com.apple.aonsensed,com.apple.centaurid";
 
 static const char lite_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
