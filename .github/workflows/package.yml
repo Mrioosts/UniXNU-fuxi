@@ -241,8 +241,10 @@ jobs:
           INPUT_DATA_GIB: ${{ inputs.data_size_gib }}
         run: |
           SEED="${INPUT_SEED:-${SECRET_SEED:-00000001}}"
-          if ! [[ "$SEED" =~ ^[0-9a-fA-F]{8}$ ]]; then
-            echo "unique_chip_id / UNIXNU_UNIQUE_CHIP_ID must be 8 hex digits, got '$SEED'" >&2
+          SEED="${SEED#0x}"
+          SEED="${SEED#0X}"
+          if ! [[ "$SEED" =~ ^[0-9a-fA-F]{8,16}$ ]]; then
+            echo "unique_chip_id / UNIXNU_UNIQUE_CHIP_ID must be 8-16 hex digits, got '$SEED'" >&2
             exit 1
           fi
           if [ -n "$INPUT_DATA_GIB" ] && ! [[ "$INPUT_DATA_GIB" =~ ^[1-9][0-9]*$ ]]; then
