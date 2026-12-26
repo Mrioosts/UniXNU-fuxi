@@ -99,7 +99,8 @@ static uint32_t gInterval[kServices];
 static bool gReporting[kServices], gPower[kServices];
 static uint32_t gDemand, gAccelDemand, gGyroDemand, gMagDemand, gFusionDemand;
 static uint32_t gCursor, gReports, gAccelSent, gGyroSent, gMagSent, gFusionSent;
-static uint64_t gPeriodMs, gSavedAt, gLastTs[kServices];
+static uint64_t gPeriodMs = UINT64_MAX, gSavedAt, gLastTs[kServices], gLastDispatchNs[kServices];
+static bool gPublished;
 static double gLastAccel[3], gLastGyro[3], gLastMag[3];
 static bool gHaveAccel, gHaveGyro, gHaveMag, gHaveReport, gHaveFusion;
 static SnsCompass gCompass;
@@ -228,9 +229,44 @@ static void setPeriod(uint64_t ms)
 {
     if (ms == gPeriodMs) return;
     gPeriodMs = ms;
+    if (ms == 0) {
+        dispatch_source_set_timer(gTimer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+        return;
+    }
     dispatch_source_set_timer(gTimer, dispatch_time(DISPATCH_TIME_NOW, 0),
                               ms * NSEC_PER_MSEC, ms * NSEC_PER_MSEC / 10);
 }
+
+static uint64_t desiredPeriodMs(void)
+{
+    const uint32_t anyUs = minNonZero(
+        minNonZero(gDemand, gFusionDemand),
+        minNonZero(minNonZero(gAccelDemand, gGyroDemand), gMagDemand));
+    if (!anyUs) {
+        /* Keep a low-rate 2 s retry only until the kernel link opens; once linked & idle, disarm timer. */
+        return gConnect ? 0 : 2000;
+    }
+    uint64_t ms = ((uint64_t)anyUs + 999ULL) / 1000ULL;
+    /* Compass & 6-DoF gyro fusion need <= 20 ms cadence; raw accel/gyro/mag honor requested interval up to 250 ms. */
+    if ((gDemand || gFusionDemand) && ms > 20) ms = 20;
+    if (ms < 10) ms = 10;
+    if (ms > 250) ms = 250;
+    return ms;
+}
+
+static bool shouldDispatchDirect(int k, uint32_t intervalUs, uint64_t nowNs)
+{
+    if (!intervalUs) return false;
+    if (intervalUs <= 12000u) return true;
+    const uint64_t minNs = (uint64_t)intervalUs * 850ULL;
+    if (gLastDispatchNs[k] && nowNs >= gLastDispatchNs[k] && (nowNs - gLastDispatchNs[k]) < minNs) {
+        return false;
+    }
+    gLastDispatchNs[k] = nowNs;
+    return true;
+}
+
+static void pollKernel(void);
 
 static Ref makeEvent(int k)
 {
@@ -302,12 +338,22 @@ static void updateDemand(void)
         mlog("[fuxi-motiond] imu demand accel=%u gyro=%u mag=%u fusion=%u us",
              wantAccel, wantGyro, wantMag, wantFusion);
     }
+    if (!gAccelDemand && wantAccel) gLastDispatchNs[kAccel] = 0;
+    if (!gGyroDemand && wantGyro) gLastDispatchNs[kGyro] = 0;
+    if (!gMagDemand && wantMag) gLastDispatchNs[kMag] = 0;
+    const bool hadAny = gDemand || gAccelDemand || gGyroDemand || gMagDemand;
     gDemand = wantCompass;
     gFusionDemand = wantFusion;
     gAccelDemand = wantAccel;
     gGyroDemand = wantGyro;
     gMagDemand = wantMag;
-    setPeriod((gDemand || gAccelDemand || gGyroDemand || gMagDemand) ? 10 : 250);
+    const bool hasAny = gDemand || gAccelDemand || gGyroDemand || gMagDemand;
+    if (!gPublished) return;
+    if (hadAny && !hasAny && gConnect) {
+        /* Immediately push zero demands to FuxiSpuClient so ADSP QSH streams stop before disarming timer. */
+        pollKernel();
+    }
+    setPeriod(desiredPeriodMs());
 }
 
 static void onNotify(void *t, void *c, Ref s, uint32_t type, CFDictionaryRef p)
@@ -441,7 +487,8 @@ static void pollKernel(void)
     const uint32_t wantAccelDirect = activeInterval(kAccel);
     const uint32_t wantGyroDirect = activeInterval(kGyro);
     const uint32_t wantMagDirect = activeInterval(kMag);
-    bool compassFresh = false;
+    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    bool compassFresh = false, sawAccel = false, sawGyro = false, sawMag = false;
 
     for (int pass = 0; pass < 4; ++pass) {
         const uint32_t in[5] = { gDemand, gCursor, gAccelDemand, gGyroDemand, gMagDemand };
@@ -453,7 +500,10 @@ static void pollKernel(void)
             return;
         }
         gCursor = p.cursor;
-        if (!anyStream) break;
+        if (!anyStream) {
+            setPeriod(0);
+            break;
+        }
         for (uint32_t i = 0; i < p.count && 16 + (i + 1) * sizeof(Sample) <= n; ++i) {
             const Sample *s = &p.s[i];
             int32_t heading = 0;
@@ -464,8 +514,9 @@ static void pollKernel(void)
                 double az = (double)s->v[2] / 65536.0;
                 gLastAccel[0] = ax; gLastAccel[1] = ay; gLastAccel[2] = az;
                 gHaveAccel = true;
+                sawAccel = true;
                 if (gFusionDemand) fusion6FeedAccel(&gFusion6, (float)ax, (float)ay, (float)az);
-                if (wantAccelDirect && gService[kAccel] && accelEvent) {
+                if (wantAccelDirect && wantAccelDirect <= 12000u && gService[kAccel] && accelEvent) {
                     dispatchOne(kAccel, accelEvent(NULL, monoTs(kAccel), ax, ay, az, 0));
                     if (++gAccelSent == 1) mlog("[fuxi-motiond] first accel dispatched (%.3f %.3f %.3f)", ax, ay, az);
                 }
@@ -481,7 +532,8 @@ static void pollKernel(void)
                 double rz = (double)s->v[2] / 65536.0;
                 gLastGyro[0] = rx; gLastGyro[1] = ry; gLastGyro[2] = rz;
                 gHaveGyro = true;
-                if (wantGyroDirect && gService[kGyro] && gyroEvent) {
+                sawGyro = true;
+                if (wantGyroDirect && wantGyroDirect <= 12000u && gService[kGyro] && gyroEvent) {
                     dispatchOne(kGyro, gyroEvent(NULL, monoTs(kGyro), rx, ry, rz, 0));
                     if (++gGyroSent == 1) mlog("[fuxi-motiond] first gyro dispatched (%.3f %.3f %.3f)", rx, ry, rz);
                 }
@@ -505,7 +557,8 @@ static void pollKernel(void)
                 double mz = (double)s->v[2] / 65536.0;
                 gLastMag[0] = mx; gLastMag[1] = my; gLastMag[2] = mz;
                 gHaveMag = true;
-                if (wantMagDirect && gService[kMag] && compassEvent) {
+                sawMag = true;
+                if (wantMagDirect && wantMagDirect <= 12000u && gService[kMag] && compassEvent) {
                     dispatchOne(kMag, compassEvent(NULL, monoTs(kMag), mx, my, mz, 0));
                     if (++gMagSent == 1) mlog("[fuxi-motiond] first mag dispatched (%.1f %.1f %.1f)", mx, my, mz);
                 }
@@ -518,6 +571,22 @@ static void pollKernel(void)
             }
         }
         if (p.count < 64) break;
+    }
+
+    if (sawAccel && wantAccelDirect > 12000u && gService[kAccel] && accelEvent &&
+        shouldDispatchDirect(kAccel, wantAccelDirect, nowNs)) {
+        dispatchOne(kAccel, accelEvent(NULL, monoTs(kAccel), gLastAccel[0], gLastAccel[1], gLastAccel[2], 0));
+        if (++gAccelSent == 1) mlog("[fuxi-motiond] first accel dispatched (%.3f %.3f %.3f)", gLastAccel[0], gLastAccel[1], gLastAccel[2]);
+    }
+    if (sawGyro && wantGyroDirect > 12000u && gService[kGyro] && gyroEvent &&
+        shouldDispatchDirect(kGyro, wantGyroDirect, nowNs)) {
+        dispatchOne(kGyro, gyroEvent(NULL, monoTs(kGyro), gLastGyro[0], gLastGyro[1], gLastGyro[2], 0));
+        if (++gGyroSent == 1) mlog("[fuxi-motiond] first gyro dispatched (%.3f %.3f %.3f)", gLastGyro[0], gLastGyro[1], gLastGyro[2]);
+    }
+    if (sawMag && wantMagDirect > 12000u && gService[kMag] && compassEvent &&
+        shouldDispatchDirect(kMag, wantMagDirect, nowNs)) {
+        dispatchOne(kMag, compassEvent(NULL, monoTs(kMag), gLastMag[0], gLastMag[1], gLastMag[2], 0));
+        if (++gMagSent == 1) mlog("[fuxi-motiond] first mag dispatched (%.1f %.1f %.1f)", gLastMag[0], gLastMag[1], gLastMag[2]);
     }
 
     if (!compassFresh) return;
@@ -581,8 +650,10 @@ static void publish(void)
         all = all && gService[k];
     }
     if (!all) return;
+    gPublished = true;
     dispatch_source_set_event_handler(gTimer, ^{ @autoreleasepool { pollKernel(); } });
-    setPeriod(250);
+    setPeriod(desiredPeriodMs());
+    if (gPeriodMs == 0) pollKernel();
 }
 
 /* Ensure bluetoothd / audioaccessoryd / sharingd do not stay stuck in
