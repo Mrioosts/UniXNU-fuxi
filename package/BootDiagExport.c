@@ -17,6 +17,7 @@ extern volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
 extern bool native_dpu_ubwc_ready(void) __attribute__((weak_import));
 extern bool fuxi_board_clock_monotonic_active(void) __attribute__((weak_import));
 extern int fuxi_board_clock_monotonic_usecs(uint64_t sample[2]) __attribute__((weak_import));
+extern int fuxi_gpu_smmu_diag(char *out, size_t cap) __attribute__((weak_import));
 
 static int unixnu_require_root(const struct sysctl_req *req) {
     if (!req->newptr) return 0;
@@ -70,6 +71,38 @@ static const char d_console_log[] BDE_DC =
 SYSCTL_PROC(_hw, OID_AUTO, unixnu_console_log,
             CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_LOCKED, NULL, 0,
             unixnu_console_log, "A", d_console_log);
+
+static int unixnu_gpu_smmu_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    char buf[512];
+    memset(buf, 0, sizeof(buf));
+    if (&fuxi_gpu_smmu_diag) {
+        if (fuxi_gpu_smmu_diag(buf, sizeof(buf)) != 0) {
+            strlcpy(buf, "error", sizeof(buf));
+        }
+    } else {
+        strlcpy(buf, "unavailable", sizeof(buf));
+    }
+    buf[sizeof(buf) - 1] = '\0';
+    const size_t len = strlen(buf);
+    if (req->oldptr == USER_ADDR_NULL) {
+        const size_t hint = (len + 33 < sizeof(buf)) ? (len + 33) : sizeof(buf);
+        return SYSCTL_OUT(req, buf, hint);
+    }
+    size_t out_len = len + 1;
+    if (req->oldlen < out_len) {
+        if (req->oldlen == 0) return ENOMEM;
+        buf[req->oldlen - 1] = '\0';
+        out_len = req->oldlen;
+    }
+    return SYSCTL_OUT(req, buf, out_len);
+}
+
+static const char d_gpu_smmu_diag[] BDE_DC =
+    "Read-only Adreno 740 GPU SMMU CB0 and table-switch diagnostics";
+SYSCTL_PROC(_hw, OID_AUTO, unixnu_gpu_smmu_diag,
+            CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_gpu_smmu_diag, "A", d_gpu_smmu_diag);
 
 // Monotonic clock sysctls expected by XNU clock_initialize_calendar, PerfPowerServices, locationd, and timed.
 // Matches stock AppleDialogSPMIPMURTC OIDs (0x4914140..0x4914238): CTLFLAG_KERN on all 4 OIDs,

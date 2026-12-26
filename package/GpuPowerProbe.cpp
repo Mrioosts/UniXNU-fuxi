@@ -1959,6 +1959,12 @@ void coherenceProbe(NativeAdrenoVm *vm) {
 // the ring can switch the bank's page table (per-process GPU address spaces, NativeAdrenoSubmit table mode 2). Asked first whether the
 // call exists (QCOM_SCM_INFO_IS_CALL_AVAIL). native_adreno_cp_aperture: [0] availability (x1, or 0x80000000|x0 on error), [1] the call's x0.
 extern "C" volatile uint32_t native_adreno_cp_aperture[4];
+extern "C" volatile uint32_t native_adreno_table_switches[8] __attribute__((weak));
+extern "C" volatile uint32_t native_adreno_smmu_observe_diag[12] __attribute__((weak));
+extern "C" volatile uint32_t native_adreno_vm_fail[4] __attribute__((weak));
+extern "C" volatile uint32_t native_adreno_global_fault[4] __attribute__((weak));
+extern "C" volatile uint32_t native_adreno_recovery[8] __attribute__((weak));
+extern "C" volatile uint32_t native_adreno_recovery_fault[5] __attribute__((weak));
 void openCpAperture() {
     // ARM_SMCCC_CALL_VAL(STD, SMC_64, OWNER_SIP, svc << 8 | cmd): SVC_INFO 0x06 / IS_CALL_AVAIL 0x01, SVC_MP 0x0c / CP_SMMU_APERTURE_ID 0x1b.
     const ScmRes avail = scmCall(0x42000601u, 1, 0x02000000u | (0x0cu << 8) | 0x1bu, 0, 0);
@@ -1967,6 +1973,98 @@ void openCpAperture() {
     // args[0] = 0xffff0000 | QCOM_SCM_CP_APERTURE_REG (0) << 8 | context bank; the other three 0xffffffff. ARGS(4), all values.
     const ScmRes r = scmCall(0x42000c1bu, 4, 0xffff0000u | (0u << 8) | 0u, 0xffffffffu, 0xffffffffu, 0xffffffffu);
     native_adreno_cp_aperture[1] = uint32_t(r.a0);
+}
+// Adreno 740 SQE CP_SMMU_TABLE_UPDATE clears CB0_TCR.EPD1 (bit 23) to 0 when switching per-process TTBR0 (gpu-ttbr=2),
+// while ArmSmmu4K leaves CB0_TTBR1 at PA 0x0 (SM8550 secure/BootROM XPU space) when no upper region is attached.
+// Installing a real zeroed PAGE_SIZE DRAM page (all invalid L0 descriptors, cleaned to DRAM PoC because TTBR1 walk
+// attrs are non-cacheable) turns any upper-half GPU VA access into a clean Stage-1 translation fault instead of a
+// fatal XPU/GPU_NOC bus lockup -> Gunyah WDT PS_HOLD reset. ArmSmmu4KValidateContextReadback exempts CB0_TTBR1 once
+// enableSwitching() sets ttbr0_switched=1 inside native_adreno_publish(). Opt-out via boot-arg gpu-safe-ttbr1=0.
+NativeAdrenoMemory gSafeTtbr1Table;
+uint64_t gSafeTtbr1Pa = 0;
+int32_t gSafeTtbr1State = 0;   // 0=unrun, 1=installed, 2=disabled, <0=error
+void gpuInstallSafeTtbr1() {
+    unsigned enable = 1;
+    PE_parse_boot_argn("gpu-safe-ttbr1", &enable, sizeof enable);
+    if (!enable) {
+        gSafeTtbr1State = 2;
+        printf("[fuxi-gpu] safe-ttbr1 disabled by boot-arg\n");
+        return;
+    }
+    const uint32_t id1 = native_gpu_context.id1;
+    if (!gSmmuMap || !id1) {
+        gSafeTtbr1State = -1;
+        return;
+    }
+    const size_t page = (id1 >> 31) ? 0x10000 : 0x1000;
+    const size_t bank0 = page << (((id1 >> 28) & 7) + 1);
+    if (bank0 + 0x800 > kSmmuWindow) {
+        gSafeTtbr1State = -2;
+        return;
+    }
+    if (!gSafeTtbr1Pa) {
+        const size_t kBytes = PAGE_SIZE;
+        const IOReturn st = gSafeTtbr1Table.allocate(kBytes, 40, true, kBytes);
+        if (st != kIOReturnSuccess || gSafeTtbr1Table.spanCount() != 1 || !gSafeTtbr1Table.mapping()) {
+            gSafeTtbr1State = -3;
+            printf("[fuxi-gpu] safe-ttbr1 alloc failed st=%x spans=%zu\n",
+                   uint32_t(st), gSafeTtbr1Table.spanCount());
+            return;
+        }
+        const uint64_t pa = gSafeTtbr1Table.spans()[0].physical;
+        if (!pa || (pa & 0xfffu) != 0) {
+            gSafeTtbr1State = -4;
+            return;
+        }
+        memset(gSafeTtbr1Table.mapping(), 0, kBytes);
+        // Unconditionally clean+invalidate to DRAM PoC because CB0_TCR leaves IRGN1/ORGN1/SH1 = 0 (non-cacheable).
+        const uintptr_t va = reinterpret_cast<uintptr_t>(gSafeTtbr1Table.mapping());
+        __asm__ volatile("dsb sy" ::: "memory");
+        for (size_t off = 0; off < kBytes; off += 64) {
+            __asm__ volatile("dc civac, %0" :: "r"(va + off) : "memory");
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+        gSafeTtbr1Pa = pa;
+    }
+    volatile uint8_t *cb = reinterpret_cast<volatile uint8_t *>(gSmmuMap->getVirtualAddress()) + bank0;
+    const uint64_t before = *reinterpret_cast<volatile uint64_t *>(cb + 0x28);
+    const uint32_t tcrBefore = *reinterpret_cast<volatile uint32_t *>(cb + 0x30);
+    const uint64_t target = (before & 0xffff000000000000ull) | (gSafeTtbr1Pa & 0x0000fffffffff000ull);
+    *reinterpret_cast<volatile uint64_t *>(cb + 0x28) = target;
+    __asm__ volatile("dsb sy" ::: "memory");
+    *reinterpret_cast<volatile uint32_t *>(cb + 0x618) = 0;   // CB0_TLBIALL
+    *reinterpret_cast<volatile uint32_t *>(cb + 0x7f0) = 0;   // CB0_TLBSYNC
+    for (unsigned i = 0; i < 1000 && (*reinterpret_cast<volatile uint32_t *>(cb + 0x7f4) & 1u); ++i) {
+        IODelay(1);
+    }
+    const uint64_t after = *reinterpret_cast<volatile uint64_t *>(cb + 0x28);
+    const uint32_t tcrAfter = *reinterpret_cast<volatile uint32_t *>(cb + 0x30);
+    gSafeTtbr1State = (after == target) ? 1 : -5;
+    printf("[fuxi-gpu] safe-ttbr1 pa=%llx ttbr1=%llx->%llx tcr=%x->%x st=%d\n",
+           static_cast<unsigned long long>(gSafeTtbr1Pa),
+           static_cast<unsigned long long>(before),
+           static_cast<unsigned long long>(after),
+           tcrBefore, tcrAfter, gSafeTtbr1State);
+}
+void gpuLogPostPublishSmmu() {
+    const uint32_t id1 = native_gpu_context.id1;
+    if (!gSmmuMap || !id1) return;
+    const size_t page = (id1 >> 31) ? 0x10000 : 0x1000;
+    const size_t bank0 = page << (((id1 >> 28) & 7) + 1);
+    if (bank0 + 0x800 > kSmmuWindow) return;
+    volatile uint8_t *cb = reinterpret_cast<volatile uint8_t *>(gSmmuMap->getVirtualAddress()) + bank0;
+    const uint64_t ttbr0 = *reinterpret_cast<volatile uint64_t *>(cb + 0x20);
+    const uint64_t ttbr1 = *reinterpret_cast<volatile uint64_t *>(cb + 0x28);
+    const uint32_t tcr = *reinterpret_cast<volatile uint32_t *>(cb + 0x30);
+    const uint32_t fsr = *reinterpret_cast<volatile uint32_t *>(cb + 0x58);
+    printf("[fuxi-gpu] post-publish ttbr0=%llx ttbr1=%llx tcr=%x fsr=%x mode=%u ap=%x/%x/%x\n",
+           static_cast<unsigned long long>(ttbr0),
+           static_cast<unsigned long long>(ttbr1),
+           tcr, fsr,
+           native_adreno_cp_aperture[3],
+           native_adreno_cp_aperture[0],
+           native_adreno_cp_aperture[1],
+           native_adreno_cp_aperture[2]);
 }
 void publishAndWrapperTest(bool rounds) {
     char row[64];
@@ -2001,9 +2099,11 @@ void publishAndWrapperTest(bool rounds) {
         : gTimer.attach(&gTimerIo, NativeAdrenoTimeCp);
     {unsigned wc = 1; PE_parse_boot_argn("gpu-wc", &wc, sizeof wc); native_adreno_wc_enabled = wc ? 1 : 0;}
     openCpAperture();
+    gpuInstallSafeTtbr1();
     const unsigned ias = NativeAdrenoGpuContextInputBits ? NativeAdrenoGpuContextInputBits() : 0;
     gDeviceInfo.va_size = ias > 32 ? (1ull << ias) - GpuClientVaStart : 0;
     const IOReturn published = native_adreno_publish(vm, submit, &gRing, &clock, timer ? nullptr : &gTimer, &gDeviceInfo, ias, 40);
+    gpuLogPostPublishSmmu();
     IOService *svc = published ? nullptr : native_adreno_published_service();
     int ok = 0, n = 0, errAt = -1, v1 = -1, v2 = -1;
     IOReturn err = 0;
@@ -3626,6 +3726,95 @@ void probeThread(void *, wait_result_t) {
         gmuPrerequisites(native_gpu_power_result);
     native_gpu_probe_done = 1;
 }
+int formatGpuSmmuDiag(char *out, size_t cap) {
+    if (!out || cap < 2) return -1;
+    const uint32_t id1 = native_gpu_context.id1;
+    if (!__atomic_load_n(&gGpuUserPublished, __ATOMIC_ACQUIRE) || !gSmmuMap || !id1) {
+        static const char kFmtNotReady[] GP_RO_CONST = "smmu=not_ready safe_ttbr1=%llx(%d) stage=%x";
+        snprintf(out, cap, kFmtNotReady,
+                 static_cast<unsigned long long>(gSafeTtbr1Pa), gSafeTtbr1State, native_gpu_power_stage);
+        return 0;
+    }
+    const size_t page = (id1 >> 31) ? 0x10000 : 0x1000;
+    const size_t bank0 = page << (((id1 >> 28) & 7) + 1);
+    if (bank0 + 0x800 > kSmmuWindow) {
+        static const char kFmtBadBank[] GP_RO_CONST = "smmu=bad_bank id1=%x safe_ttbr1=%llx(%d)";
+        snprintf(out, cap, kFmtBadBank, id1, static_cast<unsigned long long>(gSafeTtbr1Pa), gSafeTtbr1State);
+        return 0;
+    }
+    int didSetOob = 0;
+    if (ifpcOobAcquire(nullptr, &didSetOob) != 0) {
+        static const char kFmtOobBusy[] GP_RO_CONST = "smmu=oob_busy safe_ttbr1=%llx(%d) ifpc=%u/%u";
+        snprintf(out, cap, kFmtOobBusy,
+                 static_cast<unsigned long long>(gSafeTtbr1Pa), gSafeTtbr1State,
+                 native_gpu_ifpc[0], native_gpu_ifpc[1]);
+        return 0;
+    }
+    volatile uint8_t *smmu = reinterpret_cast<volatile uint8_t *>(gSmmuMap->getVirtualAddress());
+    volatile uint8_t *cb = smmu + bank0;
+    const uint32_t sctlr = *reinterpret_cast<volatile uint32_t *>(cb + 0x00);
+    const uint32_t actlr = *reinterpret_cast<volatile uint32_t *>(cb + 0x04);
+    const uint32_t tcr2 = *reinterpret_cast<volatile uint32_t *>(cb + 0x10);
+    const uint64_t ttbr0 = *reinterpret_cast<volatile uint64_t *>(cb + 0x20);
+    const uint64_t ttbr1 = *reinterpret_cast<volatile uint64_t *>(cb + 0x28);
+    const uint32_t tcr = *reinterpret_cast<volatile uint32_t *>(cb + 0x30);
+    const uint32_t fsr = *reinterpret_cast<volatile uint32_t *>(cb + 0x58);
+    const uint64_t far = *reinterpret_cast<volatile uint64_t *>(cb + 0x60);
+    const uint32_t fsynr0 = *reinterpret_cast<volatile uint32_t *>(cb + 0x68);
+    const uint32_t sgfsr = *reinterpret_cast<volatile uint32_t *>(smmu + 0x48);
+    ifpcOobRelease(nullptr, didSetOob);
+
+    uint32_t sw[8] = {};
+    if (reinterpret_cast<uintptr_t>(native_adreno_table_switches) != 0) {
+        for (unsigned i = 0; i < 8; ++i) sw[i] = native_adreno_table_switches[i];
+    }
+    uint32_t obs[3] = {};
+    if (reinterpret_cast<uintptr_t>(native_adreno_smmu_observe_diag) != 0) {
+        for (unsigned i = 0; i < 3; ++i) obs[i] = native_adreno_smmu_observe_diag[i];
+    }
+    uint32_t vmf[4] = {};
+    if (reinterpret_cast<uintptr_t>(native_adreno_vm_fail) != 0) {
+        for (unsigned i = 0; i < 4; ++i) vmf[i] = native_adreno_vm_fail[i];
+    }
+    uint32_t gf[4] = {};
+    if (reinterpret_cast<uintptr_t>(native_adreno_global_fault) != 0) {
+        for (unsigned i = 0; i < 4; ++i) gf[i] = native_adreno_global_fault[i];
+    }
+    uint32_t rec[3] = {};
+    if (reinterpret_cast<uintptr_t>(native_adreno_recovery) != 0) {
+        for (unsigned i = 0; i < 3; ++i) rec[i] = native_adreno_recovery[i];
+    }
+    uint32_t recf[2] = {};
+    if (reinterpret_cast<uintptr_t>(native_adreno_recovery_fault) != 0) {
+        recf[0] = native_adreno_recovery_fault[0];
+        recf[1] = native_adreno_recovery_fault[1];
+    }
+    static const char kFmtDiag[] GP_RO_CONST =
+        "sctlr=%x actlr=%x tcr=%x tcr2=%x ttbr0=%llx ttbr1=%llx safe_ttbr1=%llx(%d) "
+        "fsr=%x far=%llx fsynr=%x sgfsr=%x ap=%x/%x/%x/%u "
+        "sw=%u/%u/%u/%u/%u/%u/%x/%x obs=%u/%u/%u vmf=%u/%x/%u/%u gf=%u/%x/%u/%x "
+        "rec=%u/%u/%u recf=%u/%x fiq=%u/%x/%x";
+    snprintf(out, cap, kFmtDiag,
+             sctlr, actlr, tcr, tcr2,
+             static_cast<unsigned long long>(ttbr0),
+             static_cast<unsigned long long>(ttbr1),
+             static_cast<unsigned long long>(gSafeTtbr1Pa), gSafeTtbr1State,
+             fsr, static_cast<unsigned long long>(far), fsynr0, sgfsr,
+             native_adreno_cp_aperture[0], native_adreno_cp_aperture[1],
+             native_adreno_cp_aperture[2], native_adreno_cp_aperture[3],
+             sw[0], sw[1], sw[2], sw[3], sw[4], sw[5], sw[6], sw[7],
+             obs[0], obs[1], obs[2],
+             vmf[0], vmf[1], vmf[2], vmf[3],
+             gf[0], gf[1], gf[2], gf[3],
+             rec[0], rec[1], rec[2],
+             recf[0], recf[1],
+             native_gpu_fault_irq[0], native_gpu_fault_irq[1], native_gpu_fault_irq[2]);
+    return 0;
+}
+}
+
+extern "C" int fuxi_gpu_smmu_diag(char *out, size_t cap) {
+    return formatGpuSmmuDiag(out, cap);
 }
 
 extern "C" void sheng_gpu_power_probe(void) {
