@@ -2173,7 +2173,16 @@ void publishMetal() {
     // the original profiles name no class of this driver, and any Metal client (the wallpaper's poster extensions, widgets, icons) runs the plugin.
     accelerator->setProperty("NativeSandboxGrantProcess", "*");
     accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     accelerator->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+#else
+    // iOS 27 (24A446) libGFXShared skips any IOAcceleratorES lacking IOGLESBundleName /
+    // IOGLESMetalBundleName, causing EAGLContext (OpenGL ES apps/games) to return nil.
+    accelerator->setProperty("IOGLESBundleName", "AppleMetalGLRenderer");
+    accelerator->setProperty("IOGLESMetalBundleName", "AppleMetalGLRenderer");
+    accelerator->setProperty("IOGLESDefaultUseMetal", kOSBooleanTrue);
+    accelerator->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+#endif
     gMetalStage = 4;
     native_gpu_metal_stage = 4;
     IOService *attachParent = native_adreno_published_service ? native_adreno_published_service() : nullptr;
