@@ -1,0 +1,152 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 0cfbf9d..d9b5748 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -11861,6 +11861,7 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
+     BOOL _usesDescSet1;
+     BOOL _hasBindingReflection;
+     uint8_t _bitCodeHash[32];
++    uint8_t _compiledBinaryHash[32];
+     uint8_t _fcHash[32];
+     uint8_t _airCacheKey[32];
+     BOOL _hasAirCacheKey;
+@@ -11883,6 +11884,13 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
+ - (NSArray<NMV2Argument *> *)_airReflectionArguments;
+ @end
+ 
++static inline const uint8_t *nm_v2_function_pso_hash(NMV2Function *fn) {
++#if NM_V2_HAS_AIR_COMPILER
++    if (fn->_hasAirCompiled) return fn->_compiledBinaryHash;
++#endif
++    return fn->_bitCodeHash;
++}
++
+ @interface NMV2FunctionHandle : NMV2Object <MTLFunctionHandle> {
+ @public
+     __weak id<MTLDevice> _device;
+@@ -21392,7 +21400,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+ #endif
+ 
+         const NmAirReflection &r = compiled.reflection;
+-        memcpy(fn->_bitCodeHash, r.binary_sha256, 32);
++        // Keep _bitCodeHash immutable after returning an MTLFunction: callers such as
++        // AppleMetalGLRenderer key CFMutableDictionary tables on -[MTLFunction bitCodeHash].
++        memcpy(fn->_compiledBinaryHash, r.binary_sha256, 32);
+         fn->_constlenVec4s = r.constlen_vec4s;
+         fn->_instrlenBlocks = r.instrlen_blocks ? r.instrlen_blocks : (uint32_t)((compiled.ir3_byte_count + 127u) / 128u);
+         fn->_fullRegs = r.full_reg_footprint;
+@@ -22449,7 +22459,16 @@ struct NMV2ReflectionObjectBuilder {
+             }
+             _metallibData = mtlb;
+             _pluginReturnData = retData;
+-            memcpy(_bitCodeHash, digest, sizeof(_bitCodeHash));
++            BOOL hashZero = YES;
++            for (size_t i = 0; i < sizeof(_bitCodeHash); ++i) {
++                if (_bitCodeHash[i] != 0u) {
++                    hashZero = NO;
++                    break;
++                }
++            }
++            if (hashZero) {
++                memcpy(_bitCodeHash, digest, sizeof(_bitCodeHash));
++            }
+             _glirCompiled = YES;
+         }
+     }
+@@ -23757,6 +23776,7 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
+     fn->_usesDescSet1 = src->_usesDescSet1;
+     fn->_hasBindingReflection = src->_hasBindingReflection;
+     memcpy(fn->_bitCodeHash, src->_bitCodeHash, 32);
++    memcpy(fn->_compiledBinaryHash, src->_compiledBinaryHash, 32);
+     memcpy(fn->_fcHash, src->_fcHash, 32);
+     memcpy(fn->_airCacheKey, src->_airCacheKey, 32);
+     fn->_hasAirCacheKey = src->_hasAirCacheKey;
+@@ -23962,6 +23982,13 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
+             if (!nm_v2_extract_fc_values(fn, fn->_constantValuesSnapshot, fcBuf, fn->_fcHash, error)) {
+                 return nil;
+             }
++            if (!fcBuf.empty()) {
++                CC_SHA256_CTX bchCtx;
++                CC_SHA256_Init(&bchCtx);
++                CC_SHA256_Update(&bchCtx, proto->_bitCodeHash, 32);
++                CC_SHA256_Update(&bchCtx, fn->_fcHash, 32);
++                CC_SHA256_Final(fn->_bitCodeHash, &bchCtx);
++            }
+         }
+         return fn;
+     }
+@@ -23982,6 +24009,13 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
+             cachedClone->_constantValuesSnapshot = fn->_constantValuesSnapshot;
+             return cachedClone;
+         }
++        if (!probeFc.empty()) {
++            CC_SHA256_CTX bchCtx;
++            CC_SHA256_Init(&bchCtx);
++            CC_SHA256_Update(&bchCtx, proto->_bitCodeHash, 32);
++            CC_SHA256_Update(&bchCtx, probeFcHash, 32);
++            CC_SHA256_Final(fn->_bitCodeHash, &bchCtx);
++        }
+     }
+ 
+     // Allow clean deferral when the shader references linked/visible callees
+@@ -46007,6 +46041,32 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+     }
+     if (fn->_metallibData.length > 0u && fn->_metallibData.length <= kNMV2MaxAirBitcodeBytes) {
+         CC_SHA256(fn->_metallibData.bytes, (CC_LONG)fn->_metallibData.length, fn->_bitCodeHash);
++    } else if (rawBytes != nullptr && rawLen > 0u) {
++        // Lazy GLIR/GLESIR functions are inserted into caller hash tables (such as
++        // AppleMetalGLRenderer's CFDictionary keyed on -[MTLFunction bitCodeHash]) before
++        // pipeline creation triggers _ensureGlirCompiled:. Populate an immutable digest now.
++        static const char kGlirHashTag[] = "nm-v2-glir-fn-v1";
++        const uint32_t fnTypeU32 = (uint32_t)effType;
++        const uint8_t glirBcType = fn->_glirBitcodeType;
++        const char *nameUtf8 = fn->_name.UTF8String ?: "";
++        const uint32_t nameLen = (uint32_t)strlen(nameUtf8);
++        const uint32_t rawLenU32 = (uint32_t)rawLen;
++        const uint32_t plugLenU32 = (plugData && plugData.length <= kNMV2MaxAirBitcodeBytes)
++            ? (uint32_t)plugData.length : 0u;
++        CC_SHA256_CTX ctx;
++        CC_SHA256_Init(&ctx);
++        CC_SHA256_Update(&ctx, kGlirHashTag, (CC_LONG)(sizeof(kGlirHashTag) - 1u));
++        CC_SHA256_Update(&ctx, &fnTypeU32, (CC_LONG)sizeof(fnTypeU32));
++        CC_SHA256_Update(&ctx, &glirBcType, (CC_LONG)sizeof(glirBcType));
++        CC_SHA256_Update(&ctx, &nameLen, (CC_LONG)sizeof(nameLen));
++        if (nameLen > 0u) CC_SHA256_Update(&ctx, nameUtf8, (CC_LONG)nameLen);
++        CC_SHA256_Update(&ctx, &rawLenU32, (CC_LONG)sizeof(rawLenU32));
++        CC_SHA256_Update(&ctx, rawBytes, (CC_LONG)rawLenU32);
++        CC_SHA256_Update(&ctx, &plugLenU32, (CC_LONG)sizeof(plugLenU32));
++        if (plugLenU32 > 0u && plugData.bytes) {
++            CC_SHA256_Update(&ctx, plugData.bytes, (CC_LONG)plugLenU32);
++        }
++        CC_SHA256_Final(fn->_bitCodeHash, &ctx);
+     }
+     return fn;
+ }
+@@ -46894,6 +46954,7 @@ static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
+     }
+     [fn _copyFunctionConstantMetadataFrom:src];
+     memcpy(fn->_bitCodeHash, src->_bitCodeHash, 32);
++    memcpy(fn->_compiledBinaryHash, src->_compiledBinaryHash, 32);
+     memcpy(fn->_fcHash, src->_fcHash, 32);
+     memcpy(fn->_airCacheKey, src->_airCacheKey, 32);
+     fn->_hasAirCacheKey = src->_hasAirCacheKey;
+@@ -47144,7 +47205,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+         (1ULL << 32); // Dynamic A740/A750 chip_id + bindless desc_set=0
+     const uint32_t linkedHashCount = (uint32_t)(linkedHashes.size() / 32u);
+     const int32_t krc = nm_v2_pipeline_cache_key_digest_ex(
+-        nm_v2_compiler_rev_str(), 2u, fn->_bitCodeHash, fn->_fcHash,
++        nm_v2_compiler_rev_str(), 2u, nm_v2_function_pso_hash(fn), fn->_fcHash,
+         nullptr, 0u, 1u,
+         linkedHashCount ? linkedHashes.data() : nullptr, linkedHashCount,
+         layoutHash, specHash, featureBits, missingLinked, cacheDigest);
+@@ -47797,8 +47858,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+     {
+         CC_SHA256_CTX ctx;
+         CC_SHA256_Init(&ctx);
+-        CC_SHA256_Update(&ctx, vsFn->_bitCodeHash, 32);
+-        CC_SHA256_Update(&ctx, fsFn->_bitCodeHash, 32);
++        CC_SHA256_Update(&ctx, nm_v2_function_pso_hash(vsFn), 32);
++        CC_SHA256_Update(&ctx, nm_v2_function_pso_hash(fsFn), 32);
+         CC_SHA256_Final(combinedShaderHash, &ctx);
+     }
+     uint8_t combinedFcHash[32]{};

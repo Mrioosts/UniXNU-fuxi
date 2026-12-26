@@ -22,7 +22,7 @@ on:
         type: string
         default: ""
       nativemetal_ref:
-        description: "UniXNU/NativeMetal ref (empty: pinned SHA 13fdbea)"
+        description: "UniXNU/NativeMetal ref (empty: pinned SHA 6794814 on fuxi/ycbcr-csc-turnip)"
         type: string
         default: ""
       init_data:
@@ -86,7 +86,7 @@ jobs:
             fi
           }
           UNIXNU_REF=$(resolve_ref "UniXNU/UniXNU" "$INPUT_UNIXNU_REF")
-          NATIVEMETAL_REF="${INPUT_NATIVEMETAL_REF:-13fdbead63070f54d7f0a95dfbbac80874fc1c81}"
+          NATIVEMETAL_REF="${INPUT_NATIVEMETAL_REF:-679481492799976ea50b0bf1bbc7a26344ac03ac}"
           {
             echo "unixnu_ref=$UNIXNU_REF"
             echo "nativemetal_ref=$NATIVEMETAL_REF"
@@ -108,6 +108,14 @@ jobs:
           repository: UniXNU/NativeMetal
           ref: ${{ steps.refs.outputs.nativemetal_ref }}
           path: NativeMetal
+      - name: apply device NativeMetal patches
+        run: |
+          shopt -s nullglob
+          for p in "$PWD"/device/patches/nativemetal/*.patch; do
+            echo "Applying $p to NativeMetal"
+            git -C NativeMetal apply --check "$p"
+            git -C NativeMetal apply "$p"
+          done
       - uses: actions/checkout@v4
         with:
           repository: UniXNU/uefi-fuxi
@@ -320,8 +328,9 @@ jobs:
             ${{ steps.refs.outputs.work_dir }}/tree/.cache/linux-dts
             NativeMetal/target
             ~/.cargo/registry
-          key: fuxi-runtime-deps-v2-${{ hashFiles('NativeMetal/Cargo.lock', 'UniXNU/scripts/build-native-metal-plugin.py', 'UniXNU/scripts/appsync/signer-sources.json') }}
+          key: fuxi-runtime-deps-v2-${{ steps.refs.outputs.nativemetal_ref }}-${{ hashFiles('NativeMetal/Cargo.lock', 'device/patches/nativemetal/*.patch', 'UniXNU/scripts/build-native-metal-plugin.py', 'UniXNU/scripts/appsync/signer-sources.json') }}
           restore-keys: |
+            fuxi-runtime-deps-v2-${{ steps.refs.outputs.nativemetal_ref }}-
             fuxi-runtime-deps-v2-
             fuxi-runtime-deps-v1-
 
@@ -513,7 +522,7 @@ jobs:
             ${{ steps.refs.outputs.work_dir }}/tree/.cache/linux-dts
             NativeMetal/target
             ~/.cargo/registry
-          key: fuxi-runtime-deps-v2-${{ hashFiles('NativeMetal/Cargo.lock', 'UniXNU/scripts/build-native-metal-plugin.py', 'UniXNU/scripts/appsync/signer-sources.json') }}
+          key: fuxi-runtime-deps-v2-${{ steps.refs.outputs.nativemetal_ref }}-${{ hashFiles('NativeMetal/Cargo.lock', 'device/patches/nativemetal/*.patch', 'UniXNU/scripts/build-native-metal-plugin.py', 'UniXNU/scripts/appsync/signer-sources.json') }}
 
       - uses: actions/cache/save@v4
         if: always() && runner.environment != 'self-hosted' && steps.xnu-cache.outputs.cache-hit != 'true' && steps.cache-ready.outputs.xnu == 'true'

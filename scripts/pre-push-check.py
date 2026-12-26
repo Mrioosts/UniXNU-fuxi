@@ -219,7 +219,7 @@ def check_configs():
 
 
 def check_patches():
-    step('2. XNU & Adreno740 patch syntax validation')
+    step('2. XNU, Adreno740 & NativeMetal patch syntax validation')
     series = [
         line.strip()
         for line in (DEVICE / 'patches/xnu/series').read_text().splitlines()
@@ -232,7 +232,10 @@ def check_patches():
         run_cmd(['git', 'apply', '--stat', p], cwd=DEVICE)
     for p in sorted((DEVICE / 'patches/adreno740').glob('*.patch')):
         run_cmd(['git', 'apply', '--stat', p], cwd=DEVICE)
-    print(f'  OK: {len(series)} device XNU patches + Adreno740 patches valid')
+    nm_patches = sorted((DEVICE / 'patches/nativemetal').glob('*.patch'))
+    for p in nm_patches:
+        run_cmd(['git', 'apply', '--stat', p], cwd=DEVICE)
+    print(f'  OK: {len(series)} device XNU patches + Adreno740 + {len(nm_patches)} NativeMetal patches valid')
 
 
 def check_scripts():
