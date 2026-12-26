@@ -170,6 +170,7 @@ IOReturn fuxiSleepWake(void *, void *, natural_t message, IOService *, void *, v
         if (&qcom_dsi_backlight_display_power) qcom_dsi_backlight_display_power(true);
         if (&sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(0);
         if (&sheng_bt_sleep_resume) sheng_bt_sleep_resume();
+        if (&sheng_audio_sleep_resume) sheng_audio_sleep_resume();
         break;
     case kIOMessageSystemWillPowerOn:
         if (root && gWakeSource != FuxiWakeNone)
@@ -180,6 +181,7 @@ IOReturn fuxiSleepWake(void *, void *, natural_t message, IOService *, void *, v
         if (&qcom_dsi_backlight_display_power) qcom_dsi_backlight_display_power(true);
         if (&sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(0);
         if (&sheng_bt_sleep_resume) sheng_bt_sleep_resume();
+        if (&sheng_audio_sleep_resume) sheng_audio_sleep_resume();
         sheng_sleep_stats[7] = sheng_sleep_stats[7] + 1;
         if (root && gWakeSource != FuxiWakeNone)
             root->requestUserActive(root, wakeReasonName(gWakeSource));

@@ -1228,6 +1228,7 @@ void serve() {
     for (;;) {
         const uint32_t seenWake = __atomic_load_n(&gAudio.wakeSeq, __ATOMIC_ACQUIRE);
         if (__atomic_load_n(&gAudio.sleepRequested, __ATOMIC_ACQUIRE)) {
+            gAudio.stopAsked = 0;
             if (gAudio.running) stopOutput();
             if (gAudio.capturing) stopInput();
             const uint32_t seq = __atomic_load_n(&gAudio.sleepSeq, __ATOMIC_ACQUIRE);
@@ -1369,6 +1370,12 @@ extern "C" void sheng_audio_sleep_quiesce(void) {
         if ((int32_t)(__atomic_load_n(&gAudio.sleepAcked, __ATOMIC_ACQUIRE) - seq) >= 0) break;
         IOSleep(5);
     }
+}
+
+extern "C" void sheng_audio_sleep_resume(void) {
+    if (!gAudioPtr) return;
+    __atomic_store_n(&gAudio.sleepRequested, 0u, __ATOMIC_RELEASE);
+    wakeLoop();
 }
 
 // FastRPC GLINK sharing exports (both legacy fuxi_fastrpc_* and QcomQshSensors qcom_qsh_fastrpc_* names).
