@@ -179,6 +179,21 @@ static void test_gpu_power_estimator(void)
     CHECK(f == 250u, "EWMA step 1 from 0 to 1000");
     f = fuxi_gpu_filter_power_mw(3u, 0u);
     CHECK(f == 0u, "EWMA decays cleanly to 0");
+
+    /* Standard AGXAccelerator PerformanceStatistics snapshot math. */
+    FuxiGpuPerfStats ps = fuxi_gpu_build_perf_stats(
+        476u, 0, 2048ull, 4096ull, 1024ull, 4u, 3145728ull, 2u, 12345678ull);
+    CHECK(ps.device_util_pct == 48u && ps.renderer_util_pct == 48u && ps.tiler_util_pct == 48u, "47.6% rounds to 48%");
+    CHECK(ps.in_use_sysmem_bytes == (6144ull << 10), "in-use = user BO + pool BO");
+    CHECK(ps.driver_sysmem_bytes == ((1024ull << 10) + (4ull << 14)), "driver = imports + kernel BOs");
+    CHECK(ps.alloc_sysmem_bytes == ps.in_use_sysmem_bytes + ps.driver_sysmem_bytes, "alloc = in-use + driver");
+    CHECK(ps.allocated_pb_bytes == (4096ull << 10), "PB size = pool alive bytes");
+    CHECK(ps.tiled_scene_bytes == 3145728ull && ps.split_scene_count == 0ull, "GMEM reported while active");
+    CHECK(ps.recovery_count == 2u && ps.last_recovery_time_us == 12345678ull, "recovery telemetry preserved");
+
+    FuxiGpuPerfStats idlePs = fuxi_gpu_build_perf_stats(
+        999u, 1, 0ull, 0ull, 0ull, 0u, 3145728ull, 0u, 0ull);
+    CHECK(idlePs.device_util_pct == 0u && idlePs.tiled_scene_bytes == 0ull, "GX collapsed reports 0% & 0 GMEM");
 }
 
 int main(void)

@@ -40,8 +40,8 @@ staged = out / 'fuxi-src'
 if staged.exists():
     shutil.rmtree(staged)
 shutil.copytree(driver, staged, ignore=shutil.ignore_patterns('.git'))
-for name in ('cpu-table-replay.patch',):
-    subprocess.run(['patch', '-f', '-F', '0', '-p1', '-i', DEVICE / 'patches/adreno740' / name],
+for patch_path in sorted((DEVICE / 'patches/adreno740').glob('*.patch')):
+    subprocess.run(['patch', '-f', '-F', '0', '-p1', '-i', patch_path],
                    cwd=staged, check=True)
 trace_hash = hashlib.sha256()
 for path in sorted(driver.glob('Native*')):

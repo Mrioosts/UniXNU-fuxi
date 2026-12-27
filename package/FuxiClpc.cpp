@@ -43,7 +43,9 @@ void fuxi_clpc_consume_window(FuxiClpcWindowHint *out);
 void fuxi_clpc_apply_sfi(uint32_t thermal_level, int low_power_mode, int panel_off, int sched_ready);
 void fuxi_clpc_reset_sfi(void);
 uint32_t fuxi_clpc_game_mode_active(void);
+void fuxi_clpc_gpu_hint(FuxiClpcGpuHint *out);
 void fuxi_cpufreq_wake(void) __attribute__((weak_import));
+void fuxi_gpu_dcvs_wake(void) __attribute__((weak_import));
 void sheng_gpu_note_display_wait(void) __attribute__((weak_import));
 
 // Diagnostic counters:
@@ -71,6 +73,7 @@ CpuClpcSlot gCpu[FUXI_CLPC_CPUS];
 
 // Lock-free WorkInterval & latency telemetry shared between XNU callouts and CpuFreqProbe.
 volatile uint64_t gLastRenderWiAbs = 0;
+volatile uint64_t gLastRenderWiPressureAbs = 0;
 volatile uint64_t gLastAudioWiAbs = 0;
 volatile uint32_t gWiWinUtilPm = 0;
 volatile uint32_t gWiWinOverruns = 0;
@@ -181,6 +184,7 @@ void clpcWorkIntervalNotify(perfcontrol_state_t, perfcontrol_work_interval_t wi)
         }
         // Called with interrupts enabled and no scheduler locks held: wake governors on real frame pressure.
         if (gWiEnabled && (missed || utilPm >= 850u)) {
+            __atomic_store_n(&gLastRenderWiPressureAbs, now, __ATOMIC_RELEASE);
             if (&fuxi_cpufreq_wake) fuxi_cpufreq_wake();
             if (&sheng_gpu_note_display_wait) sheng_gpu_note_display_wait();
         }
@@ -268,7 +272,10 @@ class AppleCLPCUserClient : public IOUserClient {
             __atomic_fetch_add(&native_clpc_stats[5], 1, __ATOMIC_RELAXED);
         }
         IOLockUnlock(gUserLock);
-        if (rc == 0 && &fuxi_cpufreq_wake) fuxi_cpufreq_wake();
+        if (rc == 0) {
+            if (&fuxi_cpufreq_wake) fuxi_cpufreq_wake();
+            if (&fuxi_gpu_dcvs_wake) fuxi_gpu_dcvs_wake();
+        }
         return rc == 0 ? kIOReturnSuccess : kIOReturnBadArgument;
     }
 
@@ -277,17 +284,22 @@ class AppleCLPCUserClient : public IOUserClient {
         uint64_t outVal = 0;
         uint32_t nextPowerMode = FUXI_CLPC_PM_AUTO;
         bool updatePowerPolicy = false;
+        bool notifyGpu = false;
         IOLockLock(gUserLock);
         const int rc = fuxi_clpc_user_handle_mode(
             &gUserState, args->scalarInput[0], args->scalarInput[1], &outVal);
         if (rc == 0) {
             syncUserStateAtomicsLocked();
             __atomic_fetch_add(&native_clpc_stats[5], 1, __ATOMIC_RELAXED);
-            if ((args->scalarInput[1] & 1ull) == 0ull &&
-                (args->scalarInput[0] == FUXI_CLPC_MODE_LOW_POWER ||
-                 args->scalarInput[0] == FUXI_CLPC_MODE_HIGH_POWER)) {
-                nextPowerMode = fuxi_clpc_effective_power_mode(&gUserState);
-                updatePowerPolicy = true;
+            if ((args->scalarInput[1] & 1ull) == 0ull) {
+                if (args->scalarInput[0] == FUXI_CLPC_MODE_LOW_POWER ||
+                    args->scalarInput[0] == FUXI_CLPC_MODE_HIGH_POWER) {
+                    nextPowerMode = fuxi_clpc_effective_power_mode(&gUserState);
+                    updatePowerPolicy = true;
+                    notifyGpu = true;
+                } else if (args->scalarInput[0] == FUXI_CLPC_MODE_SUSTAINED) {
+                    notifyGpu = true;
+                }
             }
         }
         IOLockUnlock(gUserLock);
@@ -298,12 +310,14 @@ class AppleCLPCUserClient : public IOUserClient {
             if (&sheng_power_policy_set_mode) sheng_power_policy_set_mode(nextPowerMode, 0);
             if (&fuxi_cpufreq_wake) fuxi_cpufreq_wake();
         }
+        if (notifyGpu && &fuxi_gpu_dcvs_wake) fuxi_gpu_dcvs_wake();
         return kIOReturnSuccess;
     }
 
     static IOReturn sContextualMode(OSObject *, void *, IOExternalMethodArguments *args) {
         if (!gUserLock) return kIOReturnNotReady;
         uint64_t outVal = 0;
+        const bool isSet = ((args->scalarInput[1] & 1ull) == 0ull);
         IOLockLock(gUserLock);
         const int rc = fuxi_clpc_user_handle_contextual(
             &gUserState, args->scalarInput[0], args->scalarInput[1], &outVal);
@@ -314,6 +328,10 @@ class AppleCLPCUserClient : public IOUserClient {
         IOLockUnlock(gUserLock);
         if (rc != 0) return kIOReturnUnsupported;
         args->scalarOutput[0] = outVal;
+        if (isSet) {
+            if (&fuxi_cpufreq_wake) fuxi_cpufreq_wake();
+            if (&fuxi_gpu_dcvs_wake) fuxi_gpu_dcvs_wake();
+        }
         return kIOReturnSuccess;
     }
 
@@ -471,6 +489,22 @@ extern "C" void fuxi_clpc_reset_sfi(void) {
 
 extern "C" uint32_t fuxi_clpc_game_mode_active(void) {
     return __atomic_load_n(&gGameModeActive, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void fuxi_clpc_gpu_hint(FuxiClpcGpuHint *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->game_mode = __atomic_load_n(&gGameModeActive, __ATOMIC_ACQUIRE) ? 1u : 0u;
+    out->sustained_mode = __atomic_load_n(&gSustainedActive, __ATOMIC_ACQUIRE) ? 1u : 0u;
+    out->contextual_lpm = __atomic_load_n(&gContextualLpmActive, __ATOMIC_ACQUIRE) ? 1u : 0u;
+    out->dps_active = __atomic_load_n(&gDpsActive, __ATOMIC_ACQUIRE) ? 1u : 0u;
+    if (gPerfControlActive && gWiEnabled) {
+        const uint64_t now = mach_absolute_time();
+        const uint64_t lastPress = __atomic_load_n(&gLastRenderWiPressureAbs, __ATOMIC_ACQUIRE);
+        if (lastPress != 0ull && now >= lastPress && (now - lastPress) <= gWiActiveHorizonAbs) {
+            out->wi_deadline_pressure = 1u;
+        }
+    }
 }
 
 extern "C" void fuxi_clpc_probe(void) {

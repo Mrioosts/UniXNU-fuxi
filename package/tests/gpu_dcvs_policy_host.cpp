@@ -272,6 +272,36 @@ void test_fx_t16_idle_compositor_no_wake_boost() {
     assert(dec.want == 7u && dec.reason == 6u);
 }
 
+void test_clpc_gpu_hint_coordination() {
+    const ShengGpuDcvsConfig base = makeFuxiIosBase(SHENG_GPU_DISPLAY_WAKE_ALWAYS);
+
+    // Sustained Execution Mode caps AUTO ceiling to L6 (550 MHz) for steady thermal equilibrium.
+    ShengGpuDcvsConfig sustained = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0u, true);
+    sheng_gpu_dcvs_apply_clpc_hint(&sustained, SHENG_GPU_PM_AUTO, false, 0u, 0u, 1u, 0u);
+    assert(sustained.max_level == 6u);
+
+    // ContextualPowerMode (outside Game Mode) keeps idle floor at L1 and caps max_level to L6.
+    ShengGpuDcvsConfig contextual = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0u, false);
+    sheng_gpu_dcvs_apply_clpc_hint(&contextual, SHENG_GPU_PM_AUTO, false, 0u, 0u, 0u, 1u);
+    assert(contextual.floor == 1u && contextual.max_level == 6u);
+
+    // Game Mode lifts active_floor to >= L3 (348 MHz) and overrides ContextualPowerMode cap.
+    ShengGpuDcvsConfig game = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0u, true);
+    sheng_gpu_dcvs_apply_clpc_hint(&game, SHENG_GPU_PM_AUTO, false, 0u, 1u, 0u, 1u);
+    assert(game.active_floor == 3u && game.max_level == SHENG_GPU_TOP);
+
+    // LPM, PanelOff, and Trapping thermal hard limits always take precedence over Game Mode.
+    ShengGpuDcvsConfig lpm = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_LOW_POWER, false, 0u, true);
+    const unsigned lpmActive = lpm.active_floor;
+    const unsigned lpmMax = lpm.max_level;
+    sheng_gpu_dcvs_apply_clpc_hint(&lpm, SHENG_GPU_PM_LOW_POWER, false, 0u, 1u, 0u, 0u);
+    assert(lpm.active_floor == lpmActive && lpm.max_level == lpmMax);
+
+    ShengGpuDcvsConfig trap = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 3u, true);
+    sheng_gpu_dcvs_apply_clpc_hint(&trap, SHENG_GPU_PM_AUTO, false, 3u, 1u, 0u, 0u);
+    assert(trap.max_level == 2u && trap.active_floor == 1u);
+}
+
 } // namespace
 
 int main() {
@@ -281,6 +311,7 @@ int main() {
     test_ios_vs_macos_display_wake_defaults();
     test_poll_intervals_and_thermal_envelope();
     test_fx_t16_idle_compositor_no_wake_boost();
+    test_clpc_gpu_hint_coordination();
     std::printf("gpu_dcvs_policy_host: ok\n");
     return 0;
 }

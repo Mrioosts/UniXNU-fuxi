@@ -89,7 +89,9 @@ extern "C" IOReturn NativeAdrenoGmuContextBringup(volatile uint8_t *smmu, size_t
 #include "ShengGmu.h"
 #include <libkern/crypto/sha2.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
 #include <mach/kmod.h>
 #include <kern/clock.h>
@@ -2133,6 +2135,72 @@ unsigned bootArg(const char *name, unsigned fallback) {
 volatile uint32_t gMetalStage = 0, gMetalRegistered = 0;
 volatile int gMetalKext = -99, gMetalStatus = 0;
 IOService *volatile gAgxAccelerator = nullptr;
+volatile uint32_t gGpuFilteredPowerMw = 0;
+volatile uint32_t gGpuUtilizationPct = 0;
+extern "C" {
+extern volatile uint32_t native_adreno_bo_memory[8] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_bo_sizes[6][2] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_import_memory[4] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_pool_state[12] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_recover_log[8][12] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_recover_log_count __attribute__((weak_import));
+uint32_t fuxi_gpu_get_filtered_power_mw(void) {
+    return __atomic_load_n(&gGpuFilteredPowerMw, __ATOMIC_ACQUIRE);
+}
+uint32_t fuxi_gpu_get_utilization_pct(void) {
+    return __atomic_load_n(&gGpuUtilizationPct, __ATOMIC_ACQUIRE);
+}
+}
+static void agxDictSetU64(OSDictionary *dict, const char *key, uint64_t value) {
+    if (!dict || !key) return;
+    OSNumber *num = OSNumber::withNumber(static_cast<unsigned long long>(value), 64);
+    if (!num) return;
+    dict->setObject(key, num);
+    num->release();
+}
+static FuxiGpuPerfStats collectAgxPerfStats(uint32_t busyPm, bool gxCollapsed) {
+    uint64_t userBoKiB = 0;
+    if (&native_adreno_bo_sizes) {
+        for (unsigned c = 0; c < 6; ++c) userBoKiB += native_adreno_bo_sizes[c][1];
+    } else if (&native_adreno_bo_memory) {
+        userBoKiB = static_cast<uint64_t>(native_adreno_bo_memory[4]) << 10;
+    }
+    const uint64_t poolAliveKiB = (&native_adreno_pool_state) ? static_cast<uint64_t>(native_adreno_pool_state[5]) : 0ull;
+    const uint64_t importKiB = (&native_adreno_import_memory) ? static_cast<uint64_t>(native_adreno_import_memory[1]) : 0ull;
+    const uint32_t kernelBoCount = (&native_adreno_bo_memory) ? native_adreno_bo_memory[6] : 0u;
+    const uint32_t recoveryCount = (reinterpret_cast<uintptr_t>(native_adreno_recovery) != 0) ? native_adreno_recovery[0] : 0u;
+    uint64_t lastRecoveryUs = 0;
+    if (&native_adreno_recover_log_count && &native_adreno_recover_log) {
+        const uint32_t n = native_adreno_recover_log_count;
+        if (n > 0u) {
+            const volatile uint32_t *row = native_adreno_recover_log[(n - 1u) & 7u];
+            lastRecoveryUs = static_cast<uint64_t>(row[1]) | (static_cast<uint64_t>(row[2]) << 32);
+        }
+    }
+    return fuxi_gpu_build_perf_stats(
+        busyPm, gxCollapsed ? 1 : 0, userBoKiB, poolAliveKiB, importKiB,
+        kernelBoCount, gDeviceInfo.gmem_bytes, recoveryCount, lastRecoveryUs);
+}
+static void publishAgxPerformanceStatistics(IOService *agx, const FuxiGpuPerfStats &st) {
+    if (!agx) return;
+    OSDictionary *dict = OSDictionary::withCapacity(16);
+    if (!dict) return;
+    agxDictSetU64(dict, "Device Utilization %", st.device_util_pct);
+    agxDictSetU64(dict, "Renderer Utilization %", st.renderer_util_pct);
+    agxDictSetU64(dict, "Tiler Utilization %", st.tiler_util_pct);
+    agxDictSetU64(dict, "Alloc system memory", st.alloc_sysmem_bytes);
+    agxDictSetU64(dict, "In use system memory", st.in_use_sysmem_bytes);
+    agxDictSetU64(dict, "In use system memory (driver)", st.driver_sysmem_bytes);
+    agxDictSetU64(dict, "Allocated PB Size", st.allocated_pb_bytes);
+    agxDictSetU64(dict, "TiledSceneBytes", st.tiled_scene_bytes);
+    agxDictSetU64(dict, "SplitSceneCount", st.split_scene_count);
+    agxDictSetU64(dict, "recoveryCount", st.recovery_count);
+    agxDictSetU64(dict, "GPU Restart Count", st.recovery_count);
+    agxDictSetU64(dict, "lastRecoveryTime", st.last_recovery_time_us);
+    agxDictSetU64(dict, "Last GPU Restart", st.last_recovery_time_us);
+    agx->setProperty("PerformanceStatistics", dict);
+    dict->release();
+}
 // Stages: 1 kext load attempted, 2 parent metaclass found, 3 own class registered, 4 object created and initialised, 5 published.
 void publishMetal() {
     gMetalStage = 1;
@@ -2185,10 +2253,28 @@ void publishMetal() {
     accelerator->setProperty("IOGLESDefaultUseMetal", kOSBooleanTrue);
     accelerator->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
 #endif
-    // Expose initial GPU power properties before registerService() so iOS 27 thermalmonitord
-    // finds FilteredGPUPower and GPUMaxPower on its very first poll.
+    // Expose standard Apple V57AP IOAcceleratorES / AGXAccelerator registry metadata and initial
+    // power/performance statistics before registerService() so thermalmonitord, powerexperienced,
+    // and IOGPU/Metal clients observe authentic native properties on their first poll.
+    accelerator->setProperty("IOMatchCategory", "IOAcceleratorES");
+    accelerator->setProperty("model", "Qualcomm Adreno 740");
+    accelerator->setProperty("gpu-core-count", 8ULL, 64);
+    accelerator->setProperty("MetalStatisticsName", "NativeAdrenoMetal");
+    accelerator->setProperty("AGXTraceCodeVersion", "3.44.12");
+    if (OSDictionary *cfgDict = OSDictionary::withCapacity(8)) {
+        agxDictSetU64(cfgDict, "gpu-core-count", 8ULL);
+        agxDictSetU64(cfgDict, "gmem-size", gDeviceInfo.gmem_bytes);
+        agxDictSetU64(cfgDict, "ubwc-version", gDeviceInfo.ubwc_version);
+        agxDictSetU64(cfgDict, "chip-id", gDeviceInfo.chip_id);
+        agxDictSetU64(cfgDict, "max-freq-mhz", sheng_gpu_mhz[SHENG_GPU_TOP]);
+        agxDictSetU64(cfgDict, "min-freq-mhz", sheng_gpu_mhz[1]);
+        agxDictSetU64(cfgDict, "max-power-mw", FUXI_GPU_MAX_POWER_MW);
+        accelerator->setProperty("GPUConfigurationVariable", cfgDict);
+        cfgDict->release();
+    }
     accelerator->setProperty("GPUMaxPower", static_cast<unsigned long long>(FUXI_GPU_MAX_POWER_MW), 64);
     accelerator->setProperty("FilteredGPUPower", 0ULL, 64);
+    publishAgxPerformanceStatistics(accelerator, collectAgxPerfStats(0u, false));
     gMetalStage = 4;
     native_gpu_metal_stage = 4;
     IOService *attachParent = native_adreno_published_service ? native_adreno_published_service() : nullptr;
@@ -2893,6 +2979,7 @@ extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_i
 uint32_t native_adreno_submit_count(void) __attribute__((weak_import));
 bool sheng_sched_has_active_gpu_render(void) __attribute__((weak_import));
 uint32_t fuxi_clpc_game_mode_active(void) __attribute__((weak_import));
+void fuxi_clpc_gpu_hint(FuxiClpcGpuHint *out) __attribute__((weak_import));
 extern volatile uint32_t native_thermal_info[9] __attribute__((weak_import));
 extern volatile int32_t native_thermal_now[8] __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
@@ -3128,6 +3215,8 @@ void gpuDcvsThread(void *, wait_result_t) {
     uint64_t lightNs = 0;
     uint32_t filteredPowerMw = 0;
     uint32_t lastPublishedPowerMw = UINT32_MAX;
+    FuxiGpuPerfStats lastPublishedPerfStats = {};
+    bool havePublishedPerfStats = false;
     uint64_t powerPubNs = 0;
     unsigned sleepMs = 16;
     for (;;) {
@@ -3212,13 +3301,21 @@ void gpuDcvsThread(void *, wait_result_t) {
             __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) && !extActive;
         const uint32_t thermLevel = &sheng_thermal_pressure_level
             ? __atomic_load_n(&sheng_thermal_pressure_level, __ATOMIC_ACQUIRE) : 0u;
+        FuxiClpcGpuHint clpcGpu = {};
+        if (&fuxi_clpc_gpu_hint != nullptr) {
+            fuxi_clpc_gpu_hint(&clpcGpu);
+        } else if (&fuxi_clpc_game_mode_active != nullptr && fuxi_clpc_game_mode_active() != 0u) {
+            clpcGpu.game_mode = 1u;
+        }
         const bool activeGpuRender = ((&sheng_sched_has_active_gpu_render != nullptr) &&
-            sheng_sched_has_active_gpu_render()) ||
-            ((&fuxi_clpc_game_mode_active != nullptr) && fuxi_clpc_game_mode_active() != 0u);
+            sheng_sched_has_active_gpu_render()) || (clpcGpu.game_mode != 0u);
         cfg = sheng_gpu_dcvs_effective_config_ex(&baseCfg, powerMode, panelOff, thermLevel, activeGpuRender);
         const bool brightSaveOn = (&sheng_bright_save != nullptr &&
             __atomic_load_n(&sheng_bright_save, __ATOMIC_ACQUIRE) != 0u);
         sheng_gpu_dcvs_apply_bright_save(&cfg, powerMode, panelOff, activeGpuRender, brightSaveOn);
+        sheng_gpu_dcvs_apply_clpc_hint(
+            &cfg, powerMode, panelOff, thermLevel,
+            clpcGpu.game_mode, clpcGpu.sustained_mode, clpcGpu.contextual_lpm);
         gDcvsDisplayWake = cfg.display_wake;
         if (active) {
             idleSince = t;
@@ -3314,13 +3411,23 @@ void gpuDcvsThread(void *, wait_result_t) {
             const bool gxCollapsed = (panelOff || (native_gpu_ifpc[2] & 3u) == 0u);
             const uint32_t instMw = fuxi_gpu_instant_power_mw(cur, spanSample.busy_pm, gxCollapsed ? 1 : 0);
             filteredPowerMw = fuxi_gpu_filter_power_mw(filteredPowerMw, instMw);
+            __atomic_store_n(&gGpuFilteredPowerMw, filteredPowerMw, __ATOMIC_RELEASE);
+            const uint32_t liveUtilPct = gxCollapsed ? 0u : ((spanSample.busy_pm + 5u) / 10u);
+            __atomic_store_n(&gGpuUtilizationPct, liveUtilPct > 100u ? 100u : liveUtilPct, __ATOMIC_RELEASE);
             powerPubNs += ns;
             if (powerPubNs >= 1000000000ull) {
                 powerPubNs = 0;
-                if (filteredPowerMw != lastPublishedPowerMw) {
-                    if (IOService *agx = __atomic_load_n(&gAgxAccelerator, __ATOMIC_ACQUIRE)) {
+                if (IOService *agx = __atomic_load_n(&gAgxAccelerator, __ATOMIC_ACQUIRE)) {
+                    if (filteredPowerMw != lastPublishedPowerMw) {
                         agx->setProperty("FilteredGPUPower", static_cast<unsigned long long>(filteredPowerMw), 64);
                         lastPublishedPowerMw = filteredPowerMw;
+                    }
+                    const FuxiGpuPerfStats perfStats = collectAgxPerfStats(spanSample.busy_pm, gxCollapsed);
+                    if (!havePublishedPerfStats ||
+                        memcmp(&perfStats, &lastPublishedPerfStats, sizeof(perfStats)) != 0) {
+                        publishAgxPerformanceStatistics(agx, perfStats);
+                        lastPublishedPerfStats = perfStats;
+                        havePublishedPerfStats = true;
                     }
                 }
             }

@@ -411,6 +411,67 @@ static inline uint32_t fuxi_clpc_effective_power_mode(const FuxiClpcUserState *s
 /* SM8550 Adreno 740 realistic FilteredGPUPower (mW) estimator for AGXAccelerator / thermalmonitord. */
 enum { FUXI_GPU_MAX_POWER_MW = 4500u };
 
+/* Lock-free AppleCLPC -> AGXAccelerator/GpuPowerProbe policy snapshot (V57AP AppleT8150CLPC parity). */
+typedef struct {
+    uint8_t game_mode;            /* gamepolicyd Game Mode active */
+    uint8_t sustained_mode;       /* powerexperienced Sustained Execution Mode active */
+    uint8_t contextual_lpm;       /* powerexperienced ContextualPowerMode active */
+    uint8_t dps_active;           /* gamepolicyd Dynamic Performance Scaling active */
+    uint8_t wi_deadline_pressure; /* native XNU render WorkInterval overrun or >= 85% budget within 120 ms */
+} FuxiClpcGpuHint;
+
+/* Standard Apple IOGPUStatistics / AGXAccelerator PerformanceStatistics snapshot (V57AP 24A446 keys). */
+typedef struct {
+    uint64_t device_util_pct;       /* "Device Utilization %" (0..100) */
+    uint64_t renderer_util_pct;     /* "Renderer Utilization %" (0..100) */
+    uint64_t tiler_util_pct;        /* "Tiler Utilization %" (0..100) */
+    uint64_t in_use_sysmem_bytes;   /* "In use system memory" (user BOs + pool BOs) */
+    uint64_t driver_sysmem_bytes;   /* "In use system memory (driver)" (imports + kernel BOs) */
+    uint64_t alloc_sysmem_bytes;    /* "Alloc system memory" (total allocated GPU memory) */
+    uint64_t allocated_pb_bytes;    /* "Allocated PB Size" (active GPU pool backing bytes) */
+    uint64_t tiled_scene_bytes;     /* "TiledSceneBytes" (GMEM bytes while active) */
+    uint64_t split_scene_count;     /* "SplitSceneCount" */
+    uint64_t recovery_count;        /* "recoveryCount" / "GPU Restart Count" */
+    uint64_t last_recovery_time_us; /* "lastRecoveryTime" / "Last GPU Restart" */
+} FuxiGpuPerfStats;
+
+static inline FuxiGpuPerfStats fuxi_gpu_build_perf_stats(
+    uint32_t busy_pm,
+    int gx_collapsed,
+    uint64_t user_bo_kib,
+    uint64_t pool_alive_kib,
+    uint64_t import_kib,
+    uint32_t kernel_bo_count,
+    uint64_t gmem_bytes,
+    uint32_t recovery_count,
+    uint64_t last_recovery_time_us)
+{
+    FuxiGpuPerfStats st;
+    uint32_t pct = 0u;
+    if (!gx_collapsed) {
+        if (busy_pm > 1000u) busy_pm = 1000u;
+        pct = (busy_pm + 5u) / 10u;
+        if (pct > 100u) pct = 100u;
+    }
+    st.device_util_pct = pct;
+    st.renderer_util_pct = pct;
+    st.tiler_util_pct = pct;
+    /* NativeAdrenoMemory systemBytes tracks non-pool user BOs; pool_alive_kib tracks pool BOs. */
+    const uint64_t user_bytes = user_bo_kib << 10;
+    const uint64_t pool_bytes = pool_alive_kib << 10;
+    const uint64_t import_bytes = import_kib << 10;
+    const uint64_t kern_bytes = (uint64_t)kernel_bo_count << 14; /* 16 KiB conservative unit per kernel BO */
+    st.in_use_sysmem_bytes = user_bytes + pool_bytes;
+    st.driver_sysmem_bytes = import_bytes + kern_bytes;
+    st.alloc_sysmem_bytes = st.in_use_sysmem_bytes + st.driver_sysmem_bytes;
+    st.allocated_pb_bytes = pool_bytes;
+    st.tiled_scene_bytes = (pct > 0u) ? gmem_bytes : 0ull;
+    st.split_scene_count = 0ull;
+    st.recovery_count = recovery_count;
+    st.last_recovery_time_us = last_recovery_time_us;
+    return st;
+}
+
 static inline uint32_t fuxi_gpu_instant_power_mw(unsigned opp_level, uint32_t busy_pm, int collapsed)
 {
     static const uint16_t kOppMaxMw[9] = {0u, 320u, 520u, 740u, 1050u, 1600u, 2400u, 3350u, 4500u};

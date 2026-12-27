@@ -340,6 +340,40 @@ static inline void sheng_gpu_dcvs_apply_bright_save(
     if (cfg->thermal_floor > cfg->floor) cfg->thermal_floor = cfg->floor;
 }
 
+/* Native AppleCLPC -> AGX GPU policy coordination (V57AP AppleT8150CLPC parity):
+ *   - Sustained Execution Mode: cap max_level to L6 (550 MHz) in AUTO for steady thermal equilibrium.
+ *   - ContextualPowerMode (outside Game Mode): keep floor at L1 (220 MHz) and cap max_level to L6 (550 MHz).
+ *   - Game Mode (screen on, AUTO/HiP, nominal thermal): keep active_floor >= L3 (348 MHz) so active
+ *     game frames stay responsive while preserving thermal/LPM/panel-off hard limits. */
+static inline void sheng_gpu_dcvs_apply_clpc_hint(
+    ShengGpuDcvsConfig *cfg,
+    uint32_t power_mode,
+    bool panel_off,
+    uint32_t thermal_level,
+    uint8_t game_mode,
+    uint8_t sustained_mode,
+    uint8_t contextual_lpm)
+{
+    if (!cfg || panel_off || power_mode == SHENG_GPU_PM_LOW_POWER || thermal_level >= 3u) return;
+
+    if (sustained_mode && power_mode == SHENG_GPU_PM_AUTO) {
+        if (cfg->max_level > 6u) cfg->max_level = 6u;
+    }
+    if (contextual_lpm && !game_mode && power_mode == SHENG_GPU_PM_AUTO) {
+        if (cfg->floor > 1u) cfg->floor = 1u;
+        if (cfg->max_level > 6u) cfg->max_level = 6u;
+    }
+    if (game_mode && thermal_level == 0u) {
+        if (cfg->active_floor < 3u) cfg->active_floor = 3u;
+    }
+
+    if (cfg->max_level < cfg->floor) cfg->max_level = cfg->floor;
+    if (cfg->active_floor < cfg->floor) cfg->active_floor = cfg->floor;
+    if (cfg->active_floor > cfg->max_level) cfg->active_floor = cfg->max_level;
+    if (cfg->thermal_floor < 1u) cfg->thermal_floor = 1u;
+    if (cfg->thermal_floor > cfg->floor) cfg->thermal_floor = cfg->floor;
+}
+
 static inline unsigned sheng_gpu_dcvs_poll_ms(bool panel_off, bool idle_at_floor, bool trace_perf)
 {
     if (panel_off) return idle_at_floor ? 250u : 100u;
