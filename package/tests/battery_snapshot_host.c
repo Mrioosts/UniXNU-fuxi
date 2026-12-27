@@ -144,8 +144,21 @@ main(void)
 	assert(sheng_battmgr_max_capacity_percent(4700, 4500) == 100);
 	assert(sheng_battmgr_max_capacity_percent(1, 4500) == 1);
 
-	/* 2. AdapterDetails.Description & AdapterPowerTier mapping */
-	assert(strcmp(sheng_battmgr_adapter_description(0xe000400bu), "wireless charger") == 0);
+	/* 2. AdapterDetails.Description, V57AP wireless family table & AdapterPowerTier mapping */
+	assert(SHENG_BATTMGR_FAMILY_WIRELESS == 0xe0024001u);
+	assert((uint64_t)(int64_t)(int32_t)SHENG_BATTMGR_FAMILY_WIRELESS == 0xffffffffe0024001ULL);
+	assert(sheng_battmgr_family_is_wireless(0xe0024001u) == 1);
+	assert(sheng_battmgr_family_is_wireless(0xe0024002u) == 1);
+	assert(sheng_battmgr_family_is_wireless(0xe0024004u) == 1);
+	assert(sheng_battmgr_family_is_wireless(0xe0024005u) == 0); /* excluded in V57AP lookup table */
+	assert(sheng_battmgr_family_is_wireless(0xe0024006u) == 1);
+	assert(sheng_battmgr_family_is_wireless(0xe0024008u) == 1);
+	assert(sheng_battmgr_family_is_wireless(0xe0024009u) == 0);
+	assert(sheng_battmgr_family_is_wireless(0xe000400bu) == 0);
+	assert(sheng_battmgr_family_is_wireless(0xe000400au) == 0);
+	assert(sheng_battmgr_family_is_wireless(0u) == 0);
+	assert(strcmp(sheng_battmgr_adapter_description(0xe0024001u), "wireless charger") == 0);
+	assert(strcmp(sheng_battmgr_adapter_description(0xe0024008u), "wireless charger") == 0);
 	assert(strcmp(sheng_battmgr_adapter_description(0xe000400au), "pd charger") == 0);
 	assert(strcmp(sheng_battmgr_adapter_description(0xe0004004u), "usb charger") == 0);
 	assert(strcmp(sheng_battmgr_adapter_description(0xe0004009u), "usb charger") == 0);
@@ -218,7 +231,8 @@ main(void)
 	feed_cycle_spec(&bm, &qi_50w);
 	sheng_battmgr_snapshot(&bm, &s);
 	assert(s.external == 1 && s.usb_online == 0 && s.wireless == 1 && s.charging == 1);
-	assert(s.adapter_family == 0xe000400bu && s.adapter_mv == 19500 && s.adapter_ma == 2500 && s.adapter_watts == 49);
+	assert(s.adapter_family == 0xe0024001u && s.adapter_mv == 19500 && s.adapter_ma == 2500 && s.adapter_watts == 49);
+	assert(sheng_battmgr_family_is_wireless(s.adapter_family) == 1);
 	assert(strcmp(sheng_battmgr_adapter_description(s.adapter_family), "wireless charger") == 0);
 
 	/* Verify wireless thermal level write sends OP_BOARD_SET (0x51) prop 0x47 */
@@ -399,6 +413,85 @@ main(void)
 		assert(lbm.limit_port == -1 && lbm.limit_tries == 0u && lbm.sdp_confirm == 0u && lbm.limit_written_ua == 0u);
 	}
 
-	printf("PASS: battery_snapshot_host (single-cell BP4G + Mac SDP + 50W Qi + prop 11 + WLS 0x47 + nominal mV + status notify + SDP ICL guard)\n");
+	/* 10. IOPMrootDomain AC sync, power-change detection, and ChargerData.SlowChargingReason */
+	{
+		int last_ext = -1, root_sent = -1;
+		/* No root yet: defers sync until root appears */
+		assert(sheng_battmgr_root_ac_sync(&root_sent, 1, 1, 0) == 0 && root_sent == -1);
+		assert(sheng_battmgr_root_ac_sync(&root_sent, 1, 1, 1) == 1 && root_sent == 1);
+		assert(sheng_battmgr_root_ac_sync(&root_sent, 1, 1, 1) == 0);
+		assert(sheng_battmgr_power_change(&last_ext, 1, 1) == BmPowerSame && last_ext == 1);
+		assert(sheng_battmgr_power_change(&last_ext, 1, 0) == BmPowerDisconnected && last_ext == 0);
+		assert(sheng_battmgr_root_ac_sync(&root_sent, 1, 0, 1) == 1 && root_sent == 0);
+		assert(sheng_battmgr_power_change(&last_ext, 1, 1) == BmPowerConnected && last_ext == 1);
+		assert(sheng_battmgr_root_ac_sync(&root_sent, 1, 1, 1) == 1 && root_sent == 1);
+		assert(sheng_battmgr_should_request_user_active(BmPowerSame, 1, 1) == 0);
+		assert(sheng_battmgr_should_request_user_active(BmPowerConnected, 0, 1) == 0);
+		assert(sheng_battmgr_should_request_user_active(BmPowerConnected, 1, 1) == 1);
+
+		/* SlowChargingReason: 0 when off/fast, 0x1 for 500mA SDP, 0x2 for thermal limit, 0x3 for both */
+		assert(sheng_battmgr_slow_charging_reason(0, 0, 0, 0u, 0, 0, 0u, 0u, 0, 0) == 0u);
+		assert(sheng_battmgr_slow_charging_reason(1, 0, 0, 0xe0004000u, 2, 500, 5u, 1u, 0, 0) == 0u);
+		assert(sheng_battmgr_slow_charging_reason(1, 1, 0, 0xe000400au, 67, 6100, 0u, 0u, 0, 0) == 0u);
+		assert(sheng_battmgr_slow_charging_reason(1, 1, 0, 0xe0004000u, 2, 500, 0u, 0u, 0, 0) == 0x1u);
+		assert(sheng_battmgr_slow_charging_reason(1, 1, 0, 0xe000400au, 67, 6100, 4u, 0u, 0, 0) == 0x2u);
+		assert(sheng_battmgr_slow_charging_reason(1, 1, 0, 0xe0004000u, 2, 500, 4u, 1u, 0, 0) == 0x3u);
+		assert(sheng_battmgr_slow_charging_reason(1, 1, 1, 0xe0024001u, 50, 2500, 0u, 0u, 0, 0) == 0u);
+		assert(sheng_battmgr_slow_charging_reason(1, 1, 1, 0xe0024001u, 50, 2500, 0u, 0u, 0, 1) == 0x2u);
+	}
+
+	/* 11. PD Hard Reset guard persistence across brief UCSI vSafe0V disconnects & reset on >= 1500 ms unplug */
+	{
+		ShengHardResetGuard g;
+		sheng_battmgr_hr_guard_init(&g);
+
+		/* Initial attach gen=1 */
+		assert(sheng_battmgr_hr_guard_ucsi(&g, 1, 1u, 0, 0u, 0, 0u, 1000u) == 0);
+		sheng_battmgr_hr_guard_note_mipps(&g, 1200u);
+
+		/* Hard Reset #1: UCSI briefly drops connected=0 + gen=2 at t=1500, BmUsbOnline=0 at t=1550 (must NOT double-count) */
+		assert(sheng_battmgr_hr_guard_ucsi(&g, 0, 2u, 1, 1u, 1, 11u, 1500u) == 0);
+		assert(g.resets == 1u && g.blocked == 0u && g.last_state == 11u);
+		assert(sheng_battmgr_hr_guard_usb_drop(&g, 0, 1, 1, 0, 0, 0u, 1550u) == 0);
+		assert(g.resets == 1u && g.blocked == 0u);
+
+		/* Charger recovers VBUS after 300 ms (< 1500 ms): MUST preserve resets=1! */
+		assert(sheng_battmgr_hr_guard_ucsi(&g, 1, 3u, 1, 2u, 0, 0u, 1800u) == 0);
+		assert(g.resets == 1u && g.blocked == 0u);
+		sheng_battmgr_hr_guard_usb_online(&g);
+
+		/* Hard Reset #2 during MiPPS retry at t=2200 -> trips breaker (resets=2, blocked=1) */
+		sheng_battmgr_hr_guard_note_mipps(&g, 2000u);
+		assert(sheng_battmgr_hr_guard_ucsi(&g, 0, 4u, 1, 3u, 1, 12u, 2200u) == 1);
+		assert(g.resets == 2u && g.blocked == 1u && g.last_state == 12u);
+
+		/* Brief 400 ms vSafe0V recovery at t=2600 MUST keep blocked=1 (loop breaker holds standard PD) */
+		assert(sheng_battmgr_hr_guard_ucsi(&g, 1, 5u, 1, 4u, 0, 0u, 2600u) == 0);
+		assert(g.resets == 2u && g.blocked == 1u);
+
+		/* Even another brief 1499 ms disconnect MUST NOT clear blocked=1 */
+		assert(sheng_battmgr_hr_guard_ucsi(&g, 0, 6u, 1, 5u, 0, 0u, 10000u) == 0);
+		assert(sheng_battmgr_hr_guard_ucsi(&g, 1, 7u, 1, 6u, 0, 0u, 11499u) == 0);
+		assert(g.blocked == 1u);
+
+		/* Confirmed physical unplug (>= 1500 ms continuous UCSI disconnect) resets guard cleanly */
+		assert(sheng_battmgr_hr_guard_ucsi(&g, 0, 8u, 1, 7u, 0, 0u, 20000u) == 0);
+		assert(sheng_battmgr_hr_guard_ucsi(&g, 1, 9u, 1, 8u, 0, 0u, 21500u) == 0);
+		assert(g.resets == 0u && g.blocked == 0u && g.last_state == 0u);
+
+		/* Coalesced generation bump (connected stays 1) during MiPPS also counts & trips cleanly */
+		sheng_battmgr_hr_guard_note_mipps(&g, 22000u);
+		assert(sheng_battmgr_hr_guard_ucsi(&g, 1, 10u, 1, 9u, 1, 8u, 22300u) == 0);
+		assert(g.resets == 1u && g.blocked == 0u);
+		/* Stale BmUsbOnline=0 from that coalesced drop does not double-count */
+		assert(sheng_battmgr_hr_guard_usb_drop(&g, 1, 1, 1, 0, 0, 0u, 22350u) == 0);
+		assert(g.resets == 1u && g.blocked == 0u);
+		sheng_battmgr_hr_guard_usb_online(&g);
+		sheng_battmgr_hr_guard_note_mipps(&g, 23000u);
+		assert(sheng_battmgr_hr_guard_ucsi(&g, 1, 11u, 1, 10u, 1, 9u, 23200u) == 1);
+		assert(g.resets == 2u && g.blocked == 1u);
+	}
+
+	printf("PASS: battery_snapshot_host (single-cell BP4G + Mac SDP + 50W Qi 0xe0024001 + prop 11 + WLS 0x47 + nominal mV + status notify + SDP ICL + root AC + slow-chg + HR guard)\n");
 	return 0;
 }

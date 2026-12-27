@@ -1,8 +1,42 @@
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index 2297679..2d5f1a8 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -582,6 +582,10 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
+     put_lstr(buf, nm_air_compiler_revision());
+     const char *ir3_dbg = std::getenv("IR3_SHADER_DEBUG");
+     put_lstr(buf, ir3_dbg ? ir3_dbg : "");
++    const char *cs_nosalu = std::getenv("NM_AIR_CS_NOSALU");
++    put_lstr(buf, cs_nosalu ? cs_nosalu : "");
++    const char *fs_nosalu = std::getenv("NM_AIR_FS_NOSALU");
++    put_lstr(buf, fs_nosalu ? fs_nosalu : "");
+     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
+     for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
+     put_u32(buf, req->global_addr_buffer_mask);
 diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-index 716e402..37d9959 100644
+index 240b59e..f64cea8 100644
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-@@ -2638,18 +2638,71 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+@@ -614,9 +614,17 @@ const char *nm_air_compiler_revision(void) {
+             return e && e[0] != '\0' && e[0] != '0';
+         };
+         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
+-        std::string tag = "air-to-nir-v122-tpcap" + std::to_string(fstpcap) +
++        std::string tag = "air-to-nir-v123-valufma-tpcap" + std::to_string(fstpcap) +
+                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
+                           "w4i" + std::to_string(w128_w4i);
++        const char *cs_nosalu_env = std::getenv("NM_AIR_CS_NOSALU");
++        if (cs_nosalu_env && (cs_nosalu_env[0] == '0' || cs_nosalu_env[0] == '1')) {
++            tag += (cs_nosalu_env[0] == '1') ? "-csns1" : "-csns0";
++        }
++        const char *fs_nosalu_env = std::getenv("NM_AIR_FS_NOSALU");
++        if (fs_nosalu_env && (fs_nosalu_env[0] == '0' || fs_nosalu_env[0] == '1')) {
++            tag += (fs_nosalu_env[0] == '1') ? "-fsns1" : "-fsns0";
++        }
+         if (force_fine_deriv) tag += "-finederiv";
+         if (no_par_imgblk) tag += "-noparimgblk";
+         if (no_shfl_deriv) tag += "-noshflderiv";
+@@ -2638,18 +2646,106 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
          compiler->ir3_gfx != nullptr &&
          (entry->stage == nm::air::AirStage::Vertex || entry->stage == nm::air::AirStage::Fragment);
      bool use_cs_nosalu = false;
@@ -53,29 +87,64 @@ index 716e402..37d9959 100644
 +                }
 +            }
 +            if (efn) {
++                auto is_fp_type = [&](uint32_t tid) -> bool {
++                    for (int depth = 0; depth < 8 && tid < mod.types.size(); ++depth) {
++                        const nm::air::AirType &t = mod.types[tid];
++                        if (t.kind == nm::air::TypeKind::Vector) {
++                            tid = t.elem_type;
++                            continue;
++                        }
++                        return t.kind == nm::air::TypeKind::Half ||
++                               t.kind == nm::air::TypeKind::BFloat16 ||
++                               t.kind == nm::air::TypeKind::Float ||
++                               t.kind == nm::air::TypeKind::Double;
++                    }
++                    return false;
++                };
++                auto is_fp_fma_intrinsic = [](const std::string &name) -> bool {
++                    return name.rfind("air.fma.", 0) == 0 ||
++                           name.rfind("air.fast_fma.", 0) == 0 ||
++                           name.rfind("air.mad.", 0) == 0 ||
++                           name.rfind("air.fast_mad.", 0) == 0 ||
++                           name.rfind("llvm.fma.", 0) == 0 ||
++                           name.rfind("llvm.fmuladd.", 0) == 0;
++                };
 +                uint32_t fma_ops = 0u;
 +                uint32_t alu_ops = 0u;
-+                for (const auto &bb : efn->blocks) {
-+                    for (const auto &ins : bb.insts) {
-+                        if (ins.kind == nm::air::InstKind::Call && ins.callee_val_id != 0u) {
-+                            const nm::air::AirFunction *cal = mod.lookup_function(ins.callee_val_id);
-+                            if (cal && (cal->name.find("fma") != std::string::npos ||
-+                                        cal->name.find("mad") != std::string::npos ||
-+                                        cal->name.find("fmuladd") != std::string::npos)) {
-+                                if (++fma_ops >= fma_thr) {
++                std::vector<const nm::air::AirFunction *> work;
++                std::unordered_set<const nm::air::AirFunction *> visited;
++                work.push_back(efn);
++                visited.insert(efn);
++                for (size_t wi = 0u; wi < work.size() && !use_cs_nosalu; ++wi) {
++                    const nm::air::AirFunction *cur_fn = work[wi];
++                    for (const auto &bb : cur_fn->blocks) {
++                        for (const auto &ins : bb.insts) {
++                            if (ins.kind == nm::air::InstKind::Call && ins.callee_val_id != 0u) {
++                                const nm::air::AirFunction *cal = mod.lookup_function(ins.callee_val_id);
++                                if (!cal) continue;
++                                if (!cal->is_declaration) {
++                                    if (visited.size() < 64u && visited.insert(cal).second) {
++                                        work.push_back(cal);
++                                    }
++                                } else if (is_fp_fma_intrinsic(cal->name) && is_fp_type(ins.type_id)) {
++                                    if (++fma_ops >= fma_thr) {
++                                        use_cs_nosalu = true;
++                                        break;
++                                    }
++                                }
++                            } else if (ins.kind == nm::air::InstKind::BinOp &&
++                                       is_fp_type(ins.type_id) &&
++                                       (ins.opcode == 0u /* FAdd */ ||
++                                        ins.opcode == 1u /* FSub */ ||
++                                        ins.opcode == 2u /* FMul */)) {
++                                if (++alu_ops >= alu_thr) {
 +                                    use_cs_nosalu = true;
 +                                    break;
 +                                }
 +                            }
-+                        } else if (ins.kind == nm::air::InstKind::BinOp &&
-+                                   (ins.opcode == 0u /* Add/FAdd */ || ins.opcode == 2u /* Mul/FMul */)) {
-+                            if (++alu_ops >= alu_thr) {
-+                                use_cs_nosalu = true;
-+                                break;
-+                            }
 +                        }
++                        if (use_cs_nosalu) break;
 +                    }
-+                    if (use_cs_nosalu) break;
 +                }
 +            }
 +        }

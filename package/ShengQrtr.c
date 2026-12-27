@@ -15,8 +15,9 @@
  * DSP announced, [10] link ups, [11] link downs, [12] data for ports we do not have, [13] the last locator request's service name
  * length | its first byte << 8 */
 volatile int32_t native_qrtr_stats[16];
-/* the services the DSP announced, as service:instance in hex */
-char native_qrtr_text[256];
+/* the services the DSP announced, as service:instance in hex (size shared with AdspProbe diag reader) */
+#define SHENG_QRTR_TEXT_BYTES 256u
+char native_qrtr_text[SHENG_QRTR_TEXT_BYTES];
 
 enum {kLocalNode = 1, kLocatorPort = 1, kClientPortBase = 0x100, kMaxClients = 12, kMaxWatchers = 4};
 
@@ -102,14 +103,17 @@ static void counters(void)
     native_qrtr_stats[12] = (int32_t)gQrtr.rx_unrouted;
     if (gQrtr.hello_received && native_qrtr_stats[0] == 2) native_qrtr_stats[0] = 3;
     unsigned at = 0;
-    const unsigned cap = sizeof native_qrtr_text;
+    char tmp[SHENG_QRTR_TEXT_BYTES];
+    const unsigned cap = sizeof tmp;
     for (uint32_t i = 0; i < gQrtr.remote_count && at + 4 < cap; ++i) {
-        if (at) native_qrtr_text[at++] = ' ';
-        hex(native_qrtr_text, &at, cap, gQrtr.remote[i].service);
-        if (at + 1 < cap) native_qrtr_text[at++] = ':';
-        hex(native_qrtr_text, &at, cap, gQrtr.remote[i].instance);
+        if (at) tmp[at++] = ' ';
+        hex(tmp, &at, cap, gQrtr.remote[i].service);
+        if (at + 1 < cap) tmp[at++] = ':';
+        hex(tmp, &at, cap, gQrtr.remote[i].instance);
     }
-    native_qrtr_text[at] = 0;
+    tmp[at] = 0;
+    for (unsigned i = 0; i <= at; ++i) native_qrtr_text[i] = tmp[i];
+    native_qrtr_text[SHENG_QRTR_TEXT_BYTES - 1u] = 0;
 }
 
 static void locator(void *context, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t from, const uint8_t *data, uint32_t length)
@@ -244,13 +248,13 @@ void sheng_qrtr_start(void)
     qcom_qrtr_init(&gQrtr, kLocalNode, send, NULL);
     qcom_qrtr_add_service(&gQrtr, QCOM_SERVLOC_SERVICE, QCOM_SERVLOC_INSTANCE, kLocatorPort, locator, NULL);
     qcom_qrtr_set_server_notify(&gQrtr, onServerChange, NULL);
-    gChannel = sheng_adsp_channel("IPCRTR", 2048, 12, 0, &client, NULL);
+    gChannel = sheng_adsp_channel("IPCRTR", QCOM_QRTR_MAX_PACKET, 12, 0, &client, NULL);
     gQrtrReady = gChannel != NULL;
     native_qrtr_stats[0] = gChannel ? 1 : -1;
     lck_mtx_unlock(&gQrtrLock);
 }
 
-/* fuxi (UniXNU-fuxi): the rest of our ShengQrtr API, used by AdspProbe and AudioProbe */
+/* Legacy compatibility getters for QcomQshSensors / AudioProbe; prefer lock-protected sheng_qrtr_* APIs. */
 const QcomQrtr *fuxi_qrtr(void) {return &gQrtr;}
 QcomQrtr *sheng_qrtr_get(void) { return &gQrtr; }
 QcomQrtr *qcom_qsh_qrtr_get(void) { return &gQrtr; }

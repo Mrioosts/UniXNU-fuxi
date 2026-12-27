@@ -257,8 +257,10 @@ bool command(uint32_t length, const uint8_t *packet, uint32_t opcode) {
     ArAnswer a;
     uint64_t rxHost = 0;
     const uint64_t end = nowMs() + 2000;
-    while (nowMs() < end) {
-        if (!nextAnswer(a, 2000, nullptr, &rxHost)) break;
+    for (;;) {
+        const uint64_t now = nowMs();
+        if (now >= end) break;
+        if (!nextAnswer(a, (uint32_t)(end - now), nullptr, &rxHost)) break;
         if (a.opcode == AR_OP_MEM_MAP_DONE && opcode == AR_OP_MEM_MAP) {
             gAudio.handle = a.handle;
             native_audio_stats[3] = (int32_t)a.handle;
@@ -348,25 +350,23 @@ int cs35GpioSet(void *, uint32_t gpio, bool high) {
 void cs35DelayMs(void *, uint32_t ms) { IOSleep(ms); }
 
 int rtGprSend(void *, const uint8_t *pkt, uint32_t len) {
-    return sendPkt(pkt, len) ? 0 : -1;
+    if (!pkt || len < GPR_HEADER_BYTES) return -1;
+    GprPacket hdr;
+    if (gpr_decode(pkt, len, &hdr) != GprOk) return -1;
+    return command(len, pkt, hdr.opcode) ? 0 : -1;
 }
 
 void rtWakeLoop(void *) {
     wakeLoop();
 }
 
+void stopOutput();
 void stopInput();
 bool graphs(uint32_t opcode);
 bool micBringUp();
 
 int rtPcmQuiesce(void *, bool stopPlay, bool stopCap) {
-    if (stopPlay && gAudio.running) {
-        gAudio.running = false;
-        gAudio.stopAsked = 0;
-        graphs(AR_OP_GRAPH_STOP);
-        if (gAudio.ioa2) __atomic_store_n(&gAudio.ioa2->active_route, NATIVE_IOA2_ROUTE_NONE, __ATOMIC_RELEASE);
-        native_audio_stats[14] = native_audio_stats[14] + (1 << 16);
-    }
+    if (stopPlay && gAudio.running) stopOutput();
     if (stopCap && gAudio.capturing) stopInput();
     return 0;
 }
@@ -704,11 +704,13 @@ void pumpOutput(bool wantAudio) {
 }
 
 void startOutput(uint32_t route) {
+    const QcomCs35l41Route hwRoute =
+        (route == NATIVE_IOA2_ROUTE_RECEIVER) ? QCOM_CS35L41_ROUTE_EARPIECE_HANDSET
+                                              : QCOM_CS35L41_ROUTE_SPEAKER_STEREO;
     if (gAudio.running) {
-        if (route != gAudio.activeRoute) {
+        if (route != gAudio.activeRoute || gAudio.amps.route != hwRoute) {
             gAudio.activeRoute = route;
-            (void)qcom_cs35l41_set_route(&gAudio.amps,
-                route == NATIVE_IOA2_ROUTE_RECEIVER ? QCOM_CS35L41_ROUTE_EARPIECE_HANDSET : QCOM_CS35L41_ROUTE_SPEAKER_STEREO);
+            (void)qcom_cs35l41_set_route(&gAudio.amps, hwRoute);
             if (gAudio.ioa2) __atomic_store_n(&gAudio.ioa2->active_route, route, __ATOMIC_RELEASE);
             resetOutputSync(true);
         }
@@ -716,12 +718,17 @@ void startOutput(uint32_t route) {
         return;
     }
     gAudio.activeRoute = route;
-    (void)qcom_cs35l41_set_route(&gAudio.amps,
-        route == NATIVE_IOA2_ROUTE_RECEIVER ? QCOM_CS35L41_ROUTE_EARPIECE_HANDSET : QCOM_CS35L41_ROUTE_SPEAKER_STEREO);
+    if (gAudio.amps.route != QCOM_CS35L41_ROUTE_OFF) {
+        (void)qcom_cs35l41_set_route(&gAudio.amps, QCOM_CS35L41_ROUTE_OFF);
+    }
+    // CS35L41 is an I2S clock slave: start Secondary MI2S SCLK (ADSP graphs) and let
+    // clocks stabilize BEFORE configuring GPIO 68 and powering up the amplifiers.
     if (!graphs(AR_OP_GRAPH_PREPARE) || !graphs(AR_OP_GRAPH_START)) {
         (void)qcom_cs35l41_set_route(&gAudio.amps, QCOM_CS35L41_ROUTE_OFF);
         return;
     }
+    IOSleep(4);
+    (void)qcom_cs35l41_set_route(&gAudio.amps, hwRoute);
     gAudio.next = gAudio.done = gAudio.first = 0;
     gAudio.inFlight = 0;
     gAudio.statusRead = false;
@@ -735,8 +742,11 @@ void startOutput(uint32_t route) {
 void stopOutput() {
     if (!gAudio.running) return;
     gAudio.running = false;
-    graphs(AR_OP_GRAPH_STOP);
+    gAudio.stopAsked = 0;
+    // Soft-mute and power down CS35L41 amplifiers FIRST while MI2S SCLK is still running,
+    // then stop ADSP MI2S graphs (prevents PLL-unlock pop/click when kKeepMs expires).
     (void)qcom_cs35l41_set_route(&gAudio.amps, QCOM_CS35L41_ROUTE_OFF);
+    graphs(AR_OP_GRAPH_STOP);
     if (gAudio.ioa2) __atomic_store_n(&gAudio.ioa2->active_route, NATIVE_IOA2_ROUTE_NONE, __ATOMIC_RELEASE);
     native_audio_stats[14] = native_audio_stats[14] + (1 << 16);
 }
@@ -934,8 +944,10 @@ bool micRail() {
     native_mic_stats[2] = 3;
     QcomRpmhResource bob;
     if (!qcom_cmd_db_find(db, kDbSize, "bobb1", &bob)) {
+        // Align bobb1 with FuxiCamera (QcomCamHw.c votes 3600 mV AUTO, NEVER_OFF) so opening
+        // the camera does not step bobb1 across live WCD9385/CS35L41 analog rails.
         sendRpmh(bob.address + 8, 6);
-        sendRpmh(bob.address, 3300);
+        sendRpmh(bob.address, 3600);
         sendRpmh(bob.address + 4, 1);
         native_mic_stats[2] = 7;
     }
@@ -950,12 +962,12 @@ bool micPrm() {
         const bool done = command(n, b, AR_OP_PRM_REQUEST);
         return done ? 0u : native_mic_stats[1] == -1 ? 0xffu : ((uint32_t)native_mic_stats[1] & 0xffu ? (uint32_t)native_mic_stats[1] & 0xffu : 0xfeu);
     };
-    statuses |= run(ar_prm_vote(b, sizeof b, AR_PRM_IID, ++gAudio.token, AR_HW_MACRO, 1));
-    statuses |= run(ar_prm_vote(b, sizeof b, AR_PRM_IID, ++gAudio.token, AR_HW_DCODEC, 1)) << 8;
+    statuses |= run(ar_prm_vote(b, sizeof b, kPort, nextToken(), AR_HW_MACRO, 1));
+    statuses |= run(ar_prm_vote(b, sizeof b, kPort, nextToken(), AR_HW_DCODEC, 1)) << 8;
     static const struct { uint32_t hz, attribute; } clocks[] = {{19200000, 1}, {9600000, 1}, {19200000, 0}};
     uint32_t taken = 0, clock = 0;
     for (unsigned i = 0; i < 3 && !taken; ++i) {
-        clock = run(ar_prm_clock_attr(b, sizeof b, AR_PRM_IID, ++gAudio.token, AR_CLK_TX_CORE_MCLK, clocks[i].hz, clocks[i].attribute));
+        clock = run(ar_prm_clock_attr(b, sizeof b, kPort, nextToken(), AR_CLK_TX_CORE_MCLK, clocks[i].hz, clocks[i].attribute));
         if (!clock) taken = i + 1;
     }
     statuses |= (clock << 16) | (taken << 24);
@@ -1228,15 +1240,34 @@ void serve() {
     for (;;) {
         const uint32_t seenWake = __atomic_load_n(&gAudio.wakeSeq, __ATOMIC_ACQUIRE);
         if (__atomic_load_n(&gAudio.sleepRequested, __ATOMIC_ACQUIRE)) {
+            IOLockLock(gAudio.lock);
             gAudio.stopAsked = 0;
             if (gAudio.running) stopOutput();
             if (gAudio.capturing) stopInput();
+            if (qcom_fuxi_audio_get_voice_phase(&gAudio.rt) == VOICE_PHASE_IDLE &&
+                gAudio.amps.route != QCOM_CS35L41_ROUTE_OFF) {
+                (void)qcom_cs35l41_set_route(&gAudio.amps, QCOM_CS35L41_ROUTE_OFF);
+            }
+            IOSimpleLockLock(gAudio.ringLock);
+            gAudio.ringHead = 0;
+            gAudio.ringCount = 0;
+            IOSimpleLockUnlock(gAudio.ringLock);
+            IOLockUnlock(gAudio.lock);
             const uint32_t seq = __atomic_load_n(&gAudio.sleepSeq, __ATOMIC_ACQUIRE);
             __atomic_store_n(&gAudio.sleepAcked, seq, __ATOMIC_RELEASE);
-            IOSleep(50);
+            uint64_t deadline;
+            clock_interval_to_deadline(50u, kMillisecondScale, &deadline);
+            assert_wait_deadline((event_t)&gAudio.ringCount, THREAD_UNINT, deadline);
+            if (!__atomic_load_n(&gAudio.sleepRequested, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&gAudio.wakeSeq, __ATOMIC_ACQUIRE) != seenWake) {
+                clear_wait(current_thread(), THREAD_AWAKENED);
+            } else {
+                (void)thread_block(THREAD_CONTINUE_NULL);
+            }
             continue;
         }
         if (gAudio.ioa2) {
+            IOLockLock(gAudio.lock);
             const bool spk = __atomic_load_n(&gAudio.ioa2->speaker_running, __ATOMIC_ACQUIRE) != 0;
             const bool rcv = __atomic_load_n(&gAudio.ioa2->receiver_running, __ATOMIC_ACQUIRE) != 0;
             const bool mic = __atomic_load_n(&gAudio.ioa2->mic_running, __ATOMIC_ACQUIRE) != 0;
@@ -1279,13 +1310,24 @@ void serve() {
             } else if (gAudio.capturing) {
                 stopInput();
             }
+            IOLockUnlock(gAudio.lock);
             native_ioa2_audio_tick();
+        }
+        if (__atomic_load_n(&gAudio.sleepRequested, __ATOMIC_ACQUIRE)) {
+            continue;
         }
         ArAnswer a;
         uint64_t rxHost = 0;
         if (nextAnswer(a, (gAudio.running || gAudio.capturing) ? 10 : 1000, &seenWake, &rxHost)) {
+            IOLockLock(gAudio.lock);
             handle(a, rxHost);
-            while (nextAnswer(a, 0, &seenWake, &rxHost)) handle(a, rxHost);
+            IOLockUnlock(gAudio.lock);
+            while (!__atomic_load_n(&gAudio.sleepRequested, __ATOMIC_ACQUIRE) &&
+                   nextAnswer(a, 0, &seenWake, &rxHost)) {
+                IOLockLock(gAudio.lock);
+                handle(a, rxHost);
+                IOLockUnlock(gAudio.lock);
+            }
         }
     }
 }
@@ -1366,9 +1408,15 @@ extern "C" void sheng_audio_sleep_quiesce(void) {
     const uint32_t seq = already ? __atomic_load_n(&gAudio.sleepSeq, __ATOMIC_ACQUIRE)
                                  : __atomic_add_fetch(&gAudio.sleepSeq, 1u, __ATOMIC_ACQ_REL);
     wakeLoop();
-    for (unsigned i = 0; i < 100u; ++i) {
+    // Wait up to 3000 ms (> 2000 ms GPR command timeout) for audioThread to complete
+    // any in-flight command, mute/power down CS35L41 amps, and stop ADSP graphs.
+    for (unsigned i = 0; i < 600u; ++i) {
         if ((int32_t)(__atomic_load_n(&gAudio.sleepAcked, __ATOMIC_ACQUIRE) - seq) >= 0) break;
         IOSleep(5);
+    }
+    if (gAudio.lock) {
+        IOLockLock(gAudio.lock);
+        IOLockUnlock(gAudio.lock);
     }
 }
 

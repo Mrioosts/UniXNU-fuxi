@@ -85,7 +85,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
 diff --git a/osfmk/kern/sched_rt.c b/osfmk/kern/sched_rt.c
 --- a/osfmk/kern/sched_rt.c
 +++ b/osfmk/kern/sched_rt.c
-@@ -1073,6 +1073,25 @@ skip_secondaries:
+@@ -1073,6 +1073,26 @@ skip_secondaries:
  	return PROCESSOR_NULL;
  }
  #else /* !CONFIG_SCHED_SMT*/
@@ -98,11 +98,12 @@ diff --git a/osfmk/kern/sched_rt.c b/osfmk/kern/sched_rt.c
 +	if (map == 0) {
 +		return -1;
 +	}
-+	if (bit_test(map, 7)) {
-+		return 7;
-+	}
++	/* Prefer Gold P-cores (A715 cpu3-4, then A710 cpu5-6) before falling back to Prime X3 (cpu7). */
 +	if ((map & 0x18ULL) != 0) {
 +		return lsb_first(map & 0x18ULL);
++	}
++	if ((map & 0x60ULL) != 0) {
++		return lsb_first(map & 0x60ULL);
 +	}
 +	return lsb_first(map);
 +}
@@ -111,7 +112,7 @@ diff --git a/osfmk/kern/sched_rt.c b/osfmk/kern/sched_rt.c
  /* pset is locked */
  processor_t
  pset_choose_processor_for_realtime_thread(processor_set_t pset, processor_t skip_processor, bool skip_spills)
-@@ -1084,8 +1103,15 @@ pset_choose_processor_for_realtime_thread(processor_set_t pset, processor_t skip
+@@ -1084,8 +1104,15 @@ pset_choose_processor_for_realtime_thread(processor_set_t pset, processor_t skip
  	if (skip_spills) {
  		cpu_map &= ~pset->rt_pending_spill_cpu_mask;
  	}
@@ -127,7 +128,7 @@ diff --git a/osfmk/kern/sched_rt.c b/osfmk/kern/sched_rt.c
  	if (rotid >= 0) {
  		return processor_array[rotid];
  	}
-@@ -1099,8 +1125,15 @@ pset_choose_processor_for_realtime_thread(processor_set_t pset, processor_t skip
+@@ -1099,8 +1126,15 @@ pset_choose_processor_for_realtime_thread(processor_set_t pset, processor_t skip
  	cpumap_t non_realtime_map = pset_available_cpumap(pset) & ~pset->realtime_map;
  	if (bit_count(non_realtime_map) > rt_runq_count(pset)) {
  		cpu_map = non_realtime_map;

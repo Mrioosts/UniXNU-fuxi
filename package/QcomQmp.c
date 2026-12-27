@@ -24,6 +24,12 @@ static void barrier(void)
     __asm__ volatile("dsb sy" ::: "memory");
 #endif
 }
+static void read_barrier(void)
+{
+#if defined(__aarch64__) && defined(KERNEL)
+    __asm__ volatile("dmb oshld" ::: "memory");
+#endif
+}
 static void kick(QcomQmp *q) {barrier(); if (q->kick) q->kick(q->context);}
 
 void qcom_qmp_init(QcomQmp *q, volatile uint32_t *ram, uint32_t ram_bytes, void (*k)(void *), void *context)
@@ -33,18 +39,24 @@ void qcom_qmp_init(QcomQmp *q, volatile uint32_t *ram, uint32_t ram_bytes, void 
 
 int qcom_qmp_step(QcomQmp *q)
 {
+    if (!q || !q->ram) return QcomQmpBadDescriptor;
     volatile uint32_t *r = q->ram;
     switch (q->state) {
     case QcomQmpIdle: {
+        if (q->ram_bytes < 0x3cu) return q->state = QcomQmpBadDescriptor;
+        read_barrier();
         if (r[D_MAGIC] != MAGIC || r[D_VERSION] != 1) return q->state = QcomQmpBadDescriptor;
+        read_barrier();
         const uint32_t box = r[D_MCORE_OFFSET], size = r[D_MCORE_SIZE];
         if ((box & 3) || size < QCOM_QMP_MESSAGE + 4 || box < 0x3c || box > q->ram_bytes || size > q->ram_bytes - box)
             return q->state = QcomQmpBadDescriptor;
         q->box = box;
         q->box_size = size;
-        /* A channel a boot stage left open is used as it is. */
-        if (r[D_MCORE_LINK] == UP && r[D_MCORE_LINK_ACK] == UP && r[D_MCORE_CH] == UP && r[D_UCORE_CH] == UP && r[D_MCORE_CH_ACK] == UP)
-            return q->state = QcomQmpOpen;
+        /* A channel a boot stage left open is used as it is; if the mailbox still holds an in-flight length, wait/abandon cleanly. */
+        if (r[D_MCORE_LINK] == UP && r[D_MCORE_LINK_ACK] == UP && r[D_MCORE_CH] == UP && r[D_UCORE_CH] == UP && r[D_MCORE_CH_ACK] == UP) {
+            read_barrier();
+            return q->state = (r[box / 4] != 0) ? QcomQmpSending : QcomQmpOpen;
+        }
         r[D_UCORE_LINK_ACK] = r[D_UCORE_LINK];
         r[D_MCORE_LINK] = UP;
         kick(q);
@@ -52,21 +64,25 @@ int qcom_qmp_step(QcomQmp *q)
     }
         /* fall through: the ack may already be there */
     case QcomQmpLinkWait:
+        read_barrier();
         if (r[D_MCORE_LINK_ACK] != UP) return q->state;
         r[D_MCORE_CH] = UP;
         kick(q);
         q->state = QcomQmpChannelWait;
         /* fall through */
     case QcomQmpChannelWait:
+        read_barrier();
         if (r[D_UCORE_CH] != UP) return q->state;
         r[D_UCORE_CH_ACK] = UP;
         kick(q);
         q->state = QcomQmpAckWait;
         /* fall through */
     case QcomQmpAckWait:
+        read_barrier();
         if (r[D_MCORE_CH_ACK] != UP) return q->state;
         return q->state = QcomQmpOpen;
     case QcomQmpSending:
+        read_barrier();
         if (r[q->box / 4] != 0) return q->state;
         return q->state = QcomQmpOpen;
     default:
@@ -76,7 +92,7 @@ int qcom_qmp_step(QcomQmp *q)
 
 int qcom_qmp_send(QcomQmp *q, const char *text)
 {
-    if (q->state != QcomQmpOpen) return QcomQmpBusy;
+    if (!q || !q->ram || !text || q->state != QcomQmpOpen) return QcomQmpBusy;
     uint32_t words[QCOM_QMP_MESSAGE / 4] = {0};
     unsigned n = 0;
     while (text[n]) {
@@ -85,6 +101,7 @@ int qcom_qmp_send(QcomQmp *q, const char *text)
         ++n;
     }
     volatile uint32_t *r = q->ram;
+    read_barrier();
     if (r[q->box / 4] != 0) return QcomQmpBusy;
     for (unsigned i = 0; i < QCOM_QMP_MESSAGE / 4; ++i) r[q->box / 4 + 1 + i] = words[i];
     barrier();
@@ -95,7 +112,7 @@ int qcom_qmp_send(QcomQmp *q, const char *text)
 
 void qcom_qmp_abandon(QcomQmp *q)
 {
-    if (q->state != QcomQmpSending) return;
+    if (!q || !q->ram || q->state != QcomQmpSending) return;
     q->ram[q->box / 4] = 0;
     barrier();
     q->state = QcomQmpOpen;

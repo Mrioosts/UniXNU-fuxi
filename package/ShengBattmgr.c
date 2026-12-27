@@ -655,10 +655,17 @@ int sheng_battmgr_max_capacity_percent(int full_mah, int design_mah)
     return pct < 1 ? 1 : pct > 100 ? 100 : pct;
 }
 
+int sheng_battmgr_family_is_wireless(uint32_t adapter_family)
+{
+    /* Stock V57AP AppleSmartBattery wireless family table: 0xe0024001..0xe0024008 excluding 0xe0024005. */
+    const uint32_t off = adapter_family - 0xe0024001u;
+    return off <= 7u && adapter_family != 0xe0024005u;
+}
+
 const char *sheng_battmgr_adapter_description(uint32_t adapter_family)
 {
+    if (sheng_battmgr_family_is_wireless(adapter_family)) return "wireless charger";
     switch (adapter_family) {
-    case 0xe000400bu: return "wireless charger";
     case 0xe000400au: return "pd charger";
     case 0xe0004004u:
     case 0xe0004009u: return "usb charger";
@@ -735,8 +742,9 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
         s->adapter_watts = HAS(BmPowerMax) && V(BmPowerMax) > 0 && (verified_pd || measured_watts <= 0)
             ? V(BmPowerMax) : measured_watts;
     } else if (wls_online) {
-        /* 50W Qi wireless (IDT P9418): clamp negative ADSP offline sentinel (-1000) to 0. */
-        s->adapter_family = 0xe000400bu;
+        /* 50W Qi wireless (IDT P9418): stock V57AP Qi/Inductive wireless family (0xe0024001),
+         * clamping negative ADSP offline sentinel (-1000) to 0. */
+        s->adapter_family = SHENG_BATTMGR_FAMILY_WIRELESS;
         s->adapter_mv = HAS(BmWlsVoltage) && V(BmWlsVoltage) > 0 ? V(BmWlsVoltage) / 1000 : 0;
         const int32_t raw_wls_ua = HAS(BmWlsMax) && V(BmWlsMax) > 0 ? V(BmWlsMax)
                                  : (HAS(BmWlsCurrent) && V(BmWlsCurrent) > 0 ? V(BmWlsCurrent) : 0);
@@ -901,4 +909,132 @@ int sheng_battmgr_should_notify_status(const ShengBatteryStatusKey *prev,
         return 1;
     }
     return 0;
+}
+
+uint32_t sheng_battmgr_slow_charging_reason(int external, int charging, int wireless,
+                                            uint32_t adapter_family, int adapter_watts, int adapter_ma,
+                                            uint32_t thermal_level, uint32_t jeita_tier,
+                                            int usb_hot, int wls_hot)
+{
+    if (!external || !charging) return 0u;
+    uint32_t reason = 0u;
+    if (!wireless && (adapter_family == 0xe0004000u ||
+                      (adapter_watts > 0 && adapter_watts <= 5) ||
+                      (adapter_ma > 0 && adapter_ma <= 500))) {
+        reason |= 0x1u; /* 500 mA USB SDP / low-power adapter */
+    }
+    if (thermal_level > 0u || jeita_tier > 0u || usb_hot || wls_hot) {
+        reason |= 0x2u; /* thermally limited */
+    }
+    return reason;
+}
+
+static void hr_reset_counters(ShengHardResetGuard *g)
+{
+    g->resets = 0u;
+    g->last_state = 0u;
+    g->blocked = 0u;
+    g->drop_counted = 0u;
+    g->last_mipps_ms = 0u;
+}
+
+static int hr_in_mipps_window(const ShengHardResetGuard *g, int in_mipps_exchange, uint64_t ts)
+{
+    return in_mipps_exchange ||
+           (g->last_mipps_ms != 0u && ts >= g->last_mipps_ms &&
+            ts - g->last_mipps_ms <= SHENG_HARD_RESET_MIPPS_WINDOW_MS);
+}
+
+static int hr_count_reset(ShengHardResetGuard *g, uint8_t auth_state)
+{
+    if (g->drop_counted) return 0;
+    g->drop_counted = 1u;
+    g->last_state = auth_state;
+    if (g->resets < 255u) g->resets++;
+    if (g->resets >= SHENG_HARD_RESET_TRIP_COUNT && !g->blocked) {
+        g->blocked = 1u;
+        return 1;
+    }
+    return 0;
+}
+
+void sheng_battmgr_hr_guard_init(ShengHardResetGuard *g)
+{
+    if (!g) return;
+    for (unsigned i = 0; i < sizeof *g; ++i) ((uint8_t *)g)[i] = 0;
+}
+
+void sheng_battmgr_hr_guard_note_mipps(ShengHardResetGuard *g, uint64_t now_ms)
+{
+    if (!g) return;
+    g->last_mipps_ms = now_ms ? now_ms : 1u;
+    if (g->ucsi_down_since_ms == 0u) g->drop_counted = 0u;
+}
+
+int sheng_battmgr_hr_guard_ucsi(ShengHardResetGuard *g, int ucsi_connected, uint32_t generation,
+                                int cable_known, uint32_t prev_generation,
+                                int in_mipps_exchange, uint8_t auth_state, uint64_t now_ms)
+{
+    if (!g) return 0;
+    const uint8_t conn = ucsi_connected ? 1u : 0u;
+    const uint64_t ts = now_ms ? now_ms : 1u;
+    int tripped = 0;
+    if (!conn) {
+        if (g->ucsi_down_since_ms == 0u) {
+            g->ucsi_down_since_ms = ts;
+            if (cable_known && g->ucsi_seen && g->last_ucsi_connected &&
+                hr_in_mipps_window(g, in_mipps_exchange, ts)) {
+                tripped = hr_count_reset(g, auth_state);
+            }
+        } else if (ts >= g->ucsi_down_since_ms &&
+                   ts - g->ucsi_down_since_ms >= SHENG_HARD_RESET_UNPLUG_MS) {
+            hr_reset_counters(g);
+        }
+    } else {
+        if (g->ucsi_down_since_ms != 0u) {
+            if (ts >= g->ucsi_down_since_ms &&
+                ts - g->ucsi_down_since_ms >= SHENG_HARD_RESET_UNPLUG_MS) {
+                hr_reset_counters(g);
+            }
+            g->ucsi_down_since_ms = 0u;
+            g->drop_counted = 0u;
+        } else if (cable_known && generation != prev_generation) {
+            if (hr_in_mipps_window(g, in_mipps_exchange, ts)) {
+                tripped = hr_count_reset(g, auth_state);
+            }
+        }
+    }
+    g->last_ucsi_connected = conn;
+    g->ucsi_seen = 1u;
+    return tripped;
+}
+
+int sheng_battmgr_hr_guard_usb_drop(ShengHardResetGuard *g, int ucsi_connected, int vbus_collapsed,
+                                    int cable_known, int usb_already_disconnected,
+                                    int in_mipps_exchange, uint8_t auth_state, uint64_t now_ms)
+{
+    if (!g) return 0;
+    const uint8_t conn = ucsi_connected ? 1u : 0u;
+    const uint64_t ts = now_ms ? now_ms : 1u;
+    if (!conn) {
+        if (g->ucsi_down_since_ms == 0u) {
+            g->ucsi_down_since_ms = ts;
+        } else if (ts >= g->ucsi_down_since_ms &&
+                   ts - g->ucsi_down_since_ms >= SHENG_HARD_RESET_UNPLUG_MS) {
+            hr_reset_counters(g);
+            g->last_ucsi_connected = 0u;
+            g->ucsi_seen = 1u;
+            return 0;
+        }
+    }
+    if (!usb_already_disconnected && vbus_collapsed && cable_known &&
+        hr_in_mipps_window(g, in_mipps_exchange, ts)) {
+        return hr_count_reset(g, auth_state);
+    }
+    return 0;
+}
+
+void sheng_battmgr_hr_guard_usb_online(ShengHardResetGuard *g)
+{
+    if (g) g->drop_counted = 0u;
 }

@@ -42,6 +42,7 @@ int qcom_cmd_db_find(const uint8_t *db, size_t bytes, const char *name, QcomRpmh
 
 int qcom_rpmh_level_index(const QcomRpmhResource *r, uint32_t level, uint32_t *index)
 {
+    if (!r || !index) return QcomRpmhArgument;
     if (!r->level_count) return QcomRpmhNoLevel;
     if (!level) {*index = 0; return QcomRpmhOk;}
     for (unsigned i = 0; i < r->level_count; ++i)
@@ -63,7 +64,7 @@ QcomRscLayout qcom_rsc_layout(uint32_t drv_id)
 unsigned qcom_rpmh_active_request(const QcomRscLayout *l, unsigned tcs, const uint32_t *addresses, const uint32_t *values, unsigned count,
                                   QcomRpmhWrite *w, unsigned capacity)
 {
-    if (!count || count > 4 || capacity < 3 * count + 6) return 0;
+    if (!l || !addresses || !values || !w || !count || count > QCOM_RPMH_ACTIVE_MAX_CMDS || capacity < 3u * count + 6u) return 0;
     const uint32_t base = l->tcs_stride * tcs;
     unsigned n = 0;
     /* The control register is cleared before the TCS is reprogrammed, then set to active mode and only after that triggered. */
@@ -75,7 +76,7 @@ unsigned qcom_rpmh_active_request(const QcomRscLayout *l, unsigned tcs, const ui
         w[n++] = (QcomRpmhWrite){cmd + l->cmd_addr, addresses[c]};
         w[n++] = (QcomRpmhWrite){cmd + l->cmd_data, values[c]};
     }
-    const uint32_t mask = (1u << count) - 1;
+    const uint32_t mask = (1u << count) - 1u;
     w[n++] = (QcomRpmhWrite){base + l->wait_for_cmpl, mask};
     w[n++] = (QcomRpmhWrite){base + l->cmd_enable, mask};
     w[n++] = (QcomRpmhWrite){base + l->control, CONTROL_ACTIVE_MODE};
@@ -83,9 +84,38 @@ unsigned qcom_rpmh_active_request(const QcomRscLayout *l, unsigned tcs, const ui
     return n;
 }
 
+unsigned qcom_rpmh_sleep_wake_request(const QcomRscLayout *l, unsigned tcs, const uint32_t *addresses, const uint32_t *values, unsigned count,
+                                      QcomRpmhWrite *w, unsigned capacity)
+{
+    if (!l || !w || count > QCOM_RPMH_SLEEP_WAKE_MAX_CMDS) return 0;
+    if (count && (!addresses || !values)) return 0;
+    const unsigned needed = count ? (3u * count + 4u) : 3u;
+    if (capacity < needed) return 0;
+    const uint32_t base = l->tcs_stride * tcs;
+    unsigned n = 0;
+    /* Keep control=0 (no CONTROL_ACTIVE_MODE / CONTROL_TRIGGER) and disable slots while programming so the
+     * hardware solver never observes a partial TCS on sleep entry/exit. */
+    w[n++] = (QcomRpmhWrite){base + l->control, 0};
+    w[n++] = (QcomRpmhWrite){base + l->cmd_enable, 0};
+    if (!count) {
+        w[n++] = (QcomRpmhWrite){base + l->wait_for_cmpl, 0};
+        return n;
+    }
+    for (unsigned c = 0; c < count; ++c) {
+        const uint32_t cmd = base + l->cmd_stride * c;
+        w[n++] = (QcomRpmhWrite){cmd + l->cmd_msgid, MSGID_WRITE_RESPONSE};
+        w[n++] = (QcomRpmhWrite){cmd + l->cmd_addr, addresses[c]};
+        w[n++] = (QcomRpmhWrite){cmd + l->cmd_data, values[c]};
+    }
+    const uint32_t mask = (1u << count) - 1u;
+    w[n++] = (QcomRpmhWrite){base + l->wait_for_cmpl, mask};
+    w[n++] = (QcomRpmhWrite){base + l->cmd_enable, mask};
+    return n;
+}
+
 unsigned qcom_rpmh_finish(const QcomRscLayout *l, unsigned tcs, QcomRpmhWrite *w, unsigned capacity)
 {
-    if (capacity < 3) return 0;
+    if (!l || !w || capacity < 3u) return 0;
     const uint32_t base = l->tcs_stride * tcs;
     w[0] = (QcomRpmhWrite){l->irq_clear, 1u << tcs};
     w[1] = (QcomRpmhWrite){base + l->control, 0};

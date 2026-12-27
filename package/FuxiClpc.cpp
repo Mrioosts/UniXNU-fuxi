@@ -3,14 +3,21 @@
 //
 // Bridges real Apple iOS 27 resource scheduling onto SM8550 hardware:
 //   1. Registers XNU sched_perfcontrol_register_callbacks(VERSION_8) to receive real-time
-//      per-CPU QoS class transitions (csw/state_update), CoreAnimation/UIKit/Audio WorkInterval
-//      frame-deadline notifications (work_interval_notify), scheduler runnable latencies
-//      (max_runnable_latency), and ThreadGroup lifecycle/flags events.
+//      per-CPU QoS class transitions and per-domain scheduling latencies (csw/state_update),
+//      CoreAnimation/UIKit/Audio WorkInterval frame-deadline notifications (work_interval_notify),
+//      and ThreadGroup lifecycle/flags events. Matches stock V57AP AppleT8150CLPC by leaving
+//      max_runnable_latency NULL (avoiding cross-cluster E->P latency pollution).
 //   2. Drives XNU Selective Forced Idle (sched_perfcontrol_sfi_*) under thermal pressure,
 //      Low Power Mode, and Game Mode.
-//   3. Publishes AppleCLPC + AppleCLPCUserClient matching the V57AP AppleT8150CLPC 10-selector
-//      ABI so powerexperienced (Low Power / HiP / Sustained / Contextual modes) and gamepolicyd
-//      (Game Mode / DPS) drive SM8550 CPU/GPU/Backlight/SFI policies directly.
+//   3. Publishes AppleCLPC (#clpc-version=3, LowPowerMode, ContextualPowerMode, setProperties for
+//      package_target_1s/package_target_100ms) + AppleCLPCUserClient matching the V57AP
+//      AppleT8150CLPC 10-selector ABI and privilege table [2, 1, 3, 0, 3, 4, 6, 3, 3, 7]:
+//      - sel 1: unrestricted ABI version (3)
+//      - sel 2 & sel 8: power/thermal budgets in mW (capping CPU/GPU ceilings, released on close)
+//      - sel 4: system modes 1..11 forwarding scalarInput[2..5] (Mode 2 = refcounted Game Mode,
+//               Mode 3 = Sustained dev/auto, Mode 7 allowlist, Mode 10/11 direct scIn[2])
+//      - sel 5: 32-byte config fingerprint
+//      - sel 9: global ContextualPowerMode
 //
 // Boot-arg kill switches (all default 1):
 //   clpc=0         disable the entire CLPC kernel bridge and AppleCLPC service
@@ -23,8 +30,13 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSCollectionIterator.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
 #include <kern/clock.h>
+#include <kern/task.h>
 #include <mach/kmod.h>
 #include <mach/mach_time.h>
 #include <machine/machine_routines.h>
@@ -44,6 +56,9 @@ void fuxi_clpc_apply_sfi(uint32_t thermal_level, int low_power_mode, int panel_o
 void fuxi_clpc_reset_sfi(void);
 uint32_t fuxi_clpc_game_mode_active(void);
 void fuxi_clpc_gpu_hint(FuxiClpcGpuHint *out);
+void fuxi_clpc_power_budget_limits(uint32_t *cpu_budget_mw_out,
+                                   uint32_t *gpu_budget_mw_out,
+                                   uint8_t *gpu_max_level_out);
 void fuxi_cpufreq_wake(void) __attribute__((weak_import));
 void fuxi_gpu_dcvs_wake(void) __attribute__((weak_import));
 void sheng_gpu_note_display_wait(void) __attribute__((weak_import));
@@ -54,9 +69,9 @@ void sheng_gpu_note_display_wait(void) __attribute__((weak_import));
 // [2] render WorkInterval overruns (finish > deadline)
 // [3] audio WorkInterval overruns
 // [4] AppleCLPCUserClient opens
-// [5] AppleCLPCUserClient mode/PID calls accepted
+// [5] AppleCLPCUserClient mode/budget/property calls accepted
 // [6] SFI policy updates applied
-// [7] active game-mode PID count
+// [7] active Mode 2 Game Mode claimant count
 volatile int32_t native_clpc_stats[8];
 }
 
@@ -65,21 +80,20 @@ namespace {
 struct alignas(64) CpuClpcSlot {
     volatile uint32_t cur_tier;
     volatile uint32_t win_max_tier;
-    volatile uint64_t win_max_lat_abs;
+    volatile uint64_t win_max_norm_lat_abs;
+    volatile uint64_t win_max_rt_lat_abs;
     volatile uint64_t csw_count;
 };
 
 CpuClpcSlot gCpu[FUXI_CLPC_CPUS];
 
-// Lock-free WorkInterval & latency telemetry shared between XNU callouts and CpuFreqProbe.
+// Lock-free WorkInterval telemetry shared between XNU callouts and CpuFreqProbe.
 volatile uint64_t gLastRenderWiAbs = 0;
 volatile uint64_t gLastRenderWiPressureAbs = 0;
 volatile uint64_t gLastAudioWiAbs = 0;
 volatile uint32_t gWiWinUtilPm = 0;
 volatile uint32_t gWiWinOverruns = 0;
 volatile uint32_t gAudioWinOverruns = 0;
-volatile uint64_t gMaxNormalLatAbs = 0;
-volatile uint64_t gMaxRtLatAbs = 0;
 volatile uint32_t gTgInits = 0;
 volatile uint32_t gTgDeinit = 0;
 volatile uint32_t gTgFlagsUpdates = 0;
@@ -93,22 +107,22 @@ bool gWiEnabled = true;
 // SFI applied state (only written by CpuFreqProbe's governor thread).
 FuxiClpcSfiPolicy gAppliedSfi = {0ull, 0ull, 0ull};
 
-// AppleCLPCUserClient protected mode/PID state.
+// AppleCLPC service instance & UserClient protected mode/budget state.
+// Lock order (if nested): gPowerApplyLock -> gUserLock.
+IOService *gClpcService = nullptr;
 IOLock *gUserLock = nullptr;
+IOLock *gPowerApplyLock = nullptr;
 FuxiClpcUserState gUserState;
 volatile uint32_t gGameModeActive = 0;
 volatile uint32_t gDpsActive = 0;
 volatile uint32_t gSustainedActive = 0;
 volatile uint32_t gContextualLpmActive = 0;
+volatile uint32_t gActiveCpuBudgetMw = 0;
+volatile uint32_t gActiveGpuBudgetMw = 0;
+volatile uint32_t gActivePkgBudgetMw = 0;
 
 static inline void atomicMaxU32(volatile uint32_t *dst, uint32_t val) {
     uint32_t cur = __atomic_load_n(dst, __ATOMIC_RELAXED);
-    while (val > cur && !__atomic_compare_exchange_n(dst, &cur, val, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-    }
-}
-
-static inline void atomicMaxU64(volatile uint64_t *dst, uint64_t val) {
-    uint64_t cur = __atomic_load_n(dst, __ATOMIC_RELAXED);
     while (val > cur && !__atomic_compare_exchange_n(dst, &cur, val, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
     }
 }
@@ -121,7 +135,7 @@ static inline uint32_t absToMicros(uint64_t absTicks) {
     return us > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(us);
 }
 
-// ---- XNU sched_perfcontrol callbacks (interrupts disabled for csw/state_update/tg/latency!) ----
+// ---- XNU sched_perfcontrol callbacks (interrupts disabled for csw/state_update/tg!) ----
 void clpcCsw(perfcontrol_event,
              uint32_t cpu_id,
              uint64_t,
@@ -132,15 +146,22 @@ void clpcCsw(perfcontrol_event,
              uint64_t *) {
     if (!oncore || cpu_id >= FUXI_CLPC_CPUS) return;
     CpuClpcSlot &slot = gCpu[cpu_id];
-    const uint32_t tier = fuxi_clpc_class_to_tier(static_cast<uint32_t>(oncore->perfctl_class));
+    const uint32_t pclass = static_cast<uint32_t>(oncore->perfctl_class);
+    const uint32_t tier = fuxi_clpc_class_to_tier(pclass);
     __atomic_store_n(&slot.cur_tier, tier, __ATOMIC_RELAXED);
     if (tier > __atomic_load_n(&slot.win_max_tier, __ATOMIC_RELAXED)) {
         __atomic_store_n(&slot.win_max_tier, tier, __ATOMIC_RELAXED);
     }
     if (tier >= FUXI_CLPC_TIER_NORMAL && oncore->scheduling_latency_at_same_basepri > 0) {
         const uint64_t lat = oncore->scheduling_latency_at_same_basepri;
-        if (lat > __atomic_load_n(&slot.win_max_lat_abs, __ATOMIC_RELAXED)) {
-            __atomic_store_n(&slot.win_max_lat_abs, lat, __ATOMIC_RELAXED);
+        if (pclass == FUXI_PCL_REALTIME) {
+            if (lat > __atomic_load_n(&slot.win_max_rt_lat_abs, __ATOMIC_RELAXED)) {
+                __atomic_store_n(&slot.win_max_rt_lat_abs, lat, __ATOMIC_RELAXED);
+            }
+        } else {
+            if (lat > __atomic_load_n(&slot.win_max_norm_lat_abs, __ATOMIC_RELAXED)) {
+                __atomic_store_n(&slot.win_max_norm_lat_abs, lat, __ATOMIC_RELAXED);
+            }
         }
     }
     slot.csw_count = slot.csw_count + 1ull;
@@ -159,13 +180,6 @@ void clpcStateUpdate(perfcontrol_event,
     if (tier > __atomic_load_n(&slot.win_max_tier, __ATOMIC_RELAXED)) {
         __atomic_store_n(&slot.win_max_tier, tier, __ATOMIC_RELAXED);
     }
-}
-
-void clpcMaxRunnableLatency(perfcontrol_max_runnable_latency_t latencies) {
-    if (!latencies) return;
-    // Indices follow XNU thread_urgency_t: 0 NONE, 1 BACKGROUND, 2 NORMAL, 3 REAL_TIME.
-    atomicMaxU64(&gMaxNormalLatAbs, latencies->max_scheduling_latencies[2]);
-    atomicMaxU64(&gMaxRtLatAbs, latencies->max_scheduling_latencies[3]);
 }
 
 void clpcWorkIntervalNotify(perfcontrol_state_t, perfcontrol_work_interval_t wi) {
@@ -213,10 +227,25 @@ void clpcThreadGroupFlagsUpdate(thread_group_data_t) {
 
 void syncUserStateAtomicsLocked() {
     __atomic_store_n(&gGameModeActive, gUserState.game_mode_count > 0u ? 1u : 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gDpsActive, gUserState.dps_count > 0u ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDpsActive, gUserState.modes[FUXI_CLPC_MODE_7] ? 1u : 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gSustainedActive, gUserState.modes[FUXI_CLPC_MODE_SUSTAINED] ? 1u : 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gContextualLpmActive, gUserState.contextual_global ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gActiveCpuBudgetMw, gUserState.active_cpu_budget_mw, __ATOMIC_RELEASE);
+    __atomic_store_n(&gActiveGpuBudgetMw, gUserState.active_gpu_budget_mw, __ATOMIC_RELEASE);
+    __atomic_store_n(&gActivePkgBudgetMw, gUserState.active_pkg_budget_mw, __ATOMIC_RELEASE);
     __atomic_store_n(&native_clpc_stats[7], static_cast<int32_t>(gUserState.game_mode_count), __ATOMIC_RELAXED);
+}
+
+// Serialize ShengPowerPolicy updates against concurrent sel 4 LPM/HiP transitions without calling
+// backlight/power callbacks under gUserLock.
+void applyPowerPolicyMode() {
+    if (!gPowerApplyLock || !gUserLock || !&sheng_power_policy_set_mode) return;
+    IOLockLock(gPowerApplyLock);
+    IOLockLock(gUserLock);
+    const uint32_t latestMode = fuxi_clpc_effective_power_mode(&gUserState);
+    IOLockUnlock(gUserLock);
+    sheng_power_policy_set_mode(latestMode, 0);
+    IOLockUnlock(gPowerApplyLock);
 }
 }  // namespace
 
@@ -226,25 +255,116 @@ class AppleCLPC : public IOService {
 public:
     bool publish() {
         setProperty("IOUserClientClass", "AppleCLPCUserClient");
+        setProperty("#clpc-version", static_cast<unsigned long long>(FUXI_CLPC_ABI_VERSION), 32);
+        setProperty("LowPowerMode", kOSBooleanFalse);
+        setProperty("ContextualPowerMode", kOSBooleanFalse);
         registerService();
         return true;
+    }
+
+    // Stock V57AP AppleCLPC::setProperties (0xfffffe00097e1508 -> 0x097eafa8):
+    // root-only dictionary supporting package_target_1s and package_target_100ms (mW).
+    IOReturn setProperties(OSObject *properties) override {
+        if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
+            return kIOReturnNotPrivileged;
+        }
+        OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
+        if (!dict) return kIOReturnBadArgument;
+        if (!gUserLock) return kIOReturnNotReady;
+
+        bool has1s = false;
+        bool has100ms = false;
+        uint64_t val1s = 0;
+        uint64_t val100ms = 0;
+        OSNumber *num1s = nullptr;
+        OSNumber *num100ms = nullptr;
+
+        OSCollectionIterator *iter = OSCollectionIterator::withCollection(dict);
+        if (!iter) return kIOReturnNoMemory;
+        IOReturn rc = kIOReturnSuccess;
+        while (OSObject *rawKey = iter->getNextObject()) {
+            const OSSymbol *key = OSDynamicCast(OSSymbol, rawKey);
+            if (!key) {
+                rc = kIOReturnBadArgument;
+                break;
+            }
+            const char *name = key->getCStringNoCopy();
+            OSObject *obj = dict->getObject(key);
+            if (!name || !obj) {
+                rc = kIOReturnBadArgument;
+                break;
+            }
+            if (strcmp(name, "package_target_1s") == 0) {
+                OSNumber *num = OSDynamicCast(OSNumber, obj);
+                if (!num || !fuxi_clpc_power_budget_mw_valid(num->unsigned64BitValue())) {
+                    rc = kIOReturnBadArgument;
+                    break;
+                }
+                has1s = true;
+                val1s = num->unsigned64BitValue();
+                num1s = num;
+            } else if (strcmp(name, "package_target_100ms") == 0) {
+                OSNumber *num = OSDynamicCast(OSNumber, obj);
+                if (!num || !fuxi_clpc_power_budget_mw_valid(num->unsigned64BitValue())) {
+                    rc = kIOReturnBadArgument;
+                    break;
+                }
+                has100ms = true;
+                val100ms = num->unsigned64BitValue();
+                num100ms = num;
+            } else {
+                rc = kIOReturnUnsupported;
+                break;
+            }
+        }
+        iter->release();
+        if (rc != kIOReturnSuccess) return rc;
+        if (!has1s && !has100ms) return kIOReturnSuccess;
+
+        IOLockLock(gUserLock);
+        if (has1s) (void)fuxi_clpc_user_set_package_target(&gUserState, 0, val1s);
+        if (has100ms) (void)fuxi_clpc_user_set_package_target(&gUserState, 1, val100ms);
+        syncUserStateAtomicsLocked();
+        __atomic_fetch_add(&native_clpc_stats[5], 1, __ATOMIC_RELAXED);
+        IOLockUnlock(gUserLock);
+
+        if (has1s && num1s) setProperty("package_target_1s", num1s);
+        if (has100ms && num100ms) setProperty("package_target_100ms", num100ms);
+        if (&fuxi_cpufreq_wake) fuxi_cpufreq_wake();
+        if (&fuxi_gpu_dcvs_wake) fuxi_gpu_dcvs_wake();
+        return kIOReturnSuccess;
     }
 };
 OSDefineMetaClassAndStructors(AppleCLPC, IOService)
 
 class AppleCLPCUserClient : public IOUserClient {
     OSDeclareDefaultStructors(AppleCLPCUserClient)
-    bool hasAnalysis = false;
-    bool hasPolicy = false;
-    bool hasReporting = false;
-    bool hasRoot = false;
-    bool hasSeeding = false;
+    FuxiClpcClientPrivs privs = {};
+    int clientSlot = -1;
 
     static bool checkEntitlement(task_t task, const char *key) {
+        if (!task || !key) return false;
         OSObject *ent = copyClientEntitlement(task, key);
-        const bool ok = (ent == kOSBooleanTrue);
+        OSBoolean *flag = OSDynamicCast(OSBoolean, ent);
+        const bool ok = flag && flag->isTrue();
         OSSafeReleaseNULL(ent);
         return ok;
+    }
+
+    void releaseClientSlot() {
+        if (!gUserLock) return;
+        int changed = 0;
+        IOLockLock(gUserLock);
+        if (clientSlot >= 0) {
+            changed = fuxi_clpc_user_client_release(&gUserState, clientSlot);
+            clientSlot = -1;
+            if (changed) syncUserStateAtomicsLocked();
+        }
+        IOLockUnlock(gUserLock);
+        if (changed) {
+            if (&fuxi_cpufreq_wake) fuxi_cpufreq_wake();
+            if (&fuxi_gpu_dcvs_wake) fuxi_gpu_dcvs_wake();
+        }
     }
 
     static IOReturn sUnsupported(OSObject *, void *, IOExternalMethodArguments *) {
@@ -252,53 +372,78 @@ class AppleCLPCUserClient : public IOUserClient {
     }
 
     static IOReturn sVersion(OSObject *, void *, IOExternalMethodArguments *args) {
+        if (!args || args->scalarOutputCount < 1u) return kIOReturnBadArgument;
         args->scalarOutput[0] = FUXI_CLPC_ABI_VERSION;
         return kIOReturnSuccess;
     }
 
-    static IOReturn sNoopSuccess(OSObject *, void *, IOExternalMethodArguments *args) {
-        args->scalarOutput[0] = 0;
+    static IOReturn sConfigHash(OSObject *, void *, IOExternalMethodArguments *args) {
+        if (!args || args->scalarOutputCount < 4u) return kIOReturnBadArgument;
+        // Stock V57AP AppleT8150CLPC 32-byte config fingerprint (0xfffffe00077a7a92).
+        args->scalarOutput[0] = 0xefed8b7f1de6f953ULL;
+        args->scalarOutput[1] = 0x6c466f5efdcf6631ULL;
+        args->scalarOutput[2] = 0x0e000ff83e94e41cULL;
+        args->scalarOutput[3] = 0x49185a7b077aeb3aULL;
         return kIOReturnSuccess;
     }
 
-    static IOReturn sPidPolicy(OSObject *, void *ref, IOExternalMethodArguments *args) {
+    static IOReturn sPowerBudget(OSObject *target, void *ref, IOExternalMethodArguments *args) {
+        AppleCLPCUserClient *client = static_cast<AppleCLPCUserClient *>(target);
         const int isSel8 = static_cast<int>(reinterpret_cast<uintptr_t>(ref));
-        if (!gUserLock) return kIOReturnNotReady;
+        if (!gUserLock || !client || !args) return kIOReturnNotReady;
         IOLockLock(gUserLock);
-        const int rc = fuxi_clpc_user_handle_pid_policy(
-            &gUserState, isSel8, args->scalarInput[0], args->scalarInput[1], args->scalarInput[2]);
+        const int rc = fuxi_clpc_user_handle_power_budget(
+            &gUserState, client->clientSlot, isSel8,
+            args->scalarInput[0], args->scalarInput[1], args->scalarInput[2]);
         if (rc == 0) {
             syncUserStateAtomicsLocked();
             __atomic_fetch_add(&native_clpc_stats[5], 1, __ATOMIC_RELAXED);
         }
         IOLockUnlock(gUserLock);
-        if (rc == 0) {
-            if (&fuxi_cpufreq_wake) fuxi_cpufreq_wake();
-            if (&fuxi_gpu_dcvs_wake) fuxi_gpu_dcvs_wake();
-        }
-        return rc == 0 ? kIOReturnSuccess : kIOReturnBadArgument;
+        if (rc == -2) return kIOReturnUnsupported;
+        if (rc != 0) return kIOReturnBadArgument;
+        if (&fuxi_cpufreq_wake) fuxi_cpufreq_wake();
+        if (&fuxi_gpu_dcvs_wake) fuxi_gpu_dcvs_wake();
+        return kIOReturnSuccess;
     }
 
-    static IOReturn sSystemMode(OSObject *, void *, IOExternalMethodArguments *args) {
-        if (!gUserLock) return kIOReturnNotReady;
+    static IOReturn sSystemMode(OSObject *target, void *, IOExternalMethodArguments *args) {
+        AppleCLPCUserClient *client = static_cast<AppleCLPCUserClient *>(target);
+        if (!gUserLock || !client || !args) return kIOReturnNotReady;
+        const uint64_t aux[4] = {
+            args->scalarInput[2],
+            args->scalarInput[3],
+            args->scalarInput[4],
+            args->scalarInput[5],
+        };
         uint64_t outVal = 0;
-        uint32_t nextPowerMode = FUXI_CLPC_PM_AUTO;
         bool updatePowerPolicy = false;
+        bool updateLpmProp = false;
+        bool lpmVal = false;
+        bool notifyCpu = false;
         bool notifyGpu = false;
         IOLockLock(gUserLock);
-        const int rc = fuxi_clpc_user_handle_mode(
-            &gUserState, args->scalarInput[0], args->scalarInput[1], &outVal);
+        const int rc = fuxi_clpc_user_handle_mode_ex(
+            &gUserState, client->clientSlot, args->scalarInput[0], args->scalarInput[1], aux, &outVal);
         if (rc == 0) {
             syncUserStateAtomicsLocked();
             __atomic_fetch_add(&native_clpc_stats[5], 1, __ATOMIC_RELAXED);
             if ((args->scalarInput[1] & 1ull) == 0ull) {
-                if (args->scalarInput[0] == FUXI_CLPC_MODE_LOW_POWER ||
-                    args->scalarInput[0] == FUXI_CLPC_MODE_HIGH_POWER) {
-                    nextPowerMode = fuxi_clpc_effective_power_mode(&gUserState);
+                const uint64_t mode = args->scalarInput[0];
+                if (mode == FUXI_CLPC_MODE_LOW_POWER || mode == FUXI_CLPC_MODE_HIGH_POWER) {
                     updatePowerPolicy = true;
+                    notifyCpu = true;
                     notifyGpu = true;
-                } else if (args->scalarInput[0] == FUXI_CLPC_MODE_SUSTAINED) {
+                    if (mode == FUXI_CLPC_MODE_LOW_POWER) {
+                        updateLpmProp = true;
+                        lpmVal = (gUserState.modes[FUXI_CLPC_MODE_LOW_POWER] != 0u);
+                    }
+                } else if (mode == FUXI_CLPC_MODE_GAME_MODE || mode == FUXI_CLPC_MODE_SUSTAINED) {
+                    notifyCpu = true;
                     notifyGpu = true;
+                } else if (mode == FUXI_CLPC_MODE_7 || mode == FUXI_CLPC_MODE_ASSISTANT ||
+                           mode == FUXI_CLPC_MODE_LPM_SUBTIER) {
+                    notifyCpu = true;
                 }
             }
         }
@@ -306,16 +451,19 @@ class AppleCLPCUserClient : public IOUserClient {
         if (rc == -2) return kIOReturnUnsupported;
         if (rc != 0) return kIOReturnBadArgument;
         args->scalarOutput[0] = outVal;
-        if (updatePowerPolicy) {
-            if (&sheng_power_policy_set_mode) sheng_power_policy_set_mode(nextPowerMode, 0);
-            if (&fuxi_cpufreq_wake) fuxi_cpufreq_wake();
+        if (updateLpmProp) {
+            if (IOService *svc = __atomic_load_n(&gClpcService, __ATOMIC_ACQUIRE)) {
+                svc->setProperty("LowPowerMode", lpmVal ? kOSBooleanTrue : kOSBooleanFalse);
+            }
         }
+        if (updatePowerPolicy) applyPowerPolicyMode();
+        if (notifyCpu && &fuxi_cpufreq_wake) fuxi_cpufreq_wake();
         if (notifyGpu && &fuxi_gpu_dcvs_wake) fuxi_gpu_dcvs_wake();
         return kIOReturnSuccess;
     }
 
     static IOReturn sContextualMode(OSObject *, void *, IOExternalMethodArguments *args) {
-        if (!gUserLock) return kIOReturnNotReady;
+        if (!gUserLock || !args) return kIOReturnNotReady;
         uint64_t outVal = 0;
         const bool isSet = ((args->scalarInput[1] & 1ull) == 0ull);
         IOLockLock(gUserLock);
@@ -329,6 +477,9 @@ class AppleCLPCUserClient : public IOUserClient {
         if (rc != 0) return kIOReturnUnsupported;
         args->scalarOutput[0] = outVal;
         if (isSet) {
+            if (IOService *svc = __atomic_load_n(&gClpcService, __ATOMIC_ACQUIRE)) {
+                svc->setProperty("ContextualPowerMode", outVal ? kOSBooleanTrue : kOSBooleanFalse);
+            }
             if (&fuxi_cpufreq_wake) fuxi_cpufreq_wake();
             if (&fuxi_gpu_dcvs_wake) fuxi_gpu_dcvs_wake();
         }
@@ -338,73 +489,59 @@ class AppleCLPCUserClient : public IOUserClient {
 public:
     bool initWithTask(task_t task, void *security, UInt32 type) override {
         if (!IOUserClient::initWithTask(task, security, type)) return false;
-        hasAnalysis = checkEntitlement(task, "com.apple.private.clpc.analysis");
-        hasPolicy = checkEntitlement(task, "com.apple.private.clpc.policy");
-        hasReporting = checkEntitlement(task, "com.apple.private.clpc.reporting");
-        hasSeeding = checkEntitlement(task, "com.apple.private.clpc.seeding");
-        hasRoot = (clientHasPrivilege(security, kIOClientPrivilegeAdministrator) == kIOReturnSuccess);
+        privs.has_analysis = checkEntitlement(task, "com.apple.private.clpc.analysis") ? 1u : 0u;
+        privs.has_policy = checkEntitlement(task, "com.apple.private.clpc.policy") ? 1u : 0u;
+        privs.has_reporting = checkEntitlement(task, "com.apple.private.clpc.reporting") ? 1u : 0u;
+        privs.has_seeding = checkEntitlement(task, "com.apple.private.clpc.seeding") ? 1u : 0u;
+        privs.has_root = (clientHasPrivilege(security, kIOClientPrivilegeAdministrator) == kIOReturnSuccess) ? 1u : 0u;
+        clientSlot = -1;
         return true;
     }
 
     bool start(IOService *provider) override {
         if (!OSDynamicCast(AppleCLPC, provider) || !IOUserClient::start(provider)) return false;
         setProperty(kIOUserClientDefaultLockingKey, kOSBooleanTrue);
+        if (gUserLock) {
+            IOLockLock(gUserLock);
+            clientSlot = fuxi_clpc_user_client_alloc(&gUserState);
+            IOLockUnlock(gUserLock);
+        }
         __atomic_fetch_add(&native_clpc_stats[4], 1, __ATOMIC_RELAXED);
         return true;
     }
 
+    void stop(IOService *provider) override {
+        releaseClientSlot();
+        IOUserClient::stop(provider);
+    }
+
     IOReturn clientClose() override {
+        releaseClientSlot();
         terminate();
         return kIOReturnSuccess;
     }
 
-    // Exact V57AP AppleT8150CLPC 10-selector dispatch table and privilege checks.
+    // Exact V57AP AppleT8150CLPC 10-selector dispatch table and privilege checks
+    // (0xfffffe00077a7a88 -> [2, 1, 3, 0, 3, 4, 6, 3, 3, 7]).
     IOReturn externalMethod(uint32_t selector,
                             IOExternalMethodArguments *args,
                             IOExternalMethodDispatch *,
                             OSObject *,
                             void *) override {
-        static const IOExternalMethodDispatch kMethods[10] = {
+        static const IOExternalMethodDispatch kMethods[FUXI_CLPC_SELECTORS] = {
             {&AppleCLPCUserClient::sUnsupported,    0, kIOUCVariableStructureSize, 0, kIOUCVariableStructureSize},
             {&AppleCLPCUserClient::sVersion,        0, 0, 1, 0},
-            {&AppleCLPCUserClient::sPidPolicy,      3, 0, 0, 0},
-            {&AppleCLPCUserClient::sNoopSuccess,    3, 0, 1, 0},
+            {&AppleCLPCUserClient::sPowerBudget,    3, 0, 0, 0},
+            {&AppleCLPCUserClient::sUnsupported,    3, 0, 1, 0},
             {&AppleCLPCUserClient::sSystemMode,     6, 0, 1, 0},
-            {&AppleCLPCUserClient::sUnsupported,    0, 0, 4, 0},
+            {&AppleCLPCUserClient::sConfigHash,     0, 0, 4, 0},
             {&AppleCLPCUserClient::sUnsupported,    0, 0, 0, kIOUCVariableStructureSize},
             {&AppleCLPCUserClient::sUnsupported,    0, 0, 0, kIOUCVariableStructureSize},
-            {&AppleCLPCUserClient::sPidPolicy,      3, 0, 0, 0},
+            {&AppleCLPCUserClient::sPowerBudget,    3, 0, 0, 0},
             {&AppleCLPCUserClient::sContextualMode, 6, 0, 1, 0},
         };
-        if (selector >= 10u) return kIOReturnUnsupported;
-        bool allowed = false;
-        switch (selector) {
-        case 0:
-        case 6:
-            allowed = hasReporting;
-            break;
-        case 1:
-            allowed = hasAnalysis || hasPolicy || hasReporting;
-            break;
-        case 2:
-        case 4:
-        case 7:
-        case 8:
-            allowed = hasRoot && hasPolicy;
-            break;
-        case 3:
-            allowed = true;
-            break;
-        case 5:
-            allowed = hasRoot && hasSeeding;
-            break;
-        case 9:
-            allowed = hasPolicy;
-            break;
-        default:
-            break;
-        }
-        if (!allowed) return kIOReturnNotPrivileged;
+        if (selector >= FUXI_CLPC_SELECTORS) return kIOReturnUnsupported;
+        if (!fuxi_clpc_selector_allowed(selector, &privs)) return kIOReturnNotPrivileged;
         void *ref = (selector == 8u) ? reinterpret_cast<void *>(1) : nullptr;
         return IOUserClient::externalMethod(
             selector, args, const_cast<IOExternalMethodDispatch *>(&kMethods[selector]), this, ref);
@@ -425,7 +562,8 @@ extern "C" void fuxi_clpc_consume_window(FuxiClpcWindowHint *out) {
     out->sustained_mode = __atomic_load_n(&gSustainedActive, __ATOMIC_ACQUIRE) ? 1u : 0u;
     out->contextual_lpm = __atomic_load_n(&gContextualLpmActive, __ATOMIC_ACQUIRE) ? 1u : 0u;
 
-    uint64_t cswLatAbs = 0;
+    uint64_t domNormLatAbs[FUXI_CLPC_DOMAINS] = {0ull, 0ull, 0ull};
+    uint64_t domRtLatAbs[FUXI_CLPC_DOMAINS] = {0ull, 0ull, 0ull};
     for (unsigned c = 0; c < FUXI_CLPC_CPUS; ++c) {
         const uint32_t cur = __atomic_load_n(&gCpu[c].cur_tier, __ATOMIC_RELAXED);
         const uint32_t win = __atomic_exchange_n(&gCpu[c].win_max_tier, cur, __ATOMIC_ACQ_REL);
@@ -433,9 +571,29 @@ extern "C" void fuxi_clpc_consume_window(FuxiClpcWindowHint *out) {
         const unsigned d = fuxi_clpc_cpu_to_domain(c);
         if (eff > out->dom_tier[d]) out->dom_tier[d] = static_cast<uint8_t>(eff);
 
-        const uint64_t lat = __atomic_exchange_n(&gCpu[c].win_max_lat_abs, 0ull, __ATOMIC_RELAXED);
-        if (lat > cswLatAbs) cswLatAbs = lat;
+        const uint64_t nlat = __atomic_exchange_n(&gCpu[c].win_max_norm_lat_abs, 0ull, __ATOMIC_RELAXED);
+        if (nlat > domNormLatAbs[d]) domNormLatAbs[d] = nlat;
+        const uint64_t rlat = __atomic_exchange_n(&gCpu[c].win_max_rt_lat_abs, 0ull, __ATOMIC_RELAXED);
+        if (rlat > domRtLatAbs[d]) domRtLatAbs[d] = rlat;
     }
+
+    out->dom_lat_valid = 1u;
+    uint32_t maxPnormUs = 0u;
+    uint32_t maxPrtUs = 0u;
+    for (unsigned d = 0; d < FUXI_CLPC_DOMAINS; ++d) {
+        out->dom_normal_lat_us[d] = absToMicros(domNormLatAbs[d]);
+        out->dom_rt_lat_us[d] = absToMicros(domRtLatAbs[d]);
+        if (d > 0u) {
+            if (out->dom_normal_lat_us[d] > maxPnormUs) maxPnormUs = out->dom_normal_lat_us[d];
+            if (out->dom_rt_lat_us[d] > maxPrtUs) maxPrtUs = out->dom_rt_lat_us[d];
+        }
+    }
+    out->normal_lat_us = maxPnormUs;
+    out->rt_lat_us = maxPrtUs;
+
+    out->cpu_budget_mw = __atomic_load_n(&gActiveCpuBudgetMw, __ATOMIC_ACQUIRE);
+    out->gpu_budget_mw = __atomic_load_n(&gActiveGpuBudgetMw, __ATOMIC_ACQUIRE);
+    out->pkg_budget_mw = __atomic_load_n(&gActivePkgBudgetMw, __ATOMIC_ACQUIRE);
 
     const uint64_t now = mach_absolute_time();
     const uint64_t lastRender = __atomic_load_n(&gLastRenderWiAbs, __ATOMIC_ACQUIRE);
@@ -446,11 +604,6 @@ extern "C" void fuxi_clpc_consume_window(FuxiClpcWindowHint *out) {
     out->wi_util_pm = __atomic_exchange_n(&gWiWinUtilPm, 0u, __ATOMIC_ACQ_REL);
     out->wi_overruns = __atomic_exchange_n(&gWiWinOverruns, 0u, __ATOMIC_ACQ_REL);
     out->audio_overruns = __atomic_exchange_n(&gAudioWinOverruns, 0u, __ATOMIC_ACQ_REL);
-
-    const uint64_t normLatAbs = __atomic_exchange_n(&gMaxNormalLatAbs, 0ull, __ATOMIC_ACQ_REL);
-    const uint64_t rtLatAbs = __atomic_exchange_n(&gMaxRtLatAbs, 0ull, __ATOMIC_ACQ_REL);
-    out->normal_lat_us = absToMicros(normLatAbs > cswLatAbs ? normLatAbs : cswLatAbs);
-    out->rt_lat_us = absToMicros(rtLatAbs);
 }
 
 extern "C" void fuxi_clpc_apply_sfi(uint32_t thermal_level, int low_power_mode, int panel_off, int sched_ready) {
@@ -498,6 +651,9 @@ extern "C" void fuxi_clpc_gpu_hint(FuxiClpcGpuHint *out) {
     out->sustained_mode = __atomic_load_n(&gSustainedActive, __ATOMIC_ACQUIRE) ? 1u : 0u;
     out->contextual_lpm = __atomic_load_n(&gContextualLpmActive, __ATOMIC_ACQUIRE) ? 1u : 0u;
     out->dps_active = __atomic_load_n(&gDpsActive, __ATOMIC_ACQUIRE) ? 1u : 0u;
+    const uint32_t gpuMw = __atomic_load_n(&gActiveGpuBudgetMw, __ATOMIC_ACQUIRE);
+    out->gpu_budget_mw = gpuMw;
+    out->gpu_budget_max_level = fuxi_clpc_power_budget_gpu_max_level(gpuMw);
     if (gPerfControlActive && gWiEnabled) {
         const uint64_t now = mach_absolute_time();
         const uint64_t lastPress = __atomic_load_n(&gLastRenderWiPressureAbs, __ATOMIC_ACQUIRE);
@@ -505,6 +661,16 @@ extern "C" void fuxi_clpc_gpu_hint(FuxiClpcGpuHint *out) {
             out->wi_deadline_pressure = 1u;
         }
     }
+}
+
+extern "C" void fuxi_clpc_power_budget_limits(uint32_t *cpu_budget_mw_out,
+                                              uint32_t *gpu_budget_mw_out,
+                                              uint8_t *gpu_max_level_out) {
+    const uint32_t cpuMw = __atomic_load_n(&gActiveCpuBudgetMw, __ATOMIC_ACQUIRE);
+    const uint32_t gpuMw = __atomic_load_n(&gActiveGpuBudgetMw, __ATOMIC_ACQUIRE);
+    if (cpu_budget_mw_out) *cpu_budget_mw_out = cpuMw;
+    if (gpu_budget_mw_out) *gpu_budget_mw_out = gpuMw;
+    if (gpu_max_level_out) *gpu_max_level_out = fuxi_clpc_power_budget_gpu_max_level(gpuMw);
 }
 
 extern "C" void fuxi_clpc_probe(void) {
@@ -522,22 +688,26 @@ extern "C" void fuxi_clpc_probe(void) {
     nanoseconds_to_absolutetime(120000000ull, &gWiActiveHorizonAbs);
     fuxi_clpc_user_init(&gUserState);
     for (unsigned c = 0; c < FUXI_CLPC_CPUS; ++c) {
-        gCpu[c].cur_tier = FUXI_CLPC_TIER_NORMAL;
-        gCpu[c].win_max_tier = FUXI_CLPC_TIER_NORMAL;
-        gCpu[c].win_max_lat_abs = 0;
+        gCpu[c].cur_tier = FUXI_CLPC_INIT_TIER;
+        gCpu[c].win_max_tier = FUXI_CLPC_INIT_TIER;
+        gCpu[c].win_max_norm_lat_abs = 0;
+        gCpu[c].win_max_rt_lat_abs = 0;
         gCpu[c].csw_count = 0;
     }
 
     gUserLock = IOLockAlloc();
-    if (!gUserLock) {
+    gPowerApplyLock = IOLockAlloc();
+    if (!gUserLock || !gPowerApplyLock) {
+        if (gUserLock) { IOLockFree(gUserLock); gUserLock = nullptr; }
+        if (gPowerApplyLock) { IOLockFree(gPowerApplyLock); gPowerApplyLock = nullptr; }
         native_clpc_stats[0] = -2;
         return;
     }
 
     // 1. Register native XNU sched_perfcontrol callbacks (VERSION_8, zero per-thread state).
+    //    Matches V57AP AppleT8150CLPC (0xfffffe0008202598): max_runnable_latency is NULL.
     struct sched_perfcontrol_callbacks cbs = {};
     cbs.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_8;
-    cbs.max_runnable_latency = clpcMaxRunnableLatency;
     cbs.work_interval_notify = clpcWorkIntervalNotify;
     cbs.thread_group_init = clpcThreadGroupInit;
     cbs.thread_group_deinit = clpcThreadGroupDeinit;
@@ -586,6 +756,7 @@ extern "C" void fuxi_clpc_probe(void) {
         native_clpc_stats[0] = -4;
         return;
     }
+    __atomic_store_n(&gClpcService, svc, __ATOMIC_RELEASE);
     svc->release();
     native_clpc_stats[0] = 2;
     IOLog("[fuxi-clpc] registered XNU perfcontrol v8 + AppleCLPCv3 (sfi=%u bg_cap=%u wi=%u)\n",

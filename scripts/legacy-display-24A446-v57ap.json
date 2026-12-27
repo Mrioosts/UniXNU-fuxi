@@ -1539,7 +1539,8 @@
   "collectCompletionReports": 358,
   "applyStateRequest": 375,
   "create_default_fb_surface": 316,
-  "cancelSwapsAfterTimeout": 366
+  "cancelSwapsAfterTimeout": 366,
+  "protectionBits": 263
  },
  "leaves": [
   214,
@@ -2054,7 +2055,7 @@
    "opaque262_183416",
    "Ev"
   ],
-  "opaque263": [
+  "protectionBits": [
    "opaque263_161875",
    "Ev"
   ],

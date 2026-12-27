@@ -19,6 +19,7 @@
 #include "WifiPcieTables.h"
 #include <string.h>
 #include "QcomRpmh.h"
+#include "AppsSmmuLock.h"
 #include "BootResetCore.h"
 #include "MhiBoot.h"
 #include "nw_abi.h"
@@ -305,6 +306,65 @@ struct Rail {const char *name; uint32_t millivolts; uint32_t ppid;};
 constexpr Rail kRails[] = {{"smpg5", 850, 0x6a7}, {"ldob15", 1800, 0}, {"smpg2", 850, 0x69e}, {"smpe4", 950, 0x4a4}, {"smpg4", 1300, 0x6a4}, {"smpg6", 1860, 0x6aa}};
 constexpr uint64_t kRscDrv = 0x17a20000, kRscTcs = 0xd00, kCmdDb = 0x81c60000, kCmdDbSize = 0x20000;
 
+// Cached WCN7850 PCIe NoC (SN7) BCM resource for releasing the 2 GB/s vote across system sleep.
+struct Sn7State {
+    Window rsc;
+    QcomRscLayout layout;
+    volatile uint32_t addr;
+    volatile uint32_t activeCmd;
+    bool sleeping;
+} gSn7;
+
+bool sendSn7Tcs2Locked(uint32_t addr, uint32_t cmd) {
+    if (!addr) return false;
+    if (!gSn7.rsc.va) {
+        if (!mapWindow(gSn7.rsc, kRscDrv, 0x10000)) return false;
+        gSn7.layout = qcom_rsc_layout(gSn7.rsc.va[0]);
+    }
+    volatile uint32_t *r = gSn7.rsc.va;
+    constexpr unsigned kSharedTcs = 2u;
+    const uint32_t tcsBit = 1u << kSharedTcs;
+    const uint32_t irqEn = r[kRscTcs / 4u];
+    if (irqEn & tcsBit) {
+        r[kRscTcs / 4u] = irqEn & ~tcsBit;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    const uint32_t statusOff = (kRscTcs + qcom_rpmh_tcs_status_offset(&gSn7.layout, kSharedTcs)) / 4u;
+    bool idle = false;
+    for (unsigned us = 0; us < 10000u; us += 10u) {
+        if (qcom_rpmh_tcs_idle(r[statusOff])) { idle = true; break; }
+        IODelay(10);
+    }
+    if (!idle && !qcom_rpmh_tcs_idle(r[statusOff])) return false;
+
+    QcomRpmhWrite writes[16];
+    const unsigned n = qcom_rpmh_active_request(&gSn7.layout, kSharedTcs, &addr, &cmd, 1u, writes, 16u);
+    if (!n) return false;
+    for (unsigned i = 0; i < n; ++i) {
+        r[(kRscTcs + writes[i].offset) / 4u] = writes[i].value;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    IODelay(10);
+
+    const uint32_t irqStatOff = (kRscTcs + gSn7.layout.irq_status) / 4u;
+    const uint32_t cmdStatOff = (kRscTcs + qcom_rpmh_cmd_status_offset(&gSn7.layout, kSharedTcs, 0u)) / 4u;
+    bool done = false;
+    for (unsigned ms = 0; ms < 50u; ++ms) {
+        if ((r[irqStatOff] & tcsBit) != 0u ||
+            (qcom_rpmh_tcs_idle(r[statusOff]) && (r[cmdStatOff] & QCOM_RPMH_CMD_STATUS_COMPL) != 0u)) {
+            done = true;
+            break;
+        }
+        IOSleep(1);
+    }
+    const unsigned m = qcom_rpmh_finish(&gSn7.layout, kSharedTcs, writes, 16u);
+    for (unsigned i = 0; i < m; ++i) {
+        r[(kRscTcs + writes[i].offset) / 4u] = writes[i].value;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    return done;
+}
+
 // [20] bit i: rail i found in the command database and voted | 1 << (8 + i) request done; [21] RSC id | TCS << 24 (negative stage on failure)
 int powerRails(bool shared, bool pcie, bool on = true) {
     // A copy of the command database, held only while the rails are voted (a static copy would sit in the kernel's __DATA).
@@ -377,7 +437,10 @@ int powerRails(bool shared, bool pcie, bool on = true) {
                 const uint64_t x = (scaled * 1000 + unit - 1) / unit;
                 vote = x < 1 ? 1 : x > 0x3fff ? 0x3fff : (uint32_t)x;
             }
-            send(bcm.address, 1u << 30 | 1u << 29 | vote << 14 | vote);
+            const uint32_t sn7Cmd = 1u << 30 | 1u << 29 | vote << 14 | vote;
+            send(bcm.address, sn7Cmd);
+            __atomic_store_n(&gSn7.addr, bcm.address, __ATOMIC_RELEASE);
+            __atomic_store_n(&gSn7.activeCmd, sn7Cmd, __ATOMIC_RELEASE);
             native_wifi_pon[9] = vote | (bcm.level_count << 16) | 0x80000000u;
         } else native_wifi_pon[9] = 0x40000000u;
     }
@@ -434,6 +497,20 @@ extern "C" int sheng_wcn_power_put(unsigned radio) {
 extern "C" unsigned sheng_wcn_power_owners(void) {
     IOLock *lock = wcnLock(); if (!lock) return 0;
     IOLockLock(lock); unsigned owners = gWcnOwners; IOLockUnlock(lock); return owners;
+}
+extern "C" void fuxi_wifi_sn7_sleep(int sleeping) {
+    const uint32_t addr = __atomic_load_n(&gSn7.addr, __ATOMIC_ACQUIRE);
+    const uint32_t activeCmd = __atomic_load_n(&gSn7.activeCmd, __ATOMIC_ACQUIRE);
+    if (!addr || !activeCmd) return;
+    AppsSmmuLock guard;
+    if (!guard.ready()) return;
+    const bool wantSleep = (sleeping != 0);
+    if (gSn7.sleeping == wantSleep) return;
+    // BCM zero vote: commit=1 (bit 30), valid=0 (bit 29 = 0), vote_x=0, vote_y=0 -> 0x40000000u.
+    const uint32_t cmd = wantSleep ? (1u << 30) : activeCmd;
+    if (sendSn7Tcs2Locked(addr, cmd)) {
+        gSn7.sleeping = wantSleep;
+    }
 }
 
 // The MEM window of pcie@1c00000: CPU and PCI addresses are the same, 0x60300000 for 0x3d00000 bytes (sm8550.dtsi ranges).

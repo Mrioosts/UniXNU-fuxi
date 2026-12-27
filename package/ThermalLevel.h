@@ -35,10 +35,13 @@
 #endif
 #endif
 
-/* The service's selectors and sizes. */
+/* The service's selectors and sizes (aligned to V57AP 24A446 AppleSMCSensorDispatcherUserClient::_methods 0..6). */
 enum {
     THERMAL_LEVEL_SEL_COUNT = 0, THERMAL_LEVEL_SEL_KEYS = 1, THERMAL_LEVEL_SEL_VALUES = 2, THERMAL_LEVEL_SEL_WRITE = 3,
-    THERMAL_LEVEL_SELECTORS = 4,                /* answered here; Apple's 4 to 6 read SMC keys this board does not have */
+    THERMAL_LEVEL_SEL_MAGNET = 4,               /* getMagnetKey -> 'MGNT' (1 scalar out) */
+    THERMAL_LEVEL_SEL_POWER_PAUSE = 5,          /* getPowerPauseKey -> 'NFCP' (1 scalar out) */
+    THERMAL_LEVEL_SEL_NFC_STATE = 6,            /* getNfcStateKey -> 'NFCS' (1 scalar out) */
+    THERMAL_LEVEL_SELECTORS = 7,                /* full V57AP 7-selector table (0..6) */
     THERMAL_LEVEL_SLOTS = 15,
     THERMAL_LEVEL_ARRAY_BYTES = 4 * THERMAL_LEVEL_SLOTS,
     THERMAL_LEVEL_WRITE_BYTES = 88,             /* one count byte, then at 8 up to five pairs of a key code and a value, 8 bytes each */
@@ -46,6 +49,9 @@ enum {
     THERMAL_LEVEL_KEYS = 1                      /* the keys this service has */
 };
 #define THERMAL_LEVEL_KEY_MTPL 0x6d54504cu      /* 'mTPL' */
+#define THERMAL_LEVEL_KEY_MGNT 0x4d474e54u      /* 'MGNT' */
+#define THERMAL_LEVEL_KEY_NFCP 0x4e464350u      /* 'NFCP' */
+#define THERMAL_LEVEL_KEY_NFCS 0x4e464353u      /* 'NFCS' */
 #define THERMAL_LEVEL_ENTITLEMENT "com.apple.private.smcsensor.user-access"
 
 /* OSThermalPressureLevel of macOS (libkern/OSThermalNotification.h). */
@@ -139,6 +145,20 @@ static inline void thermal_level_fill_values(uint32_t out[THERMAL_LEVEL_SLOTS], 
 {
     for (unsigned i = 0; i < THERMAL_LEVEL_SLOTS; ++i) out[i] = 0;
     out[0] = level;
+}
+/* Scalar response for V57AP selectors 4..6 ('MGNT', 'NFCP', 'NFCS'): returns 1 with key/default 0 when handled, 0 otherwise. */
+static inline int thermal_level_scalar_key(uint32_t selector, uint32_t *key_out, uint64_t *value_out)
+{
+    uint32_t key = 0u;
+    switch (selector) {
+    case THERMAL_LEVEL_SEL_MAGNET:      key = THERMAL_LEVEL_KEY_MGNT; break;
+    case THERMAL_LEVEL_SEL_POWER_PAUSE: key = THERMAL_LEVEL_KEY_NFCP; break;
+    case THERMAL_LEVEL_SEL_NFC_STATE:   key = THERMAL_LEVEL_KEY_NFCS; break;
+    default: return 0;
+    }
+    if (key_out) *key_out = key;
+    if (value_out) *value_out = 0ull;
+    return 1;
 }
 
 /* What the clients did, for the row. */

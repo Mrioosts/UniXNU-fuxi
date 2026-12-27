@@ -87,31 +87,31 @@ int armPeripheral(int apid, uint8_t bits) {
     return rc;
 }
 
-// Primary interrupt context: acknowledge in the arbiter and the peripheral, then wake the thread. An APID that is not ours but raised
-// the line only gets its arbiter status cleared (mainline cleanup_irq): reading another APID's registers can end in a synchronous
-// external abort (int-227 panicked reading ACC_ENABLE of APIDs it did not own).
-void buttonsIrq(void *) {
-    bool ours = false;
-    for (uint32_t word = 0; word * 32 < gApids; ++word) {
-        uint32_t pending = gIntr.va[word];
-        while (pending) {
-            const int apid = (int)(word * 32 + __builtin_ctz(pending));
-            pending &= pending - 1;
-            if (apid != gPon && apid != gGpio) {
-                *apidReg(apid, kIrqClear) = 0xff;
-                native_buttons_stats[6] = native_buttons_stats[6] + 1;
-                continue;
-            }
-            const uint32_t status = *apidReg(apid, kIrqStatus);
-            *apidReg(apid, kIrqClear) = status;
-            if (status) br_write8(gChn.va, apid, kLatchedClr, (uint8_t)status);
-            uint32_t edges = 0;
-            if (apid == gPon) {if (status & kPowerBit) edges |= kReportPower; if (status & kResinBit) edges |= kReportVolumeDown;}
-            else if (status & kGpioBit) edges |= kReportVolumeUp;
-            __atomic_fetch_or(&gEdges, edges, __ATOMIC_RELEASE);
-            ours = true;
-        }
+// Primary interrupt context: inspect and acknowledge ONLY the owned button APIDs (PMK8550 PON and PM8550 GPIO 6)
+// and their specific button bits. Never clear or mask unrelated SPMI EE 0 peripherals (charger, battery, RTC, haptics).
+bool handleButtonApid(int apid, uint8_t bitMask, uint32_t *edgesOut) {
+    if (apid < 0 || static_cast<uint32_t>(apid) >= gApids) return false;
+    const uint32_t word = static_cast<uint32_t>(apid) / 32u;
+    const uint32_t bit = 1u << (static_cast<uint32_t>(apid) % 32u);
+    if (!(gIntr.va[word] & bit)) return false;
+    const uint32_t status = *apidReg(apid, kIrqStatus) & static_cast<uint32_t>(bitMask);
+    if (!status) return false;
+    *apidReg(apid, kIrqClear) = status;
+    br_write8(gChn.va, apid, kLatchedClr, static_cast<uint8_t>(status));
+    if (apid == gPon) {
+        if (status & kPowerBit) *edgesOut |= kReportPower;
+        if (status & kResinBit) *edgesOut |= kReportVolumeDown;
+    } else if (status & kGpioBit) {
+        *edgesOut |= kReportVolumeUp;
     }
+    return true;
+}
+
+void buttonsIrq(void *) {
+    uint32_t edges = 0;
+    bool ours = handleButtonApid(gPon, kPowerBit | kResinBit, &edges);
+    if (handleButtonApid(gGpio, kGpioBit, &edges)) ours = true;
+    if (edges) __atomic_fetch_or(&gEdges, edges, __ATOMIC_RELEASE);
     __asm__ volatile("dsb sy" ::: "memory");
     // A line that keeps firing without one of our peripherals behind it would hold this core in the handler: after 1000 such interrupts
     // in a row the PDC pin is masked, which drops the line, and stage -9 records it.
@@ -277,27 +277,23 @@ extern "C" void native_buttons_set_sink(void (*)(void *, uint32_t), void *) {}
 extern "C" int fuxi_buttons_sleep_should_wake(void) {
     if (!gIntr.va || !gChn.va || gPon < 0 || !gApids) return 0;
     int wake = 0;
-    for (uint32_t word = 0; word * 32u < gApids; ++word) {
-        uint32_t pending = gIntr.va[word];
-        while (pending) {
-            const int apid = static_cast<int>(word * 32u + __builtin_ctz(pending));
-            pending &= pending - 1u;
-            if (apid == gPon) {
-                const uint32_t st = *apidReg(apid, kIrqStatus);
-                if (st & kPowerBit) {
-                    // Keep PON status latched so buttonsIrq delivers the power press after wake.
-                    wake = 1;
-                } else {
-                    *apidReg(apid, kIrqClear) = st;
-                    if (st) br_write8(gChn.va, apid, kLatchedClr, static_cast<uint8_t>(st));
-                }
-            } else if (apid == gGpio) {
-                const uint32_t st = *apidReg(apid, kIrqStatus);
-                *apidReg(apid, kIrqClear) = st;
-                if (st) br_write8(gChn.va, apid, kLatchedClr, static_cast<uint8_t>(st));
-            } else {
-                *apidReg(apid, kIrqClear) = 0xffu;
-            }
+    if (static_cast<uint32_t>(gPon) < gApids &&
+        (gIntr.va[static_cast<uint32_t>(gPon) / 32u] & (1u << (static_cast<uint32_t>(gPon) % 32u)))) {
+        const uint32_t st = *apidReg(gPon, kIrqStatus) & static_cast<uint32_t>(kPowerBit | kResinBit);
+        if (st & kPowerBit) {
+            // Keep PON status latched so buttonsIrq delivers the power press after wake.
+            wake = 1;
+        } else if (st) {
+            *apidReg(gPon, kIrqClear) = st;
+            br_write8(gChn.va, gPon, kLatchedClr, static_cast<uint8_t>(st));
+        }
+    }
+    if (gGpio >= 0 && static_cast<uint32_t>(gGpio) < gApids &&
+        (gIntr.va[static_cast<uint32_t>(gGpio) / 32u] & (1u << (static_cast<uint32_t>(gGpio) % 32u)))) {
+        const uint32_t st = *apidReg(gGpio, kIrqStatus) & static_cast<uint32_t>(kGpioBit);
+        if (st) {
+            *apidReg(gGpio, kIrqClear) = st;
+            br_write8(gChn.va, gGpio, kLatchedClr, static_cast<uint8_t>(st));
         }
     }
     __asm__ volatile("dsb sy" ::: "memory");

@@ -175,7 +175,7 @@ struct Video {
     struct qcom_iris_mmu mmu;
     TablePages tables;
     QcomIrisBuffer uc;
-    bool voted, ready, initSignalled;
+    bool voted, ready, initSignalled, systemSleeping;
     IOSimpleLock *irqLock;
     unsigned irqDepth;
     volatile uint32_t irqPending;
@@ -270,7 +270,7 @@ void unvote()
     if (!v.voted) return;
     fuxi_mm_rail_put(FUXI_MM_CLIENT_VIDEO);
     v.voted = false;
-    native_video_stats[14] = 0;
+    native_video_stats[14] = (int32_t)fuxi_mm_rail_active_mask();
 }
 
 // ---- the core's platform ops ----
@@ -496,8 +496,9 @@ void workThread(void *, wait_result_t)
     thread_set_thread_name(current_thread(), "sheng-video-work");
     for (;;) {
         IOLockLock(v.lock);
+        const bool sleeping = __atomic_load_n(&v.systemSleeping, __ATOMIC_ACQUIRE);
         const uint64_t now = nowMs();
-        if (v.recoveryAt && now >= v.recoveryAt) {
+        if (!sleeping && v.recoveryAt && now >= v.recoveryAt) {
             v.recoveryAt = 0;
             qcom_iris_core_recover(&v.core);
         }
@@ -509,7 +510,7 @@ void workThread(void *, wait_result_t)
         }
         note();
         uint64_t next = UINT64_MAX;
-        if (v.recoveryAt && v.recoveryAt < next) next = v.recoveryAt;
+        if (!sleeping && v.recoveryAt && v.recoveryAt < next) next = v.recoveryAt;
         if (v.suspendAt && v.suspendAt < next) next = v.suspendAt;
         IOLockUnlock(v.lock);
         if (next == UINT64_MAX) assert_wait((event_t)&v.workPending, THREAD_UNINT);
@@ -606,9 +607,14 @@ int QcomIrisDeviceMap(IOMemoryDescriptor *memory, uint64_t offset, uint64_t leng
 
 void QcomIrisDeviceRelease(QcomIrisBuffer *b)
 {
-    if (!b->memory) return;
-    // A buffer whose translation could not be removed stays wired and referenced: the VPU may still reach it.
-    if (qcom_iris_mmu_unmap(&v.mmu, b->iova, (b->bytes + 4095) & ~UINT64_C(4095))) {*b = {}; return;}
+    if (!b || !b->memory) return;
+    const uint64_t mappedBytes = (b->bytes + 4095) & ~UINT64_C(4095);
+    const int unmapRc = qcom_iris_mmu_unmap(&v.mmu, b->iova, mappedBytes);
+    if (unmapRc != 0) {
+        IOLog("[fuxi-video] mmu unmap failed rc=%d iova=%#x bytes=%llu (releasing descriptor to avoid pinned leak)\n",
+              unmapRc, b->iova, (unsigned long long)mappedBytes);
+        native_video_stats[15] = (int32_t)v.mmu.last_status;
+    }
     b->memory->complete(kIODirectionInOut);
     b->memory->release();
     native_video_stats[17] = native_video_stats[17] - 1;
@@ -787,6 +793,64 @@ void videoSelftestThread(void *arg, wait_result_t)
            (int)native_video_stats[8], (unsigned)native_video_fw_errors, native_video_text);
 }
 }  // namespace
+
+extern "C" void fuxi_video_sleep_notify(bool sleeping)
+{
+    if (!QcomIrisDeviceReady() || !v.lock) return;
+    IOLockLock(v.lock);
+    __atomic_store_n(&v.systemSleeping, sleeping, __ATOMIC_RELEASE);
+    if (sleeping) {
+        v.suspendAt = 0;
+        v.recoveryAt = 0;
+        // Wait boundedly (up to 100 ms) for any in-flight HFI command (core.usage > 0) to drain.
+        for (unsigned waitTry = 0; waitTry < 10u && v.core.usage > 0u; ++waitTry) {
+            IOLockUnlock(v.lock);
+            IOSleep(10);
+            IOLockLock(v.lock);
+            if (!__atomic_load_n(&v.systemSleeping, __ATOMIC_ACQUIRE)) {
+                note();
+                IOLockUnlock(v.lock);
+                return;
+            }
+        }
+        if (v.core.usage == 0u) {
+            if (v.core.state == QcomIrisCoreError && v.core.powered) {
+                qcom_iris_core_deinit(&v.core);
+            } else if (v.core.state == QcomIrisCoreInit && v.core.powered && !v.core.suspended) {
+                for (unsigned attempt = 0; attempt < 5u; ++attempt) {
+                    const bool was = v.core.suspended;
+                    v.core.last_busy_ms = 0;
+                    v.suspendAt = 0;
+                    qcom_iris_core_autosuspend(&v.core);
+                    if (!was && v.core.suspended) {
+                        native_video_stats[8] = native_video_stats[8] + 1;
+                        break;
+                    }
+                    if (!v.core.powered) break;
+                    IOLockUnlock(v.lock);
+                    IOSleep(20);
+                    IOLockLock(v.lock);
+                    if (!__atomic_load_n(&v.systemSleeping, __ATOMIC_ACQUIRE) || v.core.usage > 0u) break;
+                }
+                if (v.core.powered && v.core.usage == 0u && __atomic_load_n(&v.systemSleeping, __ATOMIC_ACQUIRE)) {
+                    bool hasSession = false;
+                    for (unsigned i = 0; i < QcomIrisMaxSessions; ++i) {
+                        if (v.core.sessions[i]) { hasSession = true; break; }
+                    }
+                    if (!hasSession) qcom_iris_core_deinit(&v.core);
+                }
+            }
+        }
+    } else {
+        if (v.core.state == QcomIrisCoreError) {
+            scheduleRecovery(nullptr, QCOM_IRIS_RECOVERY_MS);
+        } else if (v.core.powered && !v.core.suspended && v.core.usage == 0u && !v.suspendAt) {
+            scheduleSuspend(nullptr, QCOM_IRIS_AUTOSUSPEND_MS);
+        }
+    }
+    note();
+    IOLockUnlock(v.lock);
+}
 
 extern "C" void qcom_iris_video_publish(void) __attribute__((weak_import));
 extern "C" void sheng_video_probe(void)

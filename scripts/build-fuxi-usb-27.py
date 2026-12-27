@@ -266,9 +266,76 @@ def stage_qcom_dwc3(src_dir, dst_dir):
     shutil.copyfile(src_dir / 'QcomUcsi.h', dst_dir / 'QcomUcsi.h')
 
     # 2. Stage QcomDwc3.cpp:
+    #    - Weak-import fuxi_charge_auth_dfp_active() so MiPPS wall-charger SET_UOR(DFP) never triggers kRoleHost.
+    #    - Poll RPMh TCS completion in powerRails() instead of blind IOSleep(2).
+    #    - Remove GENI_TX_WATERMARK=0 clobber before geni_i2c_event() in i2cFinish().
+    #    - Fix usb-drd0 bus-number length from 1 byte to 4 bytes.
+    #    - Export fuxi_usb_sleep_notify(bool) to quiesce/restore USB cleanly across PSCI sleep.
     #    - Skip superSpeedInit() & followOrientation() (Xiaomi 13 is USB 2.0 only with no PS5169 retimer).
     #    - Guard QcomDwc3Xhci / Host role under FUXI_USB_DEVICE_ONLY so Device-mode needs only AppleUSBXDCI.
     cpp_src = (src_dir / 'QcomDwc3.cpp').read_text()
+    cpp_src = replace_once(
+        cpp_src,
+        'bool sm8550_gcc_update32(volatile uint32_t *, uint32_t, uint32_t);',
+        'bool sm8550_gcc_update32(volatile uint32_t *, uint32_t, uint32_t);\n'
+        'bool fuxi_charge_auth_dfp_active(void) __attribute__((weak_import));',
+        'declare weak fuxi_charge_auth_dfp_active',
+    )
+    cpp_src = replace_once(
+        cpp_src,
+        '        AppsSmmuLock guard;\n'
+        '        auto send = [&](uint32_t address, uint32_t value) {\n'
+        '            QcomRpmhWrite writes[16];\n'
+        '            const unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, &address, &value, 1, writes, 16);\n'
+        '            for (unsigned i = 0; i < n; ++i) rsc.va[(0xd00 + writes[i].offset) / 4] = writes[i].value;\n'
+        '            IOSleep(2);\n'
+        '            const unsigned m = qcom_rpmh_finish(&layout, kOwnedTcs, writes, 16);\n'
+        '            for (unsigned i = 0; i < m; ++i) rsc.va[(0xd00 + writes[i].offset) / 4] = writes[i].value;\n'
+        '        };',
+        '        AppsSmmuLock guard;\n'
+        '        if (!guard.ready()) ok = false;\n'
+        '        auto send = [&](uint32_t address, uint32_t value) {\n'
+        '            if (!ok) return;\n'
+        '            // Keep TCS 2 IRQ enable masked and poll completion instead of blind 2 ms sleep.\n'
+        '            rsc.va[0xd00 / 4] = rsc.va[0xd00 / 4] & ~(1u << kOwnedTcs);\n'
+        '            barrier();\n'
+        '            QcomRpmhWrite writes[16];\n'
+        '            const unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, &address, &value, 1, writes, 16);\n'
+        '            if (!n) { ok = false; return; }\n'
+        '            for (unsigned i = 0; i < n; ++i) {\n'
+        '                rsc.va[(0xd00 + writes[i].offset) / 4] = writes[i].value;\n'
+        '                barrier();\n'
+        '            }\n'
+        '            const uint32_t bit = 1u << kOwnedTcs;\n'
+        '            const uint32_t cmdStatusOff = layout.tcs_stride * kOwnedTcs + layout.cmd_data + 4u;\n'
+        '            bool done = false;\n'
+        '            for (unsigned us = 0; us < 50000u; us += 100u) {\n'
+        '                if ((rsc.va[(0xd00 + layout.irq_status) / 4] & bit) != 0u ||\n'
+        '                    (rsc.va[(0xd00 + cmdStatusOff) / 4] & (1u << 16)) != 0u) {\n'
+        '                    done = true;\n'
+        '                    break;\n'
+        '                }\n'
+        '                if (us < 1000u) IODelay(100);\n'
+        '                else { IOSleep(1); us += 900u; }\n'
+        '            }\n'
+        '            const unsigned m = qcom_rpmh_finish(&layout, kOwnedTcs, writes, 16);\n'
+        '            for (unsigned i = 0; i < m; ++i) {\n'
+        '                rsc.va[(0xd00 + writes[i].offset) / 4] = writes[i].value;\n'
+        '                barrier();\n'
+        '            }\n'
+        '            if (!done) ok = false;\n'
+        '        };',
+        'poll RPMh TCS completion in powerRails',
+    )
+    cpp_src = replace_once(
+        cpp_src,
+        '                if (status & GENI_M_TX_WATERMARK) se[GENI_TX_WATERMARK / 4] = 0;\n'
+        '                se[GENI_M_IRQ_CLEAR / 4] = status;\n'
+        '                const int result = geni_i2c_event(bus, status);',
+        '                se[GENI_M_IRQ_CLEAR / 4] = status;\n'
+        '                const int result = geni_i2c_event(bus, status);',
+        'remove GENI_TX_WATERMARK clobber before geni_i2c_event',
+    )
     cpp_src = replace_once(
         cpp_src,
         'bool superSpeedInit(bool hostMode = false) {\n'
@@ -333,18 +400,33 @@ def stage_qcom_dwc3(src_dir, dst_dir):
     cpp_src = replace_once(
         cpp_src,
         'QcomDwc3Xhci *gHost;',
-        '#if !defined(FUXI_USB_DEVICE_ONLY)\nQcomDwc3Xhci *gHost;\n#endif',
-        'guard gHost',
+        '#if !defined(FUXI_USB_DEVICE_ONLY)\nQcomDwc3Xhci *gHost;\n#endif\nstatic volatile bool gUsbSleeping = false;',
+        'guard gHost and add gUsbSleeping',
+    )
+    cpp_src = replace_once(
+        cpp_src,
+        'void cableChanged() {\n'
+        '    if (gUsbHostOnly) {',
+        'void cableChanged() {\n'
+        '    if (__atomic_load_n(&gUsbSleeping, __ATOMIC_ACQUIRE)) {\n'
+        '        wantRole(kRoleNone);\n'
+        '        return;\n'
+        '    }\n'
+        '    if (gUsbHostOnly) {',
+        'suppress USB role during system sleep',
     )
     cpp_src = replace_once(
         cpp_src,
         '            if (gUcsi.partner == kUcsiPartnerDfp) role = kRoleDevice;\n'
         '            else if (gUcsi.partner == kUcsiPartnerUfp || gUcsi.partner == kUcsiPartnerCableUfp) role = kRoleHost;',
+        '            const bool chargeAuthDfp = (&fuxi_charge_auth_dfp_active != nullptr) && fuxi_charge_auth_dfp_active();\n'
         '            if (gUcsi.partner == kUcsiPartnerDfp) role = kRoleDevice;\n'
         '#if !defined(FUXI_USB_DEVICE_ONLY)\n'
-        '            else if (gUcsi.partner == kUcsiPartnerUfp || gUcsi.partner == kUcsiPartnerCableUfp) role = kRoleHost;\n'
+        '            else if (!chargeAuthDfp && (gUcsi.partner == kUcsiPartnerUfp || gUcsi.partner == kUcsiPartnerCableUfp)) role = kRoleHost;\n'
+        '#else\n'
+        '            else if (chargeAuthDfp) role = kRoleNone;\n'
         '#endif',
-        'guard UCSI host role',
+        'guard UCSI host role with MiPPS DFP isolation',
     )
     cpp_src = replace_once(
         cpp_src,
@@ -415,6 +497,32 @@ def stage_qcom_dwc3(src_dir, dst_dir):
         '    OSSafeReleaseNULL(devices); OSSafeReleaseNULL(match);\n'
         '}\n#else\nvoid hostStats() {}\n#endif',
         'guard hostStats end',
+    )
+    cpp_src = replace_once(
+        cpp_src,
+        '        OSData *zero = OSData::withBytes("\\0\\0\\0\\0", 1);',
+        '        OSData *zero = OSData::withBytes("\\0\\0\\0\\0", 4);',
+        'fix usb-drd0 bus-number length to 4 bytes',
+    )
+    cpp_src = replace_once(
+        cpp_src,
+        'extern "C" void qcom_dwc3_vbus(int online) {',
+        'extern "C" void fuxi_usb_sleep_notify(bool sleeping) {\n'
+        '    const bool prev = __atomic_exchange_n(&gUsbSleeping, sleeping, __ATOMIC_ACQ_REL);\n'
+        '    if (prev == sleeping) return;\n'
+        '    if (sleeping) {\n'
+        '        if (gRoleLock) {\n'
+        '            wantRole(kRoleNone);\n'
+        '            for (unsigned i = 0; i < 100 && __atomic_load_n(&gRoleApplied, __ATOMIC_ACQUIRE) != kRoleNone; ++i)\n'
+        '                IOSleep(5);\n'
+        '        }\n'
+        '        if (gScratch.va) vbusOverride(false);\n'
+        '    } else {\n'
+        '        if (gRoleLock) cableChanged();\n'
+        '    }\n'
+        '}\n'
+        'extern "C" void qcom_dwc3_vbus(int online) {',
+        'export fuxi_usb_sleep_notify',
     )
     (dst_dir / 'QcomDwc3.cpp').write_text(cpp_src)
     return dst_dir / 'QcomDwc3.cpp'

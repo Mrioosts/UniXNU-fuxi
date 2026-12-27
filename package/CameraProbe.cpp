@@ -8,8 +8,7 @@
  * IODeviceTree:/arm-io/isp nub for MobileGestalt and AppleH16CamIn, registers the pure-kernel
  * AppleH16CamIn / AppleH16CamInUserClient bridge (FuxiAppleH16CamIn.cpp), and provides the
  * TrustZone PIL PAS_ID=0x21 loader (fuxi_cam_load_icp_pil / fuxi_cam_shutdown_icp_pil) for
- * signed Xiaomi CAMERA_ICP.mbn in camera_region@9b300000 (8 MiB). Virtual UVC stays opt-in via
- * cam-uvc=1.
+ * signed Xiaomi CAMERA_ICP.mbn in camera_region@9b300000 (8 MiB).
  */
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
@@ -37,7 +36,6 @@ int sheng_fw_open(const char *path, void **handle, uint64_t *size);
 int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void sheng_fw_close(void *handle);
 extern volatile int native_gpu_addon_stage;
-void fuxi_uvc_start(void) __attribute__((weak_import));
 /* [0] loaded (0/1), [1] last rc, [2] last failed SCM x0, [3] last failed SCM x1,
  * [4] loaded span bytes, [5] successful loads, [6] shutdowns, [7] metadata bytes. */
 volatile int32_t native_cam_pil_stats[8];
@@ -413,13 +411,11 @@ IOLock *ensurePilLock()
 void cameraWorker(void *, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "fuxi-camera");
-    unsigned uvcEnabled = 0;
-    PE_parse_boot_argn("cam-uvc", &uvcEnabled, sizeof(uvcEnabled));
     unsigned h16Enabled = 1;
     PE_parse_boot_argn("cam-h16", &h16Enabled, sizeof(h16Enabled));
 
-    /* Let platform / IOSurfaceRoot settle before registering AppleH16CamIn (longer only if Virtual UVC enabled). */
-    IOSleep(uvcEnabled ? 4500u : 1500u);
+    /* Let platform / IOSurfaceRoot settle before registering AppleH16CamIn. */
+    IOSleep(1500u);
     /* Bracket boot probe with shared FuxiMmRails refcount so MMCX/MXC/MM1 drop cleanly to 0
      * once qcom_camera_probe() finishes and enters idle collapse (unless VideoProbe is active). */
     const bool railHeld = (fuxi_mm_rail_get(FUXI_MM_CLIENT_CAMERA) == 0);
@@ -439,9 +435,6 @@ void cameraWorker(void *, wait_result_t)
         publishIspPresenceNode(info);
         if (h16Enabled) {
             fuxi_apple_h16_camin_start();
-        }
-        if (uvcEnabled && &fuxi_uvc_start) {
-            fuxi_uvc_start();
         }
     }
     thread_terminate(current_thread());

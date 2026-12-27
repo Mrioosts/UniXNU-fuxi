@@ -7,6 +7,10 @@
 #include <sys/sysproto.h>
 #include <sys/fcntl.h>
 #include <sys/stat.h>
+#include <sys/vnode.h>
+#include <sys/uio.h>
+#include <sys/kauth.h>
+#include <kern/kalloc.h>
 #include <pexpert/pexpert.h>
 
 extern void boot_log_startup_result(const char *, int) __attribute__((weak_import));
@@ -34,14 +38,17 @@ static const char policy_tail[] __attribute__((section("__DATA_CONST,__const")))
 // com.apple.ProtectedCloudKeySyncing — fuxi has active pure-kernel camera, SDX70 CommCenter,
 // GNSS locationd, AppleAuthStore auth/iCloud/APNS, and native battery/thermal reporting.
 // Always-disabled daemons whose Apple hardware (SEP FairPlay / GF2, U2/Rose UWB, macOS FSKit,
-// Apple Always-On Sensor, MagSafe/Centauri NFC) does not exist on SM8550 Xiaomi 13. Kept separate
-// from lite_jobs[] so disabling lite=0 does not re-enable crash-looping hardware-absent daemons
+// Apple Always-On Sensor, MagSafe/Centauri NFC) does not exist on SM8550 Xiaomi 13, plus
+// com.apple.ReportMemoryException (kept here rather than built-in disable-jobs= so passing a
+// custom disable-jobs= on the bootloader command line never re-enables it). Kept separate from
+// lite_jobs[] so disabling lite=0 does not re-enable crash-looping hardware-absent daemons
 // (notably lskdd, whose launchd throttling deadlocks mediaplaybackd PKDGetSystemCPC sync XPC,
 // and centaurid, which loops every 10 s after Chip::hasHardware: no, builtIn: no); individual
 // labels remain overridable via enable-jobs=.
 static const char always_disabled_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
     "com.apple.fairplayd.H2,com.apple.fairplayd.A2,com.apple.lskdd,"
-    "com.apple.filesystems.fskitd,com.apple.aonsensed,com.apple.centaurid";
+    "com.apple.filesystems.fskitd,com.apple.aonsensed,com.apple.centaurid,"
+    "com.apple.ReportMemoryException";
 
 static const char lite_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
     "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,"
@@ -59,8 +66,10 @@ static const char lite_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
 // Hardware-verified on Xiaomi 13 iOS 27.0.1: gpu-ifpc=1 (paired with safe zeroed CB0_TTBR1),
 // cpufreq-panel-off-park=1 (parks 5 P/Prime cores 1 s after panel-off with 0 ms wake restore),
 // platform-sleep=1 (SM8550 Idle Sleep + clean full wake), armcpu-edge=1, armcpu-psci-idle=2,
-// and lite=1 (disables 18 background analytics/indexing daemons). macOS-only switches
-// (gop-timed-present, thermal-level, board-clock) stay gated to XNU_TARGET_OS_OSX.
+// thermal-level=1 (multi-source pressure + AppleSMCSensorDispatcher), board-clock=7 (PMK8550 RTC
+// + SDAM2 offset persistence), cpufreq-boost-max-c=90 (aligned with ThermalPolicy 85/90/95 C
+// envelope instead of premature 75 C clip), and lite=1 (disables 18 background analytics/indexing
+// daemons). macOS-only gop-timed-present=1 stays gated to XNU_TARGET_OS_OSX.
 // NOTE: vmm-hide is intentionally NOT set here because fuxi-vmm-present-proc-filter.patch defines
 // the complete 47-process iOS 27 native_vmm_hide_default[] (including Weather/WeatherWidget,
 // corebrightnessd, ControlCenter, wifip2pd, sharingd, rapportd, backboardd, CommCenter*, AppStore,
@@ -69,7 +78,8 @@ char PE_builtin_boot_args[] =
     "owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=0 log=1 "
     "sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040 "
     "timebase-user=1 cs-lazy=1 boot-payload-release=1 "
-    "thermal=1 thermal-ms=100 cpufreq-boost=1 cpufreq-boost-max-c=75 gpu-pool=0 "
+    "thermal=1 thermal-ms=100 thermal-level=1 board-clock=7 "
+    "cpufreq-boost=1 cpufreq-boost-max-c=90 gpu-pool=0 "
     "gpu-ifpc=1 gpu-dcvs-boost-ms=100 gpu-dcvs-hid-boost=1 "
     "cpufreq-panel-off-park=1 platform-sleep=1 "
     "vsync-fixed=1 kernel_stack_pages=2 acm_fastsim=1 "
@@ -77,14 +87,16 @@ char PE_builtin_boot_args[] =
     "exec-env=iconservicesagent:CI_ENABLE_MPS=0 ci-mps=0 "
     "gpu-owned-coherent=1 disable-watchdogd=1 offline-legacy-cpu-present=1 sheng-video=1 "
     "lite=1 no-lc=1 jetsam-min-mb=256 "
-    "ios-auth-compat=1 ios-store-compat=1 unixnu-fp-pager=1 thid_should_crash=0 "
-    "disable-jobs=com.apple.ReportMemoryException"
+    "ios-auth-compat=1 ios-store-compat=1 unixnu-fp-pager=1 thid_should_crash=0"
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    " gop-timed-present=1 thermal-level=1 board-clock=7"
+    " gop-timed-present=1"
 #endif
     ;
 
-static char policy[6144], jobs[256], enable_jobs[256];
+enum {
+    kPolicyBufCap = 16384u,
+    kPolicyExistingMax = 16384u,
+};
 volatile int sheng_watchdog_policy_status = -1;
 
 // setup=1 or data-reset=2: remove Setup's completion flags once so this boot shows the Hello page.
@@ -104,23 +116,74 @@ static int sheng_boot_setup_reset(proc_t p, uint64_t scratch) {
     return 0;
 }
 
-static int append_job_state(const char **cursor, int disabled) {
-    const char *c = *cursor, *e = c;
-    while (*e && *e != ',') ++e;
-    if (e > c) {
-        if (strlcat(policy, "<key>", sizeof(policy)) >= sizeof(policy)) return EINVAL;
-        size_t at = strlen(policy);
-        if (at + (size_t)(e - c) + 1 >= sizeof(policy)) return EINVAL;
-        memcpy(policy + at, c, (size_t)(e - c));
-        policy[at + (size_t)(e - c)] = 0;
-        if (strlcat(policy, disabled ? "</key><true/>" : "</key><false/>", sizeof(policy)) >= sizeof(policy))
-            return EINVAL;
-    }
-    *cursor = *e ? e + 1 : e;
+static int policy_append_bytes(char *buf, size_t *len, size_t cap, const char *src, size_t n) {
+    if (*len + n + 1u > cap) return EINVAL;
+    memcpy(buf + *len, src, n);
+    *len += n;
+    buf[*len] = '\0';
     return 0;
 }
 
-static int append_job(const char **cursor) { return append_job_state(cursor, 1); }
+static int policy_append_str(char *buf, size_t *len, size_t cap, const char *s) {
+    return policy_append_bytes(buf, len, cap, s, strlen(s));
+}
+
+static const char *find_bytes(const char *hay, size_t hay_len, const char *needle, size_t needle_len) {
+    if (!needle_len || hay_len < needle_len) return NULL;
+    const size_t limit = hay_len - needle_len;
+    for (size_t i = 0; i <= limit; ++i) {
+        if (hay[i] == needle[0] && memcmp(hay + i, needle, needle_len) == 0) {
+            return hay + i;
+        }
+    }
+    return NULL;
+}
+
+static int policy_has_key(const char *buf, size_t len, const char *key, size_t key_len) {
+    if (!key_len || len < key_len + 11u) return 0;
+    const char *p = buf;
+    const char *end = buf + len;
+    while (p < end) {
+        const char *open_tag = find_bytes(p, (size_t)(end - p), "<key>", 5u);
+        if (!open_tag) break;
+        const char *k = open_tag + 5;
+        if ((size_t)(end - k) >= key_len + 6u &&
+            memcmp(k, key, key_len) == 0 &&
+            memcmp(k + key_len, "</key>", 6u) == 0) {
+            return 1;
+        }
+        p = k;
+    }
+    return 0;
+}
+
+static int policy_append_kv(char *buf, size_t *len, size_t cap, const char *key, size_t key_len, int disabled) {
+    if (!key_len) return 0;
+    if (policy_has_key(buf, *len, key, key_len)) return 0;
+    const char *val = disabled ? "</key><true/>" : "</key><false/>";
+    const size_t val_len = disabled ? 13u : 14u;
+    const size_t tail_reserve = sizeof(policy_tail);
+    if (*len + 5u + key_len + val_len + tail_reserve > cap) return EINVAL;
+    (void)policy_append_bytes(buf, len, cap, "<key>", 5u);
+    (void)policy_append_bytes(buf, len, cap, key, key_len);
+    (void)policy_append_bytes(buf, len, cap, val, val_len);
+    return 0;
+}
+
+static int append_job_state(char *buf, size_t *len, size_t cap, const char **cursor, int disabled) {
+    const char *c = *cursor, *e = c;
+    while (*e && *e != ',') ++e;
+    int error = 0;
+    if (e > c) {
+        error = policy_append_kv(buf, len, cap, c, (size_t)(e - c), disabled);
+    }
+    *cursor = *e ? e + 1 : e;
+    return error;
+}
+
+static int append_job(char *buf, size_t *len, size_t cap, const char **cursor) {
+    return append_job_state(buf, len, cap, cursor, 1);
+}
 
 static int job_in_list(const char *list, const char *start, size_t len) {
     for (const char *p = list; *p;) {
@@ -132,13 +195,126 @@ static int job_in_list(const char *list, const char *start, size_t len) {
     return 0;
 }
 
+static int xml_key_char_valid(char ch) {
+    const unsigned char u = (unsigned char)ch;
+    if (u <= 0x20u || u >= 0x7fu) return 0;
+    return ch != '<' && ch != '>' && ch != '&' && ch != '"' && ch != '\'';
+}
+
+static const char *skip_xml_ws(const char *p, const char *end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
+    return p;
+}
+
+// Read existing disabled.plist via kernel VFS without truncating; returns NULL if absent/unreadable/corrupt.
+static char *read_existing_policy(const char *path, size_t *out_len, size_t *out_alloc, int *out_meta_ok) {
+    *out_len = 0;
+    *out_alloc = 0;
+    *out_meta_ok = 0;
+    vfs_context_t ctx = vfs_context_kernel();
+    vnode_t vp = NULL;
+    int err = vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
+    if (err || !vp) return NULL;
+    struct vnode_attr va;
+    VATTR_INIT(&va);
+    VATTR_WANTED(&va, va_data_size);
+    VATTR_WANTED(&va, va_mode);
+    VATTR_WANTED(&va, va_uid);
+    VATTR_WANTED(&va, va_gid);
+    err = vnode_getattr(vp, &va, ctx);
+    char *buf = NULL;
+    size_t len = 0, alloc_size = 0;
+    if (!err && vnode_vtype(vp) == VREG &&
+        va.va_data_size > 0 && va.va_data_size <= kPolicyExistingMax) {
+        len = (size_t)va.va_data_size;
+        alloc_size = len + 1u;
+        buf = (char *)kalloc_data(alloc_size, Z_WAITOK);
+        if (buf) {
+            int resid = 0;
+            err = vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)len, 0, UIO_SYSSPACE, IO_NOAUTH,
+                          vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+            if (err || resid != 0) {
+                kfree_data(buf, alloc_size);
+                buf = NULL;
+                len = 0;
+                alloc_size = 0;
+            } else {
+                buf[len] = '\0';
+                if (VATTR_IS_SUPPORTED(&va, va_uid) && va.va_uid == 0 &&
+                    VATTR_IS_SUPPORTED(&va, va_gid) && va.va_gid == 0 &&
+                    VATTR_IS_SUPPORTED(&va, va_mode) && (va.va_mode & 0777) == 0644) {
+                    *out_meta_ok = 1;
+                }
+            }
+        }
+    }
+    (void)vnode_close(vp, FREAD, ctx);
+    *out_len = len;
+    *out_alloc = alloc_size;
+    return buf;
+}
+
+// Merge valid <key>...</key><true/>|<false/> pairs from an existing XML disabled.plist that are
+// not already governed by board policy or boot-args. Gracefully stops on non-XML/corrupt input.
+static unsigned merge_existing_policy(char *buf, size_t *len, size_t cap,
+                                      const char *existing, size_t existing_len) {
+    if (!existing || existing_len < 13u) return 0;
+    // Reject binary plists or NUL-containing files cleanly.
+    for (size_t i = 0; i < existing_len; ++i) {
+        if (existing[i] == '\0') return 0;
+    }
+    const char *dict = find_bytes(existing, existing_len, "<dict>", 6u);
+    if (!dict) return 0;
+    const char *cur = dict + 6;
+    const char *existing_end = existing + existing_len;
+    const char *dict_end = find_bytes(cur, (size_t)(existing_end - cur), "</dict>", 7u);
+    if (!dict_end) return 0;
+    unsigned preserved = 0;
+    while (cur < dict_end) {
+        cur = skip_xml_ws(cur, dict_end);
+        if (cur >= dict_end) break;
+        if ((size_t)(dict_end - cur) < 5u || memcmp(cur, "<key>", 5u) != 0) break;
+        const char *kstart = cur + 5;
+        const char *kend = find_bytes(kstart, (size_t)(dict_end - kstart), "</key>", 6u);
+        if (!kend || kend >= dict_end) break;
+        const size_t klen = (size_t)(kend - kstart);
+        cur = skip_xml_ws(kend + 6, dict_end);
+        int disabled = -1;
+        if ((size_t)(dict_end - cur) >= 7u && memcmp(cur, "<true/>", 7u) == 0) {
+            disabled = 1;
+            cur += 7;
+        } else if ((size_t)(dict_end - cur) >= 8u && memcmp(cur, "<true />", 8u) == 0) {
+            disabled = 1;
+            cur += 8;
+        } else if ((size_t)(dict_end - cur) >= 8u && memcmp(cur, "<false/>", 8u) == 0) {
+            disabled = 0;
+            cur += 8;
+        } else if ((size_t)(dict_end - cur) >= 9u && memcmp(cur, "<false />", 9u) == 0) {
+            disabled = 0;
+            cur += 9;
+        } else {
+            break;
+        }
+        int valid = (klen > 0u && klen < 256u);
+        for (size_t i = 0; valid && i < klen; ++i) {
+            if (!xml_key_char_valid(kstart[i])) valid = 0;
+        }
+        if (!valid || policy_has_key(buf, *len, kstart, klen)) continue;
+        if (policy_append_kv(buf, len, cap, kstart, klen, disabled) != 0) break;
+        preserved++;
+    }
+    return preserved;
+}
+
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
 #ifdef KERNEL
     extern void sheng_wait_display_ready(uint32_t timeout_ms) __attribute__((weak_import));
     if (&sheng_wait_display_ready) sheng_wait_display_ready(3000u);
 #endif
     proc_t p = process;
-    int enabled = 0, error = 0, fd = -1;
+    char jobs[256], enable_jobs[256];
+    int enabled = 0, error = 0, fd = -1, skipped_write = 0;
+    unsigned preserved = 0;
     int32_t result = 0;
     PE_parse_boot_argn("disable-watchdogd", &enabled, sizeof(enabled));
     if (!PE_parse_boot_argn("disable-jobs", jobs, sizeof(jobs))) jobs[0] = 0;
@@ -153,12 +329,12 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
     if (enabled != 1) enabled = 0;
     for (const char *c = enable_jobs; *c; ++c) {
         if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') ||
-              *c == '.' || *c == '-' || *c == ','))
+              *c == '.' || *c == '-' || *c == '_' || *c == ','))
             return EINVAL;
     }
     for (const char *c = jobs; *c; ++c) {
         if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') ||
-              *c == '.' || *c == '-' || *c == ','))
+              *c == '.' || *c == '-' || *c == '_' || *c == ','))
             return EINVAL;
     }
     int setup = 0, reset = 0;
@@ -191,9 +367,25 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
             (&memorystatus_freeze_enabled) ? memorystatus_freeze_enabled : -1);
         return 0;
     }
-    policy[0] = 0;
-    if (strlcat(policy, policy_head, sizeof(policy)) >= sizeof(policy)) return EINVAL;
-    if (enabled && strlcat(policy, policy_watchdogd, sizeof(policy)) >= sizeof(policy)) return EINVAL;
+
+    char *policy = (char *)kalloc_data(kPolicyBufCap, Z_WAITOK);
+    char *existing = NULL;
+    size_t policy_len = 0, existing_len = 0, existing_alloc = 0;
+    int existing_meta_ok = 0;
+    if (!policy) {
+        sheng_watchdog_policy_status = ENOMEM;
+        return ENOMEM;
+    }
+    policy[0] = '\0';
+
+    const char *directory = "/private/var/db/com.apple.xpc.launchd";
+    const char *path = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
+    existing = read_existing_policy(path, &existing_len, &existing_alloc, &existing_meta_ok);
+
+    if ((error = policy_append_str(policy, &policy_len, kPolicyBufCap, policy_head))) goto done;
+    if (enabled && !job_in_list(enable_jobs, "com.apple.watchdogd", sizeof("com.apple.watchdogd") - 1u)) {
+        if ((error = policy_append_str(policy, &policy_len, kPolicyBufCap, policy_watchdogd))) goto done;
+    }
     for (const char *c = always_disabled_jobs; *c;) {
         const char *e = c;
         while (*e && *e != ',') ++e;
@@ -201,7 +393,7 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
             c = *e ? e + 1 : e;
             continue;
         }
-        if ((error = append_job(&c))) return error;
+        if ((error = append_job(policy, &policy_len, kPolicyBufCap, &c))) goto done;
     }
     if (lite) {
         for (const char *c = lite_jobs; *c;) {
@@ -212,17 +404,19 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
                 c = *e ? e + 1 : e;
                 continue;
             }
-            if ((error = append_job(&c))) return error;
+            if ((error = append_job(policy, &policy_len, kPolicyBufCap, &c))) goto done;
         }
         // Only disable CommCenter when modem=0 is explicitly requested.
-        if (modem == 0 && !job_in_list(enable_jobs, "com.apple.CommCenter", 20)) {
+        if (modem == 0 && !job_in_list(enable_jobs, "com.apple.CommCenter", sizeof("com.apple.CommCenter") - 1u)) {
             const char *cc = "com.apple.CommCenter";
-            if ((error = append_job(&cc))) return error;
+            if ((error = append_job(policy, &policy_len, kPolicyBufCap, &cc))) goto done;
         }
     }
     if (lite == 2) {
         const char *icon_agent = "com.apple.iconservices.iconservicesagent";
-        if ((error = append_job(&icon_agent))) return error;
+        if (!job_in_list(enable_jobs, icon_agent, strlen(icon_agent))) {
+            if ((error = append_job(policy, &policy_len, kPolicyBufCap, &icon_agent))) goto done;
+        }
     }
     for (const char *c = jobs; *c;) {
         const char *e = c;
@@ -231,25 +425,34 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
             c = *e ? e + 1 : e;
             continue;
         }
-        if ((error = append_job(&c))) return error;
+        if ((error = append_job(policy, &policy_len, kPolicyBufCap, &c))) goto done;
     }
     for (const char *c = enable_jobs; *c;) {
-        if ((error = append_job_state(&c, 0))) return error;
+        if ((error = append_job_state(policy, &policy_len, kPolicyBufCap, &c, 0))) goto done;
     }
-    if (strlcat(policy, policy_tail, sizeof(policy)) >= sizeof(policy)) return EINVAL;
+    if (existing) {
+        preserved = merge_existing_policy(policy, &policy_len, kPolicyBufCap, existing, existing_len);
+    }
+    if ((error = policy_append_str(policy, &policy_len, kPolicyBufCap, policy_tail))) goto done;
 
-    const char *directory = "/private/var/db/com.apple.xpc.launchd";
-    const char *path = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
     if ((error = copyout(directory, scratch, strlen(directory) + 1))) goto done;
     struct mkdir_args md = {.path = scratch, .mode = 0755};
     error = POLICY_CALL("launch policy mkdir", mkdir(p, &md, &result));
     if (error && error != EEXIST) goto done;
+    error = 0;
+
+    if (existing && existing_meta_ok && existing_len == policy_len &&
+        memcmp(existing, policy, policy_len) == 0) {
+        skipped_write = 1;
+        goto done;
+    }
+
     if ((error = copyout(path, scratch, strlen(path) + 1))) goto done;
     struct open_args op = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
     if ((error = POLICY_CALL("launch policy open", open(p, &op, &result)))) goto done;
     fd = result;
-    for (size_t sent = 0, total = strlen(policy); sent < total;) {
-        size_t piece = total - sent < 0x1f0 ? total - sent : 0x1f0;
+    for (size_t sent = 0; sent < policy_len;) {
+        size_t piece = policy_len - sent < 0x1f0 ? policy_len - sent : 0x1f0;
         if ((error = copyout(policy + sent, scratch + 0x200, piece))) goto done;
         struct write_args wr = {.fd = fd, .cbuf = scratch + 0x200, .nbyte = piece};
         user_ssize_t written = 0;
@@ -269,7 +472,7 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
         (error = copyin(sa.ub, &st, sizeof(st))))
         goto done;
     if (st.st_uid != 0 || st.st_gid != 0 || !S_ISREG(st.st_mode) ||
-        (st.st_mode & 0777) != 0644 || st.st_size != (off_t)(strlen(policy)))
+        (st.st_mode & 0777) != 0644 || st.st_size != (off_t)policy_len)
         error = EINVAL;
 done:
     if (fd >= 0) {
@@ -277,6 +480,8 @@ done:
         int e = POLICY_CALL("launch policy close", sys_close(p, &cl, &result));
         if (!error) error = e;
     }
+    if (existing) kfree_data(existing, existing_alloc);
+    kfree_data(policy, kPolicyBufCap);
     if (!error) {
         const char *marker = "/private/var/db/com.apple.xpc.launchd/disabled.migrated";
         error = copyout(marker, scratch, strlen(marker) + 1);
@@ -292,8 +497,8 @@ done:
         }
     }
     sheng_watchdog_policy_status = error;
-    printf("fuxi launch policy: %d (disable-watchdogd=%d lite=%d modem=%d vm_dir=%d vm_compressor=%u freeze=%d)\n",
-        error, enabled, lite, modem, vm_dir_error,
+    printf("fuxi launch policy: %d (disable-watchdogd=%d lite=%d modem=%d preserved=%u skipped=%d vm_dir=%d vm_compressor=%u freeze=%d)\n",
+        error, enabled, lite, modem, preserved, skipped_write, vm_dir_error,
         (&vm_compressor_mode) ? vm_compressor_mode : 0u,
         (&memorystatus_freeze_enabled) ? memorystatus_freeze_enabled : -1);
     return error;

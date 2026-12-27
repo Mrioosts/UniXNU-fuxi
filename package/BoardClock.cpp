@@ -35,6 +35,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include "BoardClock.h"
+#include "FuxiSpmiLock.h"
 
 extern "C" {
 // ArmDTPlatform. Either function may be null.
@@ -61,9 +62,12 @@ struct Window {IOMemoryMap *map; volatile uint32_t *va;};
 Window gCore, gCnfg, gObs, gChannel;      // gChannel: the SDAM's write channel only
 br_arbiter gArbiter;
 int gRtc = -1, gSdam = -1, gRtcOwner = -1, gSdamOwner = -1;
-uint32_t gMode;
-bool gModeRead, gOpened;
-uint32_t gOffset;                         // the offset in memory: 0 none
+volatile uint32_t gModeState;             // 0 unread, 1 initializing, 2 ready
+volatile uint32_t gMode;
+bool gOpened;
+uint32_t gOffset;                         // persisted 32-bit SDAM seconds offset: 0 none
+int64_t gSignedOffsetUs;                  // authoritative signed microsecond offset
+bool gHasOffsetUs;
 volatile uint8_t gBusy;
 
 void flag(uint32_t bit) {native_board_clock[0] = native_board_clock[0] | bit;}
@@ -76,20 +80,34 @@ bool mapWindow(Window &w, uint64_t base, uint64_t size) {
     return w.va != nullptr;
 }
 
+void unmapWindow(Window &w) {
+    if (w.map) w.map->release();
+    w.map = nullptr;
+    w.va = nullptr;
+}
+
 uint32_t clockMode() {
-    if (!gModeRead) {
+    uint32_t state = __atomic_load_n(&gModeState, __ATOMIC_ACQUIRE);
+    if (state == 2u) return __atomic_load_n(&gMode, __ATOMIC_ACQUIRE);
+    uint32_t expected = 0u;
+    if (__atomic_compare_exchange_n(&gModeState, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         uint32_t value = 0;
         PE_parse_boot_argn("board-clock", &value, sizeof(value));
-        gMode = value;
-        gModeRead = true;
+        __atomic_store_n(&gMode, value, __ATOMIC_RELEASE);
         native_board_clock[1] = value;
         native_board_clock[4] = BC_NOT_TRIED;
         native_board_clock[12] = BC_NOT_TRIED;
+        __atomic_store_n(&gModeState, 2u, __ATOMIC_RELEASE);
+        return value;
     }
-    return gMode;
+    for (unsigned i = 0; i < 1000u && __atomic_load_n(&gModeState, __ATOMIC_ACQUIRE) != 2u; ++i) {
+        IODelay(1);
+    }
+    return __atomic_load_n(&gMode, __ATOMIC_ACQUIRE);
 }
 
 // The hooks are rare and short; one waits briefly for the other instead of sleeping, and gives up rather than block the caller.
+// Lock ordering: gBusy is always outer, fuxi_spmi_sdam_acquire() is always inner leaf lock.
 bool enter() {
     for (unsigned i = 0; i < 2000; ++i) {
         if (!__atomic_test_and_set(&gBusy, __ATOMIC_ACQUIRE)) return true;
@@ -108,11 +126,46 @@ bool acquireRtcForSample() {
     }
 }
 
-// Maps the arbiter and finds the two peripherals, once. The write channel is mapped only when storing is asked for and allowed.
+int sdamReadOffsetLocked(uint32_t *cellOut) {
+    if (gSdam < 0 || !gObs.va) return 1;
+    if (!fuxi_spmi_sdam_acquire()) return 1;
+    const int rc = bc_read_stable(gObs.va, &gArbiter, gSdam, BC_OFFSET_CELL, 4, cellOut);
+    fuxi_spmi_sdam_release();
+    return rc;
+}
+
+void sdamPersistOffsetLocked(uint32_t mode, uint32_t counter, uint32_t offset, uint64_t latestWall) {
+    if (gSdam < 0 || !gObs.va) return;
+    if (!fuxi_spmi_sdam_acquire()) return;
+    uint32_t cell = 0;
+    if (!bc_read_stable(gObs.va, &gArbiter, gSdam, BC_OFFSET_CELL, 4, &cell)) {
+        const int held = bc_cell(counter, cell, latestWall);
+        native_board_clock[13] = cell;
+        native_board_clock[15] = held == BC_OK ? offset - cell : 0;
+        if (mode & kStore) {
+            uint32_t after = cell;
+            const int stored = held == BC_FOREIGN ? BC_FOREIGN :
+                               cell == offset ? BC_CURRENT :
+                               gSdamOwner != gArbiter.ee ? BC_NOT_OWNER :
+                               !gChannel.va ? 1 :
+                               bc_store(gObs.va, gChannel.va, &gArbiter, gSdam, gSdamOwner, offset, &after);
+            native_board_clock[12] = (uint32_t)stored;
+            native_board_clock[13] = after;
+            if (stored == BC_OK) native_board_clock[14] = native_board_clock[14] + 1;
+        }
+    }
+    fuxi_spmi_sdam_release();
+}
+
+// Maps the arbiter and finds the two peripherals, once. Releases all mapped windows on partial failure.
 bool openArbiter() {
-    if (__atomic_load_n(&gOpened, __ATOMIC_ACQUIRE)) return gRtc >= 0;
+    if (__atomic_load_n(&gOpened, __ATOMIC_ACQUIRE)) return gRtc >= 0 && gObs.va != nullptr;
     gArbiter.ee = 0;
     if (!mapWindow(gCore, kSpmiCore, 0x3000) || !mapWindow(gCnfg, kSpmiCnfg, 0x4000)) {
+        unmapWindow(gCnfg);
+        unmapWindow(gCore);
+        gArbiter.core = nullptr;
+        gArbiter.cnfg = nullptr;
         flag(kNoArbiter);
         __atomic_store_n(&gOpened, true, __ATOMIC_RELEASE);
         return false;
@@ -122,6 +175,11 @@ bool openArbiter() {
     const uint32_t version = gCore.va[0], apids = gCore.va[BR_FEATURES / 4] & BR_FEATURES_APIDS_MASK;
     if (version < BR_VERSION_V7_MIN || version >= BR_VERSION_V8_MIN || !apids || apids > 1024 ||
         !mapWindow(gObs, kSpmiObs, ((uint64_t)BR_OBS_APID_STRIDE * apids + 0xfff) & ~0xfffull)) {
+        unmapWindow(gObs);
+        unmapWindow(gCnfg);
+        unmapWindow(gCore);
+        gArbiter.core = nullptr;
+        gArbiter.cnfg = nullptr;
         flag(kNoArbiter);
         __atomic_store_n(&gOpened, true, __ATOMIC_RELEASE);
         return false;
@@ -130,7 +188,7 @@ bool openArbiter() {
     gSdam = bc_find(&gArbiter, apids, BC_SDAM_PPID, &gSdamOwner);
     native_board_clock[2] = gRtc < 0 ? 0xffff : (uint32_t)gRtc | (uint32_t)gRtcOwner << 16;
     native_board_clock[3] = gSdam < 0 ? 0xffff : (uint32_t)gSdam | (uint32_t)gSdamOwner << 16;
-    if ((gMode & kStore) && gSdam >= 0 && gSdamOwner == gArbiter.ee)
+    if ((clockMode() & kStore) && gSdam >= 0 && gSdamOwner == gArbiter.ee)
         mapWindow(gChannel, kSpmiChn + (uint64_t)BR_CHNL_APID_STRIDE * (uint32_t)gSdam, BR_CHNL_APID_STRIDE);
     flag(kMapped);
     __atomic_store_n(&gOpened, true, __ATOMIC_RELEASE);
@@ -146,13 +204,20 @@ int clockRead(uint64_t *seconds) {
     uint32_t counter = 0, cell = 0;
     uint64_t now = 0;
     int rc = openArbiter() ? bc_counter(gObs.va, &gArbiter, gRtc, &counter) : 1;
-    if (!rc && gOffset) {
-        // the system has set the time since boot: its offset is the newest
+    if (!rc && gHasOffsetUs) {
+        // The system or timed has set the clock/offset since boot: authoritative signed offset.
+        rc = bc_time_signed_us(counter, gSignedOffsetUs, &now);
+    } else if (!rc && gOffset) {
         rc = bc_time(counter, gOffset, &now);
     } else if (!rc) {
-        rc = gSdam < 0 ? 1 : bc_read_stable(gObs.va, &gArbiter, gSdam, BC_OFFSET_CELL, 4, &cell);
+        rc = sdamReadOffsetLocked(&cell);
         if (!rc) rc = bc_cell(counter, cell, UINT32_MAX);
         if (!rc) rc = bc_time(counter, cell, &now);
+        if (!rc && (m & kUseStored)) {
+            gOffset = cell;
+            gSignedOffsetUs = (int64_t)cell * 1000000LL;
+            gHasOffsetUs = true;
+        }
         if (!rc && !(m & kUseStored)) now = 0;   // measured, not used
     }
     if (first) {
@@ -174,25 +239,20 @@ void clockSet(uint64_t seconds) {
     native_board_clock[8] = native_board_clock[8] + 1;
     native_board_clock[9] = (uint32_t)seconds;
     if (!m || !enter()) return;
-    uint32_t counter = 0, offset = 0, cell = 0;
+    uint32_t counter = 0, offset = 0;
     int rc = openArbiter() ? bc_counter(gObs.va, &gArbiter, gRtc, &counter) : 1;
     native_board_clock[10] = counter;
-    if (!rc) rc = bc_offset(seconds, counter, &offset);
-    native_board_clock[11] = offset;
     if (rc) {leave(); return;}
-    gOffset = offset;
-    if (gSdam >= 0 && !bc_read_stable(gObs.va, &gArbiter, gSdam, BC_OFFSET_CELL, 4, &cell)) {
-        const int held = bc_cell(counter, cell, seconds + BC_SET_BACK);
-        native_board_clock[13] = cell;
-        native_board_clock[15] = held == BC_OK ? offset - cell : 0;
-        if (m & kStore) {
-            uint32_t after = cell;
-            const int stored = held == BC_FOREIGN ? BC_FOREIGN : cell == offset ? BC_CURRENT : gSdamOwner != gArbiter.ee ? BC_NOT_OWNER :
-                               !gChannel.va ? 1 : bc_store(gObs.va, gChannel.va, &gArbiter, gSdam, gSdamOwner, offset, &after);
-            native_board_clock[12] = (uint32_t)stored;
-            native_board_clock[13] = after;
-            if (stored == BC_OK) native_board_clock[14] = native_board_clock[14] + 1;
-        }
+    const int64_t signedSecs = (int64_t)seconds - (int64_t)counter;
+    gSignedOffsetUs = signedSecs * 1000000LL;
+    gHasOffsetUs = true;
+    rc = bc_offset(seconds, counter, &offset);
+    native_board_clock[11] = rc ? 0u : offset;
+    if (!rc) {
+        gOffset = offset;
+        sdamPersistOffsetLocked(m, counter, offset, seconds + BC_SET_BACK);
+    } else {
+        gOffset = 0u;
     }
     leave();
 }
@@ -242,5 +302,70 @@ extern "C" int fuxi_board_clock_monotonic_usecs(uint64_t sample[2]) {
     if (rc) return EIO;
     sample[0] = uint64_t(raw) * 1000000ULL;
     sample[1] = sampledAt;
+    return 0;
+}
+
+// Authoritative calendar-minus-monotonic offset in signed microseconds (syncs with settimeofday/SDAM2).
+// Returns 0 on success, ENODEV if board-clock=0/unmapped, ENOENT if no offset has been established yet.
+extern "C" int fuxi_board_clock_get_offset_us(int64_t *out) {
+    if (!out) return EINVAL;
+    const uint32_t m = clockMode();
+    if (!m) return ENODEV;
+    if (!acquireRtcForSample()) return EBUSY;
+    if (!openArbiter()) {
+        leave();
+        return ENODEV;
+    }
+    if (gHasOffsetUs) {
+        *out = gSignedOffsetUs;
+        leave();
+        return 0;
+    }
+    uint32_t counter = 0, cell = 0;
+    int rc = bc_counter(gObs.va, &gArbiter, gRtc, &counter);
+    if (!rc) rc = sdamReadOffsetLocked(&cell);
+    if (!rc) rc = bc_cell(counter, cell, UINT32_MAX);
+    if (!rc) {
+        const int64_t offUs = (int64_t)cell * 1000000LL;
+        if (m & kUseStored) {
+            gOffset = cell;
+            gSignedOffsetUs = offUs;
+            gHasOffsetUs = true;
+        }
+        *out = offUs;
+        leave();
+        return 0;
+    }
+    leave();
+    return ENOENT;
+}
+
+// Update signed microsecond offset in memory and persist to PMK8550 SDAM2 when board-clock has kStore.
+extern "C" int fuxi_board_clock_set_offset_us(int64_t offset_us) {
+    const uint32_t m = clockMode();
+    if (!m) return ENODEV;
+    if (!acquireRtcForSample()) return EBUSY;
+    if (!openArbiter()) {
+        leave();
+        return ENODEV;
+    }
+    gSignedOffsetUs = offset_us;
+    gHasOffsetUs = true;
+    uint32_t off32 = 0;
+    if (bc_offset_from_us(offset_us, &off32) == BC_OK) {
+        gOffset = off32;
+        uint32_t counter = 0;
+        if (bc_counter(gObs.va, &gArbiter, gRtc, &counter) == BC_OK) {
+            const uint64_t wall = (uint64_t)counter + off32;
+            if (wall >= BC_EARLIEST && wall <= UINT32_MAX) {
+                sdamPersistOffsetLocked(m, counter, off32, wall + BC_SET_BACK);
+            }
+        }
+    } else {
+        // Negative or sub-second offset cannot be encoded in unsigned 32-bit SDAM cell (0 = empty);
+        // keep exact signed offset in memory so clockRead/get_offset_us stay consistent.
+        gOffset = 0u;
+    }
+    leave();
     return 0;
 }

@@ -1,0 +1,36 @@
+diff --git a/include/OriginalIOAudio2ABI.h b/include/OriginalIOAudio2ABI.h
+--- a/include/OriginalIOAudio2ABI.h
++++ b/include/OriginalIOAudio2ABI.h
+@@ -34,8 +34,8 @@ class IOAudio2Device : public IOService {
+     OSDeclareDefaultStructors(IOAudio2Device)
+     // IOService is 0x88 bytes; IOAudio2Device adds 0x60 bytes (total 0xe8).
+     // +0x88: int32_t  mEngineRunning (-1 initially)
+-    // +0x8c: bool     mIsPrivate
+-    // +0x90: IOBufferMemoryDescriptor *mEngineStatusMem (0x28 bytes)
++    // +0x8c: bool     mEngineRunningState (read/written by startIOEngine/stopIOEngine)
++    // +0x90: IOBufferMemoryDescriptor *mEngineStatusMem (0x28 bytes); +0x98/+0xa8 *WithFlags args
+     // +0xb8..0xd8: IOReporter / notification port / config change count
+     unsigned char originalFields[0x60];
+ 
+diff --git a/src/NativeIOA2Audio.cpp b/src/NativeIOA2Audio.cpp
+--- a/src/NativeIOA2Audio.cpp
++++ b/src/NativeIOA2Audio.cpp
+@@ -604,12 +604,16 @@ public:
+     }
+ 
+     IOReturn startIOEngineWithFlags(uint32_t flags, uint64_t *outStatus) override {
+-        handleStartIO();
++        // Stock IOAudio2Device::startIOEngineWithFlags() stores flags and virtually
++        // dispatches this->startIOEngine() (vt+0x548). Do not call handleStartIO()
++        // here or every IO start runs handleStartIO() twice.
+         return native_ioa2_super_startIOEngineWithFlags(this, flags, outStatus);
+     }
+ 
+     IOReturn stopIOEngineWithFlags(uint32_t flags, uint64_t *outStatus) override {
+-        handleStopIO();
++        // Stock IOAudio2Device::stopIOEngineWithFlags() stores flags and virtually
++        // dispatches this->stopIOEngine() (vt+0x550). Do not call handleStopIO()
++        // here or every IO stop runs handleStopIO() twice.
+         return native_ioa2_super_stopIOEngineWithFlags(this, flags, outStatus);
+     }
+ 

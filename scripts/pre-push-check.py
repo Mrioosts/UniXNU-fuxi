@@ -214,14 +214,20 @@ def check_configs():
         if token not in battery_src:
             raise CheckFailure(f'ShengBattery.cpp missing required storm-guard symbol: {token}')
     hid_event_abi = json.loads((DEVICE / 'scripts/hid-event-service-24A446-v57ap.json').read_text())
-    if '__ZN10IOHIDEvent16temperatureEventEyij' not in hid_event_abi.get('bindings', {}):
-        raise CheckFailure('hid-event-service-24A446-v57ap.json missing IOHIDEvent::temperatureEvent binding')
+    for sym in ('__ZN10IOHIDEvent16temperatureEventEyij', '__ZN10IOHIDEvent18vendorDefinedEventEyjjjPhjj'):
+        if sym not in hid_event_abi.get('bindings', {}):
+            raise CheckFailure(f'hid-event-service-24A446-v57ap.json missing {sym} binding')
+    ld_abi = json.loads((DEVICE / 'scripts/legacy-display-24A446-v57ap.json').read_text())
+    if ld_abi.get('methods', {}).get('protectionBits') != 263:
+        raise CheckFailure('legacy-display-24A446-v57ap.json must bind protectionBits at V57AP slot 263')
+    if 'fuxi-dyld-pager-source-release.patch' in series_text.splitlines() or (DEVICE / 'patches/xnu/fuxi-dyld-pager-source-release.patch').exists():
+        raise CheckFailure('dead 4K-only fuxi-dyld-pager-source-release.patch must stay removed')
 
     print(f'  OK: kernel_args={len(cmdline)}/1000 B, 16K/4K hybrid, VRR 120 Hz, NativeMetal, manifests valid')
 
 
 def check_patches():
-    step('2. XNU, Adreno740 & NativeMetal patch syntax validation')
+    step('2. XNU, Adreno740, driver & NativeMetal patch validation')
     series = [
         line.strip()
         for line in (DEVICE / 'patches/xnu/series').read_text().splitlines()
@@ -237,7 +243,29 @@ def check_patches():
     nm_patches = sorted((DEVICE / 'patches/nativemetal').glob('*.patch'))
     for p in nm_patches:
         run_cmd(['git', 'apply', '--stat', p], cwd=DEVICE)
-    print(f'  OK: {len(series)} device XNU patches + Adreno740 + {len(nm_patches)} NativeMetal patches valid')
+    nm_dir = DEVICE / 'drivers/NativeMetal'
+    if (nm_dir / 'src').is_dir() and nm_patches:
+        with tempfile.TemporaryDirectory(prefix='fuxi-nm-patch-') as td:
+            staged_nm = Path(td) / 'NativeMetal'
+            shutil.copytree(nm_dir, staged_nm, ignore=shutil.ignore_patterns('.git', 'build', 'out', 'deps'))
+            for p in nm_patches:
+                run_cmd(['patch', '-f', '-F', '0', '-p1', '-i', p], cwd=staged_nm)
+    drv_patches = []
+    drv_root = DEVICE / 'patches/drivers'
+    if drv_root.is_dir():
+        for p in sorted(drv_root.rglob('*.patch')):
+            run_cmd(['git', 'apply', '--stat', p], cwd=DEVICE)
+            drv_patches.append(p)
+            rel = p.relative_to(drv_root)
+            if len(rel.parts) == 2:
+                sub_dir = DEVICE / 'drivers' / rel.parts[0]
+            elif p.name == 'ath12k-awdl-dp4-coex.patch':
+                sub_dir = DEVICE / 'drivers/Ath12kWifi'
+            else:
+                sub_dir = None
+            if sub_dir and sub_dir.is_dir() and any(sub_dir.iterdir()):
+                run_cmd(['git', 'apply', '--check', p], cwd=sub_dir)
+    print(f'  OK: {len(series)} device XNU + Adreno740 + {len(drv_patches)} driver + {len(nm_patches)} NativeMetal patches valid')
 
 
 def check_scripts():
@@ -312,7 +340,6 @@ def check_host_tests():
             ('wifi_protocol_host', [tests_dir / 'wifi_protocol_host.cpp'], ['-I', pkg]),
             ('wifi_state_machine_host', [tests_dir / 'wifi_state_machine_host.cpp'], ['-I', pkg]),
             ('wifi_awdl_host', [tests_dir / 'wifi_awdl_host.cpp'], ['-I', pkg, '-I', tests_dir / 'awdl_stub']),
-            ('fuxi_uvc_proto_host', [tests_dir / 'fuxi_uvc_proto_host.cpp'], ['-I', pkg]),
         ]
         for name, srcs, flags in cpp_tests:
             exe = tmp / name

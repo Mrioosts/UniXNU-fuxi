@@ -352,8 +352,14 @@ static inline void sheng_ct_step(ShengChargeThermal *st, const ShengCtInput *in,
     uint32_t max_lvl = (in->max_level >= 1u && in->max_level <= SHENG_CT_MAX_THERMAL_LEVEL)
                        ? in->max_level : SHENG_CT_MAX_THERMAL_LEVEL;
     uint32_t level = 0u;
-    if (mon_idx >= 0 && st->profile == SHENG_CT_PROFILE_NORMAL) {
-        level = (uint32_t)(kShengCtMonitorBat[mon_idx].target / 100u);
+    if (mon_idx >= 0) {
+        const uint32_t mon_lvl = (uint32_t)(kShengCtMonitorBat[mon_idx].target / 100u);
+        /* Screen-on NORMAL uses full 12-step MONITOR-BAT curve; CHG_ONLY / TGAME still enforce the
+         * top safety backstop steps (>= 44 C -> level 14, >= 45 C -> level 15) unconditionally so
+         * wired ADSP BATT_CHG_CTRL_LIM and 50 W Qi wireless thermal_level always shed skin heat. */
+        if (st->profile == SHENG_CT_PROFILE_NORMAL || mon_idx >= 10) {
+            level = mon_lvl;
+        }
     }
 
     const ShengCtSicStep *sic_table = kShengCtSicNormal;
@@ -418,18 +424,24 @@ static inline void sheng_ct_step(ShengChargeThermal *st, const ShengCtInput *in,
         st->wls_hot = 0u;
     }
 
+    /* Safety backstops apply unconditionally across ALL profiles (NORMAL, CHG_ONLY, TGAME):
+     * take the stricter (lower) FCC cap and stricter (higher) thermal_level so screen-off and
+     * gaming charging always throttle both wired ADSP BATT_CHG_CTRL_LIM and 50 W Qi wireless. */
     uint32_t eff_fcc = st->sic_fcc_ua;
     if (st->jeita_tier >= 3u) {
         if (eff_fcc > 300000u) eff_fcc = 300000u;
-        if (st->profile == SHENG_CT_PROFILE_NORMAL && level < 15u) level = 15u;
+        if (level < 15u) level = 15u;
     } else if (st->jeita_tier == 2u) {
         if (eff_fcc > 500000u) eff_fcc = 500000u;
-        if (st->profile == SHENG_CT_PROFILE_NORMAL && level < 15u) level = 15u;
+        if (level < 15u) level = 15u;
     } else if (st->jeita_tier == 1u) {
         if (eff_fcc > 1000000u) eff_fcc = 1000000u;
-        if (st->profile == SHENG_CT_PROFILE_NORMAL && level < 14u) level = 14u;
+        if (level < 14u) level = 14u;
     }
-    if ((st->usb_hot || st->wls_hot) && eff_fcc > 1000000u) eff_fcc = 1000000u;
+    if (st->usb_hot || st->wls_hot) {
+        if (eff_fcc > 1000000u) eff_fcc = 1000000u;
+        if (level < 14u) level = 14u;
+    }
 
     if (level > max_lvl) level = max_lvl;
     if (eff_fcc < SHENG_CT_FCC_MIN_UA) eff_fcc = SHENG_CT_FCC_MIN_UA;

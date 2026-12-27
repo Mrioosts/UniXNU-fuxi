@@ -188,14 +188,20 @@ static void testIoctlAndSleep() {
   auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
   CHECK(ms < 50);
   CHECK(d.sleepCalls == 1 && d.linkUp == 0);
+  CHECK(st.sleeping == 1u && st.power_before_sleep == 1u && st.power_on == 0u);
   CHECK(!d.events.empty() && d.events.back() == SHENG_A80211_EV_DRIVER_AVAILABLE);
   CHECK(d.eventPayloads.back().size() == SHENG_AWDL_DRIVER_AVAILABLE_BYTES);
   struct sheng_a80211_driver_available_data da{};
   std::memcpy(&da, d.eventPayloads.back().data(), sizeof da);
   CHECK(da.version == 1u && da.flags == 0u && da.available == 0u);
 
+  // Double-calling handle_sleep must be idempotent (never clobber power_before_sleep or re-quiesce).
+  const size_t evCountAfterSleep1 = d.events.size();
+  sheng_awdl_handle_sleep(&st, &ops);
+  CHECK(d.sleepCalls == 1 && st.power_before_sleep == 1u && d.events.size() == evCountAfterSleep1);
+
   sheng_awdl_handle_wake(&st, &ops);
-  CHECK(d.lastEnable == 1);
+  CHECK(st.sleeping == 0u && st.power_on == 1u && d.lastEnable == 1);
   bool sawWakeAvail = false;
   for (size_t i = 0; i < d.events.size(); ++i) {
     if (d.events[i] == SHENG_A80211_EV_DRIVER_AVAILABLE && d.eventPayloads[i].size() == sizeof da) {
@@ -207,14 +213,24 @@ static void testIoctlAndSleep() {
   }
   CHECK(sawWakeAvail);
 
+  // Turning radio OFF, then sleeping & waking must keep awdl0 OFF and NOT post DRIVER_AVAILABLE(1).
   d.events.clear();
   d.eventPayloads.clear();
   sheng_awdl_handle_radio_power(&st, &ops, 0);
+  CHECK(st.power_on == 0u && st.power_before_sleep == 0u && st.sleeping == 0u);
   CHECK(!d.events.empty() && d.events.back() == SHENG_A80211_EV_DRIVER_AVAILABLE);
   CHECK(d.eventPayloads.back().size() == SHENG_AWDL_DRIVER_AVAILABLE_BYTES);
   std::memcpy(&da, d.eventPayloads.back().data(), sizeof da);
   CHECK(da.version == 1u && da.flags == 0u && da.available == 0u);
 
+  sheng_awdl_handle_sleep(&st, &ops);
+  CHECK(st.sleeping == 1u && st.power_before_sleep == 0u && st.power_on == 0u);
+  d.events.clear();
+  d.eventPayloads.clear();
+  sheng_awdl_handle_wake(&st, &ops);
+  CHECK(st.sleeping == 0u && st.power_on == 0u && d.events.empty());
+
+  // Turning radio ON explicitly restores power_on and posts DRIVER_AVAILABLE(1).
   d.events.clear();
   d.eventPayloads.clear();
   sheng_awdl_handle_radio_power(&st, &ops, 1);

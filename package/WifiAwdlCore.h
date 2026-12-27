@@ -1207,16 +1207,11 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_post_driver_available(
   ops->post_event(ops->ctx, SHENG_A80211_EV_DRIVER_AVAILABLE, &ev, sizeof(ev));
 }
 
-/* Immediate synchronous sleep quiesce (< 1 ms): tears down AWDL schedule/ROC,
- * clears traffic/service/advertiser state, drops link, and posts
- * kEvPowerChanged + APPLE80211_M_DRIVER_AVAILABLE. */
-static inline SHENG_AWDL_NOINLINE void sheng_awdl_handle_sleep(struct sheng_awdl_ioctl_state *st,
-                                           const struct sheng_awdl_ops *ops) {
-  if (!st || !ops) return;
-  if (!st->sleeping) {
-    st->power_before_sleep = st->power_on;
-  }
-  st->sleeping = 1u;
+/* Shared synchronous quiesce helper for sleep and radio-off transitions:
+ * tears down AWDL schedule/ROC, clears traffic/service/advertiser state, drops link,
+ * and posts kEvPowerChanged + APPLE80211_M_DRIVER_AVAILABLE(0). */
+static inline SHENG_AWDL_NOINLINE void sheng_awdl_quiesce_locked(struct sheng_awdl_ioctl_state *st,
+                                                                 const struct sheng_awdl_ops *ops) {
   st->power_on = 0u;
   st->sync_enabled = 0u;
   st->sync_requested = 0u;
@@ -1230,6 +1225,17 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_handle_sleep(struct sheng_awdl
     ops->post_event(ops->ctx, SHENG_A80211_EV_POWER_CHANGED, NULL, 0u);
     sheng_awdl_post_driver_available(ops, 0);
   }
+}
+
+/* Idempotent synchronous sleep quiesce (< 1 ms): preserves power_before_sleep across
+ * redundant calls so double-quiesce can never clobber the pre-sleep radio power state. */
+static inline SHENG_AWDL_NOINLINE void sheng_awdl_handle_sleep(struct sheng_awdl_ioctl_state *st,
+                                           const struct sheng_awdl_ops *ops) {
+  if (!st || !ops) return;
+  if (st->sleeping) return;
+  st->power_before_sleep = st->power_on;
+  st->sleeping = 1u;
+  sheng_awdl_quiesce_locked(st, ops);
 }
 
 static inline int sheng_awdl_want_active(const struct sheng_awdl_ioctl_state *st) {
@@ -1285,10 +1291,14 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_sync_hardware(struct sheng_awd
 static inline void sheng_awdl_handle_wake(struct sheng_awdl_ioctl_state *st,
                                           const struct sheng_awdl_ops *ops) {
   if (!st || !ops) return;
+  if (!st->sleeping) return;
   st->sleeping = 0u;
-  if (st->power_before_sleep) {
-    st->power_on = 1u;
+  if (!st->power_before_sleep) {
+    /* Radio / AWDL was OFF prior to sleep: never force awdl0 back ON or advertise available. */
+    st->power_on = 0u;
+    return;
   }
+  st->power_on = 1u;
   if (ops->post_event) {
     sheng_awdl_post_driver_available(ops, 1);
   }
@@ -1300,8 +1310,12 @@ static inline void sheng_awdl_handle_radio_power(struct sheng_awdl_ioctl_state *
                                                  int on) {
   if (!st || !ops) return;
   if (!on) {
-    sheng_awdl_handle_sleep(st, ops);
     st->power_before_sleep = 0u;
+    if (st->sleeping) {
+      st->power_on = 0u;
+      return;
+    }
+    sheng_awdl_quiesce_locked(st, ops);
     return;
   }
   st->sleeping = 0u;

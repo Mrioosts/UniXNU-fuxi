@@ -1,11 +1,12 @@
 Inject /usr/lib/libunixnu_apple_auth_store.dylib into allowlisted Apple platform
-binaries on iOS/iPadOS (!XNU_TARGET_OS_OSX) and grant AMFI dyld policy bits (0xbf).
+binaries under system paths on iOS/iPadOS (!XNU_TARGET_OS_OSX) and grant AMFI
+dyld policy bits (0xbf).
 
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index f8cb56a..298eaa6 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -6955,6 +6955,258 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6955,6 +6955,286 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -127,45 +128,73 @@ index f8cb56a..298eaa6 100644
 +			"AppStoreWidgetsExtension",
 +			"ProductPageExtension",
 +		};
++		static const char *const kIosSystemPrefixes[] = {
++			"/System/",
++			"/usr/",
++			"/Applications/",
++			"/sbin/",
++			"/bin/",
++			"/private/preboot/",
++			"/private/var/staged_system_apps/",
++		};
 +		static int ios_auth_enabled = -1;
 +		static int ios_store_enabled = -1;
 +		const char *exec_path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
-+		const char *base = strrchr(exec_path, '/');
-+		base = base != NULL ? base + 1 : exec_path;
 +		const char *want_lib = NULL;
++		bool is_sys_path = false;
 +
-+		for (size_t i = 0; i < sizeof(kIosAuthNames) / sizeof(kIosAuthNames[0]); i++) {
-+			if (strcmp(base, kIosAuthNames[i]) != 0) {
-+				continue;
++		for (size_t i = 0; i < sizeof(kIosSystemPrefixes) / sizeof(kIosSystemPrefixes[0]); i++) {
++			size_t plen = strlen(kIosSystemPrefixes[i]);
++			if (strncmp(exec_path, kIosSystemPrefixes[i], plen) == 0) {
++				is_sys_path = true;
++				break;
 +			}
-+			int enabled = __atomic_load_n(&ios_auth_enabled, __ATOMIC_RELAXED);
-+			if (enabled < 0) {
-+				int v = 1;
-+				PE_parse_boot_argn(kIosAuthArg, &v, sizeof(v));
-+				enabled = (v != 0) ? 1 : 0;
-+				__atomic_store_n(&ios_auth_enabled, enabled, __ATOMIC_RELAXED);
-+			}
-+			if (enabled != 0) {
-+				want_lib = kIosCompatLib;
-+			}
-+			break;
 +		}
-+		if (want_lib == NULL) {
-+			for (size_t i = 0; i < sizeof(kIosStoreNames) / sizeof(kIosStoreNames[0]); i++) {
-+				if (strcmp(base, kIosStoreNames[i]) != 0) {
++		if (is_sys_path) {
++			for (const char *cur = exec_path; *cur != '\0'; cur++) {
++				if (cur[0] == '/' && cur[1] == '.' && cur[2] == '.' &&
++				    (cur[3] == '/' || cur[3] == '\0')) {
++					is_sys_path = false;
++					break;
++				}
++			}
++		}
++		if (is_sys_path) {
++			const char *base = strrchr(exec_path, '/');
++			base = base != NULL ? base + 1 : exec_path;
++			for (size_t i = 0; i < sizeof(kIosAuthNames) / sizeof(kIosAuthNames[0]); i++) {
++				if (strcmp(base, kIosAuthNames[i]) != 0) {
 +					continue;
 +				}
-+				int enabled = __atomic_load_n(&ios_store_enabled, __ATOMIC_RELAXED);
++				int enabled = __atomic_load_n(&ios_auth_enabled, __ATOMIC_RELAXED);
 +				if (enabled < 0) {
 +					int v = 1;
-+					PE_parse_boot_argn(kIosStoreArg, &v, sizeof(v));
++					PE_parse_boot_argn(kIosAuthArg, &v, sizeof(v));
 +					enabled = (v != 0) ? 1 : 0;
-+					__atomic_store_n(&ios_store_enabled, enabled, __ATOMIC_RELAXED);
++					__atomic_store_n(&ios_auth_enabled, enabled, __ATOMIC_RELAXED);
 +				}
 +				if (enabled != 0) {
 +					want_lib = kIosCompatLib;
 +				}
 +				break;
++			}
++			if (want_lib == NULL) {
++				for (size_t i = 0; i < sizeof(kIosStoreNames) / sizeof(kIosStoreNames[0]); i++) {
++					if (strcmp(base, kIosStoreNames[i]) != 0) {
++						continue;
++					}
++					int enabled = __atomic_load_n(&ios_store_enabled, __ATOMIC_RELAXED);
++					if (enabled < 0) {
++						int v = 1;
++						PE_parse_boot_argn(kIosStoreArg, &v, sizeof(v));
++						enabled = (v != 0) ? 1 : 0;
++						__atomic_store_n(&ios_store_enabled, enabled, __ATOMIC_RELAXED);
++					}
++					if (enabled != 0) {
++						want_lib = kIosCompatLib;
++					}
++					break;
++				}
 +			}
 +		}
 +#endif /* XNU_TARGET_OS_OSX */

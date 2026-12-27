@@ -62,6 +62,10 @@ extern "C" void sheng_wifi_resume_output(void);
 #define SHENG_WIFI_ETHERNET 0
 #endif
 extern "C" void sheng_wifi_awdl_radio_power(int on) __attribute__((weak_import));
+extern "C" void sheng_wifi_awdl_sleep_quiesce(void) __attribute__((weak_import));
+extern "C" void sheng_wifi_awdl_sleep_resume(void) __attribute__((weak_import));
+extern "C" void fuxi_wifi_sn7_sleep(int sleeping) __attribute__((weak_import));
+extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size);
 extern "C" void sheng_wifi_wake(void);   // WifiProbe.cpp: the WiFi thread sends the queued frame now
@@ -2244,19 +2248,18 @@ extern "C" unsigned sheng_wifi_rx_rows(char rows[][120], unsigned max) {
 
 static thread_call_t gDisplayPowerCall;
 static volatile uint32_t gDisplayPowerWant = 1u;
-static void wifiDisplayPowerApply(bool on, bool includeAwdl) {
+static void wifiDisplayPowerApply(bool on) {
   if (gStateLock) {
     state_lock();
     wifi_sm_set_display_power(&gSm, on);
     state_unlock();
   }
-  if (includeAwdl && sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(on ? 1 : 0);
 }
 static void wifiDisplayPowerAsync(thread_call_param_t, thread_call_param_t) {
   // Match native iPhone 17 behavior: display sleep must NOT tear down awdl0 in the Wi-Fi driver,
   // because active AirDrop transfers hold PreventUserIdleSystemSleep while the display dims/sleeps;
   // sharingd/wifip2pd itself disables AWDL sync via AWDL_SYNC_ENABLED=0 once transfers finish.
-  wifiDisplayPowerApply(__atomic_load_n(&gDisplayPowerWant, __ATOMIC_ACQUIRE) != 0u, false);
+  wifiDisplayPowerApply(__atomic_load_n(&gDisplayPowerWant, __ATOMIC_ACQUIRE) != 0u);
 }
 
 // Called once the module has a station interface and a hardware address.
@@ -2354,12 +2357,34 @@ extern "C" void fuxi_wifi_display_power(bool on) {
   if (thread_call_t call = __atomic_load_n(&gDisplayPowerCall, __ATOMIC_ACQUIRE)) {
     thread_call_enter(call);
   } else {
-    wifiDisplayPowerApply(on, false);
+    wifiDisplayPowerApply(on);
   }
 }
 extern "C" void sheng_wifi_sleep_radio(int sleeping) {
-  const bool on = !sleeping;
-  __atomic_store_n(&gDisplayAsleep, on ? 0u : 1u, __ATOMIC_RELEASE);
-  __atomic_store_n(&gDisplayPowerWant, on ? 1u : 0u, __ATOMIC_RELEASE);
-  wifiDisplayPowerApply(on, true);
+  if (sleeping) {
+    __atomic_store_n(&gDisplayAsleep, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDisplayPowerWant, 0u, __ATOMIC_RELEASE);
+    wifiDisplayPowerApply(false);
+    // Quiesce awdl0 cleanly once (preserving power_before_sleep; never call radio_power(0)).
+    if (sheng_wifi_awdl_sleep_quiesce) sheng_wifi_awdl_sleep_quiesce();
+    // Release the WCN7850 PCIe NoC (SN7) 2 GB/s BCM vote while sleeping.
+    if (fuxi_wifi_sn7_sleep) fuxi_wifi_sn7_sleep(1);
+    return;
+  }
+  if (fuxi_wifi_sn7_sleep) fuxi_wifi_sn7_sleep(0);
+  // On Dark Wake the display remains OFF; reflect real panel state rather than forcing awake.
+  const bool displayOn = (&native_legacy_panel_off)
+      ? (__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) == 0u)
+      : true;
+  __atomic_store_n(&gDisplayAsleep, displayOn ? 0u : 1u, __ATOMIC_RELEASE);
+  __atomic_store_n(&gDisplayPowerWant, displayOn ? 1u : 0u, __ATOMIC_RELEASE);
+  bool radioOn = false;
+  if (gStateLock) {
+    state_lock();
+    wifi_sm_set_display_power(&gSm, displayOn);
+    radioOn = (gSm.radio == WIFI_RADIO_ON || gSm.radio == WIFI_RADIO_POWERING_ON);
+    state_unlock();
+  }
+  // Never force awdl0 back ON when en0 Wi-Fi radio is OFF.
+  if (radioOn && sheng_wifi_awdl_sleep_resume) sheng_wifi_awdl_sleep_resume();
 }

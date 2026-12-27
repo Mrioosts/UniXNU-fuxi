@@ -11,10 +11,12 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <notify.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 #include <time.h>
@@ -144,7 +146,7 @@ static bool urgent(const char *text)
         "NativeIOA2", "19.2MHz", "AHSFirmwareReadyNotifier",
         "AQMEIO", "AudioQueue", "-66681", "StartIO", "StartInput",
         "DigitalMic", "PlayAndRecord", "ClientEntry.mm:921", "SynthOutput.mm:725",
-        "FuxiVirtualUvc", "BWFigCapture", "FigCapture",
+        "AppleH16CamIn", "BWFigCapture", "FigCapture",
         "[fuxi-metal-refuse]", "native-metal:", "protection", "GeneralMaps", "MKMapSnapshot", "VectorKit",
         "Activation", "activation", "Buddy", "buddy", "Setup", "Passcode", "passcode", "Biometric", "Pearl", "Keybag",
         "AppleAuthStore", "AARequest", "AAResponse", "AAAbsintheSigner", "AKURLSessHdrs", "AKSessionHeaders",
@@ -190,14 +192,103 @@ static void fxlog(const char *fmt, ...)
     }
 }
 
+/* Ensure bluetoothd / audioaccessoryd / sharingd do not stay stuck in
+ * BYSetupAssistantNeedsToRun()==true on persistent Data volumes seeded without
+ * ForceNoBuddy / SetupVersion=27 / SetupLastExit. Runs once at boot before
+ * exiting cleanly on normal (non-debug) boots so zero resident daemon remains. */
+static int queryBuddyNeedsToRun(void)
+{
+    static int (*fn)(void);
+    static bool resolved;
+    if (!resolved) {
+        resolved = true;
+        void *h = dlopen("/System/Library/PrivateFrameworks/SetupAssistant.framework/SetupAssistant", RTLD_LAZY);
+        if (h) *(void **)&fn = dlsym(h, "BYSetupAssistantNeedsToRun");
+    }
+    return fn ? (fn() ? 1 : 0) : -1;
+}
+
+static bool bootArgWantsSetup(const char *bootargs)
+{
+    return bootargs && (strstr(bootargs, "setup=1") != NULL || strstr(bootargs, "data-reset=2") != NULL);
+}
+
+static void syncPurpleBuddyPrefs(NSDate *exitDate)
+{
+    const CFStringRef domain = CFSTR("com.apple.purplebuddy");
+    const CFStringRef users[2] = { CFSTR("mobile"), kCFPreferencesCurrentUser };
+    for (int i = 0; i < 2; i++) {
+        CFStringRef user = users[i];
+        CFPreferencesSetValue(CFSTR("ForceNoBuddy"), kCFBooleanTrue, domain, user, kCFPreferencesAnyHost);
+        CFPreferencesSetValue(CFSTR("SetupDone"), kCFBooleanTrue, domain, user, kCFPreferencesAnyHost);
+        CFPreferencesSetValue(CFSTR("SetupFinishedAllSteps"), kCFBooleanTrue, domain, user, kCFPreferencesAnyHost);
+        CFPreferencesSetValue(CFSTR("SetupVersion"), (__bridge CFNumberRef)@27, domain, user, kCFPreferencesAnyHost);
+        CFPreferencesSetValue(CFSTR("UserChoseLanguage"), kCFBooleanTrue, domain, user, kCFPreferencesAnyHost);
+        CFPreferencesSetValue(CFSTR("SetupLastExit"), (__bridge CFDateRef)exitDate, domain, user, kCFPreferencesAnyHost);
+        CFPreferencesSetValue(CFSTR("daemonizeNeedsToRun"), kCFBooleanFalse, domain, user, kCFPreferencesAnyHost);
+        CFPreferencesSetValue(CFSTR("SetupState"), NULL, domain, user, kCFPreferencesAnyHost);
+        CFPreferencesSynchronize(domain, user, kCFPreferencesAnyHost);
+    }
+}
+
+static void ensurePurpleBuddyComplete(const char *bootargs)
+{
+    if (bootArgWantsSetup(bootargs)) {
+        fxlog("[fuxi-buddy] skipped (setup=1 boot-arg)");
+        return;
+    }
+    const int before = queryBuddyNeedsToRun();
+    NSString *mobilePath = @"/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist";
+    NSMutableDictionary *d = [NSMutableDictionary dictionaryWithContentsOfFile:mobilePath];
+    if (!d) d = [NSMutableDictionary dictionary];
+    NSNumber *ver = d[@"SetupVersion"];
+    BOOL badState = [d[@"SetupState"] isKindOfClass:[NSNumber class]];
+    BOOL needsUpdate = (![d[@"ForceNoBuddy"] boolValue] || ![d[@"SetupDone"] boolValue] ||
+                        ![d[@"SetupFinishedAllSteps"] boolValue] || !ver ||
+                        [ver integerValue] < 27 || !d[@"SetupLastExit"] || badState);
+    NSDate *exitDate = [d[@"SetupLastExit"] isKindOfClass:[NSDate class]] ? d[@"SetupLastExit"] : [NSDate date];
+    if (needsUpdate || before == 1) {
+        d[@"ForceNoBuddy"] = @YES;
+        d[@"SetupDone"] = @YES;
+        d[@"SetupFinishedAllSteps"] = @YES;
+        d[@"SetupVersion"] = @27;
+        d[@"UserChoseLanguage"] = @YES;
+        d[@"SetupLastExit"] = exitDate;
+        d[@"daemonizeNeedsToRun"] = @NO;
+        if (badState) [d removeObjectForKey:@"SetupState"];
+        NSData *bin = [NSPropertyListSerialization dataWithPropertyList:d
+                                                                 format:NSPropertyListBinaryFormat_v1_0
+                                                                options:0
+                                                                  error:nil];
+        if (bin) {
+            if ([bin writeToFile:mobilePath atomically:YES]) {
+                (void)chown([mobilePath fileSystemRepresentation], 501, 501);
+                (void)chmod([mobilePath fileSystemRepresentation], 0644);
+            }
+            NSString *rootPath = @"/private/var/root/Library/Preferences/com.apple.purplebuddy.plist";
+            if ([bin writeToFile:rootPath atomically:YES]) {
+                (void)chmod([rootPath fileSystemRepresentation], 0644);
+            }
+        }
+        syncPurpleBuddyPrefs(exitDate);
+        notify_post("com.apple.purplebuddy.setupdone");
+    }
+    const int after = queryBuddyNeedsToRun();
+    fxlog("[fuxi-buddy] ensure updated=%d needsToRun before=%d after=%d",
+          needsUpdate || before == 1, before, after);
+}
+
 int main(void)
 {
     @autoreleasepool {
-        // Only run live console os_log streaming on usb_debug=true diagnostic builds.
         char bootargs[1024] = {0};
         size_t bootargs_len = sizeof(bootargs) - 1;
-        if (sysctlbyname("kern.bootargs", bootargs, &bootargs_len, NULL, 0) != 0 ||
-            !strstr(bootargs, "qcom-usb-debug=1")) {
+        const bool haveBootargs = (sysctlbyname("kern.bootargs", bootargs, &bootargs_len, NULL, 0) == 0);
+        // One-shot PurpleBuddy completion sync runs once at boot even on non-debug builds,
+        // then exits 0 immediately (KeepAlive: {SuccessfulExit: False} -> zero resident daemon).
+        ensurePurpleBuddyComplete(haveBootargs ? bootargs : NULL);
+        // Only run live console os_log streaming on usb_debug=true diagnostic builds.
+        if (!haveBootargs || !strstr(bootargs, "qcom-usb-debug=1")) {
             return 0;
         }
         // fuxi round 19: launchd did not start the job with StandardOutPath /dev/console (no AMFI exec line in round 18);

@@ -36,6 +36,27 @@ int main(void)
 	assert(fuxi_hid_thermal_matching_accepts(1, FUXI_HID_EVENT_TYPE_TEMPERATURE) == 1);
 	assert(fuxi_hid_thermal_matching_accepts(1, 12u) == 0);
 
-	printf("PASS: fuxi_hid_thermal_host (V57AP Tarc/TN0n + Q16.16 + fallback + matching)\n");
+	/* 5. Continuous-time option bit (V57AP IOHIDEvent::_options bit 7) and ReportInterval bounds */
+	assert(FUXI_HID_EVENT_OPT_CONTINUOUS_TIME == 0x80u);
+	assert(fuxi_hid_thermal_clamp_report_interval_us(0u) == FUXI_HID_THERMAL_DEFAULT_INTERVAL_US);
+	assert(fuxi_hid_thermal_clamp_report_interval_us(1000u) == FUXI_HID_THERMAL_MIN_INTERVAL_US);
+	assert(fuxi_hid_thermal_clamp_report_interval_us(2000000u) == 2000000u);
+	assert(fuxi_hid_thermal_clamp_report_interval_us(999999999u) == FUXI_HID_THERMAL_MAX_INTERVAL_US);
+
+	/* 6. Bounded-staleness last-valid reading cache on transient THERMAL_NONE misses */
+	FuxiHidThermalCache cache;
+	fuxi_hid_thermal_cache_init(&cache);
+	assert(fuxi_hid_thermal_cache_resolve(&cache, INT32_MIN, INT32_MIN, 1000000000ull, FUXI_HID_THERMAL_CACHE_MAX_AGE_NS) == INT32_MIN);
+	assert(fuxi_hid_thermal_cache_resolve(&cache, 37500, INT32_MIN, 1000000000ull, FUXI_HID_THERMAL_CACHE_MAX_AGE_NS) == 37500);
+	/* Transient read miss within 30 s returns cached 37.5 C */
+	assert(fuxi_hid_thermal_cache_resolve(&cache, INT32_MIN, INT32_MIN, 15000000000ull, FUXI_HID_THERMAL_CACHE_MAX_AGE_NS) == 37500);
+	assert(fuxi_hid_thermal_cache_resolve(&cache, INT32_MIN, INT32_MIN, 31000000000ull, FUXI_HID_THERMAL_CACHE_MAX_AGE_NS) == 37500);
+	/* Expired (> 30 s) stops serving stale temperature */
+	assert(fuxi_hid_thermal_cache_resolve(&cache, INT32_MIN, INT32_MIN, 31000000001ull, FUXI_HID_THERMAL_CACHE_MAX_AGE_NS) == INT32_MIN);
+	/* Fresh sample refreshes cache */
+	assert(fuxi_hid_thermal_cache_resolve(&cache, 41200, INT32_MIN, 32000000000ull, FUXI_HID_THERMAL_CACHE_MAX_AGE_NS) == 41200);
+	assert(fuxi_hid_thermal_cache_resolve(&cache, INT32_MIN, INT32_MIN, 33000000000ull, FUXI_HID_THERMAL_CACHE_MAX_AGE_NS) == 41200);
+
+	printf("PASS: fuxi_hid_thermal_host (V57AP Tarc/TN0n + Q16.16 + fallback + matching + interval + cache)\n");
 	return 0;
 }

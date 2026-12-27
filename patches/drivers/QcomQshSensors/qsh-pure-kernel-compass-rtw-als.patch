@@ -1,0 +1,1376 @@
+diff --git a/FuxiRaiseToWakeCore.h b/FuxiRaiseToWakeCore.h
+index 09cf887..c1ab730 100644
+--- a/FuxiRaiseToWakeCore.h
++++ b/FuxiRaiseToWakeCore.h
+@@ -154,7 +154,10 @@ static inline int fuxi_rtw_on_accel(FuxiRaiseToWake *s, int32_t x, int32_t y, in
+         s->view_since_ms = 0;
+         return 0;
+     }
+-    s->state = FUXI_RTW_DISARMED;
++    s->state = FUXI_RTW_WAIT_REST;
++    s->rest_since_ms = 0;
++    s->left_rest_ms = 0;
++    s->view_since_ms = 0;
+     s->last_wake_ms = now_ms;
+     s->wake_pulses++;
+     return 1;
+diff --git a/FuxiSensorsHidLog.c b/FuxiSensorsHidLog.c
+index 1049d99..fec0285 100644
+--- a/FuxiSensorsHidLog.c
++++ b/FuxiSensorsHidLog.c
+@@ -9,6 +9,7 @@
+ 
+ extern int printf(const char *, ...);
+ extern uint64_t mach_absolute_time(void);
++extern uint64_t mach_continuous_time(void);
+ extern void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
+ 
+ /* Feature report 2: report interval and report latency (us); IOHIDEventDriver writes iOS demand here. */
+@@ -33,6 +34,13 @@ static const uint8_t kProx[] = {
+     0x06, 0x00, 0xff, 0x09, 0x08, 0xa1, 0x01, 0x85, 0x01, 0x05, 0x0c, 0x0a, 0x09, 0x01,
+     0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, 0xc0
+ };
++/* Barometer / Atmospheric Pressure: Sensor page 0x0020/0x31 + interval feature + 0x0430 32-bit kPa (1e-4). */
++static const uint8_t kPressure[] = {
++    0x05, 0x20, 0x09, 0x31, 0xa1, 0x01, INTERVAL,
++    0x85, 0x01, 0x05, 0x20, 0x0a, 0x30, 0x04,
++    0x17, 0x00, 0x00, 0x00, 0x80, 0x27, 0xff, 0xff, 0xff, 0x7f,
++    0x55, 0x0c, 0x75, 0x20, 0x95, 0x01, 0x81, 0x02, 0xc0
++};
+ /* Orientation: one bit per state on vendor usages 0xff0c/0x64..0x6a + 0xff15/0x02 8-byte timestamp. */
+ static const uint8_t kOrient[] = {
+     0x05, 0x20, 0x09, 0x8a, 0xa1, 0x01, 0x85, 0x01, 0x06, 0x0c, 0xff, 0x19, 0x64, 0x29, 0x6a, 0x15, 0x00,
+@@ -57,6 +65,7 @@ const uint8_t *fuxi_sensor_descriptor(int kind, size_t *length)
+     case FUXI_SENSOR_MAG: d = kMag; n = sizeof kMag; break;
+     case FUXI_SENSOR_LIGHT: d = kAls; n = sizeof kAls; break;
+     case FUXI_SENSOR_PROXIMITY: d = kProx; n = sizeof kProx; break;
++    case FUXI_SENSOR_PRESSURE: d = kPressure; n = sizeof kPressure; break;
+     case FUXI_SENSOR_ORIENT: d = kOrient; n = sizeof kOrient; break;
+     case FUXI_SENSOR_DEVMOTION: d = kDevMotion; n = sizeof kDevMotion; break;
+     default: break;
+@@ -69,6 +78,7 @@ static fuxi_sensor_sink gSink[FUXI_SENSOR_HID_KINDS];
+ static void *gSinkContext[FUXI_SENSOR_HID_KINDS];
+ static void (*gAlsDirectSink)(uint32_t mlux);
+ static QcomQshAlsSampleSinkFn gAlsSampleSink;
++static QcomQshCompassSinkFn gCompassSink;
+ static volatile int gProxState;
+ static volatile uint32_t gAlsLux;
+ static uint32_t gAlsLastLux;
+@@ -101,6 +111,11 @@ void qcom_qsh_als_set_sample_sink(QcomQshAlsSampleSinkFn sink)
+     __atomic_store_n(&gAlsSampleSink, sink, __ATOMIC_RELEASE);
+ }
+ 
++void qcom_qsh_compass_set_sink(QcomQshCompassSinkFn sink)
++{
++    __atomic_store_n(&gCompassSink, sink, __ATOMIC_RELEASE);
++}
++
+ static void als_cache_store(uint32_t lux, uint32_t raw_adc)
+ {
+     const uint32_t s = __atomic_load_n(&gAlsCacheSeq, __ATOMIC_RELAXED) & ~1u;
+@@ -399,7 +414,7 @@ void fuxi_sensor_hid_feature(int kind, const uint8_t *r, uint32_t length)
+     static unsigned logged;
+     if (!r) return;
+     if (length >= 9 && r[0] == 2) { r++; length--; }
+-    if (kind < 0 || (kind > FUXI_SENSOR_LIGHT && kind != FUXI_SENSOR_DEVMOTION) || length < 4) return;
++    if (kind < 0 || (kind > FUXI_SENSOR_PRESSURE && kind != FUXI_SENSOR_DEVMOTION) || length < 4) return;
+     const uint32_t us = (uint32_t)r[0] | ((uint32_t)r[1] << 8) | ((uint32_t)r[2] << 16) | ((uint32_t)r[3] << 24);
+     if (logged++ < 40) printf("[sensors] hid demand %s every %u us\n", kNames[kind], us);
+     if (gDemand) gDemand((unsigned)kind, us);
+@@ -448,6 +463,10 @@ void fuxi_sensors_hid_dispatch_sample(unsigned kind, uint64_t timestamp, int32_t
+             const uint32_t lux = v0 > 0 ? qcom_qsh_als_clamp_value((uint32_t)v0) : 0u;
+             for (unsigned b = 0; b < 4; ++b) r[1 + b] = (uint8_t)(lux >> (8 * b));
+             n = 5;
++        } else if (kind == FUXI_SENSOR_PRESSURE) {
++            const int32_t p = scaled(v0);
++            for (unsigned b = 0; b < 4; ++b) r[1 + b] = (uint8_t)((uint32_t)p >> (8 * b));
++            n = 5;
+         } else {
+             const int32_t a[3] = {scaled(v0), scaled(v1), scaled(v2)};
+             for (unsigned i = 0; i < 3; ++i)
+@@ -473,7 +492,7 @@ void fuxi_sensors_hid_dispatch_sample(unsigned kind, uint64_t timestamp, int32_t
+ static void orient_stamp(uint8_t out[8])
+ {
+     uint64_t ns = 0;
+-    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++    absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
+     const uint64_t us = ns / 1000ull;
+     for (unsigned b = 0; b < 8; ++b) out[b] = (uint8_t)(us >> (8 * b));
+ }
+@@ -539,9 +558,13 @@ void fuxi_sensors_light(uint32_t out[2])
+ 
+ void fuxi_sensors_hid_dispatch_compass(uint64_t timestamp, const uint8_t report[88])
+ {
+-    (void)timestamp;
++    if (!report) return;
++    QcomQshCompassSinkFn csink = __atomic_load_n(&gCompassSink, __ATOMIC_ACQUIRE);
++    if (csink) {
++        csink(timestamp, report);
++    }
+     fuxi_sensor_sink sink = __atomic_load_n(&gSink[FUXI_SENSOR_DEVMOTION], __ATOMIC_ACQUIRE);
+-    if (sink && report) {
++    if (sink) {
+         sink(__atomic_load_n(&gSinkContext[FUXI_SENSOR_DEVMOTION], __ATOMIC_ACQUIRE), report, 88u);
+     }
+ }
+diff --git a/QcomQshAlsHidCore.h b/QcomQshAlsHidCore.h
+index 952c7bc..a9e123e 100644
+--- a/QcomQshAlsHidCore.h
++++ b/QcomQshAlsHidCore.h
+@@ -86,12 +86,23 @@ static inline uint32_t qcom_qsh_als_mlux_to_lux(uint32_t mlux)
+ 
+ static inline uint32_t qcom_qsh_als_clamp_report_interval_us(uint32_t us)
+ {
+-    if (us == 0u) return QCOM_QSH_ALS_DEFAULT_INTERVAL_US;
++    if (us == 0u || us >= 60000000u) return 0u;
+     if (us < QCOM_QSH_ALS_MIN_INTERVAL_US) return QCOM_QSH_ALS_MIN_INTERVAL_US;
+     if (us > QCOM_QSH_ALS_MAX_INTERVAL_US) return QCOM_QSH_ALS_MAX_INTERVAL_US;
+     return us;
+ }
+ 
++/* Matches stock AppleSPUALSColorDriver::reportEvent CurrentLux hysteresis:
++ * only update IORegistry CurrentLux when |newLux - prevLux| >= max(prevLux / 20, 2). */
++static inline int qcom_qsh_als_should_update_lux_prop(uint32_t new_lux, uint32_t prev_lux, uint8_t has_prev)
++{
++    if (!has_prev) return 1;
++    const uint32_t diff = new_lux >= prev_lux ? (new_lux - prev_lux) : (prev_lux - new_lux);
++    uint32_t thresh = prev_lux / 20u;
++    if (thresh < 2u) thresh = 2u;
++    return diff >= thresh ? 1 : 0;
++}
++
+ /* Maps QSH sns_ambient_light.proto (data[0] = calibrated lux, data[1] = raw_adc) to
+  * IOHIDAmbientLightSensorEventData channels (ch0..ch3) without 16-bit/32-bit overflow.
+  * ch0 carries the real broadband/clear raw ADC count when reported, or calibrated lux
+@@ -133,6 +144,7 @@ static inline int qcom_qsh_als_hid_filter_accept(QcomQshAlsHidFilter *f, uint32_
+                                                  uint64_t now_ms, int force_replay)
+ {
+     if (!f) return 0;
++    if (f->report_interval_us == 0u && force_replay == 0) return 0;
+     lux = qcom_qsh_als_clamp_value(lux);
+     const uint64_t min_ms = (uint64_t)f->report_interval_us / 1000ull;
+     if (!f->has_dispatched ||
+diff --git a/QcomQshCompassCore.h b/QcomQshCompassCore.h
+new file mode 100644
+index 0000000..18520ef
+--- /dev/null
++++ b/QcomQshCompassCore.h
+@@ -0,0 +1,194 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Pure-C11 integer helpers for pure-kernel Compass (0xff0c/8, 0xff0c/4) and
++ * 6-DoF DeviceMotion / Measure Level (0xff0c/5) IOHIDEventService publishing.
++ *
++ * Zero floating-point arithmetic (-mgeneral-regs-only safe) and zero kernel
++ * dependencies so host ASan+UBSan unit tests directly verify every path. */
++#ifndef QCOM_QSH_COMPASS_CORE_H
++#define QCOM_QSH_COMPASS_CORE_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define QCOM_QSH_COMPASS_USAGE_PAGE         0xff0cu
++#define QCOM_QSH_COMPASS_USAGE_DEVMOTION    8u      /* CMDeviceMotionReport::Compass (108 B) */
++#define QCOM_QSH_COMPASS_USAGE_DEVMOTION9   4u      /* CMDeviceMotionReport::Compass 9-DoF (108 B) */
++#define QCOM_QSH_COMPASS_USAGE_FUSION6      5u      /* CLSensorFusionServiceSPU 6-DoF (60 B type-3) */
++
++#define QCOM_QSH_COMPASS_REPORT88_BYTES     88u
++#define QCOM_QSH_COMPASS_REPORT108_BYTES    108u
++#define QCOM_QSH_COMPASS_FUSION6_BYTES      60u
++
++#define QCOM_QSH_COMPASS_EVENT_TYPE_VENDOR  1u      /* kIOHIDEventTypeVendorDefined */
++/* IOHIDEvent::_options bit 7 (kIOHIDEventTimestampTypeContinuous in 24A446 IOHIDFamily). */
++#define QCOM_QSH_HID_EVENT_OPT_CONTINUOUS_TIME 0x80u
++
++#define QCOM_QSH_COMPASS_FUSION6_TYPE       3u      /* 6-DoF SPU DeviceMotion (60 B) */
++#define QCOM_QSH_COMPASS_FUSION6_STATUS     0x0304u /* Init (0x100) | Gravity (0x4) | GyroCal (0x200) */
++
++#define QCOM_QSH_COMPASS_MIN_INTERVAL_US    10000u
++#define QCOM_QSH_COMPASS_MAX_INTERVAL_US    10000000u
++#define QCOM_QSH_COMPASS_DISABLE_SENTINEL   60000000ll
++
++static inline uint32_t qcom_qsh_compass_normalize_interval_us(int64_t v)
++{
++    if (v <= 0 || v >= QCOM_QSH_COMPASS_DISABLE_SENTINEL) return 0u;
++    if (v < (int64_t)QCOM_QSH_COMPASS_MIN_INTERVAL_US) return QCOM_QSH_COMPASS_MIN_INTERVAL_US;
++    if (v > (int64_t)QCOM_QSH_COMPASS_MAX_INTERVAL_US) return QCOM_QSH_COMPASS_MAX_INTERVAL_US;
++    return (uint32_t)v;
++}
++
++static inline uint32_t qcom_qsh_compass_min_nonzero(uint32_t a, uint32_t b)
++{
++    if (!a) return b;
++    if (!b) return a;
++    return a < b ? a : b;
++}
++
++static inline int qcom_qsh_compass_usage_slot(uint32_t usage)
++{
++    if (usage == QCOM_QSH_COMPASS_USAGE_DEVMOTION) return 0;
++    if (usage == QCOM_QSH_COMPASS_USAGE_DEVMOTION9) return 1;
++    if (usage == QCOM_QSH_COMPASS_USAGE_FUSION6) return 2;
++    return -1;
++}
++
++/* Pure-integer fixed-point (val * 2^-frac_bits) -> exact IEEE-754 binary32 bit pattern
++ * with round-to-nearest-even, full subnormal handling, and zero FP instructions. */
++static inline uint32_t qcom_qsh_q_to_ieee754_f32(int64_t val, int frac_bits)
++{
++    if (val == 0) return 0u;
++    const uint32_t sign = (val < 0) ? 0x80000000u : 0u;
++    const uint64_t mag = (val < 0)
++        ? ((uint64_t)(-(val + 1ll)) + 1ull)
++        : (uint64_t)val;
++    const int msb = 63 - __builtin_clzll(mag);
++    int biased = (msb - frac_bits) + 127;
++
++    if (biased >= 1) {
++        uint64_t sig;
++        if (msb <= 23) {
++            sig = mag << (23 - msb);
++        } else {
++            const int shift = msb - 23;
++            sig = mag >> shift;
++            const uint64_t half = 1ull << (shift - 1);
++            const uint64_t rem = mag & ((1ull << shift) - 1ull);
++            if (rem > half || (rem == half && (sig & 1ull))) {
++                sig++;
++                if (sig == (1ull << 24)) {
++                    sig >>= 1;
++                    biased++;
++                }
++            }
++        }
++        if (biased >= 255) return sign | 0x7f800000u;
++        return sign | ((uint32_t)biased << 23) | ((uint32_t)sig & 0x7fffffu);
++    }
++
++    /* Subnormal / underflow: value = mag * 2^(-frac_bits) = (mag * 2^(149 - frac_bits)) * 2^-149. */
++    const int shift = frac_bits - 149;
++    uint64_t sig = 0ull;
++    if (shift < 0) {
++        sig = mag << (-shift);
++    } else if (shift == 0) {
++        sig = mag;
++    } else if (shift < 64) {
++        sig = mag >> shift;
++        const uint64_t half = 1ull << (shift - 1);
++        const uint64_t rem = mag & ((1ull << shift) - 1ull);
++        if (rem > half || (rem == half && (sig & 1ull))) {
++            sig++;
++        }
++    } else if (shift == 64) {
++        if (mag > (1ull << 63)) sig = 1ull;
++    }
++    if (sig >= (1ull << 23)) {
++        return sign | (1u << 23);
++    }
++    return sign | (uint32_t)sig;
++}
++
++static inline void qcom_qsh_compass_put_le16(uint8_t *dst, uint16_t v)
++{
++    dst[0] = (uint8_t)(v & 0xffu);
++    dst[1] = (uint8_t)(v >> 8);
++}
++
++static inline void qcom_qsh_compass_put_le32(uint8_t *dst, uint32_t v)
++{
++    dst[0] = (uint8_t)(v & 0xffu);
++    dst[1] = (uint8_t)((v >> 8) & 0xffu);
++    dst[2] = (uint8_t)((v >> 16) & 0xffu);
++    dst[3] = (uint8_t)((v >> 24) & 0xffu);
++}
++
++static inline void qcom_qsh_compass_put_le64(uint8_t *dst, uint64_t v)
++{
++    qcom_qsh_compass_put_le32(dst, (uint32_t)(v & 0xffffffffull));
++    qcom_qsh_compass_put_le32(dst + 4, (uint32_t)(v >> 32));
++}
++
++/* Pads the 88-byte CMDeviceMotionReport::Compass v2 payload into the 108-byte iOS 27 layout. */
++static inline void qcom_qsh_compass_pack_report_108(
++    const uint8_t report88[QCOM_QSH_COMPASS_REPORT88_BYTES],
++    uint8_t out108[QCOM_QSH_COMPASS_REPORT108_BYTES])
++{
++    for (unsigned i = 0u; i < QCOM_QSH_COMPASS_REPORT88_BYTES; ++i) {
++        out108[i] = report88[i];
++    }
++    for (unsigned i = QCOM_QSH_COMPASS_REPORT88_BYTES; i < QCOM_QSH_COMPASS_REPORT108_BYTES; ++i) {
++        out108[i] = 0u;
++    }
++}
++
++/* Packs the 60-byte type-3 SPU 6-DoF DeviceMotion payload (0xff0c/5, Measure Level) directly
++ * from the 88-byte SensorsCompass report (bytes 0x1c..0x43 carry IEEE-754 f32 qx..qw, rx..rz, ax..az). */
++static inline void qcom_qsh_compass_pack_fusion_v3(
++    const uint8_t report88[QCOM_QSH_COMPASS_REPORT88_BYTES],
++    uint64_t seq,
++    uint8_t out60[QCOM_QSH_COMPASS_FUSION6_BYTES])
++{
++    out60[0] = QCOM_QSH_COMPASS_FUSION6_TYPE;
++    qcom_qsh_compass_put_le16(out60 + 1, QCOM_QSH_COMPASS_FUSION6_STATUS);
++    out60[3] = 0u;
++    qcom_qsh_compass_put_le64(out60 + 4, seq);
++    for (unsigned i = 0u; i < 40u; ++i) {
++        out60[12u + i] = report88[0x1cu + i];
++    }
++    qcom_qsh_compass_put_le64(out60 + 52, 0ull);
++}
++
++/* Direct fixed-point variant packing Q30 quaternion + Q16 gyro/userAccel via qcom_qsh_q_to_ieee754_f32. */
++static inline void qcom_qsh_compass_pack_fusion_v3_fixed(
++    const int32_t quat_q30[4],
++    const int32_t gyro_q16[3],
++    const int32_t user_accel_q16[3],
++    uint64_t seq,
++    uint8_t out60[QCOM_QSH_COMPASS_FUSION6_BYTES])
++{
++    out60[0] = QCOM_QSH_COMPASS_FUSION6_TYPE;
++    qcom_qsh_compass_put_le16(out60 + 1, QCOM_QSH_COMPASS_FUSION6_STATUS);
++    out60[3] = 0u;
++    qcom_qsh_compass_put_le64(out60 + 4, seq);
++    for (unsigned i = 0u; i < 4u; ++i) {
++        qcom_qsh_compass_put_le32(out60 + 12u + i * 4u, qcom_qsh_q_to_ieee754_f32(quat_q30[i], 30));
++    }
++    for (unsigned i = 0u; i < 3u; ++i) {
++        qcom_qsh_compass_put_le32(out60 + 28u + i * 4u, qcom_qsh_q_to_ieee754_f32(gyro_q16[i], 16));
++    }
++    for (unsigned i = 0u; i < 3u; ++i) {
++        qcom_qsh_compass_put_le32(out60 + 40u + i * 4u, qcom_qsh_q_to_ieee754_f32(user_accel_q16[i], 16));
++    }
++    qcom_qsh_compass_put_le64(out60 + 52, 0ull);
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* QCOM_QSH_COMPASS_CORE_H */
+diff --git a/QcomQshHidService.cpp b/QcomQshHidService.cpp
+index 2cc0cd2..fd9da06 100644
+--- a/QcomQshHidService.cpp
++++ b/QcomQshHidService.cpp
+@@ -1,13 +1,15 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // Pure-kernel IOKit HID sensor publisher for SM8550 ADSP/SSC QSH sensors.
+ // Publishes:
+-//   - QcomQshSensorDevice (IOHIDDevice) for Accel, Gyro, Mag, Proximity, Orientation.
++//   - QcomQshSensorDevice (IOHIDDevice) for Accel, Gyro, Mag, Proximity, Barometer, Orientation.
+ //     Proximity (0xff00/0x08 + 0x0c/0x0109) stamps Built-In=true, Placement=1 (32-bit),
+ //     AND NeedsHostState=false on BOTH the IOHIDDevice AND its child IOHIDInterface/IOHIDEventDriver
+ //     so backboardd reliably blanks the OLED panel and disables touch during handset calls
+ //     while keeping the screen on in speakerphone mode.
+ //   - QcomQshAlsHidService (IOHIDEventService) for ALS (0xff00/0x04) aligned with
+ //     QSH sns_ambient_light (sns_tcs3720/sns_tcs3408) and iOS 27 CoreBrightness.
++//   - QcomQshCompassHidService (IOHIDEventService) for Compass (0xff0c/8, 0xff0c/4: 108 B) and
++//     6-DoF DeviceMotion / Measure Level (0xff0c/5: 60 B type-3), 100% pure-kernel integer math.
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOLocks.h>
+@@ -28,9 +30,11 @@
+ #include <string.h>
+ 
+ extern "C" {
++extern uint64_t mach_continuous_time(void);
+ #include "fuxi_sensors_hid.h"
+ #include "SensorsHid.h"
+ #include "QcomQshAlsHidCore.h"
++#include "QcomQshCompassCore.h"
+ }
+ 
+ extern "C" IOReturn fuxi_spu_client_open(IOService *provider, task_t task, void *security, UInt32 type,
+@@ -58,6 +62,12 @@ void walkAndStampProximityChildren(IORegistryEntry *parent, unsigned depth) {
+     }
+     it->release();
+ }
++
++uint64_t continuousNowMs() {
++    uint64_t ns = 0;
++    absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
++    return ns / NSEC_PER_MSEC;
++}
+ } // namespace
+ 
+ /* Stamps Built-In=true, Placement=1 (32-bit), and NeedsHostState=false onto a proximity
+@@ -89,7 +99,7 @@ class QcomQshSensorDevice : public IOHIDDevice {
+         }
+         if (reportBuf->writeBytes(0, report, length) != length) return;
+         reportBuf->setLength(length);
+-        (void)handleReportWithTime(mach_absolute_time(), reportBuf, kIOHIDReportTypeInput, 0);
++        (void)handleReportWithTime(mach_continuous_time(), reportBuf, kIOHIDReportTypeInput, 0);
+     }
+ 
+ public:
+@@ -137,6 +147,7 @@ public:
+ 
+         setProperty("Built-In", kOSBooleanTrue);
+         setProperty("HIDDefaultBehavior", kOSBooleanTrue);
++        setProperty("UseMachContinuousTime", kOSBooleanTrue);
+         setProperty("LocationID", static_cast<unsigned long long>(0x51534800u + static_cast<unsigned>(kind)), 32);
+         setProperty("PrimaryUsagePage", static_cast<unsigned long long>(spec->page), 32);
+         setProperty("PrimaryUsage", static_cast<unsigned long long>(spec->usage), 32);
+@@ -198,23 +209,14 @@ class QcomQshAlsHidService : public IOHIDEventService {
+     uint32_t pendingLux = 0u;
+     uint32_t pendingRawAdc = 0u;
+     uint32_t lastLux = 0u;
+-    uint32_t lastRawAdc = 0u;
++    uint32_t lastPropLux = 0u;
+     QcomQshAlsChannels lastCh{};
++    uint8_t hasPropLux = 0u;
+     bool pendingValid = false;
+     bool pendingForceReplay = false;
+     bool hasSample = false;
+-
+-    uint32_t eventsDispatched = 0u;
+-    uint32_t copyEventCount = 0u;
+-    uint32_t copyMatchingEventCount = 0u;
+-    uint32_t reportIntervalSetCount = 0u;
+-    uint32_t wakeReplayCount = 0u;
+-
+-    static uint64_t nowMs() {
+-        uint64_t ns = 0;
+-        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+-        return ns / NSEC_PER_MSEC;
+-    }
++    bool reportingEnabled = true;
++    bool powerEnabled = true;
+ 
+     /* Only publish kUSBContainerID when the display itself exposes a matching IOMFBUUID
+      * (macOS NativeLegacyDisplay); omit orphaned container IDs on iOS where Built-In matches. */
+@@ -265,31 +267,34 @@ class QcomQshAlsHidService : public IOHIDEventService {
+         rawAdc = qcom_qsh_als_clamp_value(rawAdc);
+         QcomQshAlsChannels ch{};
+         qcom_qsh_als_derive_channels(lux, rawAdc, &ch);
+-        const uint64_t ms = nowMs();
++        const uint64_t ms = continuousNowMs();
+         bool emit = false;
++        bool updateProp = false;
+         IOLockLock(stateLock);
+         lastLux = lux;
+-        lastRawAdc = rawAdc;
+         lastCh = ch;
+         hasSample = true;
+-        emit = qcom_qsh_als_hid_filter_accept(&filter, lux, ms, forceReplay ? 1 : 0) != 0;
++        const bool enabled = reportingEnabled && powerEnabled;
++        if (enabled || forceReplay) {
++            emit = qcom_qsh_als_hid_filter_accept(&filter, lux, ms, forceReplay ? 1 : 0) != 0;
++        }
++        if (emit && qcom_qsh_als_should_update_lux_prop(lux, lastPropLux, hasPropLux)) {
++            lastPropLux = lux;
++            hasPropLux = 1u;
++            updateProp = true;
++        }
+         IOLockUnlock(stateLock);
+         if (!emit) return;
+ 
+-        setProperty("CurrentLux", static_cast<unsigned long long>(lux), 32);
+-        setProperty("CurrentLuxValue", static_cast<unsigned long long>(lux), 32);
+-        setProperty("RawAdc", static_cast<unsigned long long>(rawAdc), 32);
++        if (updateProp) {
++            setProperty("CurrentLux", static_cast<unsigned long long>(lux), 32);
++        }
+         IOHIDEvent *event = IOHIDEvent::ambientLightSensorEvent(
+-            mach_absolute_time(), lux, ch.ch0, ch.ch1, ch.ch2, ch.ch3, 0u);
++            mach_continuous_time(), lux, ch.ch0, ch.ch1, ch.ch2, ch.ch3,
++            QCOM_QSH_HID_EVENT_OPT_CONTINUOUS_TIME);
+         if (event) {
+             dispatchEvent(event, 0u);
+             event->release();
+-            const uint32_t dispatched = __atomic_add_fetch(&eventsDispatched, 1u, __ATOMIC_RELAXED);
+-            setProperty("EventsDispatched", static_cast<unsigned long long>(dispatched), 32);
+-            if (forceReplay) {
+-                const uint32_t replays = __atomic_add_fetch(&wakeReplayCount, 1u, __ATOMIC_RELAXED);
+-                setProperty("WakeReplayCount", static_cast<unsigned long long>(replays), 32);
+-            }
+         }
+     }
+ 
+@@ -314,6 +319,7 @@ public:
+         qcom_qsh_als_hid_filter_init(&filter, QCOM_QSH_ALS_DEFAULT_INTERVAL_US);
+         setProperty("Built-In", true);
+         setProperty("HIDServiceSupport", true);
++        setProperty("UseMachContinuousTime", kOSBooleanTrue);
+         setProperty("PrimaryUsagePage", static_cast<unsigned long long>(QCOM_QSH_ALS_USAGE_PAGE_APPLE_VENDOR), 32);
+         setProperty("PrimaryUsage", static_cast<unsigned long long>(QCOM_QSH_ALS_USAGE_ALS), 32);
+         setProperty("Orientation", static_cast<unsigned long long>(QCOM_QSH_ALS_ORIENTATION_NORTH), 32);
+@@ -325,15 +331,11 @@ public:
+         setProperty("ALSSlowIntegrationTime", static_cast<unsigned long long>(QCOM_QSH_ALS_SLOW_INTEGRATION_US), 32);
+         setProperty("ReportInterval", static_cast<unsigned long long>(filter.report_interval_us), 32);
+         setProperty("SensorPropertySupported", static_cast<unsigned long long>(QCOM_QSH_ALS_SENSOR_PROP_REPORT_INT), 32);
+-        setProperty("EventsDispatched", 0ULL, 32);
+-        setProperty("CopyEventCount", 0ULL, 32);
+-        setProperty("CopyMatchingEventCount", 0ULL, 32);
+-        setProperty("ReportIntervalSetCount", 0ULL, 32);
+-        setProperty("WakeReplayCount", 0ULL, 32);
+         publishContainerIDIfPaired();
+ 
+         __atomic_store_n(&gQshAlsService, this, __ATOMIC_RELEASE);
+         qcom_qsh_als_set_sample_sink(sampleSink);
++        fuxi_sensors_set_demand(FUXI_SENSOR_LIGHT, filter.report_interval_us);
+         qcom_qsh_als_wake_replay();
+         return true;
+     }
+@@ -342,6 +344,7 @@ public:
+         qcom_qsh_als_set_sample_sink(nullptr);
+         QcomQshAlsHidService *expected = this;
+         (void)__atomic_compare_exchange_n(&gQshAlsService, &expected, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
++        fuxi_sensors_set_demand(FUXI_SENSOR_LIGHT, 0u);
+         if (dispatchTimer) {
+             dispatchTimer->cancelTimeout();
+             if (workLoop) workLoop->removeEventSource(dispatchTimer);
+@@ -379,14 +382,35 @@ public:
+ 
+     IOReturn setSystemProperties(OSDictionary *properties) override {
+         if (properties && stateLock) {
++            bool changed = false;
++            uint32_t newInterval = 0u;
++            bool intervalChanged = false;
++            uint32_t effectiveDemand = 0u;
++
++            IOLockLock(stateLock);
+             if (OSNumber *ri = OSDynamicCast(OSNumber, properties->getObject("ReportInterval"))) {
+                 const uint32_t clamped = qcom_qsh_als_clamp_report_interval_us(ri->unsigned32BitValue());
+-                IOLockLock(stateLock);
+                 qcom_qsh_als_hid_filter_set_interval(&filter, clamped);
+-                IOLockUnlock(stateLock);
+-                setProperty("ReportInterval", static_cast<unsigned long long>(clamped), 32);
+-                const uint32_t sets = __atomic_add_fetch(&reportIntervalSetCount, 1u, __ATOMIC_RELAXED);
+-                setProperty("ReportIntervalSetCount", static_cast<unsigned long long>(sets), 32);
++                newInterval = clamped;
++                intervalChanged = true;
++                changed = true;
++            }
++            if (OSNumber *rep = OSDynamicCast(OSNumber, properties->getObject("SensorPropertyReportingState"))) {
++                reportingEnabled = rep->unsigned64BitValue() != 0ull;
++                changed = true;
++            }
++            if (OSNumber *pwr = OSDynamicCast(OSNumber, properties->getObject("SensorPropertyPowerState"))) {
++                powerEnabled = pwr->unsigned64BitValue() != 0ull;
++                changed = true;
++            }
++            effectiveDemand = (reportingEnabled && powerEnabled) ? filter.report_interval_us : 0u;
++            IOLockUnlock(stateLock);
++
++            if (intervalChanged) {
++                setProperty("ReportInterval", static_cast<unsigned long long>(newInterval), 32);
++            }
++            if (changed) {
++                fuxi_sensors_set_demand(FUXI_SENSOR_LIGHT, effectiveDemand);
+             }
+         }
+         return IOHIDEventService::setSystemProperties(properties);
+@@ -400,10 +424,9 @@ public:
+         const QcomQshAlsChannels ch = lastCh;
+         IOLockUnlock(stateLock);
+         if (!ok) return nullptr;
+-        const uint32_t copies = __atomic_add_fetch(&copyEventCount, 1u, __ATOMIC_RELAXED);
+-        setProperty("CopyEventCount", static_cast<unsigned long long>(copies), 32);
+         return IOHIDEvent::ambientLightSensorEvent(
+-            mach_absolute_time(), lux, ch.ch0, ch.ch1, ch.ch2, ch.ch3, 0u);
++            mach_continuous_time(), lux, ch.ch0, ch.ch1, ch.ch2, ch.ch3,
++            QCOM_QSH_HID_EVENT_OPT_CONTINUOUS_TIME);
+     }
+ 
+     IOHIDEvent *copyMatchingEvent(OSDictionary *matching) override {
+@@ -416,8 +439,6 @@ public:
+             }
+         }
+         if (!qcom_qsh_als_matching_accepts(hasType, evType)) return nullptr;
+-        const uint32_t matches = __atomic_add_fetch(&copyMatchingEventCount, 1u, __ATOMIC_RELAXED);
+-        setProperty("CopyMatchingEventCount", static_cast<unsigned long long>(matches), 32);
+         return copyEvent(kIOHIDEventTypeAmbientLightSensor, nullptr, 0u);
+     }
+ 
+@@ -437,6 +458,295 @@ public:
+ 
+ OSDefineMetaClassAndStructors(QcomQshAlsHidService, IOHIDEventService)
+ 
++/* Pure-kernel IOHIDEventService for Compass (0xff0c/8, 0xff0c/4: 108 B) and
++ * 6-DoF DeviceMotion / Measure Level (0xff0c/5: 60 B type-3), zero userspace daemon. */
++class QcomQshCompassHidService;
++static QcomQshCompassHidService *volatile gQshCompassServices[3] = {nullptr, nullptr, nullptr};
++static volatile uint32_t gQshCompassDemands[3] = {0u, 0u, 0u};
++
++class QcomQshCompassHidService : public IOHIDEventService {
++    OSDeclareDefaultStructors(QcomQshCompassHidService)
++
++    uint32_t usage = QCOM_QSH_COMPASS_USAGE_DEVMOTION;
++    int slot = -1;
++    IOWorkLoop *workLoop = nullptr;
++    IOTimerEventSource *dispatchTimer = nullptr;
++    IOLock *stateLock = nullptr;
++    OSString *transportStr = nullptr;
++    OSString *manufacturerStr = nullptr;
++    OSString *productStr = nullptr;
++
++    uint32_t reportIntervalUs = 0u;
++    uint32_t batchIntervalUs = 0u;
++    bool reportingEnabled = true;
++    bool powerEnabled = true;
++
++    uint8_t pendingReport[QCOM_QSH_COMPASS_REPORT88_BYTES]{};
++    uint8_t lastReport[QCOM_QSH_COMPASS_REPORT88_BYTES]{};
++    bool pendingValid = false;
++    bool hasReport = false;
++    uint64_t lastDispatchMs = 0ull;
++    uint64_t fusionSeq = 0ull;
++
++    static void recomputeAggregateDemand() {
++        const uint32_t d0 = __atomic_load_n(&gQshCompassDemands[0], __ATOMIC_ACQUIRE);
++        const uint32_t d1 = __atomic_load_n(&gQshCompassDemands[1], __ATOMIC_ACQUIRE);
++        const uint32_t d2 = __atomic_load_n(&gQshCompassDemands[2], __ATOMIC_ACQUIRE);
++        const uint32_t agg = qcom_qsh_compass_min_nonzero(qcom_qsh_compass_min_nonzero(d0, d1), d2);
++        fuxi_sensors_compass_demand(agg);
++    }
++
++    static void compassSink(uint64_t, const uint8_t report[QCOM_QSH_COMPASS_REPORT88_BYTES]) {
++        if (!report) return;
++        for (unsigned i = 0u; i < 3u; ++i) {
++            QcomQshCompassHidService *svc = __atomic_load_n(&gQshCompassServices[i], __ATOMIC_ACQUIRE);
++            if (svc) svc->onCompassReport(report);
++        }
++    }
++
++    static void dispatchTimerFired(OSObject *owner, IOTimerEventSource *) {
++        QcomQshCompassHidService *self = OSDynamicCast(QcomQshCompassHidService, owner);
++        if (self) self->flushPending();
++    }
++
++    IOHIDEvent *makeVendorEvent(const uint8_t report88[QCOM_QSH_COMPASS_REPORT88_BYTES]) {
++        const AbsoluteTime ts = mach_continuous_time();
++        if (usage == QCOM_QSH_COMPASS_USAGE_FUSION6) {
++            uint8_t payload[QCOM_QSH_COMPASS_FUSION6_BYTES];
++            const uint64_t seq = __atomic_add_fetch(&fusionSeq, 1ull, __ATOMIC_RELAXED);
++            qcom_qsh_compass_pack_fusion_v3(report88, seq, payload);
++            return IOHIDEvent::vendorDefinedEvent(
++                ts, QCOM_QSH_COMPASS_USAGE_PAGE, usage, 0u,
++                payload, static_cast<UInt32>(sizeof(payload)),
++                QCOM_QSH_HID_EVENT_OPT_CONTINUOUS_TIME);
++        }
++        uint8_t payload[QCOM_QSH_COMPASS_REPORT108_BYTES];
++        qcom_qsh_compass_pack_report_108(report88, payload);
++        return IOHIDEvent::vendorDefinedEvent(
++            ts, QCOM_QSH_COMPASS_USAGE_PAGE, usage, 0u,
++            payload, static_cast<UInt32>(sizeof(payload)),
++            QCOM_QSH_HID_EVENT_OPT_CONTINUOUS_TIME);
++    }
++
++    void flushPending() {
++        if (!stateLock) return;
++        uint8_t report88[QCOM_QSH_COMPASS_REPORT88_BYTES];
++        bool valid = false;
++        uint32_t activeUs = 0u;
++        IOLockLock(stateLock);
++        if (pendingValid) {
++            memcpy(report88, pendingReport, sizeof(report88));
++            memcpy(lastReport, pendingReport, sizeof(lastReport));
++            hasReport = true;
++            pendingValid = false;
++            valid = true;
++            activeUs = (reportingEnabled && powerEnabled) ? reportIntervalUs : 0u;
++        }
++        IOLockUnlock(stateLock);
++        if (!valid || activeUs == 0u) return;
++
++        if (activeUs > 25000u) {
++            const uint64_t nowMs = continuousNowMs();
++            const uint64_t minMs = ((uint64_t)activeUs * 85ull) / 100000ull;
++            if (lastDispatchMs != 0ull && nowMs >= lastDispatchMs && (nowMs - lastDispatchMs) < minMs) {
++                return;
++            }
++            lastDispatchMs = nowMs;
++        }
++
++        if (IOHIDEvent *event = makeVendorEvent(report88)) {
++            dispatchEvent(event, 0u);
++            event->release();
++        }
++    }
++
++    static const char *productForUsage(uint32_t u) {
++        if (u == QCOM_QSH_COMPASS_USAGE_FUSION6) return "Qcom DeviceMotion 6DoF";
++        if (u == QCOM_QSH_COMPASS_USAGE_DEVMOTION9) return "Qcom Compass 9DoF";
++        return "Qcom Compass";
++    }
++
++public:
++    void selectUsage(uint32_t u) { usage = u; }
++
++    IOWorkLoop *getWorkLoop() const override { return workLoop; }
++
++    bool handleStart(IOService *provider) override {
++        if (!IOHIDEventService::handleStart(provider)) return false;
++        slot = qcom_qsh_compass_usage_slot(usage);
++        if (slot < 0) return false;
++        stateLock = IOLockAlloc();
++        workLoop = IOWorkLoop::workLoop();
++        if (!stateLock || !workLoop) return false;
++        dispatchTimer = IOTimerEventSource::timerEventSource(this, &QcomQshCompassHidService::dispatchTimerFired);
++        if (!dispatchTimer || workLoop->addEventSource(dispatchTimer) != kIOReturnSuccess) {
++            OSSafeReleaseNULL(dispatchTimer);
++            return false;
++        }
++        transportStr = OSString::withCString("SPU");
++        manufacturerStr = OSString::withCString("Qualcomm");
++        productStr = OSString::withCString(productForUsage(usage));
++        if (!transportStr || !manufacturerStr || !productStr) return false;
++
++        setProperty("Built-In", kOSBooleanTrue);
++        setProperty("HIDServiceSupport", kOSBooleanTrue);
++        setProperty("HIDDefaultBehavior", kOSBooleanTrue);
++        setProperty("UseMachContinuousTime", kOSBooleanTrue);
++        setProperty("PrimaryUsagePage", static_cast<unsigned long long>(QCOM_QSH_COMPASS_USAGE_PAGE), 32);
++        setProperty("PrimaryUsage", static_cast<unsigned long long>(usage), 32);
++        setProperty("DeviceUsagePage", static_cast<unsigned long long>(QCOM_QSH_COMPASS_USAGE_PAGE), 32);
++        setProperty("DeviceUsage", static_cast<unsigned long long>(usage), 32);
++        setProperty("LocationID", static_cast<unsigned long long>(0x51534810u + usage), 32);
++        setProperty("ReportInterval", 0ULL, 32);
++        setProperty("BatchInterval", 0ULL, 32);
++        setProperty("SensorPropertySupported", 3ULL, 32);
++
++        __atomic_store_n(&gQshCompassDemands[slot], 0u, __ATOMIC_RELEASE);
++        __atomic_store_n(&gQshCompassServices[slot], this, __ATOMIC_RELEASE);
++        qcom_qsh_compass_set_sink(compassSink);
++        return true;
++    }
++
++    void handleStop(IOService *provider) override {
++        if (slot >= 0 && slot < 3) {
++            QcomQshCompassHidService *expected = this;
++            (void)__atomic_compare_exchange_n(&gQshCompassServices[slot], &expected, nullptr,
++                                              false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
++            __atomic_store_n(&gQshCompassDemands[slot], 0u, __ATOMIC_RELEASE);
++            recomputeAggregateDemand();
++            if (!__atomic_load_n(&gQshCompassServices[0], __ATOMIC_ACQUIRE) &&
++                !__atomic_load_n(&gQshCompassServices[1], __ATOMIC_ACQUIRE) &&
++                !__atomic_load_n(&gQshCompassServices[2], __ATOMIC_ACQUIRE)) {
++                qcom_qsh_compass_set_sink(nullptr);
++            }
++        }
++        if (dispatchTimer) {
++            dispatchTimer->cancelTimeout();
++            if (workLoop) workLoop->removeEventSource(dispatchTimer);
++            OSSafeReleaseNULL(dispatchTimer);
++        }
++        IOHIDEventService::handleStop(provider);
++    }
++
++    void free() override {
++        OSSafeReleaseNULL(dispatchTimer);
++        OSSafeReleaseNULL(transportStr);
++        OSSafeReleaseNULL(manufacturerStr);
++        OSSafeReleaseNULL(productStr);
++        OSSafeReleaseNULL(workLoop);
++        if (stateLock) { IOLockFree(stateLock); stateLock = nullptr; }
++        IOHIDEventService::free();
++    }
++
++    OSString *getTransport() override { return transportStr; }
++    OSString *getManufacturer() override { return manufacturerStr; }
++    OSString *getProduct() override { return productStr; }
++    UInt32 getLocationID() override { return 0x51534810u + usage; }
++    UInt32 getVendorID() override { return 0u; }
++    UInt32 getProductID() override { return 0x210u + usage; }
++    UInt32 getPrimaryUsagePage() override { return QCOM_QSH_COMPASS_USAGE_PAGE; }
++    UInt32 getPrimaryUsage() override { return usage; }
++
++    UInt32 getReportInterval() override {
++        if (!stateLock) return 0u;
++        IOLockLock(stateLock);
++        const UInt32 interval = reportIntervalUs;
++        IOLockUnlock(stateLock);
++        return interval;
++    }
++
++    IOReturn setSystemProperties(OSDictionary *properties) override {
++        if (properties && stateLock && slot >= 0 && slot < 3) {
++            bool changed = false;
++            bool riUpdated = false;
++            bool biUpdated = false;
++            uint32_t newRi = 0u;
++            uint32_t newBi = 0u;
++            uint32_t activeUs = 0u;
++
++            IOLockLock(stateLock);
++            OSNumber *ri = OSDynamicCast(OSNumber, properties->getObject("ReportInterval"));
++            if (!ri) ri = OSDynamicCast(OSNumber, properties->getObject("ReportIntervalUS"));
++            if (!ri) ri = OSDynamicCast(OSNumber, properties->getObject("SensorPropertyReportInterval"));
++            if (ri) {
++                reportIntervalUs = qcom_qsh_compass_normalize_interval_us(
++                    static_cast<int64_t>(ri->unsigned64BitValue()));
++                newRi = reportIntervalUs;
++                riUpdated = true;
++                changed = true;
++            }
++            if (OSNumber *bi = OSDynamicCast(OSNumber, properties->getObject("BatchInterval"))) {
++                batchIntervalUs = qcom_qsh_compass_normalize_interval_us(
++                    static_cast<int64_t>(bi->unsigned64BitValue()));
++                newBi = batchIntervalUs;
++                biUpdated = true;
++                if ((usage == QCOM_QSH_COMPASS_USAGE_DEVMOTION ||
++                     usage == QCOM_QSH_COMPASS_USAGE_DEVMOTION9) &&
++                    batchIntervalUs != 0u && reportIntervalUs == 0u) {
++                    reportIntervalUs = batchIntervalUs;
++                    newRi = reportIntervalUs;
++                    riUpdated = true;
++                }
++                changed = true;
++            }
++            if (OSNumber *rep = OSDynamicCast(OSNumber, properties->getObject("SensorPropertyReportingState"))) {
++                reportingEnabled = rep->unsigned64BitValue() != 0ull;
++                changed = true;
++            }
++            if (OSNumber *pwr = OSDynamicCast(OSNumber, properties->getObject("SensorPropertyPowerState"))) {
++                powerEnabled = pwr->unsigned64BitValue() != 0ull;
++                changed = true;
++            }
++            activeUs = (reportingEnabled && powerEnabled) ? reportIntervalUs : 0u;
++            if (activeUs == 0u) {
++                lastDispatchMs = 0ull;
++            }
++            IOLockUnlock(stateLock);
++
++            if (riUpdated) setProperty("ReportInterval", static_cast<unsigned long long>(newRi), 32);
++            if (biUpdated) setProperty("BatchInterval", static_cast<unsigned long long>(newBi), 32);
++            if (changed) {
++                __atomic_store_n(&gQshCompassDemands[slot], activeUs, __ATOMIC_RELEASE);
++                recomputeAggregateDemand();
++            }
++        }
++        return IOHIDEventService::setSystemProperties(properties);
++    }
++
++    IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *, IOOptionBits) override {
++        if (type != QCOM_QSH_COMPASS_EVENT_TYPE_VENDOR || !stateLock) return nullptr;
++        uint8_t report88[QCOM_QSH_COMPASS_REPORT88_BYTES];
++        bool ok = false;
++        IOLockLock(stateLock);
++        if (hasReport) {
++            memcpy(report88, lastReport, sizeof(report88));
++            ok = true;
++        }
++        IOLockUnlock(stateLock);
++        return ok ? makeVendorEvent(report88) : nullptr;
++    }
++
++    IOHIDEvent *copyMatchingEvent(OSDictionary *matching) override {
++        if (matching) {
++            if (OSNumber *typeNum = OSDynamicCast(OSNumber, matching->getObject("EventType"))) {
++                if (typeNum->unsigned32BitValue() != QCOM_QSH_COMPASS_EVENT_TYPE_VENDOR) return nullptr;
++            }
++        }
++        return copyEvent(QCOM_QSH_COMPASS_EVENT_TYPE_VENDOR, nullptr, 0u);
++    }
++
++    void onCompassReport(const uint8_t report[QCOM_QSH_COMPASS_REPORT88_BYTES]) {
++        if (!stateLock || !dispatchTimer) return;
++        IOLockLock(stateLock);
++        memcpy(pendingReport, report, sizeof(pendingReport));
++        pendingValid = true;
++        IOLockUnlock(stateLock);
++        dispatchTimer->setTimeoutUS(1);
++    }
++};
++
++OSDefineMetaClassAndStructors(QcomQshCompassHidService, IOHIDEventService)
++
+ extern "C" IOService *qcom_qsh_sensor_device_allocate(int kind) {
+     auto *dev = new QcomQshSensorDevice;
+     if (dev) dev->selectKind(kind);
+@@ -446,3 +756,10 @@ extern "C" IOService *qcom_qsh_sensor_device_allocate(int kind) {
+ extern "C" IOService *qcom_qsh_als_hid_allocate(void) {
+     return new QcomQshAlsHidService;
+ }
++
++extern "C" IOService *qcom_qsh_compass_hid_allocate(uint32_t usage) {
++    if (qcom_qsh_compass_usage_slot(usage) < 0) return nullptr;
++    auto *svc = new QcomQshCompassHidService;
++    if (svc) svc->selectUsage(usage);
++    return svc;
++}
+diff --git a/SensorsCore.c b/SensorsCore.c
+index 914fec2..d92bccc 100644
+--- a/SensorsCore.c
++++ b/SensorsCore.c
+@@ -516,6 +516,7 @@ static void desired_ex(SnsCore *c, unsigned kind, int *want, uint32_t *rate, uin
+     *want = SNS_OFF;
+     *rate = 0;
+     if (batch_us) *batch_us = 0;
++    if (c->sleeping) return;
+     switch (kind) {
+     case PaganiSensorAccel:
+     case PaganiSensorGyro:
+@@ -543,7 +544,8 @@ static void desired_ex(SnsCore *c, unsigned kind, int *want, uint32_t *rate, uin
+         }
+         break;
+     case PaganiSensorLight:
+-        interval = 200000;          /* always on: auto-brightness; 5 Hz if it only streams */
++        if (!s->demand_us) return;
++        interval = s->demand_us > 1u ? s->demand_us : 200000u;
+         break;
+     case PaganiSensorProximity:
+         if (!c->cfg.prox_always && !s->demand_us) return;
+@@ -1212,6 +1214,15 @@ void sns_core_camera_gyro_demand(SnsCore *c, uint32_t interval_us, uint32_t batc
+     step(c);
+ }
+ 
++void sns_core_set_sleeping(SnsCore *c, int sleeping)
++{
++    if (!c) return;
++    const int next = sleeping ? 1 : 0;
++    if (c->sleeping == next) return;
++    c->sleeping = next;
++    step(c);
++}
++
+ uint32_t sns_core_gyro_hid_interval_us(const SnsCore *c)
+ {
+     if (!c) return 0u;
+diff --git a/SensorsCore.h b/SensorsCore.h
+index cf7cd6e..cfcc141 100644
+--- a/SensorsCore.h
++++ b/SensorsCore.h
+@@ -144,6 +144,7 @@ typedef struct {
+     int rotv_bounce_phase;                   /* 0 idle, 1 disabling, 2 waiting to re-enable */
+     uint64_t rotv_bounce_at;
+     uint32_t rotv_bounces;
++    int sleeping;                            /* 1 during PSCI system sleep: all ADSP streams paused */
+     char line[240];
+ } SnsCore;
+ 
+@@ -160,6 +161,8 @@ void sns_core_demand(SnsCore *c, unsigned kind, uint32_t interval_us);
+ void sns_core_compass_demand(SnsCore *c, uint32_t interval_us);
+ /* Dedicated camera EIS gyro rate demand (bypasses kMotionMinIntervalUs=10000 HID cap; enable=0 releases cleanly). */
+ void sns_core_camera_gyro_demand(SnsCore *c, uint32_t interval_us, uint32_t batch_us, int enable);
++/* Pauses all ADSP QSH sensor streams (SNS_OFF) during PSCI system sleep and restores cleanly on wake. */
++void sns_core_set_sleeping(SnsCore *c, int sleeping);
+ /* Effective HID-only gyro interval in us (excluding camera override); 0 when no HID/motion_hz client wants gyro HID. */
+ uint32_t sns_core_gyro_hid_interval_us(const SnsCore *c);
+ /* Returns 1 if a gyro sample at qtimer_ticks should be forwarded to iOS HID given camera vs HID rate arbitration. */
+diff --git a/fuxi_sensors.c b/fuxi_sensors.c
+index 5b50827..052246f 100644
+--- a/fuxi_sensors.c
++++ b/fuxi_sensors.c
+@@ -41,6 +41,7 @@ extern int qcom_qsh_qrtr_find_service(uint32_t service, uint32_t *node, uint32_t
+ extern int qcom_qsh_qrtr_watch(QcomQshQrtrServerNotify notify, void *context);
+ 
+ extern void fuxi_hid_send_wake_pulse(void);
++extern uint64_t mach_continuous_time(void);
+ 
+ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+ extern void thread_deallocate(thread_t);
+@@ -57,6 +58,8 @@ enum {
+     kEvServer = 1u << 1,
+     kEvDemand = 1u << 2,
+     kEvCamGyro = 1u << 3,
++    kEvDisplay = 1u << 4,
++    kEvSleep = 1u << 5,
+ };
+ 
+ struct fs_slot {
+@@ -68,6 +71,12 @@ static volatile uint32_t gStarted, gPending, gDemandDirty;
+ static volatile uint32_t gDemand[SNS_HID_KINDS];
+ static volatile uint32_t gCamGyroDirty;
+ static volatile uint64_t gCamGyroReq;
++static volatile uint32_t gDisplayDirty;
++static volatile uint32_t gDisplayOn = 1u;
++static volatile uint64_t gDisplayMs;
++static volatile uint32_t gSleepWant;
++static volatile uint32_t gSleepReqSeq;
++static volatile uint32_t gSleepAckSeq;
+ static uint64_t gLastHidGyroTs;
+ static struct fs_slot *gRing;
+ static uint32_t gHead, gTail;
+@@ -98,16 +107,44 @@ fs_now_ms(void *context)
+ {
+     (void)context;
+     uint64_t ns = 0;
+-    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++    absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
+     return ns / 1000000ull;
+ }
+ 
++static void fs_wake(uint32_t bits);
++
+ void
+ fuxi_sensors_display_power(int on)
+ {
+     if (on) qcom_qsh_als_wake_replay();
+-    if (!gRtwReady) return;
+-    fuxi_rtw_set_display(&gRtw, on, fs_now_ms(NULL));
++    if (!__atomic_load_n(&gRtwReady, __ATOMIC_ACQUIRE)) return;
++    __atomic_store_n(&gDisplayOn, on ? 1u : 0u, __ATOMIC_RELAXED);
++    __atomic_store_n(&gDisplayMs, fs_now_ms(NULL), __ATOMIC_RELAXED);
++    __atomic_store_n(&gDisplayDirty, 1u, __ATOMIC_RELEASE);
++    fs_wake(kEvDisplay);
++}
++
++void
++fuxi_sensors_sleep_quiesce(int sleeping)
++{
++    if (!__atomic_load_n(&gStarted, __ATOMIC_ACQUIRE) || !gCore) return;
++    const uint32_t next = sleeping ? 1u : 0u;
++    __atomic_store_n(&gSleepWant, next, __ATOMIC_RELEASE);
++    const uint32_t target = __atomic_add_fetch(&gSleepReqSeq, 1u, __ATOMIC_ACQ_REL);
++    fs_wake(kEvSleep);
++    if (next) {
++        const uint64_t deadline = fs_now_ms(NULL) + 50ull;
++        while (__atomic_load_n(&gSleepAckSeq, __ATOMIC_ACQUIRE) != target) {
++            const uint64_t now = fs_now_ms(NULL);
++            if (now >= deadline) break;
++            assert_wait_timeout((event_t)&gSleepAckSeq, THREAD_UNINT, (uint32_t)(deadline - now), 1000000u);
++            if (__atomic_load_n(&gSleepAckSeq, __ATOMIC_ACQUIRE) == target) {
++                clear_wait(current_thread(), THREAD_AWAKENED);
++                break;
++            }
++            thread_block(THREAD_CONTINUE_NULL);
++        }
++    }
+ }
+ 
+ int
+@@ -261,13 +298,15 @@ op_sample(void *context, const SnsSample *s)
+     if (s->kind == PaganiSensorProximity) {
+         qcom_qsh_proximity_set_state(s->value[0] != 0);
+     }
+-    if (gRtwReady) {
++    if (__atomic_load_n(&gRtwReady, __ATOMIC_ACQUIRE)) {
+         if (s->kind == PaganiSensorProximity) {
+             fuxi_rtw_set_proximity(&gRtw, s->value[0] != 0);
+         } else if (s->kind == PaganiSensorAccel) {
+             if (fuxi_rtw_on_accel(&gRtw, s->value[0], s->value[1], s->value[2], fs_now_ms(NULL))) {
+-                printf("[sensors] raise-to-wake #%u (y=%d z=%d)\n", gRtw.wake_pulses, s->value[1], s->value[2]);
+-                fuxi_hid_send_wake_pulse();
++                if (!__atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE)) {
++                    printf("[sensors] raise-to-wake #%u (y=%d z=%d)\n", gRtw.wake_pulses, s->value[1], s->value[2]);
++                    fuxi_hid_send_wake_pulse();
++                }
+             }
+         }
+     }
+@@ -511,11 +550,26 @@ sensors_thread(void *arg, wait_result_t wr)
+     uint64_t next_persist = fs_now_ms(NULL) + 2000ull;
+     unsigned status_count = 0;
+     uint32_t last_gen = 0xffffffffu;
++    uint32_t sleep_applied_seq = 0u;
+     int last_up = -1;
+     int smmu_checked = 0;
+ 
+     for (;;) {
++        if (__atomic_exchange_n(&gDisplayDirty, 0u, __ATOMIC_ACQ_REL)) {
++            const int on = __atomic_load_n(&gDisplayOn, __ATOMIC_RELAXED) ? 1 : 0;
++            const uint64_t ms = __atomic_load_n(&gDisplayMs, __ATOMIC_RELAXED);
++            fuxi_rtw_set_display(&gRtw, on, ms);
++        }
+         if (gCore) {
++            const uint32_t req_seq = __atomic_load_n(&gSleepReqSeq, __ATOMIC_ACQUIRE);
++            if (req_seq != sleep_applied_seq) {
++                const int sleeping = __atomic_load_n(&gSleepWant, __ATOMIC_ACQUIRE) ? 1 : 0;
++                sns_core_set_sleeping(gCore, sleeping);
++                sleep_applied_seq = req_seq;
++                __atomic_store_n(&gSleepAckSeq, req_seq, __ATOMIC_RELEASE);
++                thread_wakeup((event_t)&gSleepAckSeq);
++            }
++
+             /* Drain received QMI packets. */
+             for (;;) {
+                 const uint32_t tail = __atomic_load_n(&gTail, __ATOMIC_RELAXED);
+@@ -619,7 +673,7 @@ fuxi_sensors_start(void)
+     gStarted = 1;
+     gStartMs = fs_now_ms(NULL);
+     fuxi_rtw_init(&gRtw);
+-    gRtwReady = 1;
++    __atomic_store_n(&gRtwReady, 1, __ATOMIC_RELEASE);
+     gMode = mode;
+     gRpcEnabled = (int)rpc;
+     gMagPersistEnabled = (int)read_u32_cfg("fuxisensorsmagpersist", "fuxi,sensors-mag-persist", 1u);
+diff --git a/fuxi_sensors_hid.h b/fuxi_sensors_hid.h
+index 096077d..82b5f5a 100644
+--- a/fuxi_sensors_hid.h
++++ b/fuxi_sensors_hid.h
+@@ -40,8 +40,13 @@ const char *fuxi_sensor_product(int kind);
+ void fuxi_sensor_hid_set_sink(int kind, fuxi_sensor_sink sink, void *context);
+ void fuxi_sensor_hid_feature(int kind, const uint8_t *report, uint32_t length);
+ void fuxi_sensors_set_demand(unsigned kind, uint32_t interval_us);
++void fuxi_sensors_compass_demand(uint32_t interval_us);
++void fuxi_sensors_sleep_quiesce(int sleeping);
+ void fuxi_sensors_light(uint32_t out[2]);
+ 
++typedef void (*QcomQshCompassSinkFn)(uint64_t timestamp, const uint8_t report[88]);
++void qcom_qsh_compass_set_sink(QcomQshCompassSinkFn sink);
++
+ /* Pure-kernel atomic proximity & ALS state exports. */
+ int qcom_qsh_proximity_state(void);          /* 1 = near, 0 = far */
+ void qcom_qsh_proximity_set_state(int near);
+diff --git a/tests/test_qsh_sensors.c b/tests/test_qsh_sensors.c
+index 3b9a646..92b7738 100644
+--- a/tests/test_qsh_sensors.c
++++ b/tests/test_qsh_sensors.c
+@@ -26,17 +26,20 @@
+ #include "../QshPosition.h"
+ #include "../FuxiRaiseToWakeCore.h"
+ #include "../QcomQshAlsHidCore.h"
++#include "../QcomQshCompassCore.h"
+ #include "../fuxi_sensors_hid.h"
++#include <math.h>
+ 
+ #ifdef QCOM_QSH_TEST_HOOKS
+ extern void fuxi_sensors_gyro_test_set_slot_seq(uint32_t slot_idx, uint64_t seq);
+ extern void fuxi_sensors_als_reset(void);
+ #endif
+ 
+-/* Host mock for kernel mach_absolute_time() + absolutetime_to_nanoseconds() at 24 MHz (SM8550 fuxi). */
++/* Host mock for kernel mach_absolute_time()/mach_continuous_time() + absolutetime_to_nanoseconds() at 24 MHz. */
+ static uint64_t g_mock_ticks = 24000000ULL;
+ static uint64_t g_mock_hz = 24000000ULL;
+ uint64_t mach_absolute_time(void) { return g_mock_ticks; }
++uint64_t mach_continuous_time(void) { return g_mock_ticks; }
+ void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result) {
+     if (result) *result = (abstime * 1000000000ULL) / g_mock_hz;
+ }
+@@ -598,13 +601,24 @@ static void test_raise_to_wake_and_pocket_rejection(void) {
+     CHECK(fuxi_rtw_on_accel(&rtw, 0, 0, -65536, 3260u) == 0 && rtw.state == FUXI_RTW_ARMED, "re-armed");
+     CHECK(fuxi_rtw_on_accel(&rtw, 0, -46000, -46000, 3300u) == 0, "lifting");
+     CHECK(fuxi_rtw_on_accel(&rtw, 0, -46000, -46000, 3400u) == 1, "clean lift-to-view wakes when prox_near=0");
+-    CHECK(rtw.wake_pulses == 1u && rtw.state == FUXI_RTW_DISARMED, "wake pulse counted and disarmed until next sleep");
++    CHECK(rtw.wake_pulses == 1u && rtw.state == FUXI_RTW_WAIT_REST,
++          "wake pulse counted and transitions to WAIT_REST (never permanently DISARMED)");
++
++    /* Cooldown blocks immediate re-fire, then resting + lifting after 1500 ms cooldown re-arms cleanly! */
++    CHECK(fuxi_rtw_on_accel(&rtw, 0, 0, -65536, 4000u) == 0 && rtw.state == FUXI_RTW_WAIT_REST,
++          "during 1500 ms cooldown rest does not re-arm");
++    CHECK(fuxi_rtw_on_accel(&rtw, 0, 0, -65536, 5000u) == 0, "post-cooldown rest begins");
++    CHECK(fuxi_rtw_on_accel(&rtw, 0, 0, -65536, 5260u) == 0 && rtw.state == FUXI_RTW_ARMED,
++          "post-cooldown re-arms cleanly without display_on toggle");
++    CHECK(fuxi_rtw_on_accel(&rtw, 0, -46000, -46000, 5300u) == 0, "second lift begins");
++    CHECK(fuxi_rtw_on_accel(&rtw, 0, -46000, -46000, 5400u) == 1 && rtw.wake_pulses == 2u,
++          "second lift after cooldown wakes cleanly");
+ 
+     /* Scenario C: Free-fall / shock rejected. */
+-    fuxi_rtw_set_display(&rtw, 0, 6000u);
+-    CHECK(fuxi_rtw_on_accel(&rtw, 0, 0, -65536, 7000u) == 0, "rest start");
+-    CHECK(fuxi_rtw_on_accel(&rtw, 0, 0, -65536, 7300u) == 0 && rtw.state == FUXI_RTW_ARMED, "armed");
+-    CHECK(fuxi_rtw_on_accel(&rtw, 0, -200000, 0, 7350u) == 0 && rtw.wake_pulses == 1u, "hard shock (>1.5g) ignored");
++    fuxi_rtw_set_display(&rtw, 0, 8000u);
++    CHECK(fuxi_rtw_on_accel(&rtw, 0, 0, -65536, 9000u) == 0, "rest start");
++    CHECK(fuxi_rtw_on_accel(&rtw, 0, 0, -65536, 9300u) == 0 && rtw.state == FUXI_RTW_ARMED, "armed");
++    CHECK(fuxi_rtw_on_accel(&rtw, 0, -200000, 0, 9350u) == 0 && rtw.wake_pulses == 2u, "hard shock (>1.5g) ignored");
+ }
+ 
+ static void test_gyro_q16_conversion_and_axes(void) {
+@@ -1298,9 +1312,11 @@ static void test_als_corebrightness_channels_hbm_and_wake_replay(void) {
+           qcom_qsh_als_matching_accepts(1, 14u) == 0,
+           "copyMatchingEvent rejects non-ALS EventTypes");
+ 
+-    /* 4. ReportInterval clamping and filter acceptance (including HBM jumps & wake replay). */
+-    CHECK(qcom_qsh_als_clamp_report_interval_us(0u) == QCOM_QSH_ALS_DEFAULT_INTERVAL_US,
+-          "ReportInterval=0 maps to default 250000 us");
++    /* 4. ReportInterval clamping (0 = OFF!) and filter acceptance (including HBM jumps & wake replay). */
++    CHECK(qcom_qsh_als_clamp_report_interval_us(0u) == 0u,
++          "ReportInterval=0 preserves 0 (OFF) so ALS powers down");
++    CHECK(qcom_qsh_als_clamp_report_interval_us(0x7fffffffu) == 0u,
++          "ReportInterval disable sentinel maps to 0 (OFF)");
+     CHECK(qcom_qsh_als_clamp_report_interval_us(10000u) == QCOM_QSH_ALS_MIN_INTERVAL_US,
+           "ReportInterval clamps below 50000 us");
+     CHECK(qcom_qsh_als_clamp_report_interval_us(200000u) == 200000u,
+@@ -1308,7 +1324,18 @@ static void test_als_corebrightness_channels_hbm_and_wake_replay(void) {
+     CHECK(qcom_qsh_als_clamp_report_interval_us(9000000u) == QCOM_QSH_ALS_MAX_INTERVAL_US,
+           "ReportInterval clamps above 5000000 us");
+ 
++    /* CurrentLux hysteresis: |delta| >= max(prev / 20, 2). */
++    CHECK(qcom_qsh_als_should_update_lux_prop(100u, 0u, 0u) == 1, "first CurrentLux always updates");
++    CHECK(qcom_qsh_als_should_update_lux_prop(101u, 100u, 1u) == 0, "1 lux jitter at 100 lux suppressed");
++    CHECK(qcom_qsh_als_should_update_lux_prop(104u, 100u, 1u) == 0, "4 lux (<5%) at 100 lux suppressed");
++    CHECK(qcom_qsh_als_should_update_lux_prop(105u, 100u, 1u) == 1, "5 lux (5%) at 100 lux updates");
++    CHECK(qcom_qsh_als_should_update_lux_prop(11u, 10u, 1u) == 0, "1 lux (<2 floor) at 10 lux suppressed");
++    CHECK(qcom_qsh_als_should_update_lux_prop(12u, 10u, 1u) == 1, "2 lux (floor) at 10 lux updates");
++
+     QcomQshAlsHidFilter f;
++    qcom_qsh_als_hid_filter_init(&f, 0u);
++    CHECK(f.report_interval_us == 0u && qcom_qsh_als_hid_filter_accept(&f, 200u, 1000u, 0) == 0,
++          "ALS filter suppresses samples when ReportInterval == 0 (OFF)");
+     qcom_qsh_als_hid_filter_init(&f, 200000u);
+     CHECK(qcom_qsh_als_hid_filter_accept(&f, 200u, 1000u, 0) == 1, "first ALS sample accepted");
+     CHECK(qcom_qsh_als_hid_filter_accept(&f, 200u, 1050u, 0) == 0, "unchanged lux within interval suppressed");
+@@ -1375,6 +1402,169 @@ static void test_als_corebrightness_channels_hbm_and_wake_replay(void) {
+     qcom_qsh_als_set_sample_sink(NULL);
+ }
+ 
++static void test_pure_kernel_compass_fusion_barometer_and_sleep(void) {
++    /* 1. Bit-exact integer Q-format -> IEEE-754 f32 verification across edge cases. */
++    static const struct { int64_t val; int frac; } kCases[] = {
++        {0, 16}, {0, 30},
++        {65536, 16}, {-65536, 16}, {32768, 16}, {-32768, 16},
++        {1, 16}, {-1, 16}, {1234567, 16}, {-9876543, 16},
++        {1073741824LL, 30}, {-1073741824LL, 30},
++        {759250125LL, 30}, {-759250125LL, 30}, /* +/-0.70710678 in Q30 */
++        {536870912LL, 30}, {-268435456LL, 30},
++        {1, 30}, {-1, 30}, {3, 30}, {-17, 30},
++        {(1LL << 31) - 1, 16}, {-(1LL << 31), 16},
++        {1, 127}, {1, 149}, {-1, 149}, {3, 150}, {(1LL << 24) - 1, 150},
++        {INT64_MIN, 30}, {INT64_MAX, 30},
++    };
++    for (size_t i = 0; i < sizeof(kCases) / sizeof(kCases[0]); ++i) {
++        const uint32_t got = qcom_qsh_q_to_ieee754_f32(kCases[i].val, kCases[i].frac);
++        const float expected_f = (float)ldexp((double)kCases[i].val, -kCases[i].frac);
++        const uint32_t exp = f32_bits(expected_f);
++        CHECK(got == exp, "qcom_qsh_q_to_ieee754_f32 bit-exact match with IEEE-754 float");
++    }
++    /* Deterministic pseudo-random sweep over 2048 Q16 & Q30 values (including tie-to-even boundaries). */
++    uint64_t rng = 0x9e3779b97f4a7c15ULL;
++    int sweep_ok = 1;
++    for (unsigned i = 0u; i < 2048u; ++i) {
++        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
++        const int64_t q30_v = (int64_t)(int32_t)(rng >> 32);
++        const int64_t q16_v = (int64_t)(int32_t)(rng & 0xffffffffULL);
++        if (qcom_qsh_q_to_ieee754_f32(q30_v, 30) != f32_bits((float)ldexp((double)q30_v, -30)) ||
++            qcom_qsh_q_to_ieee754_f32(q16_v, 16) != f32_bits((float)ldexp((double)q16_v, -16))) {
++            sweep_ok = 0;
++            break;
++        }
++    }
++    CHECK(sweep_ok, "2048 deterministic Q16/Q30 samples bit-exact match IEEE-754 binary32");
++
++    /* End-to-end SensorsCompass.c -> qcom_qsh_compass_pack_fusion_v3 & 108B report. */
++    SnsCompass *cmp = (SnsCompass *)calloc(1, sizeof(SnsCompass));
++    CHECK(cmp != NULL, "allocated SnsCompass");
++    sns_compass_init(cmp);
++    sns_compass_set_mode(cmp, SNS_COMPASS_MODE_FUSION);
++    const int32_t flat_acc[3] = {0, 0, -65536};
++    const int32_t zero_gyro[3] = {0, 0, 0};
++    const int32_t north_mag[3] = {0, 25 * 65536, -40 * 65536};
++    sns_compass_set_accel(cmp, flat_acc);
++    sns_compass_set_gyro_ts(cmp, zero_gyro, 19200000ULL);
++    sns_compass_set_mag(cmp, north_mag, 3);
++    uint8_t real88[88];
++    int32_t hdg_mdeg = -1;
++    CHECK(sns_compass_build_report(cmp, real88, &hdg_mdeg) == 0 && hdg_mdeg >= 0 && hdg_mdeg < 360000,
++          "SensorsCompass.c builds valid 88B report from pure-integer fixed-point inputs");
++    uint8_t real60[60], real108[108];
++    qcom_qsh_compass_pack_fusion_v3(real88, 1ULL, real60);
++    qcom_qsh_compass_pack_report_108(real88, real108);
++    float rq[4]; memcpy(rq, real60 + 12, 16);
++    const float qnorm = rq[0] * rq[0] + rq[1] * rq[1] + rq[2] * rq[2] + rq[3] * rq[3];
++    CHECK(qnorm > 0.99f && qnorm < 1.01f && real60[0] == 3u && real108[0] == 2u,
++          "real SensorsCompass quaternion is unit-length in packed 60B fusion6 and 108B compass reports");
++    free(cmp);
++
++    /* 2. 60-byte type-3 Measure Level (0xff0c/5) & 108-byte Compass (0xff0c/8,4) packing. */
++    const int32_t q30[4] = {0, 0, 0, 1073741824}; /* identity quat (0,0,0,1) */
++    const int32_t g16[3] = {65536, -32768, 16384}; /* (1.0, -0.5, 0.25) rad/s */
++    const int32_t a16[3] = {0, 32768, -65536}; /* (0.0, 0.5, -1.0) g */
++    uint8_t f60[60];
++    qcom_qsh_compass_pack_fusion_v3_fixed(q30, g16, a16, 42ULL, f60);
++    CHECK(f60[0] == 3u && f60[1] == 0x04u && f60[2] == 0x03u && f60[3] == 0u,
++          "fusion6 header type=3 status=0x0304 pad0=0");
++    uint64_t seq = 0; memcpy(&seq, f60 + 4, 8);
++    CHECK(seq == 42ULL, "fusion6 client_id sequence matches");
++    float vals[10]; memcpy(vals, f60 + 12, 40);
++    double extra = 1.0; memcpy(&extra, f60 + 52, 8);
++    CHECK(vals[0] == 0.0f && vals[1] == 0.0f && vals[2] == 0.0f && vals[3] == 1.0f &&
++          vals[4] == 1.0f && vals[5] == -0.5f && vals[6] == 0.25f &&
++          vals[7] == 0.0f && vals[8] == 0.5f && vals[9] == -1.0f && extra == 0.0,
++          "fusion6 60-byte payload matches exact IEEE-754 layout");
++
++    uint8_t r88[88];
++    memset(r88, 0, sizeof r88);
++    r88[0] = 2u; r88[1] = 5u;
++    memcpy(r88 + 0x1c, f60 + 12, 40);
++    uint8_t r108[108], f60_from88[60];
++    qcom_qsh_compass_pack_report_108(r88, r108);
++    CHECK(memcmp(r108, r88, 88) == 0 && r108[88] == 0u && r108[107] == 0u,
++          "108-byte compass report preserves 88B body with 20B zero tail");
++    qcom_qsh_compass_pack_fusion_v3(r88, 42ULL, f60_from88);
++    CHECK(memcmp(f60_from88, f60, 60) == 0,
++          "qcom_qsh_compass_pack_fusion_v3 matches direct fixed-point packing");
++
++    CHECK(qcom_qsh_compass_normalize_interval_us(0) == 0u &&
++          qcom_qsh_compass_normalize_interval_us(0x7fffffffLL) == 0u &&
++          qcom_qsh_compass_normalize_interval_us(5000) == 10000u &&
++          qcom_qsh_compass_normalize_interval_us(20000) == 20000u,
++          "compass interval normalization handles 0/disable sentinels/clamp");
++    CHECK(qcom_qsh_compass_usage_slot(8u) == 0 && qcom_qsh_compass_usage_slot(4u) == 1 &&
++          qcom_qsh_compass_usage_slot(5u) == 2 && qcom_qsh_compass_usage_slot(9u) == -1,
++          "compass usage slots map 8/4/5 cleanly");
++
++    /* 3. Barometer (FUXI_SENSOR_PRESSURE=5, 0x0020/0x31) descriptor, personality & packing. */
++    size_t plen = 0;
++    const uint8_t *pd = fuxi_sensor_descriptor(FUXI_SENSOR_PRESSURE, &plen);
++    static const uint8_t kBaroUsage[] = { 0x05, 0x20, 0x09, 0x31 };
++    CHECK(contains_bytes(pd, plen, kBaroUsage, sizeof kBaroUsage),
++          "barometer descriptor carries 0x0020/0x31");
++    char bxml[8192];
++    CHECK(sns_hid_personalities(0x77u, bxml, sizeof bxml) > 0 &&
++          strstr(bxml, "Qcom Pressure") != NULL &&
++          strstr(bxml, "Qcom Device Motion") == NULL,
++          "sns_hid_personalities(0x77u) includes Barometer and omits duplicate DeviceMotion IOHIDDevice");
++    MockHidSink pressSink = {0};
++    fuxi_sensor_hid_set_sink(FUXI_SENSOR_PRESSURE, mock_hid_sink, &pressSink);
++    /* 101.325 kPa in Q16.16 = 6640435 -> scaled(1e-4) = 1013250 */
++    fuxi_sensors_hid_dispatch_sample(FUXI_SENSOR_PRESSURE, 5000u, 6640435, 0, 0);
++    int32_t packed_p = 0; memcpy(&packed_p, pressSink.last + 1, 4);
++    CHECK(pressSink.calls == 1u && pressSink.last_len == 5u && pressSink.last[0] == 1u &&
++          packed_p >= 1013248 && packed_p <= 1013252,
++          "barometer 5-byte HID report packs Q16.16 kPa as 1e-4 kPa");
++    fuxi_sensor_hid_set_sink(FUXI_SENSOR_PRESSURE, NULL, NULL);
++
++    /* 4. SnsCore sleep quiesce pauses streaming sensors and restores cleanly on wake,
++     *    and PaganiSensorLight honors demand_us == 0 (OFF) vs > 0 (ON). */
++    SnsCore *core = (SnsCore *)calloc(1, sizeof(SnsCore));
++    CHECK(core != NULL, "allocated SnsCore for sleep quiesce test");
++    MockSscHub hub = {0};
++    hub.core = core; hub.now_ms = 1000ULL;
++    hub.gyro_suid.low = 0xaaaaULL; hub.gyro_suid.high = 0xbbbbULL;
++    SnsConfig cfg = {0}; cfg.mode = 3u;
++    strcpy(cfg.type[PaganiSensorGyro], "gyro");
++    sfx_axes_identity(&cfg.axes[0]); sfx_axes_identity(&cfg.axes[1]); sfx_axes_identity(&cfg.axes[2]);
++    const SnsOps ops = { .context = &hub, .now_ms = mock_hub_now_ms, .send = mock_hub_send };
++    sns_core_init(core, &ops, &cfg);
++    sns_core_server(core, 1, 1u, 0x190u, 1u, 1u);
++    mock_hub_drain(&hub);
++    /* Verify ALS respects demand_us == 0 (OFF) instead of forcing 5 Hz 24/7. */
++    core->sensor[PaganiSensorLight].found = 1;
++    core->sensor[PaganiSensorLight].attr_state = 2;
++    core->sensor[PaganiSensorLight].attrs.stream_type = SSC_STREAM_ON_CHANGE;
++    core->sensor[PaganiSensorLight].demand_us = 0u;
++    sns_core_tick(core);
++    CHECK(core->sensor[PaganiSensorLight].want == SNS_OFF,
++          "PaganiSensorLight stays SNS_OFF when demand_us == 0");
++    sns_core_demand(core, PaganiSensorLight, 200000u);
++    mock_hub_drain(&hub);
++    CHECK(core->sensor[PaganiSensorLight].active == SNS_ON_CHANGE,
++          "PaganiSensorLight enables cleanly when demand_us > 0");
++    sns_core_demand(core, PaganiSensorLight, 0u);
++    mock_hub_drain(&hub);
++    CHECK(core->sensor[PaganiSensorLight].active == SNS_OFF,
++          "PaganiSensorLight turns SNS_OFF when ReportInterval becomes 0");
++
++    sns_core_demand(core, PaganiSensorGyro, 20000u);
++    mock_hub_drain(&hub);
++    CHECK(core->sensor[PaganiSensorGyro].active == SNS_STREAMING, "gyro streaming before sleep");
++    sns_core_set_sleeping(core, 1);
++    mock_hub_drain(&hub);
++    CHECK(core->sensor[PaganiSensorGyro].active == SNS_OFF && hub.gyro_disable_count == 1u,
++          "sns_core_set_sleeping(1) sends SSC_MSG_DISABLE_REQ and pauses sensor");
++    sns_core_set_sleeping(core, 0);
++    mock_hub_drain(&hub);
++    CHECK(core->sensor[PaganiSensorGyro].active == SNS_STREAMING,
++          "sns_core_set_sleeping(0) automatically restores demanded sensor on wake");
++    free(core);
++}
++
+ int main(void) {
+     test_protobuf_and_qsh_position();
+     test_ssc_qmi_and_events();
+@@ -1388,6 +1578,7 @@ int main(void) {
+     test_gyro_ring_wraparound_window_and_sink();
+     test_gyro_ring_torn_read_protection();
+     test_sensors_core_camera_gyro_arbitration();
++    test_pure_kernel_compass_fusion_barometer_and_sleep();
+ 
+     if (g_fails) {
+         fprintf(stderr, "test_qsh_sensors: %u/%u FAILED\n", g_fails, g_checks);

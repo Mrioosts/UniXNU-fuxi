@@ -3,12 +3,12 @@
 """Build build/fuxi-touch-hid/libFuxiTouchHid.a for Xiaomi 13 (fuxi) on V57AP iOS 27 (24A446).
 
 Pure-kernel board driver archive combining all Xiaomi 13 (fuxi, SM8550) subsystems:
-  - ShengHidInput (NativeHidInput) + FuxiHidButtons + QcomQshSensors (QcomQshSensorDevice + QcomQshAlsHidService)
+  - ShengHidInput (NativeHidInput) + FuxiHidButtons + QcomQshSensors (QcomQshSensorDevice + QcomQshAlsHidService + QcomQshCompassHidService)
     compiled against pinned public IOHIDFamily headers and PAC-verified against V57AP 24A446 fixtures
   - FuxiFtsTouch (ST FingerTip FTM5 over QUP1 SE4 SPI + Tap-to-Wake) + QcomGeniSpi
   - QcomDsiDcsDisplay (Samsung E6 locked 120 Hz + DPU 9.0 UBWC 4.0 + QSEED4 + HW TE VBlank + AppleARMBacklight)
   - NativeIOA2Audio (IOAudio2Device v57ap) + QcomCs35l41Audio + QcomPmicHaptics (Actuator) + ADSP AudioReach
-  - FuxiCamera (Titan 780 CAMSS + IMX800/OV32C) + FuxiVirtualUvc (IOUSBHostFamily UVC 1.1) + QcomPmicFlash
+  - FuxiCamera (Titan 780 CAMSS + IMX800/OV32C + AppleH16CamIn) + QcomPmicFlash
   - QcomSdx70Baseband (SDX70 MPSS + IPA v5.5 + CommCenter + GNSS LOC) + ModemProbe
   - AppleAuthStore opt-in kernel FairPlayPager (/dev/unixnu_fp + text_crypter_create)
   - QcomIris (AV1/VP9/H.264/HEVC decode + H.264/HEVC encode + heap tables)
@@ -16,7 +16,6 @@ Pure-kernel board driver archive combining all Xiaomi 13 (fuxi, SM8550) subsyste
   - ShengBattery + ShengPowerPolicy + ShengScm + FuxiSleep
 """
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -70,6 +69,28 @@ def resolve_driver(name, env_var=None):
         if base.is_dir():
             return base.resolve()
     return (DEVICE / 'drivers' / name).resolve()
+
+
+def stage_patched_driver(name, src_dir, staged_names=None):
+    """Copy a driver submodule into build/fuxi-touch-hid/staged-drivers/<name> and apply
+    DEVICE/patches/drivers/<name>/*.patch with zero fuzz so git submodules stay clean."""
+    patch_dir = DEVICE / 'patches/drivers' / name
+    patches = sorted(patch_dir.glob('*.patch')) if patch_dir.is_dir() else []
+    if not patches:
+        return src_dir
+    staged = OUT / 'staged-drivers' / name
+    if staged.exists():
+        shutil.rmtree(staged)
+    staged.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(src_dir, staged, ignore=shutil.ignore_patterns('.git', 'deps', 'out', 'build'))
+    deps = src_dir / 'deps'
+    if deps.exists():
+        (staged / 'deps').symlink_to(deps)
+    for patch_path in patches:
+        run(['patch', '-f', '-F', '0', '-p1', '-i', str(patch_path)], cwd=staged)
+    if staged_names is not None:
+        staged_names.append(f'{name}:{len(patches)}')
+    return staged
 
 
 def discriminator(name):
@@ -293,6 +314,13 @@ def main():
     ):
         require(p.is_file(), f'missing required source {p} ({label})')
 
+    patched_drivers = []
+    dsi_dir = stage_patched_driver('QcomDsiDcsDisplay', dsi_dir, patched_drivers)
+    ioa2_dir = stage_patched_driver('NativeIOA2Audio', ioa2_dir, patched_drivers)
+    cs35_dir = stage_patched_driver('QcomCs35l41Audio', cs35_dir, patched_drivers)
+    qsh_dir = stage_patched_driver('QcomQshSensors', qsh_dir, patched_drivers)
+    cam_dir = stage_patched_driver('FuxiCamera', cam_dir, patched_drivers)
+
     macos_sdk = Path(run(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip())
     ios_sdk = Path(run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip())
     llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
@@ -337,7 +365,7 @@ def main():
         '};\n'
         'enum {\n'
         '    kIOHIDEventOptionNone = 0,\n'
-        '    kIOHIDEventOptionContinuousTime = (1u << 23),\n'
+        '    kIOHIDEventOptionContinuousTime = 0x80u,\n'
         '};\n'
         '#endif\n'
     )
@@ -384,6 +412,7 @@ def main():
             (btn_obj, '__ZTV14FuxiHidButtons'),
             (therm_obj, '__ZTV14FuxiHidThermal'),
             (qsh_hid_obj, '__ZTV20QcomQshAlsHidService'),
+            (qsh_hid_obj, '__ZTV24QcomQshCompassHidService'),
         ],
         hid_event_abi,
         '17IOHIDEventService',
@@ -502,7 +531,7 @@ def main():
         OUT / 'AudioProbe.o',
     ]
 
-    # 6. Pure-kernel Camera: FuxiCamera (Titan 780 CAMSS + IMX800/OV32C) + FuxiVirtualUvc (V57AP IOUSBHostFamily).
+    # 6. Pure-kernel Camera: FuxiCamera (Titan 780 CAMSS + IMX800/OV32C + AppleH16CamIn).
     cam_out = OUT / 'fuxi-camera'
     cam_out.mkdir(parents=True, exist_ok=True)
     cam_objects = [
@@ -524,17 +553,8 @@ def main():
         cam_out / 'FuxiAppleH16CamIn.late.o',
         cam_out / 'CameraProbe.o',
     ]
-    uvc_spec = importlib.util.spec_from_file_location('build_fuxi_uvc', DEVICE / 'scripts/build-fuxi-uvc.py')
-    uvc_mod = importlib.util.module_from_spec(uvc_spec)
-    uvc_spec.loader.exec_module(uvc_mod)
-    cam_objects += uvc_mod.build_virtual_uvc(
-        DEVICE, ROOT, cam_dir, hid_abi['kernelcache_sha256'],
-        lambda src, dst, extra=(): compile_from_record(cxx_rec, src, dst, extra=extra, is_cpp=True),
-        TRIPLE, ios_sdk, llvm, int(ld_abi['collection_slide'], 16),
-        object_symbols, object_vtable, discriminator, require,
-    )
 
-    # 7. QcomQshSensors (ADSP/SSC QSH FastRPC + QRTR + AppleSPU 'ashd' selector 7 ring for fuxi-motiond).
+    # 7. QcomQshSensors (ADSP/SSC QSH FastRPC + QRTR + pure-kernel Compass/Baro/ALS/Prox + AppleSPU 'ashd' orient).
     qsh_out = OUT / 'qcom-qsh-sensors'
     qsh_out.mkdir(parents=True, exist_ok=True)
     qsh_inc = ['-I', pkg, '-I', qsh_dir, '-I', plat / 'sensors', '-Wno-error', '-w']
@@ -542,15 +562,14 @@ def main():
     compile_from_record(cxx_rec, pkg / 'FuxiSpuClient.cpp', qsh_out / 'FuxiSpuClient.o', extra=qsh_inc, is_cpp=True)
     strip_mod_init(llvm, qsh_out / 'FuxiSpuClient.o', qsh_out / 'FuxiSpuClient.late.o', 'FuxiSpuClient.cpp')
     compile_from_record(bsd_rec, qsh_dir / 'fuxi_sensors.c', qsh_out / 'fuxi_sensors.o', extra=qsh_inc, is_cpp=False)
-    compile_from_record(c_rec, pkg / 'FuxiCompassRing.c', qsh_out / 'FuxiCompassRing.o', extra=qsh_inc, is_cpp=False)
     qsh_objects = [
         qsh_out / 'FuxiSensorsRpc.o', qsh_out / 'FuxiSpuClient.late.o',
-        qsh_out / 'fuxi_sensors.o', qsh_out / 'FuxiCompassRing.o',
+        qsh_out / 'fuxi_sensors.o',
     ]
     for name in (
         'SensorsRpc.c', 'SensorsPack.c', 'SensorsSsc.c', 'SensorsPb.c',
-        'SensorsCore.c', 'SensorsFixed.c', 'SensorsOrient.c', 'SensorsHid.c',
-        'FuxiSensorsHidLog.c',
+        'SensorsCore.c', 'SensorsCompass.c', 'SensorsFixed.c', 'SensorsOrient.c',
+        'SensorsHid.c', 'FuxiSensorsHidLog.c',
     ):
         dst = qsh_out / (Path(name).stem + '.o')
         compile_from_record(c_rec, qsh_dir / name, dst, extra=qsh_inc, is_cpp=False)
@@ -634,24 +653,27 @@ def main():
     ]
 
     # 12. Video (QcomIris: AV1/VP9/H.264/HEVC decode + H.264/HEVC encode + heap tables).
+    # Run build-qcom-iris.py on iris_dir first so fetch-sources.py / CI iris-deps cache stay in place,
+    # then stage QcomIris with board patches (kernel/VtHost.cpp, kernel/VtParavirt.cpp) symlinking deps/.
     video_objects = [
         Path(line.split(' ', 1)[1])
         for line in run([sys.executable, str(DEVICE / 'scripts/build-qcom-iris.py'),
                          str(iris_dir), str(OUT / 'qcom-iris'), '--tree', str(ROOT)], text=True).splitlines()
         if line.startswith('OBJ ')
     ]
+    iris_staged = stage_patched_driver('QcomIris', iris_dir, patched_drivers)
     for stem in ('Sm8550VideoCc', 'Sm8550AppsSmmu'):
         compile_from_record(c_rec, plat / (stem + '.c'), OUT / (stem + '.o'),
                             extra=['-I', plat, '-I', ROOT / 'kits/ArmSmmu4K'], is_cpp=False)
         video_objects.append(OUT / (stem + '.o'))
     iris_inc = [
         '-DQCOM_IRIS_ENABLE_ENCODER=1', '-DQCOM_IRIS_HEAP_TABLES=1',
-        '-I', pkg, '-I', iris_dir / 'include', '-I', iris_dir / 'kernel', '-I', iris_dir / 'shim',
+        '-I', pkg, '-I', iris_staged / 'include', '-I', iris_staged / 'kernel', '-I', iris_staged / 'shim',
         '-I', iris_dir / 'deps/linux/drivers/media/platform/qcom/iris',
         '-I', plat, '-I', ROOT / 'kits/ArmSmmu4K',
     ]
     for src in (pkg / 'FuxiMmRails.cpp', pkg / 'VideoProbe.cpp', pkg / 'VideoToolboxProbe.cpp',
-                iris_dir / 'kernel/IrisMedia.cpp', iris_dir / 'kernel/VtHost.cpp', iris_dir / 'kernel/VtParavirt.cpp'):
+                iris_staged / 'kernel/IrisMedia.cpp', iris_staged / 'kernel/VtHost.cpp', iris_staged / 'kernel/VtParavirt.cpp'):
         compile_from_record(cxx_rec, src, OUT / (src.stem + '.o'), extra=iris_inc, is_cpp=True)
     strip_mod_init(llvm, OUT / 'VtParavirt.o', OUT / 'VtParavirt.late.o', 'VtParavirt.cpp')
     video_objects += [OUT / 'FuxiMmRails.o', OUT / 'VideoProbe.o', OUT / 'VideoToolboxProbe.o', OUT / 'IrisMedia.o',
@@ -695,8 +717,8 @@ def main():
         'qcom_iris_encoder': True,
         'qcom_iris_heap_tables': True,
         'pure_kernel_audio': True,
-        'pure_kernel_camera_uvc': True,
         'pure_kernel_sensors': True,
+        'patched_drivers': patched_drivers,
         'archive_sha256': sha(archive),
     }, indent=2) + '\n')
     print(f'Built fuxi pure-kernel board archive on V57AP {BUILD}: '

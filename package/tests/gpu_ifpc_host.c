@@ -607,6 +607,14 @@ int main(void) {
         g_ref_mock = NULL;
     }
 
-    printf("PASS: gpu_ifpc_host (sticky-0x23b13, OOB wake+clear, fail-closed, restart gate, 500us poll, fenced_write_safe, nested KA, refcounted OOB)\n");
+    /* 10. GX collapse status polarity (0x1f8d0): bits [1:0] == 0 -> active, non-zero -> collapsed. */
+    assert(sheng_gpu_ifpc_gx_is_collapsed(0x00000000u) == 0);
+    assert(sheng_gpu_ifpc_gx_is_collapsed(0xfffffffcu) == 0);
+    assert(sheng_gpu_ifpc_gx_is_collapsed(0x00000001u) == 1);
+    assert(sheng_gpu_ifpc_gx_is_collapsed(0x00000002u) == 1);
+    assert(sheng_gpu_ifpc_gx_is_collapsed(0x00000003u) == 1);
+    assert(sheng_gpu_ifpc_gx_is_collapsed(0xfffffffdu) == 1);
+
+    printf("PASS: gpu_ifpc_host (sticky-0x23b13, OOB wake+clear, fail-closed, restart gate, 500us poll, fenced_write_safe, nested KA, refcounted OOB, gx polarity)\n");
     return 0;
 }

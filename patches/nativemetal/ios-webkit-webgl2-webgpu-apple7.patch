@@ -1,5 +1,5 @@
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 0f812bd..4ecfae6 100644
+index 7b68308..732541a 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -148,6 +148,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
@@ -10,12 +10,32 @@ index 0f812bd..4ecfae6 100644
  #include <unordered_map>
  #include <unordered_set>
  #include <utility>
-@@ -43561,6 +43562,35 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -43698,6 +43699,94 @@ static inline Class nm_v2_device_superclass(void) {
  }
  - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
  - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
 +#if !TARGET_OS_OSX
-+static inline BOOL nm_v2_is_webkit_gpu_or_angle_caller(void) {
++static inline BOOL nm_v2_is_webkit_process(void) {
++    static BOOL sIsWebKit = NO;
++    static dispatch_once_t sOnce;
++    dispatch_once(&sOnce, ^{
++        const char *pn = getprogname();
++        if (pn && (strstr(pn, "WebKit.") != nullptr ||
++                   strstr(pn, "WebContent") != nullptr ||
++                   strcmp(pn, "MobileSafari") == 0)) {
++            sIsWebKit = YES;
++            return;
++        }
++        NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
++        if (bid && ([bid hasPrefix:@"com.apple.WebKit."] ||
++                    [bid isEqualToString:@"com.apple.mobilesafari"])) {
++            sIsWebKit = YES;
++        }
++    });
++    return sIsWebKit;
++}
++
++static inline BOOL nm_v2_is_webkit_gpu_or_angle_caller(void *callerPc) {
 +    static BOOL sDisabled = NO;
 +    static BOOL sIsWebKitGpu = NO;
 +    static dispatch_once_t sOnce;
@@ -27,46 +47,95 @@ index 0f812bd..4ecfae6 100644
 +                               strstr(pn, "WebKit.WebContent") != nullptr)) ? YES : NO;
 +    });
 +    if (sDisabled) return NO;
-+    if (sIsWebKitGpu) return YES;
-+    void *bt[8] = {};
-+    const int n = backtrace(bt, 8);
++    // Fast path: cache direct caller PC -> {0=unknown, 1=NO, 2=YES} so hot supportsFamily:
++    // queries avoid per-call backtrace() + dladdr() overhead.
++    static constexpr size_t kCacheSize = 64u;
++    struct CallerCacheSlot {
++        uintptr_t pc;
++        uint8_t verdict; // 0=empty, 1=NO, 2=YES
++    };
++    static CallerCacheSlot sCache[kCacheSize] = {};
++    static os_unfair_lock sCacheLock = OS_UNFAIR_LOCK_INIT;
++    auto isAppleRenderFw = [](const char *fn) -> BOOL {
++        return (strstr(fn, "/RenderBox.framework/") != nullptr ||
++                strstr(fn, "/CoreImage.framework/") != nullptr ||
++                strstr(fn, "/QuartzCore.framework/") != nullptr ||
++                strstr(fn, "/MetalPerformanceShaders") != nullptr) ? YES : NO;
++    };
++    auto isAngleOrWebGpu = [](const char *fn) -> BOOL {
++        return (strstr(fn, "libANGLE-shared.dylib") != nullptr ||
++                strstr(fn, "/WebGPU.framework/") != nullptr) ? YES : NO;
++    };
++    const uintptr_t pcKey = (uintptr_t)callerPc;
++    if (pcKey != 0u) {
++        const size_t idx = ((pcKey >> 2) ^ (pcKey >> 14)) & (kCacheSize - 1u);
++        os_unfair_lock_lock(&sCacheLock);
++        const CallerCacheSlot hit = sCache[idx];
++        os_unfair_lock_unlock(&sCacheLock);
++        if (hit.pc == pcKey && hit.verdict != 0u) {
++            return (hit.verdict == 2u) ? YES : NO;
++        }
++        Dl_info direct{};
++        if (dladdr(callerPc, &direct) && direct.dli_fname) {
++            const char *fn = direct.dli_fname;
++            if (strstr(fn, "/Metal.framework/") == nullptr) {
++                const BOOL verdict = isAppleRenderFw(fn) ? NO : (isAngleOrWebGpu(fn) || sIsWebKitGpu);
++                os_unfair_lock_lock(&sCacheLock);
++                sCache[idx] = CallerCacheSlot{pcKey, verdict ? (uint8_t)2u : (uint8_t)1u};
++                os_unfair_lock_unlock(&sCacheLock);
++                return verdict;
++            }
++        }
++    }
++    // Only walk stack frames when called through a Metal.framework trampoline.
++    void *bt[6] = {};
++    const int n = backtrace(bt, 6);
 +    for (int i = 1; i < n; ++i) {
 +        if (!bt[i]) continue;
 +        Dl_info caller{};
-+        if (dladdr(bt[i], &caller) && caller.dli_fname &&
-+            (strstr(caller.dli_fname, "libANGLE-shared.dylib") != nullptr ||
-+             strstr(caller.dli_fname, "/WebGPU.framework/") != nullptr)) {
-+            return YES;
++        if (dladdr(bt[i], &caller) && caller.dli_fname) {
++            if (isAppleRenderFw(caller.dli_fname)) return NO;
++            if (isAngleOrWebGpu(caller.dli_fname)) return YES;
 +        }
 +    }
-+    return NO;
++    return sIsWebKitGpu;
 +}
 +#endif
 +
  - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
      switch (gpuFamily) {
          case MTLGPUFamilyCommon1:
-@@ -43590,7 +43620,8 @@ static inline Class nm_v2_device_superclass(void) {
-             const char *dis = getenv("NM_V2_DISABLE_METAL3_FAMILY");
-             if (dis && dis[0] != '\0' && dis[0] != '0') return NO;
-             const char *e = getenv("NM_V2_ENABLE_METAL3_FAMILY");
+@@ -43724,10 +43813,15 @@ static inline Class nm_v2_device_superclass(void) {
+             }();
+             return sEnableMetal3;
+ #else
+-            const char *dis = getenv("NM_V2_DISABLE_METAL3_FAMILY");
+-            if (dis && dis[0] != '\0' && dis[0] != '0') return NO;
+-            const char *e = getenv("NM_V2_ENABLE_METAL3_FAMILY");
 -            return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
-+            if (e && e[0] != '\0') return (e[0] != '0') ? YES : NO;
-+            return nm_v2_is_webkit_gpu_or_angle_caller();
++            static const int sMetal3Override = []() -> int {
++                const char *dis = getenv("NM_V2_DISABLE_METAL3_FAMILY");
++                if (dis && dis[0] != '\0' && dis[0] != '0') return 0;
++                const char *e = getenv("NM_V2_ENABLE_METAL3_FAMILY");
++                if (e && e[0] != '\0') return (e[0] != '0') ? 1 : 0;
++                return -1;
++            }();
++            if (sMetal3Override >= 0) return sMetal3Override ? YES : NO;
++            return nm_v2_is_webkit_gpu_or_angle_caller(__builtin_return_address(0));
  #endif
          }
  #if !TARGET_OS_OSX
-@@ -43630,6 +43661,9 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -43767,6 +43861,9 @@ static inline Class nm_v2_device_superclass(void) {
          }
  #endif
          case MTLGPUFamilyApple4: {
 +#if !TARGET_OS_OSX
-+            if (nm_v2_is_webkit_gpu_or_angle_caller()) return YES;
++            if (nm_v2_is_webkit_gpu_or_angle_caller(__builtin_return_address(0))) return YES;
 +#endif
              // In WindowServer, QuartzCore checks `supportsFamily:Apple4` (MetalContext+3821 bit 3)
              // at 4 sites: `create_variable_blur_mip_surface`, `capture_backdrop`,
              // `create_blur_surface_internal`, and `add_path_buffer_texture`. With Apple4=NO it falls
-@@ -43670,6 +43704,15 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -43807,6 +43904,15 @@ static inline Class nm_v2_device_superclass(void) {
  #endif
              return NO;
          }
@@ -77,21 +146,27 @@ index 0f812bd..4ecfae6 100644
 +            // ANGLE Metal (WebGL2 / OpenGL ES 3.0 + ASTC/ETC2/BC/FP16/FP32/4xMSAA/Aniso/FloatLinear)
 +            // and WebKit WebGPU require Apple4..Apple7 on iOS; scope strictly to WebKit.GPU / ANGLE /
 +            // WebGPU so SpringBoard / RenderBox / QuartzCore never assume Apple-private tile shaders.
-+            return nm_v2_is_webkit_gpu_or_angle_caller();
++            return nm_v2_is_webkit_gpu_or_angle_caller(__builtin_return_address(0));
 +#endif
          default: {
              static const int sTestAppleFam = []() {
                  const char *e = getenv("NM_V2_TEST_APPLE_FAMILY");
-@@ -47361,7 +47404,7 @@ typedef void (^NMV2CodeGenReply)(int32_t status, const void *reply, size_t lengt
+@@ -47498,7 +47604,13 @@ typedef void (^NMV2CodeGenReply)(int32_t status, const void *reply, size_t lengt
  // and priority-orders waiters with pthread_override_qos_class_start_np active boost.
  static inline qos_class_t nm_v2_floor_live_qos(qos_class_t qos) {
      if (qos == QOS_CLASS_UNSPECIFIED) return QOS_CLASS_USER_INTERACTIVE;
 -    return qos < QOS_CLASS_UTILITY ? QOS_CLASS_UTILITY : qos;
-+    return qos < QOS_CLASS_USER_INITIATED ? QOS_CLASS_USER_INITIATED : qos;
++#if !TARGET_OS_OSX
++    const qos_class_t floorQos = nm_v2_is_webkit_process()
++        ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY;
++#else
++    const qos_class_t floorQos = QOS_CLASS_UTILITY;
++#endif
++    return qos < floorQos ? floorQos : qos;
  }
  
  static constexpr uint32_t kNMV2MaxCompilerWorkers = 8u;
-@@ -47835,8 +47878,49 @@ static NSString *nm_v2_msl_modules_cache_dir(void) {
+@@ -47972,8 +48084,49 @@ static NSString *nm_v2_msl_modules_cache_dir(void) {
      static NSString *sDir = nil;
      static dispatch_once_t once;
      dispatch_once(&once, ^{
@@ -143,7 +218,7 @@ index 0f812bd..4ecfae6 100644
      });
      return sDir;
  }
-@@ -48029,7 +48113,7 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
+@@ -48166,7 +48319,7 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
      BOOL metalNaming = NO;
      NSString *cacheDir = nm_v2_msl_cache_dir(&metalNaming);
      if (outMetalSandboxNaming) *outMetalSandboxNaming = metalNaming;
@@ -152,7 +227,7 @@ index 0f812bd..4ecfae6 100644
      CC_SHA256_CTX ctx;
      CC_SHA256_Init(&ctx);
      static const char kTag[] = "nm-v2-msl-v2\0";
-@@ -48046,6 +48130,7 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
+@@ -48183,6 +48336,7 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
      if (outDigest) {
          memcpy(outDigest, digest, CC_SHA256_DIGEST_LENGTH);
      }
@@ -160,7 +235,7 @@ index 0f812bd..4ecfae6 100644
      if (metalNaming) {
          // Match Chromium / macOS Seatbelt allow-metal-shader-cache regex:
          //   ^<dir>/com\.apple\.metal/[^/]+/libraries[0-9]*\.data(\.tmp)?$
-@@ -48066,6 +48151,70 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
+@@ -48203,6 +48357,70 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
      return [cacheDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.mtlb", hex]];
  }
  
@@ -231,7 +306,7 @@ index 0f812bd..4ecfae6 100644
  static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8) {
      return nm_v2_msl_cache_path_and_digest(cacheKeyArgs, sourceUtf8, nullptr, nullptr);
  }
-@@ -48166,6 +48315,16 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+@@ -48303,6 +48521,16 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
          uint8_t cacheDigest[CC_SHA256_DIGEST_LENGTH] = {0};
          BOOL metalNaming = NO;
          NSString *cachePath = nm_v2_msl_cache_path_and_digest(cacheKeyArgs, srcUtf8, cacheDigest, &metalNaming);
@@ -248,7 +323,7 @@ index 0f812bd..4ecfae6 100644
          if (cachePath.length > 0) {
              // Read non-mmapped from writable cache dir to avoid SIGBUS on concurrent replacement.
              NSData *cached = [NSData dataWithContentsOfFile:cachePath options:0 error:nil];
-@@ -48189,6 +48348,7 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+@@ -48326,6 +48554,7 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
                      ? [self _newLibraryFromMetallibNSData:cachedMtlb error:&cacheErr]
                      : nil;
                  if (cachedLib) {
@@ -256,7 +331,7 @@ index 0f812bd..4ecfae6 100644
                      if ([cachedLib isKindOfClass:[NMV2Library class]]) {
                          nm_v2_library_adopt_compile_options((NMV2Library *)cachedLib, options);
                      }
-@@ -48250,6 +48410,27 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+@@ -48387,6 +48616,27 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
          } else {
              metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
          }
@@ -284,7 +359,7 @@ index 0f812bd..4ecfae6 100644
          if (metallib && metallib.length >= 4u) {
              id<MTLLibrary> lib = [self _newLibraryFromMetallibNSData:metallib error:error];
              if (lib) {
-@@ -48260,7 +48441,10 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+@@ -48397,7 +48647,10 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
                      nm_v2_diag_logf("newLibraryWithSource warnings (in-process MTLCompiler): %.240s",
                                      warnings.UTF8String ?: "");
                  }
@@ -296,15 +371,17 @@ index 0f812bd..4ecfae6 100644
                  if (memcmp(metallib.bytes, "MTLB", 4) == 0 && cachePath.length > 0) {
                      const char *finalFs = cachePath.fileSystemRepresentation;
                      if (metalNaming) {
-@@ -52393,6 +52577,12 @@ static Class nm_v2_metal_device_class(void) {
+@@ -52531,6 +52784,14 @@ static Class nm_v2_metal_device_class(void) {
                          (IMP)nm_v2_resolve_iogpu_instance_method, "B24@0:8:16");
          objc_registerClassPair(cls);
          deviceCls = cls;
 +#if !TARGET_OS_OSX
 +        // UniXNU exposes kern.hv_vmm_present=1, which causes WebKit's WebGPU::Metal::isSupportedEnvironment()
-+        // to reject adapter creation unless WebKitAllowWebGPUOnVMs is enabled. Register an in-memory
-+        // default (zero disk I/O, never overrides explicit user settings) so WebGPU adapters succeed.
-+        [[NSUserDefaults standardUserDefaults] registerDefaults:@{@"WebKitAllowWebGPUOnVMs": @YES}];
++        // to reject adapter creation unless WebKitAllowWebGPUOnVMs is enabled. Gate strictly to WebKit /
++        // Safari processes so non-WebKit apps never incur unnecessary NSUserDefaults registration.
++        if (nm_v2_is_webkit_process()) {
++            [[NSUserDefaults standardUserDefaults] registerDefaults:@{@"WebKitAllowWebGPUOnVMs": @YES}];
++        }
 +#endif
      });
      return deviceCls;

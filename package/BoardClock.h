@@ -156,6 +156,27 @@ static inline int bc_store(volatile uint32_t *obs, volatile uint32_t *channel, c
     return *readback == offset ? BC_OK : BC_MISMATCH;
 }
 
+/* Signed wall time from counter + signed microsecond offset (supports negative offsets). */
+static inline int bc_time_signed_us(uint32_t counter, int64_t offset_us, uint64_t *seconds)
+{
+    const int64_t base_us = (int64_t)counter * 1000000LL;
+    if (offset_us > 0 && base_us > INT64_MAX - offset_us) return BC_RANGE;
+    const int64_t wall_us = base_us + offset_us;
+    if (wall_us <= 0) return BC_RANGE;
+    *seconds = (uint64_t)(wall_us / 1000000LL);
+    return BC_OK;
+}
+
+/* Convert a signed microsecond offset into a storable positive 32-bit SDAM offset cell, or BC_RANGE. */
+static inline int bc_offset_from_us(int64_t offset_us, uint32_t *offset)
+{
+    if (offset_us < 1000000LL) return BC_RANGE;
+    const uint64_t secs = (uint64_t)(offset_us / 1000000LL);
+    if (secs == 0u || secs > UINT32_MAX) return BC_RANGE;
+    *offset = (uint32_t)secs;
+    return BC_OK;
+}
+
 /* The boot log's row; v is BoardClock.cpp's native_board_clock. Returns the row's length.
  * [board clock] mode=<argument> st=<state bits> rtc=<APID>/<owner> sdam=<APID>/<owner> boot rc=<result> counter cell time
  * | set n=<times> secs counter offset err=<new offset - cell before, seconds> | store rc=<result> cell=<after> n=<stores> */

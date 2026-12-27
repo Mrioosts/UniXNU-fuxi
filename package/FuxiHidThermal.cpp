@@ -3,12 +3,14 @@
 // thermalmonitord, backed by live SM8550 PMK8550 xo_therm and TSENS readings (ThermalProbe.cpp).
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/hid/IOHIDEventService.h>
 #include <IOKit/hid/IOHIDEvent.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
+#include <kern/clock.h>
 #include <mach/mach_time.h>
 #include "ThermalProbe.h"
 #include "FuxiHidThermal.h"
@@ -26,15 +28,18 @@ class FuxiHidThermal : public IOHIDEventService {
 
     unsigned sensorIndex = 0;
     uint32_t locationId = 0;
+    uint32_t reportIntervalUs = FUXI_HID_THERMAL_DEFAULT_INTERVAL_US;
+    IOLock *stateLock = nullptr;
     IOWorkLoop *workLoop = nullptr;
     OSString *transportStr = nullptr;
     OSString *manufacturerStr = nullptr;
     OSString *productStr = nullptr;
+    FuxiHidThermalCache cache = {};
 
     int32_t sampleMilliC() const {
-        const int32_t xoMc = __atomic_load_n(&native_fuxi_xo_mc, __ATOMIC_RELAXED);
-        const int32_t memMc = __atomic_load_n(&native_thermal_mc[1][9], __ATOMIC_RELAXED);
-        const int32_t otherMc = __atomic_load_n(&native_thermal_now[THERMAL_GROUP_OTHER], __ATOMIC_RELAXED);
+        const int32_t xoMc = __atomic_load_n(&native_fuxi_xo_mc, __ATOMIC_ACQUIRE);
+        const int32_t memMc = __atomic_load_n(&native_thermal_mc[1][9], __ATOMIC_ACQUIRE);
+        const int32_t otherMc = __atomic_load_n(&native_thermal_now[THERMAL_GROUP_OTHER], __ATOMIC_ACQUIRE);
         return fuxi_hid_thermal_select_mc(sensorIndex, xoMc, memMc, otherMc, THERMAL_NONE);
     }
 
@@ -48,18 +53,24 @@ public:
         const FuxiHidThermalSpec *spec = fuxi_hid_thermal_spec(sensorIndex);
         if (!spec) return false;
         locationId = spec->location_id;
+        reportIntervalUs = FUXI_HID_THERMAL_DEFAULT_INTERVAL_US;
+        fuxi_hid_thermal_cache_init(&cache);
+        stateLock = IOLockAlloc();
         workLoop = IOWorkLoop::workLoop();
         transportStr = OSString::withCString("TSENS");
         manufacturerStr = OSString::withCString("Qualcomm");
         productStr = OSString::withCString(spec->product);
-        if (!workLoop || !transportStr || !manufacturerStr || !productStr) return false;
+        if (!stateLock || !workLoop || !transportStr || !manufacturerStr || !productStr) return false;
 
         // Publish Built-In and matching properties before IOHIDEventService::start() checks HIDRM state.
         setProperty("Built-In", kOSBooleanTrue);
         setProperty("HIDServiceSupport", kOSBooleanTrue);
+        setProperty("UseMachContinuousTime", kOSBooleanTrue);
         setProperty("PrimaryUsagePage", static_cast<unsigned long long>(FUXI_HID_THERMAL_USAGE_PAGE), 32);
         setProperty("PrimaryUsage", static_cast<unsigned long long>(FUXI_HID_THERMAL_USAGE), 32);
         setProperty("LocationID", static_cast<unsigned long long>(locationId), 32);
+        setProperty("ReportInterval", static_cast<unsigned long long>(reportIntervalUs), 32);
+        setProperty("SensorPropertySupported", 1ULL, 32);
         setProperty("Product", productStr);
         return true;
     }
@@ -73,11 +84,39 @@ public:
     UInt32 getPrimaryUsagePage() override { return FUXI_HID_THERMAL_USAGE_PAGE; }
     UInt32 getPrimaryUsage() override { return FUXI_HID_THERMAL_USAGE; }
 
-    IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *, IOOptionBits) override {
-        if (type != kIOHIDEventTypeTemperature) return nullptr;
-        const int32_t mc = sampleMilliC();
+    UInt32 getReportInterval() override {
+        return __atomic_load_n(&reportIntervalUs, __ATOMIC_ACQUIRE);
+    }
+
+    IOReturn setSystemProperties(OSDictionary *properties) override {
+        if (properties) {
+            if (OSNumber *ri = OSDynamicCast(OSNumber, properties->getObject("ReportInterval"))) {
+                const uint32_t clamped = fuxi_hid_thermal_clamp_report_interval_us(ri->unsigned32BitValue());
+                __atomic_store_n(&reportIntervalUs, clamped, __ATOMIC_RELEASE);
+                setProperty("ReportInterval", static_cast<unsigned long long>(clamped), 32);
+            }
+        }
+        return IOHIDEventService::setSystemProperties(properties);
+    }
+
+    IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching, IOOptionBits options) override {
+        if (type != kIOHIDEventTypeTemperature) {
+            return IOHIDEventService::copyEvent(type, matching, options);
+        }
+        const uint64_t ts = mach_continuous_time();
+        uint64_t nowNs = 0;
+        absolutetime_to_nanoseconds(ts, &nowNs);
+        const int32_t liveMc = sampleMilliC();
+        int32_t mc = liveMc;
+        if (stateLock) {
+            IOLockLock(stateLock);
+            mc = fuxi_hid_thermal_cache_resolve(
+                &cache, liveMc, THERMAL_NONE, nowNs, FUXI_HID_THERMAL_CACHE_MAX_AGE_NS);
+            IOLockUnlock(stateLock);
+        }
         if (mc == THERMAL_NONE) return nullptr;
-        return IOHIDEvent::temperatureEvent(mach_absolute_time(), fuxi_hid_thermal_mc_to_fixed(mc), 0u);
+        return IOHIDEvent::temperatureEvent(
+            ts, fuxi_hid_thermal_mc_to_fixed(mc), FUXI_HID_EVENT_OPT_CONTINUOUS_TIME);
     }
 
     IOHIDEvent *copyMatchingEvent(OSDictionary *matching) override {
@@ -98,6 +137,10 @@ public:
         OSSafeReleaseNULL(manufacturerStr);
         OSSafeReleaseNULL(transportStr);
         OSSafeReleaseNULL(workLoop);
+        if (stateLock) {
+            IOLockFree(stateLock);
+            stateLock = nullptr;
+        }
         IOHIDEventService::free();
     }
 };

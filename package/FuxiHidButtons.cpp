@@ -8,12 +8,14 @@
 #include <IOKit/hid/IOHIDEventService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOTimerEventSource.h>
 #include <libkern/c++/OSString.h>
 #include <kern/clock.h>
 
 static_assert(sizeof(IOHIDEventService) == 0xc8, "V57AP 24A446 IOHIDEventService instance size");
 
 extern "C" {
+extern uint64_t mach_continuous_time(void);
 void fuxi_buttons_set_sink(void (*sink)(void *, uint32_t), void *context);
 volatile uint32_t fuxi_buttons_hid_events;
 volatile uint32_t fuxi_buttons_wake_pulses;
@@ -32,15 +34,42 @@ constexpr uint32_t kUsageVolumeDown = 0xeau;
 constexpr uint32_t kMaskPower = 1u << 1;
 constexpr uint32_t kMaskVolumeUp = 1u << 2;
 constexpr uint32_t kMaskVolumeDown = 1u << 3;
+
+// IOHIDEvent::_options bit 7 (verified in 24A446 IOHIDEvent::setTimeStamp / keyboardEvent).
+constexpr IOOptionBits kHidEventOptionContinuousTime = 0x80u;
+constexpr uint32_t kWakePulseHoldMs = 25u;
+constexpr uint64_t kWakeCooldownNs = 500000000ULL;
 }  // namespace
 
 class FuxiHidButtons : public IOHIDEventService {
     OSDeclareDefaultStructors(FuxiHidButtons)
     IOWorkLoop *buttonLoop = nullptr;
+    IOTimerEventSource *wakeReleaseTimer = nullptr;
     OSString *transportStr = nullptr;
     OSString *manufacturerStr = nullptr;
     OSString *productStr = nullptr;
     uint32_t lastMask = 0;
+    uint64_t lastWakePulseNs = 0;
+    bool wakePulseDown = false;
+    bool emittedPowerDown = false;
+
+    static uint64_t nowNs() {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
+        return ns;
+    }
+
+    // Must be called exclusively on buttonLoop. Keeps physical Power and synthetic wake
+    // pulse state strictly separated so edges always alternate 1-to-1 with zero stuck keys.
+    void syncPowerEdge(AbsoluteTime ts) {
+        const bool wantPowerDown = ((lastMask & kMaskPower) != 0u) || wakePulseDown;
+        if (wantPowerDown != emittedPowerDown) {
+            emittedPowerDown = wantPowerDown;
+            dispatchKeyboardEvent(ts, kUsagePageConsumer, kUsagePower,
+                                  wantPowerDown ? 1u : 0u, kHidEventOptionContinuousTime);
+            fuxi_buttons_hid_events = fuxi_buttons_hid_events + 1;
+        }
+    }
 
     static void buttonNotify(void *context, uint32_t mask) {
         FuxiHidButtons *self = static_cast<FuxiHidButtons *>(context);
@@ -59,84 +88,92 @@ class FuxiHidButtons : public IOHIDEventService {
         const uint32_t changed = next ^ self->lastMask;
         if (!changed) return kIOReturnSuccess;
         self->lastMask = next;
-        const AbsoluteTime ts = mach_absolute_time();
+        const AbsoluteTime ts = mach_continuous_time();
+        if (changed & kMaskPower) {
+            self->syncPowerEdge(ts);
+        }
         static const struct {
             uint32_t bit;
             uint32_t usage;
-        } kButtons[] = {
-            {kMaskPower, kUsagePower},
+        } kVolumeButtons[] = {
             {kMaskVolumeUp, kUsageVolumeUp},
             {kMaskVolumeDown, kUsageVolumeDown},
         };
-        for (const auto &entry : kButtons) {
+        for (const auto &entry : kVolumeButtons) {
             if (changed & entry.bit) {
                 const UInt32 down = (next & entry.bit) ? 1u : 0u;
-                self->dispatchKeyboardEvent(ts, kUsagePageConsumer, entry.usage, down, 0);
+                self->dispatchKeyboardEvent(ts, kUsagePageConsumer, entry.usage,
+                                            down, kHidEventOptionContinuousTime);
                 fuxi_buttons_hid_events = fuxi_buttons_hid_events + 1;
             }
         }
         return kIOReturnSuccess;
     }
 
-    static uint64_t nowNs() {
-        uint64_t ns = 0;
-        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-        return ns;
+    static IOReturn wakePulseStartAction(OSObject *owner, void *arg0, void *, void *, void *) {
+        FuxiHidButtons *self = OSDynamicCast(FuxiHidButtons, owner);
+        bool *accepted = static_cast<bool *>(arg0);
+        if (accepted) *accepted = false;
+        if (!self || !self->wakeReleaseTimer) return kIOReturnError;
+        if (self->wakePulseDown || (self->lastMask & kMaskPower) != 0u) return kIOReturnBusy;
+        const uint64_t now = nowNs();
+        if (self->lastWakePulseNs != 0ULL && now >= self->lastWakePulseNs &&
+            (now - self->lastWakePulseNs) < kWakeCooldownNs) {
+            return kIOReturnBusy;
+        }
+        self->wakePulseDown = true;
+        self->lastWakePulseNs = now;
+        fuxi_buttons_wake_pulses = fuxi_buttons_wake_pulses + 1;
+        self->syncPowerEdge(mach_continuous_time());
+        self->wakeReleaseTimer->setTimeoutMS(kWakePulseHoldMs);
+        if (accepted) *accepted = true;
+        return kIOReturnSuccess;
     }
 
-    static IOReturn wakePulseEdge(OSObject *owner, void *arg0, void *, void *, void *) {
+    static void wakeReleaseTimerFired(OSObject *owner, IOTimerEventSource *) {
         FuxiHidButtons *self = OSDynamicCast(FuxiHidButtons, owner);
-        if (!self) return kIOReturnError;
-        const UInt32 down = static_cast<UInt32>(reinterpret_cast<uintptr_t>(arg0)) ? 1u : 0u;
-        if (self->lastMask & kMaskPower) return kIOReturnBusy;
-        const AbsoluteTime ts = mach_absolute_time();
-        self->dispatchKeyboardEvent(ts, kUsagePageConsumer, kUsagePower, down, 0);
-        fuxi_buttons_hid_events = fuxi_buttons_hid_events + 1;
-        return kIOReturnSuccess;
+        if (!self || !self->wakePulseDown) return;
+        self->wakePulseDown = false;
+        self->syncPowerEdge(mach_continuous_time());
     }
 
 public:
     bool emitWakePulse() {
-        if (!buttonLoop) return false;
-        static volatile uint32_t sInFlight = 0;
-        static volatile uint64_t sLastPulseNs = 0;
-        constexpr uint64_t kCooldownNs = 500000000ULL;
-        if (__atomic_exchange_n(&sInFlight, 1u, __ATOMIC_ACQ_REL) != 0u) return false;
-        const uint64_t now = nowNs();
-        const uint64_t prev = __atomic_load_n(&sLastPulseNs, __ATOMIC_ACQUIRE);
-        if (prev != 0ULL && now >= prev && (now - prev) < kCooldownNs) {
-            __atomic_store_n(&sInFlight, 0u, __ATOMIC_RELEASE);
-            return false;
-        }
-        if (buttonLoop->runAction(&FuxiHidButtons::wakePulseEdge, this, reinterpret_cast<void *>(1)) != kIOReturnSuccess) {
-            __atomic_store_n(&sInFlight, 0u, __ATOMIC_RELEASE);
-            return false;
-        }
-        // Increment before the 25 ms hold so FuxiSleep wake-pulse deduplication sees an in-flight pulse.
-        fuxi_buttons_wake_pulses = fuxi_buttons_wake_pulses + 1;
-        __atomic_store_n(&sLastPulseNs, now, __ATOMIC_RELEASE);
-        IOSleep(25);
-        buttonLoop->runAction(&FuxiHidButtons::wakePulseEdge, this, reinterpret_cast<void *>(0));
-        __atomic_store_n(&sInFlight, 0u, __ATOMIC_RELEASE);
-        return true;
+        if (!buttonLoop || !wakeReleaseTimer) return false;
+        bool accepted = false;
+        (void)buttonLoop->runAction(&FuxiHidButtons::wakePulseStartAction, this, &accepted);
+        return accepted;
     }
+
     IOWorkLoop *getWorkLoop() const override { return buttonLoop; }
 
     bool handleStart(IOService *provider) override {
         if (!IOHIDEventService::handleStart(provider)) return false;
         buttonLoop = IOWorkLoop::workLoop();
-        transportStr = OSString::withCString("SPI");
+        if (!buttonLoop) return false;
+        wakeReleaseTimer = IOTimerEventSource::timerEventSource(this, &FuxiHidButtons::wakeReleaseTimerFired);
+        if (!wakeReleaseTimer || buttonLoop->addEventSource(wakeReleaseTimer) != kIOReturnSuccess) {
+            OSSafeReleaseNULL(wakeReleaseTimer);
+            return false;
+        }
+        transportStr = OSString::withCString("SPMI");
         manufacturerStr = OSString::withCString("Xiaomi");
         productStr = OSString::withCString("Fuxi Hardware Buttons");
-        if (!buttonLoop || !transportStr || !manufacturerStr || !productStr) return false;
+        if (!transportStr || !manufacturerStr || !productStr) return false;
         // Built-In must be published before IOHIDEventService::start() checks HIDRM state.
         setProperty("Built-In", kOSBooleanTrue);
+        setProperty("UseMachContinuousTime", kOSBooleanTrue);
         return true;
     }
 
     void handleStop(IOService *provider) override {
         __atomic_store_n(&gHidButtonsInstance, nullptr, __ATOMIC_RELEASE);
         fuxi_buttons_set_sink(nullptr, nullptr);
+        if (wakeReleaseTimer) {
+            wakeReleaseTimer->cancelTimeout();
+            if (buttonLoop) buttonLoop->removeEventSource(wakeReleaseTimer);
+            OSSafeReleaseNULL(wakeReleaseTimer);
+        }
         IOHIDEventService::handleStop(provider);
     }
 
@@ -154,6 +191,7 @@ public:
     UInt32 getPrimaryUsage() override { return kUsageConsumerControl; }
 
     void free() override {
+        OSSafeReleaseNULL(wakeReleaseTimer);
         OSSafeReleaseNULL(productStr);
         OSSafeReleaseNULL(manufacturerStr);
         OSSafeReleaseNULL(transportStr);

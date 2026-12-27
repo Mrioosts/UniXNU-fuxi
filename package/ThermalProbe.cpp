@@ -78,19 +78,20 @@ void sampleTemperatures() {
             while (!(status[reads++] & THERMAL_STATUS_VALID) && reads < THERMAL_READ_TRIES);
             int32_t value = THERMAL_NONE;
             if (thermal_pick(status, reads, &value)) mc[c][s] = value;
-            native_thermal_mc[c][s] = mc[c][s];
+            __atomic_store_n(&native_thermal_mc[c][s], mc[c][s], __ATOMIC_RELEASE);
             const uint32_t flags = (status[reads - 1] >> THERMAL_STATUS_FLAGS_SHIFT) & THERMAL_STATUS_FLAGS_MASK;
             if (flags & 4) upper |= 1u << s;
             if (flags & 0x18) critical |= 1u << s;
         }
-        native_thermal_over[c] = upper | critical << 16;
+        __atomic_store_n(&native_thermal_over[c], upper | (critical << 16), __ATOMIC_RELEASE);
     }
     int32_t now[THERMAL_GROUPS];
     thermal_groups(mc, now);
     for (unsigned g = 0; g < THERMAL_GROUPS; ++g) {
-        native_thermal_now[g] = now[g];
-        if (now[g] != THERMAL_NONE && (native_thermal_peak[g] == THERMAL_NONE || now[g] > native_thermal_peak[g]))
-            native_thermal_peak[g] = now[g];
+        __atomic_store_n(&native_thermal_now[g], now[g], __ATOMIC_RELEASE);
+        const int32_t peak = __atomic_load_n(&native_thermal_peak[g], __ATOMIC_RELAXED);
+        if (now[g] != THERMAL_NONE && (peak == THERMAL_NONE || now[g] > peak))
+            __atomic_store_n(&native_thermal_peak[g], now[g], __ATOMIC_RELEASE);
     }
 }
 
@@ -137,7 +138,8 @@ void sampleDomains() {
         native_thermal_lmh[d][7] = gGicd.va ? (pending >> kLimitSpi[d] & 1) : 2;
         if (!enable || !measured) continue;
         thermal_limit &l = gLimit[d];
-        thermal_limit_add(&l, busy[d], running, voted, native_thermal_now[THERMAL_GROUP_CPU_D0 + d]);
+        thermal_limit_add(&l, busy[d], running, voted,
+                          __atomic_load_n(&native_thermal_now[THERMAL_GROUP_CPU_D0 + d], __ATOMIC_ACQUIRE));
         native_thermal_limit[d][0] = (int32_t)l.busy;
         native_thermal_limit[d][1] = (int32_t)l.limited;
         native_thermal_limit[d][2] = l.limited_min;
@@ -166,14 +168,7 @@ uint32_t readSleeping() {
     return (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0) ? 1u : 0u;
 }
 
-void publishBoostSnapshot(uint32_t sampleCount) {
-    if (!gBoostLock) return;
-    uint64_t doneNs = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &doneNs);
-    const uint32_t effPeriodMs = gPeriodMs ? thermal_sampler_period_ms(gPeriodMs, 0u, readPanelOff()) : 0u;
-    const int32_t xoMc = __atomic_load_n(&native_fuxi_xo_mc, __ATOMIC_ACQUIRE);
-    const uint32_t xoTier = fuxi_thermal_xo_update(&gXoTier, xoMc);
-    __atomic_store_n(&native_fuxi_xo_tier, xoTier, __ATOMIC_RELEASE);
+uint32_t computeFoldedPressure(uint32_t xoTier) {
     uint32_t pressure = &sheng_thermal_pressure_level
         ? __atomic_load_n(&sheng_thermal_pressure_level, __ATOMIC_ACQUIRE) : 0u;
     // MiCode kalama-thermal.dtsi xo-therm (78 C/8 C hyst -> APC1 + msm_gpu clamp; 80 C/10 C hyst -> critical).
@@ -183,17 +178,44 @@ void publishBoostSnapshot(uint32_t sampleCount) {
     } else if (xoTier >= 1u) {
         if (pressure < 3u) pressure = 3u;
     }
+    return pressure;
+}
+
+void publishBoostSnapshot(uint32_t sampleCount, uint32_t xoTier) {
+    if (!gBoostLock) return;
+    uint64_t doneNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &doneNs);
+    const uint32_t effPeriodMs = gPeriodMs ? thermal_sampler_period_ms(gPeriodMs, 0u, readPanelOff()) : 0u;
+    const uint32_t pressure = computeFoldedPressure(xoTier);
+    const uint32_t overAny = (__atomic_load_n(&native_thermal_over[0], __ATOMIC_ACQUIRE) |
+                              __atomic_load_n(&native_thermal_over[1], __ATOMIC_ACQUIRE) |
+                              __atomic_load_n(&native_thermal_over[2], __ATOMIC_ACQUIRE)) != 0 ? 1u : 0u;
+    int32_t cpuMc[3];
+    for (unsigned d = 0; d < 3; ++d) {
+        cpuMc[d] = __atomic_load_n(&native_thermal_now[THERMAL_GROUP_CPU_D0 + d], __ATOMIC_ACQUIRE);
+    }
+    const int32_t gpuMc = __atomic_load_n(&native_thermal_now[THERMAL_GROUP_GPU], __ATOMIC_ACQUIRE);
+    const int32_t memMc = __atomic_load_n(&native_thermal_mc[1][9], __ATOMIC_ACQUIRE);
     IOLockLock(gBoostLock);
     gBoostSnap.sample_ns = doneNs;
     gBoostSnap.period_ms = effPeriodMs;
     gBoostSnap.sample_count = sampleCount;
-    gBoostSnap.over_any = (native_thermal_over[0] | native_thermal_over[1] | native_thermal_over[2]) != 0 ? 1u : 0u;
+    gBoostSnap.over_any = overAny;
     for (unsigned d = 0; d < 3; ++d) {
-        gBoostSnap.cpu_mc[d] = native_thermal_now[THERMAL_GROUP_CPU_D0 + d];
+        gBoostSnap.cpu_mc[d] = cpuMc[d];
         gBoostSnap.lmh_pending[d] = native_thermal_lmh[d][7];
     }
-    gBoostSnap.gpu_mc = native_thermal_now[THERMAL_GROUP_GPU];
-    gBoostSnap.mem_mc = native_thermal_mc[1][9];
+    gBoostSnap.gpu_mc = gpuMc;
+    gBoostSnap.mem_mc = memMc;
+    gBoostSnap.pressure_level = pressure;
+    IOLockUnlock(gBoostLock);
+}
+
+void refreshBoostSnapshotPressure() {
+    if (!gBoostLock) return;
+    const uint32_t xoTier = __atomic_load_n(&native_fuxi_xo_tier, __ATOMIC_ACQUIRE);
+    const uint32_t pressure = computeFoldedPressure(xoTier);
+    IOLockLock(gBoostLock);
     gBoostSnap.pressure_level = pressure;
     IOLockUnlock(gBoostLock);
 }
@@ -224,7 +246,10 @@ void samplerThread(void *, wait_result_t) {
         tickAccumMs += period;
         if (tickAccumMs >= 500u) {
             tickAccumMs = 0u;
-            if (sheng_thermal_level_tick) sheng_thermal_level_tick();
+            if (sheng_thermal_level_tick) {
+                sheng_thermal_level_tick();
+                refreshBoostSnapshotPressure();
+            }
         }
     }
 }
@@ -247,10 +272,13 @@ extern "C" void sheng_thermal_sample(void) {
     if (!gReady || readSleeping() || __atomic_test_and_set(&gBusy, __ATOMIC_ACQUIRE)) return;
     sampleTemperatures();
     sampleDomains();
-    const uint32_t count = native_thermal_info[1] + 1;
-    native_thermal_info[1] = count;
-    native_thermal_info[0] = 2;
-    publishBoostSnapshot(count);
+    const uint32_t count = __atomic_load_n(&native_thermal_info[1], __ATOMIC_RELAXED) + 1u;
+    __atomic_store_n(&native_thermal_info[1], count, __ATOMIC_RELEASE);
+    __atomic_store_n(&native_thermal_info[0], 2u, __ATOMIC_RELEASE);
+    const int32_t xoMc = __atomic_load_n(&native_fuxi_xo_mc, __ATOMIC_ACQUIRE);
+    const uint32_t xoTier = fuxi_thermal_xo_update(&gXoTier, xoMc);
+    __atomic_store_n(&native_fuxi_xo_tier, xoTier, __ATOMIC_RELEASE);
+    publishBoostSnapshot(count, xoTier);
     __atomic_clear(&gBusy, __ATOMIC_RELEASE);
 }
 
@@ -261,17 +289,27 @@ extern "C" void sheng_thermal_probe(void) {
     if (!hasThermal && PE_parse_boot_argn("cpufreq-boost", &cpufreqBoost, sizeof(cpufreqBoost)) && cpufreqBoost)
         mode = 1;
     if (mode && !periodMs) periodMs = 100;
-    if (!mode || gReady || native_thermal_info[0]) return;
-    native_thermal_info[2] = (mode & 0xff) | periodMs << 8;
+    if (!mode || gReady || __atomic_load_n(&native_thermal_info[0], __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&native_thermal_info[2], (mode & 0xff) | (periodMs << 8), __ATOMIC_RELEASE);
     for (unsigned c = 0; c < THERMAL_CONTROLLERS; ++c) {
-        if (!mapWindow(gTm[c], thermal_tm_base[c])) {native_thermal_info[0] = 0x10 + c; return;}
-        if (!mapWindow(gSrot[c], thermal_srot_base[c])) {native_thermal_info[0] = 0x13 + c; return;}
-        native_thermal_info[3 + c] = rd(gSrot[c], THERMAL_SROT_VERSION);
+        if (!mapWindow(gTm[c], thermal_tm_base[c])) {
+            __atomic_store_n(&native_thermal_info[0], 0x10u + c, __ATOMIC_RELEASE);
+            return;
+        }
+        if (!mapWindow(gSrot[c], thermal_srot_base[c])) {
+            __atomic_store_n(&native_thermal_info[0], 0x13u + c, __ATOMIC_RELEASE);
+            return;
+        }
+        __atomic_store_n(&native_thermal_info[3 + c], rd(gSrot[c], THERMAL_SROT_VERSION), __ATOMIC_RELEASE);
         gCtrl[c] = rd(gSrot[c], THERMAL_SROT_CTRL);
-        native_thermal_info[6 + c] = gCtrl[c];
-        for (unsigned s = 0; s < THERMAL_SENSORS; ++s) native_thermal_mc[c][s] = THERMAL_NONE;
+        __atomic_store_n(&native_thermal_info[6 + c], gCtrl[c], __ATOMIC_RELEASE);
+        for (unsigned s = 0; s < THERMAL_SENSORS; ++s)
+            __atomic_store_n(&native_thermal_mc[c][s], THERMAL_NONE, __ATOMIC_RELEASE);
     }
-    for (unsigned g = 0; g < THERMAL_GROUPS; ++g) {native_thermal_now[g] = THERMAL_NONE; native_thermal_peak[g] = THERMAL_NONE;}
+    for (unsigned g = 0; g < THERMAL_GROUPS; ++g) {
+        __atomic_store_n(&native_thermal_now[g], THERMAL_NONE, __ATOMIC_RELEASE);
+        __atomic_store_n(&native_thermal_peak[g], THERMAL_NONE, __ATOMIC_RELEASE);
+    }
     for (unsigned d = 0; d < 3; ++d) {
         mapWindow(gDomain[d], kDomainBase[d]);
         thermal_limit_init(&gLimit[d]);
@@ -282,7 +320,7 @@ extern "C" void sheng_thermal_probe(void) {
     gXoTier = 0;
     __atomic_store_n(&native_fuxi_xo_tier, 0u, __ATOMIC_RELEASE);
     if (periodMs) gPeriodMs = periodMs < 10 ? 10 : periodMs;
-    native_thermal_info[0] = 1;
+    __atomic_store_n(&native_thermal_info[0], 1u, __ATOMIC_RELEASE);
     gReady = true;
     sheng_thermal_sample();
     if (gBoostLock) __atomic_store_n(&gBoostSnapLock, gBoostLock, __ATOMIC_RELEASE);
@@ -300,8 +338,11 @@ extern "C" unsigned sheng_thermal_row(unsigned index, char *row, unsigned size) 
     if (!gReady || !row || size < 2) return 0;
     if (index == 0) {
         int32_t now[THERMAL_GROUPS], peak[THERMAL_GROUPS];
-        for (unsigned g = 0; g < THERMAL_GROUPS; ++g) {now[g] = native_thermal_now[g]; peak[g] = native_thermal_peak[g];}
-        return thermal_row_groups(row, size, native_thermal_info[1], now, peak);
+        for (unsigned g = 0; g < THERMAL_GROUPS; ++g) {
+            now[g] = __atomic_load_n(&native_thermal_now[g], __ATOMIC_ACQUIRE);
+            peak[g] = __atomic_load_n(&native_thermal_peak[g], __ATOMIC_ACQUIRE);
+        }
+        return thermal_row_groups(row, size, __atomic_load_n(&native_thermal_info[1], __ATOMIC_ACQUIRE), now, peak);
     }
     if (index == 1) {
         uint32_t lmh[3][8];
@@ -316,6 +357,9 @@ extern "C" unsigned sheng_thermal_row(unsigned index, char *row, unsigned size) 
     const unsigned c = index - 3;
     if (c >= THERMAL_CONTROLLERS) return 0;
     int32_t mc[THERMAL_SENSORS];
-    for (unsigned s = 0; s < THERMAL_SENSORS; ++s) mc[s] = native_thermal_mc[c][s];
-    return thermal_row_raw(row, size, c, native_thermal_info[3 + c], native_thermal_info[6 + c], native_thermal_over[c], mc);
+    for (unsigned s = 0; s < THERMAL_SENSORS; ++s) mc[s] = __atomic_load_n(&native_thermal_mc[c][s], __ATOMIC_ACQUIRE);
+    return thermal_row_raw(row, size, c,
+                           __atomic_load_n(&native_thermal_info[3 + c], __ATOMIC_ACQUIRE),
+                           __atomic_load_n(&native_thermal_info[6 + c], __ATOMIC_ACQUIRE),
+                           __atomic_load_n(&native_thermal_over[c], __ATOMIC_ACQUIRE), mc);
 }

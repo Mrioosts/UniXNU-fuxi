@@ -44,6 +44,10 @@ extern "C" {
 #define SHENG_AC_DEBOUNCE_MIN_STEP_MS 450u
 #define SHENG_AC_DEBOUNCE_CONFIRMS 2u
 #define SHENG_BATTMGR_STATUS_HEARTBEAT_MS 30000u
+#define SHENG_BATTMGR_FAMILY_WIRELESS 0xe0024001u
+#define SHENG_HARD_RESET_UNPLUG_MS 1500u
+#define SHENG_HARD_RESET_MIPPS_WINDOW_MS 6000u
+#define SHENG_HARD_RESET_TRIP_COUNT 2u
 
 enum {
     BmStatus, BmPresent, BmCapacity, BmVoltage, BmCurrent, BmTemperature, BmCharge,
@@ -135,6 +139,17 @@ typedef struct {
     int ac_pending_drop;
 } ShengBatteryStatusKey;
 
+typedef struct {
+    uint8_t resets;
+    uint8_t last_state;
+    uint8_t blocked;
+    uint8_t drop_counted;
+    uint8_t last_ucsi_connected;
+    uint8_t ucsi_seen;
+    uint64_t last_mipps_ms;
+    uint64_t ucsi_down_since_ms;
+} ShengHardResetGuard;
+
 enum {BmAcDebounceStable = 0, BmAcDebouncePending = 1};
 enum {BmIgnored = 0, BmAnswer = 1, BmCycleDone = 2, BmNotified = 3, BmEnabled = 4};
 
@@ -153,15 +168,30 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
 void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s);
 
 int sheng_battmgr_max_capacity_percent(int full_mah, int design_mah);
+int sheng_battmgr_family_is_wireless(uint32_t adapter_family);
 const char *sheng_battmgr_adapter_description(uint32_t adapter_family);
 uint32_t sheng_battmgr_adapter_power_tier(int adapter_watts);
 int sheng_battmgr_adapter_nominal_mv(int raw_mv);
+uint32_t sheng_battmgr_slow_charging_reason(int external, int charging, int wireless,
+                                            uint32_t adapter_family, int adapter_watts, int adapter_ma,
+                                            uint32_t thermal_level, uint32_t jeita_tier,
+                                            int usb_hot, int wls_hot);
 int sheng_battmgr_should_notify_status(const ShengBatteryStatusKey *prev,
                                        const ShengBatteryStatusKey *cur,
                                        int has_prev,
                                        uint64_t now_ms,
                                        uint64_t last_notify_ms,
                                        uint64_t heartbeat_ms);
+
+void sheng_battmgr_hr_guard_init(ShengHardResetGuard *g);
+void sheng_battmgr_hr_guard_note_mipps(ShengHardResetGuard *g, uint64_t now_ms);
+int sheng_battmgr_hr_guard_ucsi(ShengHardResetGuard *g, int ucsi_connected, uint32_t generation,
+                                int cable_known, uint32_t prev_generation,
+                                int in_mipps_exchange, uint8_t auth_state, uint64_t now_ms);
+int sheng_battmgr_hr_guard_usb_drop(ShengHardResetGuard *g, int ucsi_connected, int vbus_collapsed,
+                                    int cable_known, int usb_already_disconnected,
+                                    int in_mipps_exchange, uint8_t auth_state, uint64_t now_ms);
+void sheng_battmgr_hr_guard_usb_online(ShengHardResetGuard *g);
 
 void sheng_battmgr_ac_debounce_init(ShengAcDebounce *d);
 int sheng_battmgr_ac_debounce(ShengAcDebounce *d, int external_known, int raw_external,

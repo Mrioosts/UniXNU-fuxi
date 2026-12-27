@@ -9,7 +9,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  #include <kern/cpc.h>
  #include <kern/monotonic.h>
  #include <arm/cpu_data.h>
-@@ -107,6 +108,51 @@
+@@ -107,6 +108,53 @@
   * fires and resumes through arm_init_cpu's wake path, as the virtual platform's test_sleep_in_vm does.
   */
  void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
@@ -54,6 +54,8 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 +	if (moved > 0) {
 +		cdp->rtclock_timer.deadline = EndOfAllTime;
 +		setPop(EndOfAllTime);
++		/* Kick BootCpuData to re-evaluate its decrementer for any earlier migrated deadline. */
++		(void)cpu_signal(&BootCpuData, SIGPTimerLocal, NULL, NULL);
 +		return TRUE;
 +	}
 +	return FALSE;
@@ -61,7 +63,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  extern void arm64_force_wfi_clock_gate(void);
  #if defined(APPLETYPHOON)
  // <rdar://problem/15827409>
-@@ -634,11 +680,22 @@
+@@ -634,11 +682,22 @@
  		typhoon_prepare_for_wfi();
  #endif
  		__builtin_arm_dsb(DSB_SY);
@@ -88,7 +90,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  
  #if defined(APPLETYPHOON)
  		// <rdar://problem/15827409> CPU1 Stuck in WFIWT Because of MMU Prefetch
-@@ -690,6 +747,10 @@
+@@ -690,6 +749,10 @@
  	/* Back from WFI, unlock OSLAR and EDLAR. */
  	if (from_reset) {
  		configure_coresight_registers(cpu_data_ptr);
@@ -99,7 +101,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  	}
  
  #if CONFIG_CPU_COUNTERS
-@@ -1149,6 +1210,10 @@
+@@ -1149,6 +1212,10 @@
  		mt_sleep();
  #endif /* CONFIG_CPU_COUNTERS */
  		if (arm64_platform_sleep_hook != NULL) {
@@ -110,7 +112,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  			arm64_platform_sleep_hook(TRUE);
  			arm_init_cpu(cpu_data_ptr, 0);
  		}
-@@ -1320,6 +1385,9 @@
+@@ -1320,6 +1387,9 @@
  	cpu_data_ptr->cpu_reset_handler = resume_idle_cpu_paddr;
  #endif
  	clean_dcache((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t), FALSE);

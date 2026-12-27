@@ -1,0 +1,154 @@
+diff --git a/kernel/FuxiAppleH16CamIn.cpp b/kernel/FuxiAppleH16CamIn.cpp
+index 718d8ed..6f95b05 100644
+--- a/kernel/FuxiAppleH16CamIn.cpp
++++ b/kernel/FuxiAppleH16CamIn.cpp
+@@ -585,6 +585,7 @@ class AppleH16CamIn : public IOService {
+     ChannelQueues     *fChQueues = nullptr;
+     uint64_t           fNextJobCookie = 1ULL;
+     uint32_t           fChannelSeq[FUXI_H16_MAX_CHANNELS]{};
++    volatile uint32_t  fSystemSleepInProgress = 0U;
+ 
+     static void opsNotifyStrobeProp(void *ctx, int enabled) {
+         if (auto *self = static_cast<AppleH16CamIn *>(ctx)) {
+@@ -1788,6 +1789,10 @@ public:
+ 
+     IOReturn handlePowerOn(uint32_t *out_epoch) {
+         IOLockLock(fCtrlLock);
++        if (__atomic_load_n(&fSystemSleepInProgress, __ATOMIC_ACQUIRE) != 0U) {
++            IOLockUnlock(fCtrlLock);
++            return kIOReturnNotReady;
++        }
+         uint32_t epoch = 0U;
+         const int32_t rc = fuxi_h16_ctrl_power_on(fCtrl, &epoch);
+         native_h16_stats[3] = static_cast<int32_t>(epoch);
+@@ -1816,12 +1821,48 @@ public:
+         return static_cast<IOReturn>(rc);
+     }
+ 
++    void handleSystemSleepQuiesce(bool sleeping) {
++        if (!sleeping) {
++            IOLockLock(fCtrlLock);
++            __atomic_store_n(&fSystemSleepInProgress, 0U, __ATOMIC_RELEASE);
++            IOLockUnlock(fCtrlLock);
++            return;
++        }
++        bool needPowerOff = false;
++        IOLockLock(fCtrlLock);
++        __atomic_store_n(&fSystemSleepInProgress, 1U, __ATOMIC_RELEASE);
++        if (fCtrl && (fCtrl->powered_on != 0U || fCtrl->power_ref_count != 0U || fCtrl->streaming_mask != 0U)) {
++            /* Collapse nested power refs so handlePowerOff() performs a full stop + queue flush. */
++            fCtrl->power_ref_count = 1U;
++            fCtrl->powered_on = 1U;
++            needPowerOff = true;
++        }
++        IOLockUnlock(fCtrlLock);
++
++        if (needPowerOff) {
++            (void)handlePowerOff();
++            IOLockLock(fCtrlLock);
++            if (fCtrl) {
++                /* Bump power_up_count so clients with pre-sleep sync_epoch cleanly re-power on wake. */
++                fCtrl->power_up_count++;
++                native_h16_stats[3] = static_cast<int32_t>(fCtrl->power_up_count);
++            }
++            IOLockUnlock(fCtrlLock);
++        } else {
++            flushChannelBuffers(0xFFFFFFFFU, kIOReturnAborted);
++        }
++        qcom_camera_idle();
++    }
++
+     IOReturn handleStartCamera(uint32_t ch_mask) {
+         __atomic_add_fetch(&native_h16_stats[8], 1, __ATOMIC_RELAXED);
+         int32_t rc = 0;
+         uint32_t newly_started = 0U;
+         {
+             CtrlLockGuard cg(this);
++            if (__atomic_load_n(&fSystemSleepInProgress, __ATOMIC_ACQUIRE) != 0U) {
++                return kIOReturnNoPower;
++            }
+             const uint32_t prev_mask = fCtrl->streaming_mask;
+             rc = fuxi_h16_ctrl_start_camera(fCtrl, ch_mask);
+             newly_started = fCtrl->streaming_mask & ~prev_mask;
+@@ -1864,9 +1905,10 @@ public:
+             return kIOReturnBadArgument;
+         }
+ 
+-        /* Fast power gate before even touching user memory if powered off. */
++        /* Fast power gate before even touching user memory if powered off or sleeping. */
+         IOLockLock(fCtrlLock);
+-        const bool pwr = (fCtrl->powered_on != 0U);
++        const bool pwr = (fCtrl->powered_on != 0U) &&
++                         (__atomic_load_n(&fSystemSleepInProgress, __ATOMIC_ACQUIRE) == 0U);
+         const uint32_t cur_epoch = fCtrl->power_up_count;
+         IOLockUnlock(fCtrlLock);
+         if (!pwr || (client_type == 2U && sync_epoch != cur_epoch)) {
+@@ -2054,6 +2096,7 @@ public:
+     IOReturn handleSendBuffers(AppleH16CamInUserClient *client, task_t task,
+                                IOExternalMethodArguments *args) {
+         if (!client || !task || !args || !args->asyncWakePort) return kIOReturnBadArgument;
++        if (__atomic_load_n(&fSystemSleepInProgress, __ATOMIC_ACQUIRE) != 0U) return kIOReturnNoPower;
+ 
+         const uint32_t max_bytes = kMaxSendItems * static_cast<uint32_t>(sizeof(FuxiH16SendBufferItem));
+         FuxiH16SendBufferItem *items = static_cast<FuxiH16SendBufferItem *>(IOMalloc(max_bytes));
+@@ -3369,6 +3412,16 @@ extern "C" uint32_t fuxi_apple_h16_format_diag(char *out_buf, uint32_t max_len)
+     return svc->formatDiagSummary(out_buf, max_len);
+ }
+ 
++extern "C" void fuxi_apple_h16_sleep_quiesce(int sleeping)
++{
++    AppleH16CamIn *svc = __atomic_load_n(&gH16Service, __ATOMIC_ACQUIRE);
++    if (svc) {
++        svc->handleSystemSleepQuiesce(sleeping != 0);
++    } else if (sleeping != 0) {
++        qcom_camera_idle();
++    }
++}
++
+ extern "C" void fuxi_apple_h16_camin_start(void)
+ {
+     static bool started = false;
+diff --git a/kernel/FuxiAppleH16CamIn.h b/kernel/FuxiAppleH16CamIn.h
+index 21d9ad1..6f5e85f 100644
+--- a/kernel/FuxiAppleH16CamIn.h
++++ b/kernel/FuxiAppleH16CamIn.h
+@@ -37,6 +37,9 @@ extern volatile int32_t native_h16_stats[16];
+ /* Register AppleH16CamIn + AppleH16CamInUserClient on /arm-io/isp (late-init safe). */
+ void fuxi_apple_h16_camin_start(void);
+ 
++/* System sleep/wake quiesce hook invoked by FuxiSleep across IOPMrootDomain sleep/wake. */
++void fuxi_apple_h16_sleep_quiesce(int sleeping);
++
+ /* Copy snapshot of the 16 summary counters above. */
+ void fuxi_apple_h16_get_stats(int32_t out_stats[16]);
+ 
+diff --git a/tests/h16_camin_zc_host.cpp b/tests/h16_camin_zc_host.cpp
+index 079f1cc..8cb5f77 100644
+--- a/tests/h16_camin_zc_host.cpp
++++ b/tests/h16_camin_zc_host.cpp
+@@ -1063,6 +1063,25 @@ int main()
+         gMockSurfs[40] = gMockSurfs[41] = gMockSurfs[42] = gMockSurfs[43] = nullptr;
+     }
+ 
++    /* 4b. System sleep quiesce & wake recovery: fuxi_apple_h16_sleep_quiesce(1) cleanly powers off,
++     * drains queues, bumps power_up_count, idles HW, rejects PowerOn while sleeping, and (0) re-enables. */
++    {
++        const uint32_t epochBefore = svc->fCtrl->power_up_count;
++        assert(svc->fCtrl->powered_on == 1U && svc->fCtrl->streaming_mask != 0U);
++        fuxi_apple_h16_sleep_quiesce(1);
++        assert(__atomic_load_n(&svc->fSystemSleepInProgress, __ATOMIC_ACQUIRE) == 1U);
++        assert(svc->fCtrl->powered_on == 0U && svc->fCtrl->power_ref_count == 0U);
++        assert(svc->fCtrl->streaming_mask == 0U);
++        assert(svc->fCtrl->power_up_count == epochBefore + 1U);
++        assert(gMockMmRailGetCnt == gMockMmRailPutCnt && gMockGyroEnabled == 0);
++        assert(callScalarMethod(uc, 11U, nullptr, 0U, nullptr, 0U) == kIOReturnNotReady);
++        assert(callScalarMethod(uc, 54U, &startMask, 1U, nullptr, 0U) == kIOReturnNoPower);
++        fuxi_apple_h16_sleep_quiesce(0);
++        assert(__atomic_load_n(&svc->fSystemSleepInProgress, __ATOMIC_ACQUIRE) == 0U);
++        assert(callScalarMethod(uc, 11U, nullptr, 0U, nullptr, 0U) == kIOReturnSuccess);
++        assert(callScalarMethod(uc, 54U, &startMask, 1U, nullptr, 0U) == kIOReturnSuccess);
++    }
++
+     /* 5. Clean teardown: SEL 82 (meta), SEL 55 (StopCamera), SEL 12 (PowerOffCamera), clientClose -> idle collapse! */
+     assert(callScalarMethod(uc, 82U, &sidMeta, 1U, nullptr, 0U) == kIOReturnSuccess);
+     assert(callScalarMethod(uc, 55U, &startMask, 1U, nullptr, 0U) == kIOReturnSuccess);

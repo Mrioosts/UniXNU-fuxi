@@ -10,7 +10,7 @@
 enum {
     ChargeIdle, ChargeGaugeCheck, ChargeGaugeChallenge, ChargeGaugeDigest, ChargeGaugeMark,
     ChargeAdapterCheck, ChargeHostRole, ChargeVdmWrite, ChargeVdmState, ChargeVdmDigest,
-    ChargeAdapterId, ChargeVerified, ChargeReverse, ChargeCompensation, ChargePdMark,
+    ChargeAdapterId, ChargeVerified, ChargeCompensation, ChargePdMark,
     ChargeDiagnostics, ChargeDone, ChargeFailed,
     ChargeCheckPdVerified, ChargeCheckFastchg,
     ChargeVerifyStart, ChargeVerifyEnd
@@ -35,6 +35,7 @@ typedef struct {
     int32_t result, last_result, host_ready;
     uint8_t online, enabled, slave, tries, seed_index, vdm_command, diagnostic_cursor, diagnostic_due, cancelled;
     uint8_t mipps_attempts, id_tries, fg1_late_done, fg1_failed, host_role_tried, verify_active;
+    uint8_t retry_pending, dfp_requested_this_attach;
     uint64_t fg1_late_due_ms;
     uint8_t challenge[32], expected[32];
 } ShengChargeAuth;
@@ -48,6 +49,7 @@ void sheng_charge_auth_observe(ShengChargeAuth *, int online, int usb_type, uint
 /* All requests share the battery manager's serialized GLINK queue. */
 int sheng_charge_pdo2_allows_host_role(uint32_t pdo2);
 int sheng_charge_auth_in_mipps_exchange(uint32_t state);
+int sheng_charge_auth_holding_dfp(const ShengChargeAuth *a);
 uint32_t sheng_charge_auth_next(ShengChargeAuth *, uint64_t now_ms, uint8_t out[SHENG_CHARGE_REQUEST_BYTES]);
 int sheng_charge_auth_receive(ShengChargeAuth *, const uint8_t *, uint32_t, uint64_t now_ms);
 void sheng_charge_auth_timeout(ShengChargeAuth *, uint64_t now_ms);

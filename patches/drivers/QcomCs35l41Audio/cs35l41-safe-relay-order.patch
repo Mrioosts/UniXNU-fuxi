@@ -1,0 +1,778 @@
+diff --git a/include/QcomCs35l41.h b/include/QcomCs35l41.h
+index ae34543..afbeb9d 100644
+--- a/include/QcomCs35l41.h
++++ b/include/QcomCs35l41.h
+@@ -112,6 +112,11 @@ extern "C" {
+ #define CS35L41_GAIN_HANDSET            13u           /* T AMP PCM Gain = 13 (13.5 dB) */
+ #define CS35L41_GAIN_MAX                20u
+ 
++/* AMP_DIG_VOL_CTRL (0x6000) PCM volume field (bits [13:3], 0.125 dB/step) */
++#define CS35L41_AMP_VOL_PCM_MASK        (0x7FFu << 3)
++#define CS35L41_AMP_VOL_PCM_0DB         0x000u        /* 0.0 dB */
++#define CS35L41_AMP_VOL_PCM_MUTE        0x4CFu        /* -102.125 dB digital mute */
++
+ typedef enum {
+     QCOM_CS35L41_ROUTE_OFF = 0,
+     QCOM_CS35L41_ROUTE_SPEAKER_STEREO = 1,
+diff --git a/include/QcomFuxiAudioRt.h b/include/QcomFuxiAudioRt.h
+index 53146c7..7febf18 100644
+--- a/include/QcomFuxiAudioRt.h
++++ b/include/QcomFuxiAudioRt.h
+@@ -44,12 +44,17 @@ extern "C" {
+ #define QCOM_AR_OP_GRAPH_STOP               0x01001003u
+ #define QCOM_AR_OP_GRAPH_CLOSE              0x01001004u
+ #define QCOM_AR_OP_SET_CFG                  0x01001006u
+-#define QCOM_AR_OP_MEM_MAP                  0x03001002u
+-#define QCOM_AR_OP_MEM_UNMAP                0x03001004u
+-#define QCOM_AR_OP_WRITE                    0x04001000u
+-#define QCOM_AR_OP_READ                     0x04001002u
++#define QCOM_AR_OP_MEM_MAP                  0x0100100Cu
++#define QCOM_AR_OP_MEM_UNMAP                0x0100100Du
++#define QCOM_AR_OP_WRITE                    0x0400100Au
++#define QCOM_AR_OP_READ                     0x0400100Bu
+ 
+ /* AudioReach SPF module IDs */
++#define QCOM_AR_MOD_WR_SHMEM                0x07001000u
++#define QCOM_AR_MOD_RD_SHMEM                0x07001001u
++#define QCOM_AR_MOD_PCM_CNV                 0x07001003u
++#define QCOM_AR_MOD_PCM_ENC                 0x07001004u
++#define QCOM_AR_MOD_PCM_DEC                 0x07001005u
+ #define QCOM_AR_MOD_VOC_ENC                 0x07001008u
+ #define QCOM_AR_MOD_VOC_DEC                 0x07001009u
+ #define QCOM_AR_MOD_I2S_SINK                0x0700100Au
+@@ -59,6 +64,11 @@ extern "C" {
+ #define QCOM_AR_MOD_VPRX                    0x07001087u
+ 
+ /* AudioReach APM/HW interface calibration parameter IDs */
++#define QCOM_AR_PID_CONTAINER_CFG           0x08001000u
++#define QCOM_AR_PID_SG_CFG                  0x08001001u
++#define QCOM_AR_PID_MODULE_LIST             0x08001002u
++#define QCOM_AR_PID_MODULE_PROP             0x08001003u
++#define QCOM_AR_PID_MODULE_CONN             0x08001004u
+ #define QCOM_AR_PID_SG_LIST                 0x08001005u
+ #define QCOM_AR_PID_HW_EP_MF                0x08001017u
+ #define QCOM_AR_PID_FRAME_SIZE_FACTOR       0x08001018u
+diff --git a/src/QcomCs35l41.c b/src/QcomCs35l41.c
+index 9c7ee69..3f4495d 100644
+--- a/src/QcomCs35l41.c
++++ b/src/QcomCs35l41.c
+@@ -118,11 +118,12 @@ unsigned qcom_cs35l41_init_program(QcomCs35l41Step *out, unsigned slot, uint32_t
+     /* Default DAI format: I2S clock slave, 16-bit word length, 48 kHz, 1.536 MHz SCLK */
+     p_append_dai_mode(&p, QCOM_CS35L41_DAI_I2S_16BIT_48K);
+ 
+-    /* Route DAC PCM1 from ASPRX1, select channel slot, set gain and 0 dB digital volume */
++    /* Route DAC PCM1 from ASPRX1, select channel slot, set gain, keep digitally muted until power-up */
+     p_update(&p, CS35L41_REG_DAC_PCM1_SRC, 0x7Fu, CS35L41_DAC_SRC_ASPRX1);
+     p_update(&p, CS35L41_REG_SP_FRAME_RX_SLOT, 0x3Fu, slot & 0x3Fu);
+     p_update(&p, CS35L41_REG_AMP_GAIN_CTRL, 0x3E0u, gain << 5);
+-    p_update(&p, CS35L41_REG_AMP_DIG_VOL_CTRL, 0x7FFu << 3, 0u);
++    p_update(&p, CS35L41_REG_AMP_DIG_VOL_CTRL, CS35L41_AMP_VOL_PCM_MASK,
++             CS35L41_AMP_VOL_PCM_MUTE << 3);
+ 
+     return p.count;
+ }
+@@ -142,17 +143,22 @@ unsigned qcom_cs35l41_power_up_program(QcomCs35l41Step *out, uint32_t gain_idx)
+     Prog p = { out, 0u };
+     const uint32_t gain = clamp_gain(gain_idx);
+ 
++    p_update(&p, CS35L41_REG_AMP_DIG_VOL_CTRL, CS35L41_AMP_VOL_PCM_MASK,
++             CS35L41_AMP_VOL_PCM_MUTE << 3);
+     p_update(&p, CS35L41_REG_DAC_PCM1_SRC, 0x7Fu, CS35L41_DAC_SRC_ASPRX1);
+     p_update(&p, CS35L41_REG_AMP_GAIN_CTRL, 0x3E0u, gain << 5);
+     p_update(&p, CS35L41_REG_SP_ENABLES, 1u << 16, 1u << 16);
+     p_unlock(&p);
+     p_write(&p, CS35L41_REG_PUP_PDN_PATCH, 0x002F1AA0u);
+     p_lock(&p);
++    p_write(&p, CS35L41_REG_IRQ1_STATUS1, CS35L41_IRQ1_PUP_DONE);
+     p_update(&p, CS35L41_REG_PWR_CTRL1, 1u, 1u);
+     p_delay(&p, 5u);
+     p_read(&p, CS35L41_REG_IRQ1_STATUS1);
+     p_write(&p, CS35L41_REG_IRQ1_STATUS1, CS35L41_IRQ1_PUP_DONE);
+     p_update(&p, CS35L41_REG_PWR_CTRL2, 1u, 1u);
++    p_update(&p, CS35L41_REG_AMP_DIG_VOL_CTRL, CS35L41_AMP_VOL_PCM_MASK,
++             CS35L41_AMP_VOL_PCM_0DB << 3);
+ 
+     return p.count;
+ }
+@@ -161,7 +167,12 @@ unsigned qcom_cs35l41_power_down_program(QcomCs35l41Step *out) {
+     if (!out) return 0u;
+     Prog p = { out, 0u };
+ 
++    /* Soft-mute digital volume ramp before disabling Class-D output stage. */
++    p_update(&p, CS35L41_REG_AMP_DIG_VOL_CTRL, CS35L41_AMP_VOL_PCM_MASK,
++             CS35L41_AMP_VOL_PCM_MUTE << 3);
++    p_delay(&p, 15u);
+     p_update(&p, CS35L41_REG_PWR_CTRL2, 1u, 0u);
++    p_write(&p, CS35L41_REG_IRQ1_STATUS1, CS35L41_IRQ1_PDN_DONE);
+     p_update(&p, CS35L41_REG_PWR_CTRL1, 1u, 0u);
+     p_delay(&p, 5u);
+     p_read(&p, CS35L41_REG_IRQ1_STATUS1);
+@@ -301,13 +312,47 @@ static int set_rcv_gpio(QcomCs35l41Controller *ctrl, bool high) {
+     return rc;
+ }
+ 
++static int poll_irq1_flag(QcomCs35l41Controller *ctrl, unsigned amp,
++                          uint32_t flag, unsigned max_polls, uint32_t step_ms) {
++    QcomCs35l41Step rd_step = { CS35L41_STEP_READ, CS35L41_REG_IRQ1_STATUS1, 0u, 0u };
++    QcomCs35l41Step clr_step = { CS35L41_STEP_WRITE, CS35L41_REG_IRQ1_STATUS1, 0u, flag };
++    for (unsigned i = 0u; i < max_polls; ++i) {
++        QcomCs35l41Run run;
++        const int rc = exec_program(ctrl, amp, &rd_step, 1u, &run);
++        if (rc != 0) return rc;
++        ctrl->last_irq1[amp] = run.reads[0];
++        if ((run.reads[0] & flag) != 0u) break;
++        if (i + 1u < max_polls && ctrl->ops.delay_ms) {
++            ctrl->ops.delay_ms(ctrl->ctx, step_ms);
++        }
++    }
++    return exec_program(ctrl, amp, &clr_step, 1u, NULL);
++}
++
+ static int power_amp(QcomCs35l41Controller *ctrl, unsigned amp, bool on, uint32_t gain_idx) {
+     QcomCs35l41Step steps[QCOM_CS35L41_MAX_STEPS];
+     const uint32_t clamped = clamp_gain(gain_idx);
+     if (!on) {
+         if (!ctrl->amp_powered[amp]) return 0;
+-        const unsigned n = qcom_cs35l41_power_down_program(steps);
+-        const int rc = exec_program(ctrl, amp, steps, n, NULL);
++        Prog p = { steps, 0u };
++        p_update(&p, CS35L41_REG_AMP_DIG_VOL_CTRL, CS35L41_AMP_VOL_PCM_MASK,
++                 CS35L41_AMP_VOL_PCM_MUTE << 3);
++        p_delay(&p, 15u);
++        p_update(&p, CS35L41_REG_PWR_CTRL2, 1u, 0u);
++        p_write(&p, CS35L41_REG_IRQ1_STATUS1, CS35L41_IRQ1_PDN_DONE);
++        p_update(&p, CS35L41_REG_PWR_CTRL1, 1u, 0u);
++        int rc = exec_program(ctrl, amp, steps, p.count, NULL);
++        if (rc != 0) return rc;
++
++        rc = poll_irq1_flag(ctrl, amp, CS35L41_IRQ1_PDN_DONE, 15u, 2u);
++        if (rc != 0) return rc;
++
++        p.count = 0u;
++        p_unlock(&p);
++        p_write(&p, CS35L41_REG_PUP_PDN_PATCH, 0x002F1AA3u);
++        p_lock(&p);
++        p_update(&p, CS35L41_REG_SP_ENABLES, 1u << 16, 0u);
++        rc = exec_program(ctrl, amp, steps, p.count, NULL);
+         if (rc == 0) ctrl->amp_powered[amp] = false;
+         return rc;
+     }
+@@ -320,8 +365,28 @@ static int power_amp(QcomCs35l41Controller *ctrl, unsigned amp, bool on, uint32_
+         return rc;
+     }
+ 
+-    const unsigned n = qcom_cs35l41_power_up_program(steps, clamped);
+-    const int rc = exec_program(ctrl, amp, steps, n, NULL);
++    Prog p = { steps, 0u };
++    p_update(&p, CS35L41_REG_AMP_DIG_VOL_CTRL, CS35L41_AMP_VOL_PCM_MASK,
++             CS35L41_AMP_VOL_PCM_MUTE << 3);
++    p_update(&p, CS35L41_REG_DAC_PCM1_SRC, 0x7Fu, CS35L41_DAC_SRC_ASPRX1);
++    p_update(&p, CS35L41_REG_AMP_GAIN_CTRL, 0x3E0u, clamped << 5);
++    p_update(&p, CS35L41_REG_SP_ENABLES, 1u << 16, 1u << 16);
++    p_unlock(&p);
++    p_write(&p, CS35L41_REG_PUP_PDN_PATCH, 0x002F1AA0u);
++    p_lock(&p);
++    p_write(&p, CS35L41_REG_IRQ1_STATUS1, CS35L41_IRQ1_PUP_DONE);
++    p_update(&p, CS35L41_REG_PWR_CTRL1, 1u, 1u);
++    int rc = exec_program(ctrl, amp, steps, p.count, NULL);
++    if (rc != 0) return rc;
++
++    rc = poll_irq1_flag(ctrl, amp, CS35L41_IRQ1_PUP_DONE, 15u, 2u);
++    if (rc != 0) return rc;
++
++    p.count = 0u;
++    p_update(&p, CS35L41_REG_PWR_CTRL2, 1u, 1u);
++    p_update(&p, CS35L41_REG_AMP_DIG_VOL_CTRL, CS35L41_AMP_VOL_PCM_MASK,
++             CS35L41_AMP_VOL_PCM_0DB << 3);
++    rc = exec_program(ctrl, amp, steps, p.count, NULL);
+     if (rc == 0) {
+         ctrl->amp_powered[amp] = true;
+         ctrl->amp_gain[amp] = clamped;
+@@ -411,21 +476,32 @@ int qcom_cs35l41_set_route(QcomCs35l41Controller *ctrl, QcomCs35l41Route route)
+         break;
+ 
+     case QCOM_CS35L41_ROUTE_EARPIECE_HANDSET:
+-        /* Power down 0x40 Bottom first, drive TLMM GPIO 68 HIGH (rcv_gpio_high),
+-         * then enable 0x42 Top with PCM Source = ASP and AMP PCM Gain = 13. */
++        /* Power down 0x40 Bottom first; never hot-switch GPIO 68 while 0x42 Top is powered.
++         * Mute/power down 0x42 Top before driving GPIO 68 HIGH, settle, then power up at gain 13. */
+         rc = power_amp(ctrl, QCOM_CS35L41_AMP_BOTTOM, false, CS35L41_GAIN_SPEAKER);
+         if (rc != 0) return rc;
+-        rc = set_rcv_gpio(ctrl, true);
+-        if (rc != 0) return rc;
++        if (!ctrl->rcv_gpio_high) {
++            rc = power_amp(ctrl, QCOM_CS35L41_AMP_TOP, false, CS35L41_GAIN_SPEAKER);
++            if (rc != 0) return rc;
++            rc = set_rcv_gpio(ctrl, true);
++            if (rc != 0) return rc;
++            if (ctrl->ops.delay_ms) ctrl->ops.delay_ms(ctrl->ctx, 2u);
++        }
+         rc = power_amp(ctrl, QCOM_CS35L41_AMP_TOP, true, CS35L41_GAIN_HANDSET);
+         if (rc != 0) return rc;
+         break;
+ 
+     case QCOM_CS35L41_ROUTE_SPEAKER_STEREO:
+     case QCOM_CS35L41_ROUTE_SPEAKERPHONE:
+-        /* Drive TLMM GPIO 68 LOW (rcv_gpio_low), enable both 0x42 Top + 0x40 Bottom at full gain. */
+-        rc = set_rcv_gpio(ctrl, false);
+-        if (rc != 0) return rc;
++        /* Never hot-switch GPIO 68 while 0x42 Top is powered: power down 0x42 Top before
++         * driving GPIO 68 LOW, settle, then power up both 0x42 Top + 0x40 Bottom at full gain. */
++        if (ctrl->rcv_gpio_high) {
++            rc = power_amp(ctrl, QCOM_CS35L41_AMP_TOP, false, CS35L41_GAIN_HANDSET);
++            if (rc != 0) return rc;
++            rc = set_rcv_gpio(ctrl, false);
++            if (rc != 0) return rc;
++            if (ctrl->ops.delay_ms) ctrl->ops.delay_ms(ctrl->ctx, 2u);
++        }
+         rc = power_amp(ctrl, QCOM_CS35L41_AMP_TOP, true, CS35L41_GAIN_SPEAKER);
+         if (rc != 0) return rc;
+         rc = power_amp(ctrl, QCOM_CS35L41_AMP_BOTTOM, true, CS35L41_GAIN_SPEAKER);
+diff --git a/src/QcomFuxiAudioRt.c b/src/QcomFuxiAudioRt.c
+index 677cb4a..c44be36 100644
+--- a/src/QcomFuxiAudioRt.c
++++ b/src/QcomFuxiAudioRt.c
+@@ -146,6 +146,8 @@ static void w_apm_param_hdr(GprWriter *w, uint32_t iid, uint32_t pid, uint32_t p
+ 
+ uint32_t qcom_ar_build_graph_cmd(uint8_t *out, uint32_t cap, uint32_t src_port,
+                                  uint32_t token, uint32_t opcode, uint32_t sg_id) {
++    /* APM_CMD_GRAPH_OPEN requires full SG/Container/Module/Conn topology blocks, not SG_LIST. */
++    if (opcode == QCOM_AR_OP_GRAPH_OPEN) return 0u;
+     GprWriter w;
+     w_begin(&w, out, cap, src_port, QCOM_AR_APM_IID, token, opcode);
+     /* APM command payload = 16-byte param hdr + 8-byte sg_list ({count=1, sg_id}) = 24 bytes */
+@@ -156,6 +158,143 @@ uint32_t qcom_ar_build_graph_cmd(uint8_t *out, uint32_t cap, uint32_t src_port,
+     return w_finish(&w);
+ }
+ 
++/* AudioReach APM_CMD_GRAPH_OPEN topology constants (matching ShengAudioReach.c / SPF ABI) */
++#define QCOM_AR_PROP_SG_PERF        0x0800100Eu
++#define QCOM_AR_PROP_SG_DIRECTION   0x0800100Fu
++#define QCOM_AR_PROP_SG_SCENARIO    0x08001010u
++#define QCOM_AR_PROP_CONT_CAPS      0x08001011u
++#define QCOM_AR_PROP_CONT_POS       0x08001012u
++#define QCOM_AR_PROP_CONT_STACK     0x08001013u
++#define QCOM_AR_PROP_CONT_DOMAIN    0x08001014u
++#define QCOM_AR_PROP_PORT_INFO      0x08001015u
++#define QCOM_AR_CONTAINER_GC        0x0B001001u
++#define QCOM_AR_PERF_LOW_LATENCY    2u
++#define QCOM_AR_DIR_TX              1u
++#define QCOM_AR_DIR_RX              2u
++#define QCOM_AR_SCENARIO_PLAYBACK   1u
++#define QCOM_AR_SCENARIO_RECORD     2u
++#define QCOM_AR_SCENARIO_VOICE_CALL 3u
++#define QCOM_AR_POS_STREAM          1u
++#define QCOM_AR_POS_GLOBAL_DEV      4u
++#define QCOM_AR_STACK_BYTES         8192u
++#define QCOM_AR_OUT_PORT            1u
++#define QCOM_AR_IN_PORT             2u
++
++#define QCOM_AR_IID_PLAY_SHMEM      0x6001u
++#define QCOM_AR_IID_PLAY_DEC        0x6002u
++#define QCOM_AR_IID_PLAY_CNV        0x6003u
++#define QCOM_AR_IID_SPEAKER_I2S     0x6051u
++#define QCOM_AR_IID_MIC_DMA         0x6070u
++#define QCOM_AR_IID_CAP_CNV         0x6022u
++#define QCOM_AR_IID_CAP_ENC         0x6023u
++#define QCOM_AR_IID_CAP_SHMEM       0x6024u
++
++typedef struct {
++    uint32_t module_id;
++    uint32_t iid;
++    uint32_t inputs;
++    uint32_t outputs;
++} ArOpenMod;
++
++typedef struct {
++    uint32_t from_iid;
++    uint32_t to_iid;
++} ArOpenLink;
++
++static uint32_t w_param_begin(GprWriter *w, uint32_t iid, uint32_t pid) {
++    const uint32_t at = w->len;
++    w_apm_param_hdr(w, iid, pid, 0u);
++    return at;
++}
++
++static void w_param_end(GprWriter *w, uint32_t at) {
++    while (!w->overflow && ((w->len - at) & 7u) != 0u) {
++        w_put32(w, 0u);
++    }
++    w_patch32(w, at + 8u, w->len - at - 16u);
++}
++
++static uint32_t build_graph_open(uint8_t *out, uint32_t cap, uint32_t src_port, uint32_t token,
++                                 uint32_t sg_id, uint32_t direction, uint32_t scenario,
++                                 uint32_t container_pos,
++                                 const ArOpenMod *mods, unsigned num_mods,
++                                 const ArOpenLink *links, unsigned num_links) {
++    GprWriter w;
++    w_begin(&w, out, cap, src_port, QCOM_AR_APM_IID, token, QCOM_AR_OP_GRAPH_OPEN);
++    const uint32_t cmd_at = w.len;
++    w_apm_cmd_hdr(&w, 0u);
++
++    uint32_t at = w_param_begin(&w, QCOM_AR_APM_IID, QCOM_AR_PID_SG_CFG);
++    w_put32(&w, 1u);
++    w_put32(&w, sg_id);
++    w_put32(&w, 3u);
++    w_put32(&w, QCOM_AR_PROP_SG_PERF);
++    w_put32(&w, 4u);
++    w_put32(&w, QCOM_AR_PERF_LOW_LATENCY);
++    w_put32(&w, QCOM_AR_PROP_SG_DIRECTION);
++    w_put32(&w, 4u);
++    w_put32(&w, direction);
++    w_put32(&w, QCOM_AR_PROP_SG_SCENARIO);
++    w_put32(&w, 4u);
++    w_put32(&w, scenario);
++    w_param_end(&w, at);
++
++    at = w_param_begin(&w, QCOM_AR_APM_IID, QCOM_AR_PID_CONTAINER_CFG);
++    w_put32(&w, 1u);
++    w_put32(&w, sg_id);
++    w_put32(&w, 4u);
++    w_put32(&w, QCOM_AR_PROP_CONT_CAPS);
++    w_put32(&w, 8u);
++    w_put32(&w, 1u);
++    w_put32(&w, QCOM_AR_CONTAINER_GC);
++    w_put32(&w, QCOM_AR_PROP_CONT_POS);
++    w_put32(&w, 4u);
++    w_put32(&w, container_pos);
++    w_put32(&w, QCOM_AR_PROP_CONT_STACK);
++    w_put32(&w, 4u);
++    w_put32(&w, QCOM_AR_STACK_BYTES);
++    w_put32(&w, QCOM_AR_PROP_CONT_DOMAIN);
++    w_put32(&w, 4u);
++    w_put32(&w, QCOM_GPR_DOMAIN_ADSP);
++    w_param_end(&w, at);
++
++    at = w_param_begin(&w, QCOM_AR_APM_IID, QCOM_AR_PID_MODULE_LIST);
++    w_put32(&w, 1u);
++    w_put32(&w, sg_id);
++    w_put32(&w, sg_id);
++    w_put32(&w, num_mods);
++    for (unsigned i = 0u; i < num_mods; ++i) {
++        w_put32(&w, mods[i].module_id);
++        w_put32(&w, mods[i].iid);
++    }
++    w_param_end(&w, at);
++
++    at = w_param_begin(&w, QCOM_AR_APM_IID, QCOM_AR_PID_MODULE_PROP);
++    w_put32(&w, num_mods);
++    for (unsigned i = 0u; i < num_mods; ++i) {
++        w_put32(&w, mods[i].iid);
++        w_put32(&w, 1u);
++        w_put32(&w, QCOM_AR_PROP_PORT_INFO);
++        w_put32(&w, 8u);
++        w_put32(&w, mods[i].inputs);
++        w_put32(&w, mods[i].outputs);
++    }
++    w_param_end(&w, at);
++
++    at = w_param_begin(&w, QCOM_AR_APM_IID, QCOM_AR_PID_MODULE_CONN);
++    w_put32(&w, num_links);
++    for (unsigned i = 0u; i < num_links; ++i) {
++        w_put32(&w, links[i].from_iid);
++        w_put32(&w, QCOM_AR_OUT_PORT);
++        w_put32(&w, links[i].to_iid);
++        w_put32(&w, QCOM_AR_IN_PORT);
++    }
++    w_param_end(&w, at);
++
++    w_patch32(&w, cmd_at + 12u, w.len - cmd_at - 16u);
++    return w_finish(&w);
++}
++
+ uint32_t qcom_ar_build_vcpm_vsid_cfg(uint8_t *out, uint32_t cap, uint32_t src_port,
+                                      uint32_t token, uint32_t vsid) {
+     GprWriter w;
+@@ -244,6 +383,93 @@ static int send_graph_cmd(QcomFuxiAudioRt *rt, uint32_t opcode, uint32_t sg_id)
+     return send_pkt(rt, pkt, len);
+ }
+ 
++static int send_graph_open(QcomFuxiAudioRt *rt, uint32_t sg_id, uint32_t direction,
++                           uint32_t scenario, uint32_t container_pos,
++                           const ArOpenMod *mods, unsigned num_mods,
++                           const ArOpenLink *links, unsigned num_links) {
++    uint8_t pkt[QCOM_GPR_MAX_PACKET];
++    const uint32_t len = build_graph_open(pkt, sizeof(pkt), rt->gpr_src_port, ++rt->gpr_token,
++                                          sg_id, direction, scenario, container_pos,
++                                          mods, num_mods, links, num_links);
++    return send_pkt(rt, pkt, len);
++}
++
++static int send_open_pcm_play(QcomFuxiAudioRt *rt) {
++    static const ArOpenMod spk_mods[] = {
++        { QCOM_AR_MOD_I2S_SINK, QCOM_AR_IID_SPEAKER_I2S, 1u, 0u },
++    };
++    static const ArOpenMod play_mods[] = {
++        { QCOM_AR_MOD_WR_SHMEM, QCOM_AR_IID_PLAY_SHMEM, 0u, 1u },
++        { QCOM_AR_MOD_PCM_DEC,  QCOM_AR_IID_PLAY_DEC,   1u, 1u },
++        { QCOM_AR_MOD_PCM_CNV,  QCOM_AR_IID_PLAY_CNV,   1u, 1u },
++    };
++    static const ArOpenLink play_links[] = {
++        { QCOM_AR_IID_PLAY_SHMEM, QCOM_AR_IID_PLAY_DEC },
++        { QCOM_AR_IID_PLAY_DEC,   QCOM_AR_IID_PLAY_CNV },
++        { QCOM_AR_IID_PLAY_CNV,   QCOM_AR_IID_SPEAKER_I2S },
++    };
++    int rc = send_graph_open(rt, QCOM_AR_SG_SPEAKER, QCOM_AR_DIR_TX, QCOM_AR_SCENARIO_PLAYBACK,
++                             QCOM_AR_POS_STREAM, spk_mods, 1u, NULL, 0u);
++    if (rc != 0) return rc;
++    return send_graph_open(rt, QCOM_AR_SG_PLAY, QCOM_AR_DIR_RX, QCOM_AR_SCENARIO_PLAYBACK,
++                           QCOM_AR_POS_STREAM, play_mods, 3u, play_links, 3u);
++}
++
++static int send_open_pcm_cap(QcomFuxiAudioRt *rt) {
++    static const ArOpenMod mic_mods[] = {
++        { QCOM_AR_MOD_CODEC_DMA_SOURCE, QCOM_AR_IID_MIC_DMA, 0u, 1u },
++    };
++    static const ArOpenMod cap_mods[] = {
++        { QCOM_AR_MOD_PCM_CNV,  QCOM_AR_IID_CAP_CNV,   1u, 1u },
++        { QCOM_AR_MOD_PCM_ENC,  QCOM_AR_IID_CAP_ENC,   1u, 1u },
++        { QCOM_AR_MOD_RD_SHMEM, QCOM_AR_IID_CAP_SHMEM, 1u, 0u },
++    };
++    static const ArOpenLink cap_links[] = {
++        { QCOM_AR_IID_MIC_DMA, QCOM_AR_IID_CAP_CNV },
++        { QCOM_AR_IID_CAP_CNV, QCOM_AR_IID_CAP_ENC },
++        { QCOM_AR_IID_CAP_ENC, QCOM_AR_IID_CAP_SHMEM },
++    };
++    int rc = send_graph_open(rt, QCOM_AR_SG_MIC, QCOM_AR_DIR_TX, QCOM_AR_SCENARIO_RECORD,
++                             QCOM_AR_POS_GLOBAL_DEV, mic_mods, 1u, NULL, 0u);
++    if (rc != 0) return rc;
++    return send_graph_open(rt, QCOM_AR_SG_CAPTURE, QCOM_AR_DIR_TX, QCOM_AR_SCENARIO_RECORD,
++                           QCOM_AR_POS_GLOBAL_DEV, cap_mods, 3u, cap_links, 3u);
++}
++
++static int send_open_voice_rx(QcomFuxiAudioRt *rt, uint32_t dev_sg, uint32_t sink_iid, bool use_tdm) {
++    const ArOpenMod dev_mods[] = {
++        { use_tdm ? QCOM_AR_MOD_PCM_TDM_SINK : QCOM_AR_MOD_I2S_SINK, sink_iid, 1u, 0u },
++    };
++    static const ArOpenMod strm_mods[] = {
++        { QCOM_AR_MOD_VOC_DEC, QCOM_TUTU_IID_VOC_DEC, 0u, 1u },
++    };
++    const ArOpenLink strm_links[] = {
++        { QCOM_TUTU_IID_VOC_DEC, sink_iid },
++    };
++    int rc = send_graph_open(rt, dev_sg, QCOM_AR_DIR_RX, QCOM_AR_SCENARIO_VOICE_CALL,
++                             QCOM_AR_POS_GLOBAL_DEV, dev_mods, 1u, NULL, 0u);
++    if (rc != 0) return rc;
++    return send_graph_open(rt, QCOM_TUTU_SG_VOICE_RX_STRM, QCOM_AR_DIR_RX, QCOM_AR_SCENARIO_VOICE_CALL,
++                           QCOM_AR_POS_STREAM, strm_mods, 1u, strm_links, 1u);
++}
++
++static int send_open_voice_tx(QcomFuxiAudioRt *rt, uint32_t dev_sg, uint32_t src_iid) {
++    const ArOpenMod dev_mods[] = {
++        { QCOM_AR_MOD_CODEC_DMA_SOURCE, src_iid, 0u, 1u },
++    };
++    static const ArOpenMod strm_mods[] = {
++        { QCOM_AR_MOD_VOC_ENC, QCOM_TUTU_IID_VOC_ENC, 1u, 0u },
++    };
++    const ArOpenLink strm_links[] = {
++        { src_iid, QCOM_TUTU_IID_VOC_ENC },
++    };
++    int rc = send_graph_open(rt, dev_sg, QCOM_AR_DIR_TX, QCOM_AR_SCENARIO_VOICE_CALL,
++                             QCOM_AR_POS_GLOBAL_DEV, dev_mods, 1u, NULL, 0u);
++    if (rc != 0) return rc;
++    return send_graph_open(rt, QCOM_TUTU_SG_VOICE_TX_STRM, QCOM_AR_DIR_TX, QCOM_AR_SCENARIO_VOICE_CALL,
++                           QCOM_AR_POS_STREAM, strm_mods, 1u, strm_links, 1u);
++}
++
+ static int send_vcpm_vsid(QcomFuxiAudioRt *rt, uint32_t vsid) {
+     uint8_t pkt[128];
+     const uint32_t len = qcom_ar_build_vcpm_vsid_cfg(pkt, sizeof(pkt), rt->gpr_src_port,
+@@ -374,47 +600,50 @@ static int sync_normal_pcm_route(QcomFuxiAudioRt *rt) {
+             want_rcv ? QCOM_CS35L41_ROUTE_EARPIECE_HANDSET : QCOM_CS35L41_ROUTE_SPEAKER_STEREO;
+         rc = ensure_amp_dai_mode(rt, QCOM_CS35L41_DAI_I2S_16BIT_48K);
+         if (rc != 0) return rc;
+-        if (!rt->external_pcm_graphs && !rt->pcm_play_open) {
+-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_OPEN, QCOM_AR_SG_SPEAKER);
+-            if (rc != 0) return rc;
+-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_OPEN, QCOM_AR_SG_PLAY);
+-            if (rc != 0) return rc;
+-            rt->pcm_play_open = true;
++        if (!rt->external_pcm_graphs) {
++            if (!rt->pcm_play_open) {
++                rc = send_open_pcm_play(rt);
++                if (rc != 0) return rc;
++                rt->pcm_play_open = true;
++            }
++            if (!rt->pcm_play_started) {
++                /* Start MI2S SCLK BEFORE powering up CS35L41 clock-slave amplifiers. */
++                rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, QCOM_AR_SG_SPEAKER);
++                if (rc != 0) return rc;
++                rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, QCOM_AR_SG_PLAY);
++                if (rc != 0) return rc;
++                rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_START, QCOM_AR_SG_SPEAKER);
++                if (rc != 0) return rc;
++                rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_START, QCOM_AR_SG_PLAY);
++                if (rc != 0) return rc;
++                rt->pcm_play_started = true;
++                if (rt->amps && rt->amps->ops.delay_ms) {
++                    rt->amps->ops.delay_ms(rt->amps->ctx, 3u);
++                }
++            }
++            if (rt->amps) {
++                rc = qcom_cs35l41_set_route(rt->amps, hw_route);
++                if (rc != 0) return rc;
++            }
+         }
++    } else if (!rt->external_pcm_graphs && rt->pcm_play_started) {
++        /* Mute and power down CS35L41 amplifiers FIRST while MI2S SCLK is still active. */
+         if (rt->amps) {
+-            rc = qcom_cs35l41_set_route(rt->amps, hw_route);
+-            if (rc != 0) return rc;
+-        }
+-        if (!rt->external_pcm_graphs && !rt->pcm_play_started) {
+-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, QCOM_AR_SG_SPEAKER);
+-            if (rc != 0) return rc;
+-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, QCOM_AR_SG_PLAY);
+-            if (rc != 0) return rc;
+-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_START, QCOM_AR_SG_SPEAKER);
+-            if (rc != 0) return rc;
+-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_START, QCOM_AR_SG_PLAY);
++            rc = qcom_cs35l41_set_route(rt->amps, QCOM_CS35L41_ROUTE_OFF);
+             if (rc != 0) return rc;
+-            rt->pcm_play_started = true;
+         }
+-    } else if (!rt->external_pcm_graphs && rt->pcm_play_started) {
+         rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_AR_SG_PLAY);
+         if (rc != 0) return rc;
+         rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_AR_SG_SPEAKER);
+         if (rc != 0) return rc;
+         rt->pcm_play_started = false;
+-        if (rt->amps) {
+-            rc = qcom_cs35l41_set_route(rt->amps, QCOM_CS35L41_ROUTE_OFF);
+-            if (rc != 0) return rc;
+-        }
+     }
+ 
+     if (want_mic) {
+         rc = set_mic_hw(rt, true, QCOM_FUXI_MIC_MASK_AMIC1);
+         if (rc != 0) return rc;
+         if (!rt->external_pcm_graphs && !rt->pcm_cap_open) {
+-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_OPEN, QCOM_AR_SG_MIC);
+-            if (rc != 0) return rc;
+-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_OPEN, QCOM_AR_SG_CAPTURE);
++            rc = send_open_pcm_cap(rt);
+             if (rc != 0) return rc;
+             rt->pcm_cap_open = true;
+         }
+@@ -459,6 +688,11 @@ static int teardown_voice_graphs(QcomFuxiAudioRt *rt) {
+         rt->voice_tx_started = false;
+     }
+     if (rt->voice_rx_started) {
++        /* Soft-mute & power down CS35L41 amps BEFORE stopping voice RX SCLK. */
++        if (rt->amps) {
++            rc = qcom_cs35l41_set_route(rt->amps, QCOM_CS35L41_ROUTE_OFF);
++            if (rc != 0) return rc;
++        }
+         rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_TUTU_SG_VOICE_RX_STRM);
+         if (rc != 0) return rc;
+         rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, rx_dev_sg);
+@@ -785,27 +1019,30 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
+         sync_atomic_mirrors(rt);
+         rc = ensure_amp_dai_mode(rt, QCOM_CS35L41_DAI_I2S_16BIT_48K);
+         if (rc != 0) return rc;
+-        if (!rt->external_pcm_graphs && !rt->pcm_play_open) {
+-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_OPEN, QCOM_AR_SG_SPEAKER);
+-            if (rc != 0) return rc;
+-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_OPEN, QCOM_AR_SG_PLAY);
+-            if (rc != 0) return rc;
+-            rt->pcm_play_open = true;
+-        }
+-        if (rt->amps) {
+-            rc = qcom_cs35l41_set_route(rt->amps, cs35_route_for_voice(route));
+-            if (rc != 0) return rc;
+-        }
+-        if (!rt->external_pcm_graphs && !rt->pcm_play_started) {
+-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, QCOM_AR_SG_SPEAKER);
+-            if (rc != 0) return rc;
+-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, QCOM_AR_SG_PLAY);
+-            if (rc != 0) return rc;
+-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_START, QCOM_AR_SG_SPEAKER);
+-            if (rc != 0) return rc;
+-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_START, QCOM_AR_SG_PLAY);
+-            if (rc != 0) return rc;
+-            rt->pcm_play_started = true;
++        if (!rt->external_pcm_graphs) {
++            if (!rt->pcm_play_open) {
++                rc = send_open_pcm_play(rt);
++                if (rc != 0) return rc;
++                rt->pcm_play_open = true;
++            }
++            if (!rt->pcm_play_started) {
++                rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, QCOM_AR_SG_SPEAKER);
++                if (rc != 0) return rc;
++                rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, QCOM_AR_SG_PLAY);
++                if (rc != 0) return rc;
++                rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_START, QCOM_AR_SG_SPEAKER);
++                if (rc != 0) return rc;
++                rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_START, QCOM_AR_SG_PLAY);
++                if (rc != 0) return rc;
++                rt->pcm_play_started = true;
++                if (rt->amps && rt->amps->ops.delay_ms) {
++                    rt->amps->ops.delay_ms(rt->amps->ctx, 3u);
++                }
++            }
++            if (rt->amps) {
++                rc = qcom_cs35l41_set_route(rt->amps, cs35_route_for_voice(route));
++                if (rc != 0) return rc;
++            }
+         }
+         return 0;
+ 
+@@ -823,6 +1060,10 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
+             rt->pcm_cap_started = false;
+         } else if (!rt->external_pcm_graphs) {
+             if (rt->pcm_play_started) {
++                if (rt->amps) {
++                    rc = qcom_cs35l41_set_route(rt->amps, QCOM_CS35L41_ROUTE_OFF);
++                    if (rc != 0) return rc;
++                }
+                 rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_AR_SG_PLAY);
+                 if (rc != 0) return rc;
+                 rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_AR_SG_SPEAKER);
+@@ -845,9 +1086,7 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
+         if (!rt->voice_rx_open) {
+             rt->voice_rx_dev_sg = rx_dev_sg_for_voice_route(route);
+             rt->voice_rx_sink_iid = rx_sink_iid_for_voice_route(route);
+-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_OPEN, rt->voice_rx_dev_sg);
+-            if (rc != 0) return rc;
+-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_OPEN, QCOM_TUTU_SG_VOICE_RX_STRM);
++            rc = send_open_voice_rx(rt, rt->voice_rx_dev_sg, rt->voice_rx_sink_iid, use_tdm);
+             if (rc != 0) return rc;
+             rt->voice_rx_open = true;
+         }
+@@ -856,9 +1095,7 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
+         if (want_tx && !rt->voice_tx_open) {
+             rt->voice_tx_dev_sg = tx_dev_sg_for_voice_route(route);
+             rt->voice_tx_src_iid = tx_src_iid_for_voice_route(route);
+-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_OPEN, rt->voice_tx_dev_sg);
+-            if (rc != 0) return rc;
+-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_OPEN, QCOM_TUTU_SG_VOICE_TX_STRM);
++            rc = send_open_voice_tx(rt, rt->voice_tx_dev_sg, rt->voice_tx_src_iid);
+             if (rc != 0) return rc;
+             rt->voice_tx_open = true;
+         }
+@@ -890,6 +1127,9 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
+             rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_START, QCOM_TUTU_SG_VOICE_RX_STRM);
+             if (rc != 0) return rc;
+             rt->voice_rx_started = true;
++            if (rt->amps && rt->amps->ops.delay_ms) {
++                rt->amps->ops.delay_ms(rt->amps->ctx, 3u);
++            }
+         }
+ 
+         if (rt->amps) {
+@@ -959,8 +1199,9 @@ int qcom_fuxi_audio_voice_set_route(QcomFuxiAudioRt *rt, QcomVoiceRoute route) {
+ 
+     /* Live mid-call handset <-> speakerphone transition:
+      * NEVER stop/close the VCPM voice graph; update GPIO 68 + CS35L41 power/gain +
+-     * TDM slot mask + VCPM TX channels + CODEC_DMA/WCD9385 mic mask in place. */
+-    if (rt->amps) {
++     * TDM slot mask + VCPM TX channels + CODEC_DMA/WCD9385 mic mask in place.
++     * In LOCAL_RINGBACK with external_pcm_graphs, the board's PCM owner sequences amps with SCLK. */
++    if (rt->amps && !(rt->external_pcm_graphs && rt->voice_phase == VOICE_PHASE_LOCAL_RINGBACK)) {
+         const int rc = qcom_cs35l41_set_route(rt->amps, cs35_route_for_voice(route));
+         if (rc != 0) return rc;
+     }
+diff --git a/tests/test_cs35l41_audio.c b/tests/test_cs35l41_audio.c
+index 089d726..c8e7326 100644
+--- a/tests/test_cs35l41_audio.c
++++ b/tests/test_cs35l41_audio.c
+@@ -123,6 +123,10 @@ static int mock_gpio_set(void *ctx, uint32_t gpio, bool high) {
+         assert(pthread_equal(pthread_self(), hw->owner_thread));
+     }
+     assert(gpio < 256u);
++    /* Invariant: acoustic relay GPIO 68 MUST NEVER toggle while 0x42 Top amp is powered! */
++    if (gpio == QCOM_CS35L41_RCV_SWITCH_GPIO && hw->gpio_level[gpio] != high) {
++        assert((mock_reg_get(&hw->amp[QCOM_CS35L41_AMP_TOP], CS35L41_REG_PWR_CTRL2) & 1u) == 0u);
++    }
+     hw->gpio_level[gpio] = high;
+     hw->gpio_transitions[gpio]++;
+     return 0;
+@@ -175,7 +179,7 @@ static int mock_gpr_send(void *ctx, const uint8_t *pkt, uint32_t len) {
+     if (t->check_owner_thread) {
+         assert(pthread_equal(pthread_self(), t->owner_thread));
+     }
+-    assert(len >= QCOM_GPR_HEADER_BYTES && len <= 128u && (len & 3u) == 0u);
++    assert(len >= QCOM_GPR_HEADER_BYTES && len <= QCOM_GPR_MAX_PACKET && (len & 3u) == 0u);
+     unsigned idx = t->count;
+     if (t->ring_capture) {
+         idx = t->count % 256u;
+@@ -291,9 +295,11 @@ static void test_cs35l41_init_routes_and_dai(void) {
+         assert(((mock_reg_get(&hw.amp[i], CS35L41_REG_PLL_CLK_CTRL) >> 5) & 0x3Fu) == CS35L41_PLL_CLK_1P536MHZ);
+         assert(mock_reg_get(&hw.amp[i], CS35L41_REG_TST_FS_MON0) == CS35L41_FS_MON_1P536MHZ);
+         assert((mock_reg_get(&hw.amp[i], CS35L41_REG_PWR_CTRL2) & 1u) == 0u);
++        assert(((mock_reg_get(&hw.amp[i], CS35L41_REG_AMP_DIG_VOL_CTRL) & CS35L41_AMP_VOL_PCM_MASK) >> 3) ==
++               CS35L41_AMP_VOL_PCM_MUTE);
+     }
+ 
+-    /* Route: SPEAKER_STEREO -> GPIO 68 LOW, 0x42 + 0x40 powered at gain 18 */
++    /* Route: SPEAKER_STEREO -> GPIO 68 LOW, 0x42 + 0x40 powered at gain 18 and digitally unmuted */
+     assert(qcom_cs35l41_set_route(&ctrl, QCOM_CS35L41_ROUTE_SPEAKER_STEREO) == 0);
+     assert(!hw.gpio_level[QCOM_CS35L41_RCV_SWITCH_GPIO]);
+     assert(ctrl.amp_powered[QCOM_CS35L41_AMP_TOP] && ctrl.amp_powered[QCOM_CS35L41_AMP_BOTTOM]);
+@@ -303,6 +309,10 @@ static void test_cs35l41_init_routes_and_dai(void) {
+     assert(((mock_reg_get(&hw.amp[1], CS35L41_REG_AMP_GAIN_CTRL) >> 5) & 0x1Fu) == 18u);
+     assert((mock_reg_get(&hw.amp[0], CS35L41_REG_PWR_CTRL2) & 1u) == 1u);
+     assert((mock_reg_get(&hw.amp[1], CS35L41_REG_PWR_CTRL2) & 1u) == 1u);
++    assert(((mock_reg_get(&hw.amp[0], CS35L41_REG_AMP_DIG_VOL_CTRL) & CS35L41_AMP_VOL_PCM_MASK) >> 3) ==
++           CS35L41_AMP_VOL_PCM_0DB);
++    assert(((mock_reg_get(&hw.amp[1], CS35L41_REG_AMP_DIG_VOL_CTRL) & CS35L41_AMP_VOL_PCM_MASK) >> 3) ==
++           CS35L41_AMP_VOL_PCM_0DB);
+ 
+     /* Idempotent route call performs zero extra I2C/GPIO writes */
+     const uint32_t xfers_before = hw.i2c_xfers;
+@@ -416,11 +426,21 @@ static void test_normal_pcm_and_voice_vcpm(void) {
+     assert(rt.voice_mic_muted && !tr.mic_enabled);
+     assert(ctrl.dai_mode == QCOM_CS35L41_DAI_TDM_4X32_24BIT_48K);
+ 
+-    /* Verify VCPM SET_CFG (0x080011bc, 0x08001310, 0x0800116b) + TDM_INTF_CFG (0x0800101b on 0x4120) */
++    /* Reject GRAPH_OPEN through qcom_ar_build_graph_cmd (must use full topology builder, not SG_LIST) */
++    uint8_t bad_open[128];
++    assert(qcom_ar_build_graph_cmd(bad_open, sizeof(bad_open), 0x2001u, 1u,
++                                   QCOM_AR_OP_GRAPH_OPEN, QCOM_TUTU_SG_VOICE_RX_DEV_HANDSET) == 0u);
++
++    /* Verify VCPM SET_CFG (0x080011bc, 0x08001310, 0x0800116b) + TDM_INTF_CFG (0x0800101b on 0x4120)
++     * and verify GRAPH_OPEN uses PARAM_SG_CONFIG (0x08001001), NEVER PARAM_SG_LIST (0x08001005). */
+     bool saw_vsid = false, saw_tx_ch = false, saw_cal_keys = false, saw_tdm_cfg = false, saw_rx_open = false;
+     for (unsigned i = 0u; i < tr.count; ++i) {
+-        if (tr.pkts[i].opcode == QCOM_AR_OP_GRAPH_OPEN && tr.pkts[i].arg1 == QCOM_TUTU_SG_VOICE_RX_DEV_HANDSET) {
+-            saw_rx_open = true;
++        if (tr.pkts[i].opcode == QCOM_AR_OP_GRAPH_OPEN) {
++            assert(tr.pkts[i].pid == QCOM_AR_PID_SG_CFG);
++            assert(tr.pkts[i].len >= 296u);
++            if (tr.pkts[i].arg1 == QCOM_TUTU_SG_VOICE_RX_DEV_HANDSET) {
++                saw_rx_open = true;
++            }
+         }
+         if (tr.pkts[i].opcode == QCOM_AR_OP_SET_CFG && tr.pkts[i].iid == QCOM_AR_VCPM_IID) {
+             if (tr.pkts[i].pid == QCOM_VCPM_PID_VSID) {
+@@ -585,6 +605,9 @@ static void test_ringback_auto_enable_and_step_arbitration(void) {
+     assert(!plan.want_pcm_input);
+     assert(!plan.want_mic_hw);
+     assert(!plan.voice_vcpm_active);
++    /* With external_pcm_graphs=true, board PCM owner starts MI2S SCLK before powering amps! */
++    assert(ctrl.route == QCOM_CS35L41_ROUTE_OFF);
++    assert(qcom_cs35l41_set_route(&ctrl, plan.pcm_output_route) == 0);
+     assert(hw.gpio_level[QCOM_CS35L41_RCV_SWITCH_GPIO]);
+     assert(ctrl.route == QCOM_CS35L41_ROUTE_EARPIECE_HANDSET);
+     assert(tr.quiesce_calls == 1u && !tr.last_quiesce_play && tr.last_quiesce_cap);
+@@ -606,6 +629,7 @@ static void test_ringback_auto_enable_and_step_arbitration(void) {
+     assert(plan.want_pcm_output && plan.local_ringback_active);
+     assert(plan.pcm_output_route == QCOM_CS35L41_ROUTE_SPEAKERPHONE);
+     assert(plan.voice_route == QCOM_VOICE_ROUTE_SPEAKERPHONE);
++    assert(qcom_cs35l41_set_route(&ctrl, plan.pcm_output_route) == 0);
+     assert(!hw.gpio_level[QCOM_CS35L41_RCV_SWITCH_GPIO]);
+     assert(ctrl.amp_powered[0] && ctrl.amp_powered[1]);
+ 
+@@ -667,6 +691,9 @@ static void test_ringback_auto_enable_and_step_arbitration(void) {
+     assert(plan.want_pcm_output && plan.pcm_output_route == QCOM_CS35L41_ROUTE_SPEAKER_STEREO);
+     assert(!plan.want_mic_hw && !tr.mic_enabled);
+     assert(ctrl.dai_mode == QCOM_CS35L41_DAI_I2S_16BIT_48K);
++    /* Amps stay OFF until board PCM owner starts MI2S SCLK and calls qcom_cs35l41_set_route! */
++    assert(ctrl.route == QCOM_CS35L41_ROUTE_OFF);
++    assert(qcom_cs35l41_set_route(&ctrl, plan.pcm_output_route) == 0);
+     assert(ctrl.route == QCOM_CS35L41_ROUTE_SPEAKER_STEREO);
+ 
+     /* 9. Secondary MI2S fallback mode keeps CS35L41 in I2S 16-bit and emits no TDM interface cfg */

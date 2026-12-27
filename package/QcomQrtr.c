@@ -7,7 +7,7 @@ static void put16(uint8_t *p, uint32_t v) {p[0] = (uint8_t)v; p[1] = (uint8_t)(v
 static void put32(uint8_t *p, uint32_t v) {put16(p, v); put16(p + 2, v >> 16);}
 
 #define CTRL_BYTES 20u  /* command and four words */
-#define MAX_PACKET 560u
+#define MAX_PACKET QCOM_QRTR_MAX_PACKET
 
 void qcom_qrtr_init(QcomQrtr *q, uint32_t local_node, QcomQrtrSend send, void *send_context)
 {
@@ -21,8 +21,9 @@ void qcom_qrtr_init(QcomQrtr *q, uint32_t local_node, QcomQrtrSend send, void *s
 static int emit(QcomQrtr *q, uint32_t type, uint32_t from_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length)
 {
     uint8_t packet[MAX_PACKET];
-    const uint32_t padded = (length + 3) & ~3u;
-    if (QCOM_QRTR_HEADER + padded > sizeof packet) return -1;
+    if (length > MAX_PACKET - QCOM_QRTR_HEADER) {q->tx_refused++; return -1;}
+    const uint32_t padded = (length + 3u) & ~3u;
+    if (QCOM_QRTR_HEADER + padded > sizeof packet) {q->tx_refused++; return -1;}
     put32(packet, 1);
     put32(packet + 4, type);
     put32(packet + 8, q->local_node);
@@ -153,12 +154,16 @@ int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
     /* control packets carry their command again in the payload */
     if (size < 4) {q->rx_bad++; return -1;}
     switch (type) {
-    case QCOM_QRTR_HELLO:
+    case QCOM_QRTR_HELLO: {
+        const int first_hello = !q->hello_received || q->remote_node != src_node;
         q->remote_node = src_node;
         if (!q->hello_sent) qcom_qrtr_start(q);
         q->hello_received = 1;
-        for (unsigned i = 0; i < q->local_count; ++i) if (q->local[i].announced) announce(q, i);
+        if (first_hello) {
+            for (unsigned i = 0; i < q->local_count; ++i) if (q->local[i].announced) announce(q, i);
+        }
         break;
+    }
     case QCOM_QRTR_NEW_SERVER:
     case QCOM_QRTR_DEL_SERVER:
         if (size >= CTRL_BYTES) remote_server(q, data + 4, type == QCOM_QRTR_NEW_SERVER);

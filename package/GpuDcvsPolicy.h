@@ -38,10 +38,10 @@ enum {
 static const uint32_t sheng_gpu_mhz[SHENG_GPU_TOP + 1u] SHENG_GPU_RO_CONST = {0u, 220u, 295u, 348u, 401u, 475u, 550u, 615u, 680u};
 
 typedef struct {
-    unsigned floor;             /* Idle floor OPP index [1..SHENG_GPU_TOP], default 3 (348 MHz) */
-    unsigned active_floor;      /* Active floor OPP index [floor..SHENG_GPU_TOP], default 6 (550 MHz) */
+    unsigned floor;             /* Idle floor OPP index [1..SHENG_GPU_TOP], fuxi default 1 (220 MHz) */
+    unsigned active_floor;      /* Active floor OPP index [floor..SHENG_GPU_TOP], fuxi default 1 (220 MHz) */
     unsigned max_level;         /* Software ceiling OPP index [floor..SHENG_GPU_TOP], default SHENG_GPU_TOP (8) */
-    uint64_t idle_ns;           /* Quiet span before dropping to floor, default 400 ms */
+    uint64_t idle_ns;           /* Quiet span before dropping to floor, fuxi default 80 ms */
     uint64_t display_bound_ns;  /* Max age of display fence wait to trigger L8 boost, default 250 ms */
     bool display_wake;          /* Enable display-wait early wake & boost */
     unsigned display_wake_mode; /* Tri-state policy: 0=off, 1=desktop-only (!active_gpu_render), 2=always */
@@ -342,9 +342,55 @@ static inline void sheng_gpu_dcvs_apply_bright_save(
 
 /* Native AppleCLPC -> AGX GPU policy coordination (V57AP AppleT8150CLPC parity):
  *   - Sustained Execution Mode: cap max_level to L6 (550 MHz) in AUTO for steady thermal equilibrium.
- *   - ContextualPowerMode (outside Game Mode): keep floor at L1 (220 MHz) and cap max_level to L6 (550 MHz).
+ *   - ContextualPowerMode (outside Game Mode / DPS): keep floor at L1 (220 MHz) and cap max_level to L6 (550 MHz).
  *   - Game Mode (screen on, AUTO/HiP, nominal thermal): keep active_floor >= L3 (348 MHz) so active
- *     game frames stay responsive while preserving thermal/LPM/panel-off hard limits. */
+ *     game frames stay responsive while preserving thermal/LPM/panel-off hard limits.
+ *   - DPS (Dynamic Performance Scaling, gamepolicyd, nominal thermal): lift active_floor to >= L4 (401 MHz)
+ *     when paired with Game Mode (or >= L3 standalone) to avoid mid-frame OPP troughs.
+ *   - WorkInterval deadline pressure (native XNU render WI overrun / >= 85% budget, nominal thermal):
+ *     raise active_floor to >= L4 (401 MHz) and allow display_wake (unless explicitly OFF) so missed
+ *     frame deadlines recover without conflating CLPC mode switches with display-wait hints. */
+static inline void sheng_gpu_dcvs_apply_clpc_hint_ex(
+    ShengGpuDcvsConfig *cfg,
+    uint32_t power_mode,
+    bool panel_off,
+    uint32_t thermal_level,
+    uint8_t game_mode,
+    uint8_t sustained_mode,
+    uint8_t contextual_lpm,
+    uint8_t dps_active,
+    uint8_t wi_deadline_pressure)
+{
+    if (!cfg || panel_off || power_mode == SHENG_GPU_PM_LOW_POWER || thermal_level >= 3u) return;
+
+    if (sustained_mode && power_mode == SHENG_GPU_PM_AUTO) {
+        if (cfg->max_level > 6u) cfg->max_level = 6u;
+    }
+    if (contextual_lpm && !game_mode && !dps_active && power_mode == SHENG_GPU_PM_AUTO) {
+        if (cfg->floor > 1u) cfg->floor = 1u;
+        if (cfg->max_level > 6u) cfg->max_level = 6u;
+    }
+    if (game_mode && thermal_level == 0u) {
+        if (cfg->active_floor < 3u) cfg->active_floor = 3u;
+    }
+    if (dps_active && thermal_level == 0u) {
+        const unsigned dps_floor = game_mode ? 4u : 3u;
+        if (cfg->active_floor < dps_floor) cfg->active_floor = dps_floor;
+    }
+    if (wi_deadline_pressure && thermal_level == 0u) {
+        if (cfg->active_floor < 4u) cfg->active_floor = 4u;
+        if (cfg->display_wake_mode != SHENG_GPU_DISPLAY_WAKE_OFF) {
+            cfg->display_wake = true;
+        }
+    }
+
+    if (cfg->max_level < cfg->floor) cfg->max_level = cfg->floor;
+    if (cfg->active_floor < cfg->floor) cfg->active_floor = cfg->floor;
+    if (cfg->active_floor > cfg->max_level) cfg->active_floor = cfg->max_level;
+    if (cfg->thermal_floor < 1u) cfg->thermal_floor = 1u;
+    if (cfg->thermal_floor > cfg->floor) cfg->thermal_floor = cfg->floor;
+}
+
 static inline void sheng_gpu_dcvs_apply_clpc_hint(
     ShengGpuDcvsConfig *cfg,
     uint32_t power_mode,
@@ -354,24 +400,9 @@ static inline void sheng_gpu_dcvs_apply_clpc_hint(
     uint8_t sustained_mode,
     uint8_t contextual_lpm)
 {
-    if (!cfg || panel_off || power_mode == SHENG_GPU_PM_LOW_POWER || thermal_level >= 3u) return;
-
-    if (sustained_mode && power_mode == SHENG_GPU_PM_AUTO) {
-        if (cfg->max_level > 6u) cfg->max_level = 6u;
-    }
-    if (contextual_lpm && !game_mode && power_mode == SHENG_GPU_PM_AUTO) {
-        if (cfg->floor > 1u) cfg->floor = 1u;
-        if (cfg->max_level > 6u) cfg->max_level = 6u;
-    }
-    if (game_mode && thermal_level == 0u) {
-        if (cfg->active_floor < 3u) cfg->active_floor = 3u;
-    }
-
-    if (cfg->max_level < cfg->floor) cfg->max_level = cfg->floor;
-    if (cfg->active_floor < cfg->floor) cfg->active_floor = cfg->floor;
-    if (cfg->active_floor > cfg->max_level) cfg->active_floor = cfg->max_level;
-    if (cfg->thermal_floor < 1u) cfg->thermal_floor = 1u;
-    if (cfg->thermal_floor > cfg->floor) cfg->thermal_floor = cfg->floor;
+    sheng_gpu_dcvs_apply_clpc_hint_ex(
+        cfg, power_mode, panel_off, thermal_level,
+        game_mode, sustained_mode, contextual_lpm, 0u, 0u);
 }
 
 static inline unsigned sheng_gpu_dcvs_poll_ms(bool panel_off, bool idle_at_floor, bool trace_perf)

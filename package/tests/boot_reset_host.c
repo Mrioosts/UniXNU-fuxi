@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host ASan+UBSan test for BootResetCore.h against a software model of SM8550 SPMI PMIC arbiter v7.
+#define _DEFAULT_SOURCE
 #include <assert.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,7 +13,7 @@
 static volatile uint32_t core[0x3000 / 4], cnfg[0x4000 / 4];
 static volatile uint32_t obs[0x8000 / 4];
 static volatile uint32_t chn[0x1000 * 64 / 4];
-static volatile int stop, deny_writes, fail_reads;
+static volatile int stop, started, deny_writes, fail_reads;
 static uint8_t sdam[256];
 static unsigned writes_seen, reads_seen;
 static int wrote_apid = -1;
@@ -45,12 +47,13 @@ static void serve(volatile uint32_t *ch, int is_write, int apid) {
 
 static void *device(void *arg) {
     (void)arg;
-    while (!stop) {
+    __atomic_store_n(&started, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&stop, __ATOMIC_ACQUIRE)) {
         for (int apid = 0; apid < 64; ++apid) {
             serve(&obs[(0x20 * apid) / 4], 0, apid);
             serve(&chn[(0x1000 * apid) / 4], 1, apid);
         }
-        usleep(50);
+        sched_yield();
     }
     return NULL;
 }
@@ -101,7 +104,9 @@ int main(void) {
     setup(0x70000001u, 0);  assert(br_find(&a, &f) == 2);
 
     setup(0x70000001u, 40); assert(br_find(&a, &f) == 0);
+    started = 0;
     pthread_create(&t, NULL, device, NULL);
+    while (!__atomic_load_n(&started, __ATOMIC_ACQUIRE)) sched_yield();
     rearm(); assert(br_read8(obs, &a, f.apid, BR_REBOOT_CELL, &before) == 0 && before == 0x03);
     rearm(); chn[(0x1000 * f.apid) / 4] = 0;
     assert(br_write8(chn, f.apid, BR_REBOOT_CELL,
@@ -109,13 +114,15 @@ int main(void) {
     assert(sdam[BR_REBOOT_CELL] == 0x05 && sdam[0x47] == 0xaa && sdam[0x49] == 0xbb &&
            wrote_apid == 7 && writes_seen == 1);
     rearm(); assert(br_read8(obs, &a, f.apid, BR_REBOOT_CELL, &after) == 0 && after == 0x05);
-    stop = 1; pthread_join(t, NULL); stop = 0;
+    __atomic_store_n(&stop, 1, __ATOMIC_RELEASE); pthread_join(t, NULL); __atomic_store_n(&stop, 0, __ATOMIC_RELEASE);
 
     setup(0x70000001u, 40); assert(br_find(&a, &f) == 0); deny_writes = 1;
+    started = 0;
     pthread_create(&t, NULL, device, NULL);
+    while (!__atomic_load_n(&started, __ATOMIC_ACQUIRE)) sched_yield();
     rearm(); assert(br_write8(chn, f.apid, BR_REBOOT_CELL, 0x05) == 2 && sdam[BR_REBOOT_CELL] == 0x03);
     fail_reads = 1; rearm(); assert(br_read8(obs, &a, f.apid, BR_REBOOT_CELL, &v) == 2);
-    stop = 1; pthread_join(t, NULL);
+    __atomic_store_n(&stop, 1, __ATOMIC_RELEASE); pthread_join(t, NULL);
 
     setup(0x70000001u, 40); assert(br_find(&a, &f) == 0);
     assert(br_read8(obs, &a, f.apid, BR_REBOOT_CELL, &v) == 1);

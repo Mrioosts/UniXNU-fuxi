@@ -298,6 +298,11 @@ typedef struct sheng_gpu_ifpc_state {
     uint8_t load_paused_oob;
 } sheng_gpu_ifpc_state_t;
 
+static inline int sheng_gpu_ifpc_gx_is_collapsed(uint32_t gx_status)
+{
+    return (gx_status & SHENG_GMU_GX_OFF_MASK) != 0u ? 1 : 0;
+}
+
 /* Caller MUST hold its IFPC mutex/lock across acquire_locked() and release_locked()
  * (never held across the caller's critical section itself, allowing arbitrary nesting
  * across load-pause, preemption, SMMU/VM, threaded IRQ, and fenced MMIO).
@@ -312,10 +317,11 @@ static inline int sheng_gpu_ifpc_oob_acquire_locked(
 {
     if (did_take_ref) *did_take_ref = 0;
     if (!st || !set_oob) return -1;
-    if (__atomic_load_n(&st->active, __ATOMIC_ACQUIRE) == 0u && st->oob_refcount == 0u) {
+    const uint32_t cur_ref = __atomic_load_n(&st->oob_refcount, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&st->active, __ATOMIC_ACQUIRE) == 0u && cur_ref == 0u) {
         return 0;
     }
-    if (st->oob_refcount == UINT32_MAX) return -1;
+    if (cur_ref == UINT32_MAX) return -1;
     if (st->oob_hw_held == 0u) {
         if (set_oob(cookie) != 0) {
             if (clear_oob) clear_oob(cookie);
@@ -323,7 +329,7 @@ static inline int sheng_gpu_ifpc_oob_acquire_locked(
         }
         st->oob_hw_held = 1u;
     }
-    st->oob_refcount += 1u;
+    __atomic_store_n(&st->oob_refcount, cur_ref + 1u, __ATOMIC_RELEASE);
     if (did_take_ref) *did_take_ref = 1;
     return 0;
 }
@@ -339,7 +345,8 @@ static inline int sheng_gpu_ifpc_oob_acquire_paired_locked(
     void *cookie)
 {
     if (!st || !set_oob) return -1;
-    if (st->oob_refcount == UINT32_MAX) return -1;
+    const uint32_t cur_ref = __atomic_load_n(&st->oob_refcount, __ATOMIC_RELAXED);
+    if (cur_ref == UINT32_MAX) return -1;
     if (__atomic_load_n(&st->active, __ATOMIC_ACQUIRE) != 0u && st->oob_hw_held == 0u) {
         if (set_oob(cookie) != 0) {
             if (clear_oob) clear_oob(cookie);
@@ -347,7 +354,7 @@ static inline int sheng_gpu_ifpc_oob_acquire_paired_locked(
         }
         st->oob_hw_held = 1u;
     }
-    st->oob_refcount += 1u;
+    __atomic_store_n(&st->oob_refcount, cur_ref + 1u, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -356,9 +363,12 @@ static inline void sheng_gpu_ifpc_oob_release_locked(
     void (*clear_oob)(void *cookie),
     void *cookie)
 {
-    if (!st || st->oob_refcount == 0u) return;
-    st->oob_refcount -= 1u;
-    if (st->oob_refcount == 0u && st->oob_hw_held != 0u) {
+    if (!st) return;
+    const uint32_t cur_ref = __atomic_load_n(&st->oob_refcount, __ATOMIC_RELAXED);
+    if (cur_ref == 0u) return;
+    const uint32_t next_ref = cur_ref - 1u;
+    __atomic_store_n(&st->oob_refcount, next_ref, __ATOMIC_RELEASE);
+    if (next_ref == 0u && st->oob_hw_held != 0u) {
         st->oob_hw_held = 0u;
         if (clear_oob) clear_oob(cookie);
     }

@@ -22,9 +22,10 @@
 // non-turbo level (or the cap). The XNU CPU numbers follow the DTS cpu order: cpus 0-2 are the A510 cores (domain 0, the E cluster),
 // cpus 3-6 the A715/A710 cores (domain 1), cpu 7 the X3 (domain 2).
 // Touch boost: when the touch report count moves, the P domains (1, 2) hold their highest allowed level until
-// `cpufreq-boost-ms=<ms>` (default 1000, 0 = off) after the last report, so an app launch or a scroll starts at full speed
-// instead of ramping by 1.25x per window. Outside a boost the P domains stop at the lowest level at or above half their highest
-// one, and go lower only after 12 windows in a row under 10 % busy.
+// `cpufreq-boost-ms=<ms>` (default 180, 0 = off) after the last report, so an app launch or a scroll starts at full speed
+// instead of ramping by 1.25x per window, then hands sustained frame pacing off to native CLPC WorkIntervals.
+// Outside a boost the P domains stop at the lowest level at or above half their highest one, and go lower only after
+// 12 windows in a row under 10 % busy.
 // Frame floor: GPU submits (NativeAdreno's submit count) in 2 of the last 4 windows keep every domain at or above
 // `cpufreq-frame-pct=<n>` (default 60) % of its highest level for `cpufreq-frame-ms=<ms>` (default 300, 0 = off), the E
 // domain included: the render server also runs on the A510 cores (i566 profile: 23 % of backboardd's samples on cpus 0-2) and they
@@ -97,6 +98,9 @@ bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) __attribute__(
 extern volatile uint32_t armcpu_cpu_init_completed __attribute__((weak_import));
 void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores) __attribute__((weak_import));
 void fuxi_clpc_consume_window(FuxiClpcWindowHint *out) __attribute__((weak_import));
+void fuxi_clpc_power_budget_limits(uint32_t *cpu_budget_mw_out,
+                                   uint32_t *gpu_budget_mw_out,
+                                   uint8_t *gpu_max_level_out) __attribute__((weak_import));
 void fuxi_clpc_apply_sfi(uint32_t thermal_level, int low_power_mode, int panel_off, int sched_ready) __attribute__((weak_import));
 void fuxi_clpc_reset_sfi(void) __attribute__((weak_import));
 void armcpu_psci_set_parked_mask(uint32_t mask) __attribute__((weak_import));
@@ -245,7 +249,12 @@ uint32_t readPowerMode() {
 }
 volatile bool gDisplayPowered = true;
 volatile uint32_t gGovWakeSeq = 0;
-volatile uint32_t gGovWantInputWake = 0;
+volatile uint32_t gGovSleeping = 0;
+volatile uint32_t gGovActive = 0;
+volatile uint32_t gGovBoostActive = 0;
+volatile uint32_t gGovLastHidWake = 0;
+volatile uint64_t gGovLastWakeAbs = 0;
+uint64_t gGovMinActiveWakeAbs = 0;
 volatile uint32_t gBrightQuietActive = 0;
 uint32_t readPanelOff() {
     const uint32_t internalOff =
@@ -604,17 +613,33 @@ uint64_t bcmNowNs() {
     return ns;
 }
 
-void reclaimMemBcmInFlight() {
+uint32_t readHidActivity() {
+    uint32_t count = &native_hid_input_events
+        ? __atomic_load_n(&native_hid_input_events[6], __ATOMIC_RELAXED) : 0u;
+    if (gHidBoost) {
+        if (&native_hid_input_events) {
+            count += __atomic_load_n(&native_hid_input_events[4], __ATOMIC_RELAXED) +
+                     __atomic_load_n(&native_hid_input_events[5], __ATOMIC_RELAXED);
+        }
+        if (&native_keyboard_hid_stats) {
+            count += static_cast<uint32_t>(__atomic_load_n(&native_keyboard_hid_stats[1], __ATOMIC_RELAXED));
+        }
+    }
+    return count;
+}
+
+void reclaimMemBcmInFlight(bool forceTimeout = false) {
     if (!gMemBcm.ready || !gMemBcm.rscVa || !gMemBcm.inFlight) return;
     // The governor retains the lock until completion; never reacquire here.
     const bool completed = memBcmTcsComplete(gMemBcm.inFlightCmds);
     if (!completed) {
         const uint64_t elapsed = bcmNowNs() - gMemBcm.inFlightStartNs;
-        if (elapsed < 200000000ull) return;
+        if (!forceTimeout && elapsed < 200000000ull) return;
         // Never leak sm8550_apps_smmu_lock forever if TCS completion IRQ/status never latches.
         ++gMemBcm.timeouts;
         ++gMemBcm.fails;
-        printf("[fuxi-cpufreq] memBcm TCS timeout after %llu ms (to=%u), releasing AppsSmmuLock\n",
+        printf("[fuxi-cpufreq] memBcm TCS %s after %llu ms (to=%u), releasing AppsSmmuLock\n",
+               forceTimeout ? "sleep abort" : "timeout",
                (unsigned long long)(elapsed / 1000000ull), gMemBcm.timeouts);
     }
     QcomRpmhWrite writes[16];
@@ -919,12 +944,24 @@ void quiesceForSleep() {
     IOLockUnlock(gLock);
     if (gMemBcm.ready) {
         lockMemBcm();
-        reclaimMemBcmInFlight();
-        for (unsigned tries = 0; gMemBcm.inFlight && tries < 10; ++tries) {
+        reclaimMemBcmInFlight(false);
+        for (unsigned tries = 0; gMemBcm.inFlight && tries < 100; ++tries) {
             IOSleep(1);
-            reclaimMemBcmInFlight();
+            reclaimMemBcmInFlight(false);
         }
-        if (!gMemBcm.inFlight && gMemBcm.tier != 0) (void)applyMemBcmTier(0);
+        if (gMemBcm.inFlight) {
+            reclaimMemBcmInFlight(true);
+        }
+        if (!gMemBcm.inFlight && gMemBcm.tier != 0) {
+            (void)applyMemBcmTier(0);
+            for (unsigned tries = 0; gMemBcm.inFlight && tries < 100; ++tries) {
+                IOSleep(1);
+                reclaimMemBcmInFlight(false);
+            }
+            if (gMemBcm.inFlight) {
+                reclaimMemBcmInFlight(true);
+            }
+        }
         unlockMemBcm();
         IOLockLock(gLock);
         snapshotMemBcm();
@@ -958,18 +995,10 @@ void governorThread(void *, wait_result_t) {
     nanoseconds_to_absolutetime((uint64_t)gBoostMs * 1000000, &boostAbs);
     const unsigned gentleMs = gBoostMs > SHENG_CPUFREQ_LPM_HID_MAX_MS ? SHENG_CPUFREQ_LPM_HID_MAX_MS : gBoostMs;
     nanoseconds_to_absolutetime((uint64_t)gentleMs * 1000000, &gentleBoostAbs);
-    // Touch reports (native_hid_input_events[6]), plus when cpufreq-hid-boost=1 (default): hardware/home button HID
-    // events ([4], [5]; strictly excluding [3] which is NativeHidInput's 1 s periodic idle tick) and keyboard/touchpad
-    // pointer/mouse/scroll HID input reports (native_keyboard_hid_stats[1] from KeyboardCover.cpp).
-    auto hidActivity = [&]() -> uint32_t {
-        uint32_t count = &native_hid_input_events ? native_hid_input_events[6] : 0;
-        if (gHidBoost) {
-            if (&native_hid_input_events) count += native_hid_input_events[4] + native_hid_input_events[5];
-            if (&native_keyboard_hid_stats) count += static_cast<uint32_t>(native_keyboard_hid_stats[1]);
-        }
-        return count;
-    };
-    uint32_t hidCount = hidActivity();
+    nanoseconds_to_absolutetime(1000000ull, &gGovMinActiveWakeAbs);
+    uint32_t hidCount = readHidActivity();
+    __atomic_store_n(&gGovLastHidWake, hidCount, __ATOMIC_RELEASE);
+    uint32_t seenWake = __atomic_load_n(&gGovWakeSeq, __ATOMIC_ACQUIRE);
     uint64_t frameAbs = 0, frameEnd = 0;
     nanoseconds_to_absolutetime((uint64_t)gFrameMs * 1000000, &frameAbs);
     // Track all GPU submit methods (Method 5/19/21 via exported helper when linked, else [5]+[19]+[21]).
@@ -988,6 +1017,7 @@ void governorThread(void *, wait_result_t) {
     bool active = false, wasSleeping = false;
     uint32_t memTier = 0;
     uint64_t memDownNs = 0;
+    uint8_t memBcmHiStreak = 0;
     ShengThermalBoostSnapshot lastValidTsnap = {};
     bool haveLastValidTsnap = false;
     uint64_t d1ClipHoldNs = 0, d1ActiveHoldNs = 0;
@@ -1018,6 +1048,9 @@ void governorThread(void *, wait_result_t) {
                 renderWorkloadSt = {};
                 gameKneeSt = {};
                 memBcmCapSt = {};
+                memBcmHiStreak = 0u;
+                __atomic_store_n(&gGovActive, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gGovBoostActive, 0u, __ATOMIC_RELEASE);
                 wasSleeping = true;
             } else if (gMemBcm.ready && gMemBcm.inFlight) {
                 lockMemBcm();
@@ -1039,6 +1072,7 @@ void governorThread(void *, wait_result_t) {
             IOLockUnlock(gLock);
             memTier = gMemBcm.tier;
             memDownNs = 0;
+            memBcmHiStreak = 0u;
             d1ClipHoldNs = 0;
             d1ActiveHoldNs = 0;
             goldShedSt = {};
@@ -1054,6 +1088,9 @@ void governorThread(void *, wait_result_t) {
             panelOffQuietNs = 0ull;
             haveSubmit = false;
             submits = gpuSubmitCount();
+            hidCount = readHidActivity();
+            __atomic_store_n(&gGovLastHidWake, hidCount, __ATOMIC_RELEASE);
+            seenWake = __atomic_load_n(&gGovWakeSeq, __ATOMIC_ACQUIRE);
             lastT = mach_absolute_time();
             for (unsigned c = 0; c < kCpus; ++c) lastIdle[c] = sheng_cpu_idle_mach((int)c);
         }
@@ -1062,23 +1099,16 @@ void governorThread(void *, wait_result_t) {
         const uint16_t idleSleepMs = (!active && brightQuiet && prePolicy.poll_idle_ms < 32u)
             ? 32u : prePolicy.poll_idle_ms;
         const uint32_t sleepMs = active ? prePolicy.poll_active_ms : idleSleepMs;
-        if (!prePanelOff && !active && prePolicy.hid_boost_mode != SHENG_CPUFREQ_HID_NONE && boostAbs) {
-            const uint32_t seenWake = __atomic_load_n(&gGovWakeSeq, __ATOMIC_ACQUIRE);
-            __atomic_store_n(&gGovWantInputWake, 1u, __ATOMIC_SEQ_CST);
-            if (hidActivity() != hidCount) {
-                __atomic_store_n(&gGovWantInputWake, 0u, __ATOMIC_RELEASE);
-            } else {
-                assert_wait_timeout((event_t)&gGovWakeSeq, THREAD_UNINT, sleepMs, kMillisecondScale);
-                if (__atomic_load_n(&gGovWakeSeq, __ATOMIC_ACQUIRE) != seenWake || hidActivity() != hidCount) {
-                    clear_wait(current_thread(), THREAD_AWAKENED);
-                } else {
-                    thread_block(THREAD_CONTINUE_NULL);
-                }
-                __atomic_store_n(&gGovWantInputWake, 0u, __ATOMIC_RELEASE);
-            }
+        const bool wantHidWake = !prePanelOff && !active && prePolicy.hid_boost_mode != SHENG_CPUFREQ_HID_NONE && boostAbs != 0ull;
+        assert_wait_timeout((event_t)&gGovWakeSeq, THREAD_UNINT, sleepMs, kMillisecondScale);
+        __atomic_store_n(&gGovSleeping, 1u, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&gGovWakeSeq, __ATOMIC_ACQUIRE) != seenWake || (wantHidWake && readHidActivity() != hidCount)) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
         } else {
-            IOSleep(sleepMs);
+            thread_block(THREAD_CONTINUE_NULL);
         }
+        __atomic_store_n(&gGovSleeping, 0u, __ATOMIC_RELEASE);
+        seenWake = __atomic_load_n(&gGovWakeSeq, __ATOMIC_ACQUIRE);
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
         lastT = t;
         if (!dt) continue;
@@ -1086,13 +1116,28 @@ void governorThread(void *, wait_result_t) {
         const bool panelOff = readPanelOff() != 0;
         const uint32_t liveThermLevel = readThermalLevel();
         const sheng_cpufreq_policy policy = currentPolicy(liveThermLevel);
-        if (&sheng_sched_low_power)
-            __atomic_store_n(&sheng_sched_low_power, policy.sched_low_power ? 1u : 0u, __ATOMIC_RELEASE);
-        const uint32_t nowHid = hidActivity();
+        FuxiClpcWindowHint clpcHint = {};
+        if (&fuxi_clpc_consume_window) fuxi_clpc_consume_window(&clpcHint);
+        uint32_t cpuBudgetMw = clpcHint.cpu_budget_mw;
+        if (cpuBudgetMw == 0u && &fuxi_clpc_power_budget_limits) {
+            fuxi_clpc_power_budget_limits(&cpuBudgetMw, nullptr, nullptr);
+        }
+        const bool clpcSustained = (clpcHint.sustained_mode != 0u && powerMode == SHENG_PM_AUTO);
+        const bool clpcContextualLpm = (clpcHint.contextual_lpm != 0u && !clpcHint.game_mode &&
+                                        !clpcHint.dps_active && powerMode == SHENG_PM_AUTO);
+        const uint8_t effHidBoostMode = (clpcContextualLpm && policy.hid_boost_mode == SHENG_CPUFREQ_HID_FULL)
+            ? SHENG_CPUFREQ_HID_GENTLE : policy.hid_boost_mode;
+        if (&sheng_sched_low_power) {
+            const uint32_t schedLpm = (policy.sched_low_power || clpcContextualLpm ||
+                                       (cpuBudgetMw > 0u && cpuBudgetMw < 4500u)) ? 1u : 0u;
+            __atomic_store_n(&sheng_sched_low_power, schedLpm, __ATOMIC_RELEASE);
+        }
+        const uint32_t nowHid = readHidActivity();
         if (nowHid != hidCount) {
             hidCount = nowHid;
-            const uint64_t hidSpan = policy.hid_boost_mode == SHENG_CPUFREQ_HID_FULL ? boostAbs : gentleBoostAbs;
-            if (policy.hid_boost_mode != SHENG_CPUFREQ_HID_NONE && hidSpan) {
+            __atomic_store_n(&gGovLastHidWake, nowHid, __ATOMIC_RELEASE);
+            const uint64_t hidSpan = effHidBoostMode == SHENG_CPUFREQ_HID_FULL ? boostAbs : gentleBoostAbs;
+            if (effHidBoostMode != SHENG_CPUFREQ_HID_NONE && hidSpan) {
                 if (t >= boostEnd) native_cpufreq_boosts = native_cpufreq_boosts + 1;
                 boostEnd = t + hidSpan;
             }
@@ -1112,7 +1157,7 @@ void governorThread(void *, wait_result_t) {
             }
         }
         const bool framing = policy.allow_framing != 0 && t < frameEnd;
-        const bool boost = policy.hid_boost_mode != SHENG_CPUFREQ_HID_NONE && t < boostEnd;
+        const bool boost = effHidBoostMode != SHENG_CPUFREQ_HID_NONE && t < boostEnd;
         uint64_t busy[3] = {};   // per mille of the busiest CPU
         uint32_t cpuBusy[kCpus] = {};
         uint32_t maxBusyPm = 0;
@@ -1239,8 +1284,9 @@ void governorThread(void *, wait_result_t) {
         __atomic_store_n(&gBrightQuietActive, brightQuiet ? 1u : 0u, __ATOMIC_RELEASE);
         const uint32_t effEFloorKHz = sheng_cpufreq_effective_e_floor_khz_ex(
             gEFloorKHz, panelOff, gPanelOffSave ? 1u : 0u, brightSave, brightQuiet ? 1 : 0);
-        FuxiClpcWindowHint clpcHint = {};
-        if (&fuxi_clpc_consume_window) fuxi_clpc_consume_window(&clpcHint);
+        const bool clpcDps = (clpcHint.dps_active != 0u && !panelOff && effPressure == 0u &&
+                              powerMode != SHENG_PM_LOW_POWER);
+        bool anyClpcUrgentLift = false;
         for (unsigned d = 0; d < 3; ++d) {
             Window &w = gDomain[d];
             if (!w.va || !(rd32(w.va, kRegEnable) & 1)) {
@@ -1290,9 +1336,9 @@ void governorThread(void *, wait_result_t) {
             }
             if (d > 0) {
                 quietNs[d] = busy[d] < 100 ? quietNs[d] + ns : 0;
-                if (boost && policy.hid_boost_mode == SHENG_CPUFREQ_HID_FULL) {
+                if (boost && effHidBoostMode == SHENG_CPUFREQ_HID_FULL) {
                     want = effMax;
-                } else if (boost && policy.hid_boost_mode == SHENG_CPUFREQ_HID_GENTLE) {
+                } else if (boost && effHidBoostMode == SHENG_CPUFREQ_HID_GENTLE) {
                     while (want < effMax && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[effMax] * SHENG_CPUFREQ_LPM_HID_PCT) ++want;
                 } else if (sheng_cpufreq_use_p_quiet_floor(
                                policy.allow_quiet_floor, brightSave, heavyFraming ? 1 : 0, boost ? 1 : 0,
@@ -1306,22 +1352,42 @@ void governorThread(void *, wait_result_t) {
                 }
                 // Desktop HID burst: lift A510 (independent VDD_APC0 rail) floor to ~75% effMax (~1.5 GHz)
                 // so synchronous XPC daemons (cfprefsd/lsd/tccd/runningboardd) do not stall ExtensionKit/UI clicks.
-                // Suppressed during active GPU render (gaming), LPM, panel-off, or thermal pressure.
-                if (gD0HidBoost && boost && policy.hid_boost_mode == SHENG_CPUFREQ_HID_FULL &&
-                    !hasGpuRender && !panelOff && effPressure == 0u && powerMode == SHENG_PM_AUTO) {
+                // Suppressed during active GPU render (gaming), LPM, contextual LPM, tight power budget, panel-off, or thermal pressure.
+                if (gD0HidBoost && boost && effHidBoostMode == SHENG_CPUFREQ_HID_FULL &&
+                    !hasGpuRender && !panelOff && effPressure == 0u && powerMode == SHENG_PM_AUTO &&
+                    !clpcContextualLpm && (cpuBudgetMw == 0u || cpuBudgetMw >= 6000u)) {
                     while (want < effMax && (uint64_t)l.khz[want] * 100ull < (uint64_t)l.khz[effMax] * 75ull) ++want;
                 }
             }
-            const FuxiClpcDomainAdvice clpcAdv = fuxi_clpc_domain_advice(
+            FuxiClpcDomainAdvice clpcAdv = fuxi_clpc_domain_advice(
                 d, &clpcHint, boost ? 1 : 0, panelOff ? 1 : 0, activeGpuLoad ? 1 : 0);
+            if (!clpcHint.active && cpuBudgetMw > 0u) {
+                uint8_t budgetNoTurbo = 0u;
+                const uint8_t budgetPct = fuxi_clpc_power_budget_cpu_cap_pct(d, cpuBudgetMw, &budgetNoTurbo);
+                if (budgetPct < clpcAdv.max_pct) clpcAdv.max_pct = budgetPct;
+                if (budgetNoTurbo) clpcAdv.block_turbo = 1u;
+            }
+            if (clpcDps && d > 0u && clpcHint.dom_tier[d] >= FUXI_CLPC_TIER_NORMAL) {
+                const uint8_t dpsMinPct = clpcHint.game_mode ? 65u : 55u;
+                if (clpcAdv.min_pct < dpsMinPct) clpcAdv.min_pct = dpsMinPct;
+                if (clpcAdv.min_pct > clpcAdv.max_pct) clpcAdv.min_pct = clpcAdv.max_pct;
+            }
+            if (clpcAdv.urgent_lift != 0u) {
+                anyClpcUrgentLift = true;
+                if (busy[d] >= 600 && clpcAdv.max_pct == 100u && want < effMax) want = effMax;
+            }
             if (clpcAdv.min_pct > 0u) {
                 while (want < effMax && (uint64_t)l.khz[want] * 100ull < (uint64_t)l.khz[effMax] * clpcAdv.min_pct) ++want;
             }
+            bool clpcCapUrgent = false;
             if (clpcAdv.max_pct < 100u) {
                 const uint64_t clpcCapKHz = ((uint64_t)l.khz[nonTurboMax] * clpcAdv.max_pct) / 100ull;
                 const unsigned minSafe = sheng_cpufreq_min_safe_index(l.khz, l.count, d, effEFloorKHz);
                 if (want > nonTurboMax) want = nonTurboMax;
                 while (want > minSafe && l.khz[want] > clpcCapKHz) --want;
+                if ((cpuBudgetMw > 0u || clpcSustained || clpcContextualLpm) && curKHz > clpcCapKHz) {
+                    clpcCapUrgent = true;
+                }
             }
             if (want > effMax) want = effMax;
             // On SM8550 VDD_APC1 is shared by d1 (4xGold) and d2 (1xX3): voting d2 3187.2 MHz turbo
@@ -1418,7 +1484,7 @@ void governorThread(void *, wait_result_t) {
                 downNs[d] += ns;
                 const uint64_t downHoldNs = (!gThermalLegacy && heavyFraming && d == 2) ? 160000000ull : 64000000ull;
                 const bool forceDrop = (cur[d] == l.count && !boostAllowed) ||
-                                       thermalUrgent ||
+                                       thermalUrgent || clpcCapUrgent ||
                                        (cur[d] > effMax && !(cur[d] == l.count && boostAllowed));
                 if (forceDrop || downNs[d] >= downHoldNs) {
                     cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
@@ -1434,17 +1500,22 @@ void governorThread(void *, wait_result_t) {
             rec.busy_pm[d] = (uint16_t)busy[d];
         }
         if (gL3.va && gMode >= 3 && (rd32(gL3.va, kRegEnable) & 1)) {
+            uint8_t effL3Mode = policy.l3_mode;
+            if (clpcContextualLpm || (cpuBudgetMw > 0u && cpuBudgetMw < 4500u)) {
+                effL3Mode = sheng_cpufreq_u8_min(effL3Mode, SHENG_CPUFREQ_L3_ADAPTIVE);
+            }
             const int l3IdleSave = (gIdleL3Save && powerMode == SHENG_PM_AUTO) ? 1 : 0;
+            const int l3Boost = (boost || anyClpcUrgentLift) ? 1 : 0;
             const int l3IdleQuiet = sheng_cpufreq_l3_idle_step(
                 &l3IdleSt, ns, panelOff ? 1u : 0u, powerMode,
-                boost ? 1 : 0, heavyFraming ? 1 : 0, activeGpuLoad ? 1 : 0,
+                l3Boost, heavyFraming ? 1 : 0, activeGpuLoad ? 1 : 0,
                 gpuBusyPm, maxBusyPm, sumBusyPm);
             if (!l3Ready) {
                 buildL3Levels();
                 if (gL3Levels.count) {
                     l3Cur = sheng_cpufreq_l3_target_index_ex(
-                        gL3Levels.count, policy.l3_mode, maxBusyPm, heavyFraming ? 1 : 0,
-                        boost ? 1 : 0, gpuBusyPm, l3IdleSave, l3IdleQuiet);
+                        gL3Levels.count, effL3Mode, maxBusyPm, heavyFraming ? 1 : 0,
+                        l3Boost, gpuBusyPm, l3IdleSave, l3IdleQuiet);
                     setL3Level(l3Cur);
                     l3Ready = true;
                 } else if (gL3.voted < 0) {
@@ -1452,9 +1523,9 @@ void governorThread(void *, wait_result_t) {
                 }
             } else if (gL3Levels.count) {
                 unsigned wantL3 = sheng_cpufreq_l3_target_index_ex(
-                    gL3Levels.count, policy.l3_mode, maxBusyPm, heavyFraming ? 1 : 0,
-                    boost ? 1 : 0, gpuBusyPm, l3IdleSave, l3IdleQuiet);
-                unsigned maxL3 = sheng_cpufreq_l3_target_index(gL3Levels.count, policy.l3_mode, 1000u, 1);
+                    gL3Levels.count, effL3Mode, maxBusyPm, heavyFraming ? 1 : 0,
+                    l3Boost, gpuBusyPm, l3IdleSave, l3IdleQuiet);
+                unsigned maxL3 = sheng_cpufreq_l3_target_index(gL3Levels.count, effL3Mode, 1000u, 1);
                 const uint32_t gkL3Cap = sheng_game_knee_l3_cap_khz(pHotMc, gGameKneeEnabled ? 1 : 0, gameKneeActive ? 1 : 0);
                 if (gkL3Cap > 0u) {
                     unsigned gkL3Max = 0u;
@@ -1466,7 +1537,7 @@ void governorThread(void *, wait_result_t) {
                     l3Cur = wantL3; l3DownNs = 0; setL3Level(l3Cur);
                 } else if (wantL3 < l3Cur) {
                     l3DownNs += ns;
-                    if (policy.l3_mode == SHENG_CPUFREQ_L3_MIN || panelOff || l3Cur > maxL3 || l3DownNs >= 64000000ull) {
+                    if (effL3Mode == SHENG_CPUFREQ_L3_MIN || panelOff || l3Cur > maxL3 || l3DownNs >= 64000000ull) {
                         l3Cur = wantL3; l3DownNs = 0; setL3Level(l3Cur);
                     }
                 } else {
@@ -1533,16 +1604,23 @@ void governorThread(void *, wait_result_t) {
             fuxi_clpc_apply_sfi(effPressure, powerMode == SHENG_PM_LOW_POWER ? 1 : 0,
                                 panelOff ? 1 : 0, schedReady ? 1 : 0);
         }
-        active = heavyFraming || boost || (!panelOff && (busy[1] >= 350 || busy[2] >= 350));
+        active = heavyFraming || boost || anyClpcUrgentLift || (!panelOff && (busy[1] >= 350 || busy[2] >= 350));
+        __atomic_store_n(&gGovActive, active ? 1u : 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gGovBoostActive, boost ? 1u : 0u, __ATOMIC_RELEASE);
         if (gMemBcm.ready) {
             lockMemBcm();
             reclaimMemBcmInFlight();
             memTier = gMemBcm.tier;
-            const uint64_t memDownHoldNs = (!heavyFraming && !activeGpuLoad && brightSave)
-                ? 240000000ull : 960000000ull;
-            uint32_t wantTier = sheng_cpufreq_mem_tier(
-                panelOff ? 0 : 1, heavyFraming ? 1 : 0, boost ? 1 : 0,
-                (uint32_t)busy[0], (uint32_t)busy[1], (uint32_t)busy[2], sumBusyPm);
+            uint64_t memDownHoldNs = 240000000ull;
+            uint32_t wantTier = 0u;
+            if (panelOff) {
+                memBcmHiStreak = 0u;
+            } else {
+                wantTier = sheng_mem_bcm_want_tier_ex(
+                    &memBcmHiStreak, brightSave, heavyFraming ? 1 : 0, activeGpuLoad ? 1 : 0,
+                    busy[1], busy[2], sumBusyPm, &memDownHoldNs);
+                if (wantTier == 0u && (boost || busy[0] >= 500u)) wantTier = 1u;
+            }
             uint32_t maxMemTier = gMemBcmGameCapEnabled
                 ? sheng_mem_bcm_effective_max_tier(
                       &memBcmCapSt, !gThermalLegacy ? 1 : 0, renderFraming ? 1 : 0, gpuBusyPm,
@@ -1551,6 +1629,11 @@ void governorThread(void *, wait_result_t) {
                 : sheng_game_knee_mem_bcm_max_tier(
                       (!gThermalLegacy && gGameKneeEnabled) ? 1 : 0, gameKneeActive ? 1 : 0,
                       policy.mem_bcm_max_tier);
+            if (cpuBudgetMw > 0u && cpuBudgetMw < 3000u) {
+                maxMemTier = 0u;
+            } else if ((cpuBudgetMw > 0u && cpuBudgetMw < 6000u) || clpcSustained || clpcContextualLpm) {
+                if (maxMemTier > 1u) maxMemTier = 1u;
+            }
             // MiCode kalama-thermal.dtsi ddr0-config (90 C / 5 C hyst -> &ddr_cdev): cap DDR tier unconditionally.
             if (gMemThermalActive && maxMemTier > 1u) maxMemTier = 1u;
             gMemBcm.wantTier = wantTier;
@@ -1708,15 +1791,28 @@ extern "C" void sheng_cpufreq_poll(void) {
 extern "C" void fuxi_cpufreq_display_power(bool on) {
     __atomic_store_n(&gDisplayPowered, on, __ATOMIC_RELEASE);
     if (on) {
-        __atomic_fetch_add(&gGovWakeSeq, 1u, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&gGovWakeSeq, 1u, __ATOMIC_SEQ_CST);
         thread_wakeup((event_t)&gGovWakeSeq);
     }
 }
 
 extern "C" void fuxi_cpufreq_wake(void) {
-    if (!__atomic_load_n(&gGovWantInputWake, __ATOMIC_ACQUIRE)) return;
-    if (__atomic_exchange_n(&gGovWantInputWake, 0u, __ATOMIC_ACQ_REL)) {
-        __atomic_fetch_add(&gGovWakeSeq, 1u, __ATOMIC_RELEASE);
+    const bool isActive = __atomic_load_n(&gGovActive, __ATOMIC_ACQUIRE) != 0u;
+    const bool isBoosted = __atomic_load_n(&gGovBoostActive, __ATOMIC_ACQUIRE) != 0u;
+    const uint32_t nowHid = readHidActivity();
+    const uint32_t prevHid = __atomic_exchange_n(&gGovLastHidWake, nowHid, __ATOMIC_ACQ_REL);
+    const bool hidMoved = (nowHid != prevHid);
+    // Coalesce repeat 120-240 Hz HID touch bursts while already active+boosted; always honor
+    // non-HID wakes (CLPC render/audio WorkInterval deadline misses, power budgets, mode switches).
+    if (hidMoved && isActive && isBoosted) return;
+    if (isActive && gGovMinActiveWakeAbs) {
+        const uint64_t now = mach_absolute_time();
+        const uint64_t last = __atomic_load_n(&gGovLastWakeAbs, __ATOMIC_RELAXED);
+        if (last != 0ull && now >= last && (now - last) < gGovMinActiveWakeAbs) return;
+        __atomic_store_n(&gGovLastWakeAbs, now, __ATOMIC_RELAXED);
+    }
+    __atomic_fetch_add(&gGovWakeSeq, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gGovSleeping, __ATOMIC_ACQUIRE)) {
         thread_wakeup((event_t)&gGovWakeSeq);
     }
 }
@@ -1742,8 +1838,8 @@ extern "C" int sheng_cpufreq_bright_save_control(int set, int value) {
 }
 
 extern "C" void sheng_cpufreq_probe(void) {
-    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 1000, frameMs = 300, framePct = 60, primeFramePct = 100, hidBoost = 1;
-    unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;
+    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 180, frameMs = 300, framePct = 60, primeFramePct = 100, hidBoost = 1;
+    unsigned boostEn = 0, boostMaxC = FUXI_THERM_BOOST_MAX_MC / 1000, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));
     PE_parse_boot_argn("cpufreq-min", &minMHz, sizeof(minMHz));
@@ -1823,7 +1919,7 @@ extern "C" void sheng_cpufreq_probe(void) {
         gD1LmhCapKHz = d1LmhCapMHz * 1000u + 999u;
     }
     gMemThermalActive = 0;
-    boostResumeC = boostMaxC - (gThermalLegacy ? 7u : 3u);
+    boostResumeC = boostMaxC - (gThermalLegacy ? 7u : 5u);
     PE_parse_boot_argn("cpufreq-boost-resume-c", &boostResumeC, sizeof(boostResumeC));
     if (boostResumeC >= boostMaxC) boostResumeC = boostMaxC - 1;
     PE_parse_boot_argn("cpufreq-mem-bcm", &memBcmEn, sizeof(memBcmEn));

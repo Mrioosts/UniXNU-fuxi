@@ -10,6 +10,8 @@
 #include <mach/kmod.h>
 #include "AksDiagExport.h"
 #if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST) && __has_include("NativeKeyStoreIdentityFile.h")
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include "NativeKeyStoreIdentityFile.h"
 #define SHENG_HAVE_AKS_IDENTITY_FILE 1
 #endif
@@ -248,24 +250,77 @@ static void aks_publish(void) {
     for (; i < 47; ++i) boot_progress_ext[1][i] = ' ';
     boot_progress_ext[1][47] = 0;
 }
+#ifdef SHENG_HAVE_AKS_IDENTITY_FILE
+static IOLock *volatile gIdentityLock = nullptr;
+static IOLock *identity_lock_get(void) {
+    IOLock *lk = __atomic_load_n(&gIdentityLock, __ATOMIC_ACQUIRE);
+    if (!lk) {
+        IOLock *created = IOLockAlloc();
+        if (!created) return nullptr;
+        IOLock *expected = nullptr;
+        if (__atomic_compare_exchange_n(&gIdentityLock, &expected, created, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            lk = created;
+        } else {
+            IOLockFree(created);
+            lk = expected;
+        }
+    }
+    return lk;
+}
+#endif
 // The identity that keys software wrapping. Optional persistent /private/var/.unixnu-aks-identity-v1 safeguard
 // (aks-data-identity=1 load read-only, =2 load-or-create on the verified Data device); otherwise /chosen/unique-chip-id.
 size_t native_aks_device_id(uint8_t *out, size_t capacity) {
 #ifdef SHENG_HAVE_AKS_IDENTITY_FILE
     static uint8_t cachedFileId[unixnu::aks_identity::kIdentityBytes];
-    static bool cachedFileValid = false;
+    // 0 = uninitialized, 1 = loading/creating under gIdentityLock, 2 = loaded & immutable.
+    static volatile uint32_t cachedFileState = 0u;
     unsigned fileMode = 0;
     if (capacity >= unixnu::aks_identity::kIdentityBytes &&
         PE_parse_boot_argn("aks-data-identity", &fileMode, sizeof(fileMode)) && fileMode >= 1u) {
-        if (!cachedFileValid && &native_owner_data_device && &native_owner_data_stage && &native_owner_data_status &&
-            native_owner_data_stage >= 4 && native_owner_data_status == 0 && native_owner_data_device != NODEV) {
-            uint8_t loaded[unixnu::aks_identity::kIdentityBytes] = {};
-            if (unixnu::aks_identity::loadOrCreateDataIdentity(native_owner_data_device, loaded, fileMode >= 2u) == 0) {
-                memcpy(cachedFileId, loaded, sizeof(cachedFileId));
-                cachedFileValid = true;
+        if (__atomic_load_n(&cachedFileState, __ATOMIC_ACQUIRE) == 2u) {
+            memcpy(out, cachedFileId, sizeof(cachedFileId));
+            return sizeof(cachedFileId);
+        }
+        if (&native_owner_data_device && &native_owner_data_stage && &native_owner_data_status &&
+            __atomic_load_n(&native_owner_data_stage, __ATOMIC_ACQUIRE) >= 4 &&
+            __atomic_load_n(&native_owner_data_status, __ATOMIC_ACQUIRE) == 0) {
+            const dev_t dataDev = __atomic_load_n(&native_owner_data_device, __ATOMIC_ACQUIRE);
+            if (dataDev != NODEV) {
+                if (IOLock *lk = identity_lock_get()) {
+                    IOLockLock(lk);
+                    if (__atomic_load_n(&cachedFileState, __ATOMIC_ACQUIRE) != 2u) {
+                        __atomic_store_n(&cachedFileState, 1u, __ATOMIC_RELEASE);
+                        uint8_t loaded[unixnu::aks_identity::kIdentityBytes] = {};
+                        if (unixnu::aks_identity::loadOrCreateDataIdentity(dataDev, loaded, fileMode >= 2u) == 0) {
+                            memcpy(cachedFileId, loaded, sizeof(cachedFileId));
+                            __atomic_store_n(&cachedFileState, 2u, __ATOMIC_RELEASE);
+                        } else {
+                            __atomic_store_n(&cachedFileState, 0u, __ATOMIC_RELEASE);
+                        }
+                        volatile uint8_t *wipe = loaded;
+                        for (size_t i = 0; i < sizeof(loaded); ++i) wipe[i] = 0;
+                    }
+                    IOLockUnlock(lk);
+                } else {
+                    uint32_t expected = 0u;
+                    if (__atomic_compare_exchange_n(&cachedFileState, &expected, 1u, false,
+                                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                        uint8_t loaded[unixnu::aks_identity::kIdentityBytes] = {};
+                        if (unixnu::aks_identity::loadOrCreateDataIdentity(dataDev, loaded, fileMode >= 2u) == 0) {
+                            memcpy(cachedFileId, loaded, sizeof(cachedFileId));
+                            __atomic_store_n(&cachedFileState, 2u, __ATOMIC_RELEASE);
+                        } else {
+                            __atomic_store_n(&cachedFileState, 0u, __ATOMIC_RELEASE);
+                        }
+                        volatile uint8_t *wipe = loaded;
+                        for (size_t i = 0; i < sizeof(loaded); ++i) wipe[i] = 0;
+                    }
+                }
             }
         }
-        if (cachedFileValid) {
+        if (__atomic_load_n(&cachedFileState, __ATOMIC_ACQUIRE) == 2u) {
             memcpy(out, cachedFileId, sizeof(cachedFileId));
             return sizeof(cachedFileId);
         }

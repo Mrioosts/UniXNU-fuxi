@@ -3,7 +3,6 @@ fuxi-platform-sleep.patch
 fuxi-psci-idle.patch
 fuxi-source-storage.patch
 fuxi-ios27-bringup.patch
-fuxi-dyld-pager-source-release.patch
 fuxi-watchdog-policy.patch
 fuxi-adreno-sandbox.patch
 fuxi-cpu-idle.patch

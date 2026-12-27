@@ -56,6 +56,7 @@ extern volatile uint32_t native_gpu_irq_masked __attribute__((weak_import));
 extern volatile uint32_t armcpu_irq_drain_most __attribute__((weak_import));
 extern volatile uint64_t armcpu_spi_storm_count __attribute__((weak_import));
 extern volatile uint32_t armcpu_spi_storm_id __attribute__((weak_import));
+extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 
 /* Panic text + 24-frame LR trace populated by UniXNU xnu-panic-screen.c (-DPANIC_TEXT). */
 char boot_progress_panic_text[2048];
@@ -66,7 +67,9 @@ enum {
     kLogMsgBlocks = 255u,       /* 1,044,480 B msgbuf window */
     kLogEarlyFirst = 256u,      /* immutable early-boot snapshot (+1 MiB) */
     kLogChunkBlocks = 16u,      /* 64 KiB streaming buffer */
-    kLogPeriodMs = 2000u,
+    kLogPanicChunkBlocks = 4u,  /* 16 KiB isolated panic streaming buffer */
+    kLogRetryMs = 2000u,
+    kLogPeriodMs = 15000u,
     kLogVersion = 2u,
 };
 
@@ -117,19 +120,24 @@ static uint64_t gFirstLba;
 static uint64_t gWindowBlocks;
 static int gOpen;
 static int gThreadStarted;
-static int32_t gLastBufx = -1;
-static int32_t gLastSize = -1;
+static int32_t gFlushedBufx = -1;
+static int32_t gFlushedSize = -1;
 static uint32_t gWraps;
 static int gEarlySaved;
 static uint32_t gEarlyBytes;
 static uint32_t gEarlyBufx;
 static uint32_t gEarlyWraps;
+static int gPanicTextFlushed;
 
 static uint8_t *gHdr;
 static uint8_t *gChunk;
 static IOLock *gLogLock;
 static uint32_t gChunkBytes;
 static volatile int gPanicked;
+
+/* Dedicated static buffers for panic context: never shared with the periodic worker. */
+static uint8_t gPanicHdr[kLogBlock] __attribute__((aligned(4096)));
+static uint8_t gPanicChunk[kLogPanicChunkBlocks * kLogBlock] __attribute__((aligned(4096)));
 
 static int gResetArmed;
 static int gResetWritable;
@@ -174,6 +182,11 @@ static void fuxi_boot_reset_arm(void) {
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, fuxi_boot_reset_arm);
 
+static int boot_log_is_enabled(void) {
+    uint32_t enabled = 0;
+    return PE_parse_boot_argn("log", &enabled, sizeof(enabled)) && enabled == 1u;
+}
+
 static int boot_log_ensure_buffers(void) {
     IOLock *lk = __atomic_load_n(&gLogLock, __ATOMIC_ACQUIRE);
     if (!lk) {
@@ -193,9 +206,14 @@ static int boot_log_ensure_buffers(void) {
     }
     IOLockLock(lk);
     if (!gHdr) gHdr = (uint8_t *)IOMallocAligned(kLogBlock, kLogBlock);
-    if (!gChunk) {
+    if (gHdr && !gChunk) {
         gChunkBytes = kLogChunkBlocks * kLogBlock;
         gChunk = (uint8_t *)IOMallocAligned(gChunkBytes, kLogBlock);
+        if (!gChunk) {
+            IOFreeAligned(gHdr, kLogBlock);
+            gHdr = NULL;
+            gChunkBytes = 0u;
+        }
     }
     const int ok = (gHdr != NULL && gChunk != NULL);
     if (!ok) {
@@ -207,9 +225,8 @@ static int boot_log_ensure_buffers(void) {
 }
 
 static int boot_log_try_open(void) {
-    if (gOpen) return 1;
-    uint32_t enabled = 0;
-    if (!PE_parse_boot_argn("log", &enabled, sizeof(enabled)) || enabled != 1u) {
+    if (__atomic_load_n(&gOpen, __ATOMIC_ACQUIRE)) return 1;
+    if (!boot_log_is_enabled()) {
         boot_log_state = 2u;
         boot_log_open_refusal = "off";
         return 0;
@@ -232,13 +249,14 @@ static int boot_log_try_open(void) {
     }
     gFirstLba = first;
     gWindowBlocks = blocks;
-    gOpen = 1;
+    __atomic_store_n(&gOpen, 1, __ATOMIC_RELEASE);
     boot_log_state = 1u;
     boot_log_open_refusal = "";
     return 1;
 }
 
-static uint32_t boot_log_write_msgbuf_at(uint32_t base_rel, int32_t size, int32_t bufx) {
+static uint32_t boot_log_write_msgbuf_at(uint32_t base_rel, int32_t size, int32_t bufx,
+                                         uint8_t *chunk_buf, uint32_t chunk_cap) {
     const uint32_t max_bytes = kLogMsgBlocks * kLogBlock;
     const uint32_t total = ((uint32_t)size < max_bytes) ? (uint32_t)size : max_bytes;
     const char *ring = msgbufp->msg_bufc;
@@ -252,18 +270,20 @@ static uint32_t boot_log_write_msgbuf_at(uint32_t base_rel, int32_t size, int32_
     uint32_t rel = base_rel;
     while (written < total) {
         const uint32_t remain = total - written;
-        const uint32_t chunk_bytes = remain < gChunkBytes ? remain : gChunkBytes;
+        const uint32_t chunk_bytes = remain < chunk_cap ? remain : chunk_cap;
         const uint32_t chunk_blocks = (chunk_bytes + kLogBlock - 1u) / kLogBlock;
         const uint32_t padded = chunk_blocks * kLogBlock;
         for (uint32_t i = 0; i < chunk_bytes; ++i) {
-            gChunk[i] = (uint8_t)ring[(start + written + i) % (uint32_t)size];
+            chunk_buf[i] = (uint8_t)ring[(start + written + i) % (uint32_t)size];
         }
         if (padded > chunk_bytes) {
-            memset(gChunk + chunk_bytes, 0, padded - chunk_bytes);
+            memset(chunk_buf + chunk_bytes, 0, padded - chunk_bytes);
         }
-        if (!native_ufs_log_write(rel, chunk_blocks, gChunk)) {
+        if (!native_ufs_log_write(rel, chunk_blocks, chunk_buf)) {
             boot_log_errors++;
-            printf("[fuxi-boot-log] write failed rel=%u blocks=%u errs=%u\n", rel, chunk_blocks, boot_log_errors);
+            if (!__atomic_load_n(&gPanicked, __ATOMIC_ACQUIRE)) {
+                printf("[fuxi-boot-log] write failed rel=%u blocks=%u errs=%u\n", rel, chunk_blocks, boot_log_errors);
+            }
             break;
         }
         written += chunk_bytes;
@@ -272,53 +292,10 @@ static uint32_t boot_log_write_msgbuf_at(uint32_t base_rel, int32_t size, int32_
     return written;
 }
 
-static uint32_t boot_log_write_msgbuf(int32_t *out_size, int32_t *out_bufx) {
-    struct boot_log_msgbuf *m = msgbufp;
-    if (!m || !m->msg_bufc || m->msg_size <= 0) {
-        *out_size = 0;
-        *out_bufx = 0;
-        return 0u;
-    }
-    const int32_t size = m->msg_size;
-    int32_t bufx = m->msg_bufx;
-    if (bufx < 0 || bufx >= size) bufx = 0;
-    if (gLastBufx >= 0 && bufx < gLastBufx) gWraps++;
-    *out_size = size;
-    *out_bufx = bufx;
-
-    const uint32_t max_bytes = kLogMsgBlocks * kLogBlock;
-    const uint32_t total = ((uint32_t)size < max_bytes) ? (uint32_t)size : max_bytes;
-    /* Only re-write msgbuf blocks when new bytes arrived (still always write header). */
-    if (bufx == gLastBufx && size == gLastSize) return total;
-
-    /* Keep updating early snapshot at rel=256 until msgbuf nears wrap (>= 96 KiB) or wraps once. */
-    if (!gEarlySaved && gWindowBlocks >= (uint64_t)(kLogEarlyFirst + kLogMsgBlocks)) {
-        gEarlyBytes = boot_log_write_msgbuf_at(kLogEarlyFirst, size, bufx);
-        gEarlyBufx = (uint32_t)bufx;
-        gEarlyWraps = gWraps;
-        if (gWraps > 0u || (uint32_t)bufx >= 96u * 1024u) {
-            gEarlySaved = 1;
-        }
-    }
-
-    const uint32_t written = boot_log_write_msgbuf_at(kLogMsgFirst, size, bufx);
-    gLastBufx = bufx;
-    gLastSize = size;
-    return written;
-}
-
-static void boot_log_flush_round(void) {
-    if (!boot_log_ensure_buffers()) return;
-    IOLockLock(gLogLock);
-    if (!boot_log_try_open()) {
-        IOLockUnlock(gLogLock);
-        return;
-    }
-    int32_t msg_size = 0, msg_bufx = 0;
-    const uint32_t msg_bytes = boot_log_write_msgbuf(&msg_size, &msg_bufx);
-
-    memset(gHdr, 0, kLogBlock);
-    struct fuxi_ufs_log_hdr *h = (struct fuxi_ufs_log_hdr *)gHdr;
+static void boot_log_fill_header(uint8_t *hdr_buf, uint32_t msg_bytes, int32_t msg_size,
+                                 int32_t msg_bufx, uint32_t wraps) {
+    memset(hdr_buf, 0, kLogBlock);
+    struct fuxi_ufs_log_hdr *h = (struct fuxi_ufs_log_hdr *)hdr_buf;
     memcpy(h->magic, "FXUFSLOG", 8);
     h->version = kLogVersion;
     h->rounds = boot_log_rounds + 1u;
@@ -329,7 +306,7 @@ static void boot_log_flush_round(void) {
     h->ubwc_mode = &native_dpu9_ubwc_mode ? (uint32_t)native_dpu9_ubwc_mode : 0u;
     h->msg_size = (uint32_t)msg_size;
     h->msg_bufx = (uint32_t)msg_bufx;
-    h->msg_wraps = gWraps;
+    h->msg_wraps = wraps;
     if (&native_dpu9_stats) {
         for (unsigned i = 0; i < 8u; ++i) h->dpu9_stats[i] = native_dpu9_stats[i];
     }
@@ -393,8 +370,81 @@ static void boot_log_flush_round(void) {
         h->backlight_diag[3] = native_backlight_stats[8];
         h->backlight_diag[4] = native_backlight_stats[9];
     }
+}
+
+static void boot_log_flush_round(int force) {
+    /* Check boot-arg and symbol availability before allocating IOLock or the 68 KiB buffers. */
+    if (!__atomic_load_n(&gOpen, __ATOMIC_ACQUIRE)) {
+        if (!boot_log_is_enabled()) {
+            boot_log_state = 2u;
+            boot_log_open_refusal = "off";
+            return;
+        }
+        if (!&native_ufs_log_open || !&native_ufs_log_write || !&native_ufs_log_sync) {
+            boot_log_state = 3u;
+            boot_log_open_refusal = "no native_ufs_log symbols";
+            return;
+        }
+    }
+    if (!force && &sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    if (!boot_log_ensure_buffers()) return;
+    IOLockLock(gLogLock);
+    if (!boot_log_try_open()) {
+        IOLockUnlock(gLogLock);
+        return;
+    }
+
+    struct boot_log_msgbuf *m = msgbufp;
+    int32_t msg_size = 0, msg_bufx = 0;
+    if (m && m->msg_bufc && m->msg_size > 0) {
+        msg_size = m->msg_size;
+        msg_bufx = m->msg_bufx;
+        if (msg_bufx < 0 || msg_bufx >= msg_size) msg_bufx = 0;
+    }
+
+    const int msg_dirty = (msg_size > 0) && (msg_bufx != gFlushedBufx || msg_size != gFlushedSize);
+    const int panic_dirty = (boot_progress_panic_text[0] != '\0' && !gPanicTextFlushed);
+    const int dirty = (boot_log_rounds == 0u) || msg_dirty || panic_dirty;
+    /* Never wake UFS out of AH8 idle to rewrite LBA 0 when nothing new was logged. */
+    if (!force && !dirty) {
+        IOLockUnlock(gLogLock);
+        return;
+    }
+
+    const uint32_t max_bytes = kLogMsgBlocks * kLogBlock;
+    const uint32_t total = (msg_size > 0)
+        ? (((uint32_t)msg_size < max_bytes) ? (uint32_t)msg_size : max_bytes)
+        : 0u;
+    uint32_t wraps = gWraps;
+    uint32_t msg_bytes = total;
+    int data_ok = 1;
+
+    if (msg_dirty) {
+        if (gFlushedBufx >= 0 && msg_bufx < gFlushedBufx) wraps++;
+        /* Keep updating early snapshot at rel=256 until msgbuf nears wrap (>= 96 KiB) or wraps once. */
+        if (!gEarlySaved && gWindowBlocks >= (uint64_t)(kLogEarlyFirst + kLogMsgBlocks)) {
+            gEarlyBytes = boot_log_write_msgbuf_at(kLogEarlyFirst, msg_size, msg_bufx, gChunk, gChunkBytes);
+            gEarlyBufx = (uint32_t)msg_bufx;
+            gEarlyWraps = wraps;
+            if (wraps > 0u || (uint32_t)msg_bufx >= 96u * 1024u) {
+                gEarlySaved = 1;
+            }
+        }
+        msg_bytes = boot_log_write_msgbuf_at(kLogMsgFirst, msg_size, msg_bufx, gChunk, gChunkBytes);
+        data_ok = (msg_bytes == total);
+    }
+
+    boot_log_fill_header(gHdr, msg_bytes, msg_size, msg_bufx, wraps);
 
     if (native_ufs_log_write(0u, 1u, gHdr) && native_ufs_log_sync()) {
+        if (msg_dirty && data_ok) {
+            gWraps = wraps;
+            gFlushedBufx = msg_bufx;
+            gFlushedSize = msg_size;
+        }
+        if (boot_progress_panic_text[0] != '\0') gPanicTextFlushed = 1;
         boot_log_rounds++;
         if (boot_log_rounds == 1u || boot_log_rounds == 3u) {
             printf("[fuxi-boot-log] round=%u lba=%llu msg_bufx=%u errs=%u\n",
@@ -426,7 +476,7 @@ static void fuxi_boot_log_thread(void *arg, wait_result_t wr) {
             panicLogged = 1;
             printf("[fuxi-panic] %.2047s\n", boot_progress_panic_text);
         }
-        boot_log_flush_round();
+        boot_log_flush_round(0);
         if (boot_log_state == 2u) return;
         if (!resetLogged && boot_log_rounds >= 1u && gResetProbeText[0]) {
             resetLogged = 1;
@@ -439,7 +489,7 @@ static void fuxi_boot_log_thread(void *arg, wait_result_t wr) {
             if (now >= gAutoresetSec && gAutoresetClean && !cleanTried) {
                 cleanTried = 1;
                 printf("[fuxi-reset] autoreset orderly reboot at %us (target=%us)\n", now, gAutoresetSec);
-                boot_log_flush_round();
+                boot_log_flush_round(1);
                 thread_t rthr = THREAD_NULL;
                 if (kernel_thread_start(fuxi_clean_reboot_thread, NULL, &rthr) == KERN_SUCCESS && rthr) {
                     thread_deallocate(rthr);
@@ -448,18 +498,19 @@ static void fuxi_boot_log_thread(void *arg, wait_result_t wr) {
             if (now >= gAutoresetSec + (gAutoresetClean ? 35u : 0u) && !hardTried) {
                 hardTried = 1;
                 printf("[fuxi-reset] autoreset direct bootloader reset at %us\n", now);
-                boot_log_flush_round();
+                boot_log_flush_round(1);
                 if (&boot_reset_bootloader) {
                     char rbuf[96];
                     int rc = boot_reset_bootloader(rbuf, sizeof(rbuf));
                     printf("[fuxi-reset] %s (rc=%d)\n", rbuf, rc);
-                    boot_log_flush_round();
+                    boot_log_flush_round(1);
                 }
             }
         }
-        for (unsigned tick = 0; tick < 10u; ++tick) {
-            IOSleep(kLogPeriodMs / 10u);
-            if (!panicLogged && boot_progress_panic_text[0]) break;
+        if (gAutoresetSec > 0u || !__atomic_load_n(&gOpen, __ATOMIC_ACQUIRE)) {
+            IOSleep(kLogRetryMs);
+        } else {
+            IOSleep(kLogPeriodMs);
         }
     }
 }
@@ -487,26 +538,27 @@ void boot_log_startup_result(const char *stage, int result) {
 
 void boot_log_flush_now(void) {
     if (__atomic_load_n(&gPanicked, __ATOMIC_ACQUIRE) || ml_at_interrupt_context()) return;
-    boot_log_flush_round();
+    boot_log_flush_round(1);
 }
 
 void boot_log_panic_flush(void) {
     if (&boot_reset_watchdog_stop) boot_reset_watchdog_stop();
     if (__atomic_exchange_n(&gPanicked, 1, __ATOMIC_ACQ_REL)) return;
-    if (gOpen && gHdr && gChunk && &native_ufs_log_panic && native_ufs_log_panic()) {
+    if (__atomic_load_n(&gOpen, __ATOMIC_ACQUIRE) && &native_ufs_log_panic && native_ufs_log_panic()) {
+        struct boot_log_msgbuf *m = msgbufp;
         int32_t msg_size = 0, msg_bufx = 0;
-        const uint32_t msg_bytes = boot_log_write_msgbuf(&msg_size, &msg_bufx);
-        struct fuxi_ufs_log_hdr *h = (struct fuxi_ufs_log_hdr *)gHdr;
-        h->rounds = boot_log_rounds + 1u;
-        h->msg_bytes = msg_bytes;
-        h->msg_size = (uint32_t)msg_size;
-        h->msg_bufx = (uint32_t)msg_bufx;
-        h->msg_wraps = gWraps;
-        if (boot_progress_panic_text[0]) {
-            memcpy(h->panic_text, boot_progress_panic_text, sizeof(h->panic_text));
-            h->panic_text[sizeof(h->panic_text) - 1u] = '\0';
+        uint32_t msg_bytes = 0u;
+        uint32_t wraps = gWraps;
+        if (m && m->msg_bufc && m->msg_size > 0) {
+            msg_size = m->msg_size;
+            msg_bufx = m->msg_bufx;
+            if (msg_bufx < 0 || msg_bufx >= msg_size) msg_bufx = 0;
+            if (gFlushedBufx >= 0 && msg_bufx < gFlushedBufx) wraps++;
+            msg_bytes = boot_log_write_msgbuf_at(kLogMsgFirst, msg_size, msg_bufx,
+                                                 gPanicChunk, (uint32_t)sizeof(gPanicChunk));
         }
-        (void)native_ufs_log_write(0u, 1u, gHdr);
+        boot_log_fill_header(gPanicHdr, msg_bytes, msg_size, msg_bufx, wraps);
+        (void)native_ufs_log_write(0u, 1u, gPanicHdr);
         (void)native_ufs_log_sync();
     }
     if (gAutoresetSec > 0u && gResetWritable &&

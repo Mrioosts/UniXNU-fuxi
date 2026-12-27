@@ -71,8 +71,11 @@ int sheng_charge_auth_in_mipps_exchange(uint32_t state) {
            state == ChargeVdmWrite || state == ChargeVdmState ||
            state == ChargeVdmDigest || state == ChargeAdapterId ||
            state == ChargeCompensation || state == ChargeVerified ||
-           state == ChargeReverse || state == ChargePdMark ||
-           state == ChargeVerifyEnd;
+           state == ChargePdMark || state == ChargeVerifyEnd;
+}
+int sheng_charge_auth_holding_dfp(const ShengChargeAuth *a) {
+    if (!a || !a->online || !a->dfp_requested_this_attach || a->host_ready == -16) return 0;
+    return 1;
 }
 
 static uint32_t get32(const uint8_t *p) {return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;}
@@ -113,20 +116,34 @@ static void diagnostics(ShengChargeAuth *a, int result) {
     memset(a->challenge, 0, sizeof a->challenge);
     memset(a->expected, 0, sizeof a->expected);
 }
+static void prepare_mipps_retry(ShengChargeAuth *a, uint64_t now) {
+    a->retries++;
+    a->tries = 0;
+    a->id_tries = 0;
+    a->result = 0;
+    a->host_role_tried = 0;
+    a->retry_pending = 0;
+    a->diagnostic_valid &= ~((1u << ChargePdo2) | (1u << ChargeAdapterSvid));
+    a->state = ChargeAdapterCheck;
+    a->due_ms = now + MippsRetryMs;
+    memset(a->challenge, 0, sizeof a->challenge);
+    memset(a->expected, 0, sizeof a->expected);
+}
 static void retry_mipps_or_diag(ShengChargeAuth *a, int result, uint64_t now) {
     a->mipps_attempts++;
     if (a->mipps_attempts < MippsMaxAttempts) {
-        a->retries++;
-        a->tries = 0;
-        a->id_tries = 0;
-        a->result = 0;
-        a->diagnostic_valid &= ~((1u << ChargePdo2) | (1u << ChargeAdapterSvid));
-        a->state = ChargeAdapterCheck;
-        a->due_ms = now + MippsRetryMs;
-        memset(a->challenge, 0, sizeof a->challenge);
-        memset(a->expected, 0, sizeof a->expected);
+        if (a->verify_active) {
+            a->verify_active = 0;
+            a->retry_pending = 1;
+            a->result = 0;
+            a->state = ChargeVerifyEnd;
+            a->due_ms = now;
+            return;
+        }
+        prepare_mipps_retry(a, now);
         return;
     }
+    a->retry_pending = 0;
     diagnostics(a, result);
 }
 static void gauge_done(ShengChargeAuth *a, uint64_t now) {
@@ -157,14 +174,17 @@ static void failure(ShengChargeAuth *a, int result, uint64_t now) {
         a->vdm_command = 1; a->state = ChargeVdmWrite; a->due_ms = now; return;
     }
     if (a->state == ChargeVerifyEnd) {
-        a->verify_active = 0; diagnostics(a, a->result); return;
+        a->verify_active = 0;
+        if (a->retry_pending) {
+            prepare_mipps_retry(a, now);
+        } else {
+            diagnostics(a, a->result);
+        }
+        return;
     }
     if (a->state == ChargeCompensation) {
         /* Non-fatal if an adapter does not support REMOVE_COMPENSATION (VDM7): still send VERIFIED (VDM6). */
         a->state = ChargeVerified; a->due_ms = now + 100; return;
-    }
-    if (a->state == ChargeReverse || (a->state == ChargeVdmState && a->vdm_command == 8)) {
-        a->state = ChargeVerified; a->due_ms = now; return;
     }
     if (a->state == ChargeVdmWrite || a->state == ChargeVdmState ||
         a->state == ChargeVdmDigest || a->state == ChargeAdapterId) {
@@ -174,8 +194,7 @@ static void failure(ShengChargeAuth *a, int result, uint64_t now) {
     diagnostics(a, result);
 }
 static void vdm_next(ShengChargeAuth *a, uint64_t now) {
-    if (a->vdm_command == 8) {a->state = ChargeCompensation; a->due_ms = now;}
-    else if (a->vdm_command < 5) {
+    if (a->vdm_command < 5) {
         a->vdm_command++;
         a->state = ChargeVdmWrite;
         a->due_ms = now + (a->vdm_command == 5 ? VdmReadDigestDelayMs : 5);
@@ -292,8 +311,6 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
         return scalar(a, out, Get, 0x16, 0);
     case ChargeVerified:
         return scalar(a, out, Set, 0x12, a->adapter_verified);
-    case ChargeReverse:
-        request(a, out, Set, 0x14, 32); vdm_words(out + 16, a->expected + 16); return 32;
     case ChargeCompensation:
         return scalar(a, out, Set, 0x13, a->adapter_verified);
     case ChargePdMark:
@@ -322,7 +339,7 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
     if (result) {
         if (a->state == ChargeDiagnostics) {
             a->diagnostic_valid &= ~(1u << a->diagnostic_cursor); a->diagnostic_cursor++; a->errors++;
-        } else if (a->state == ChargeVdmState && a->vdm_command != 8 && now < a->deadline_ms) {
+        } else if (a->state == ChargeVdmState && now < a->deadline_ms) {
             a->errors++; a->due_ms = now + VdmPollIntervalMs;
         } else failure(a, result, now);
         return 1;
@@ -388,6 +405,7 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
                                     ? (uint32_t)a->diagnostic[ChargePdo2] : 0u;
                 if (a->tries == 3 && !a->host_role_tried && sheng_charge_pdo2_allows_host_role(pdo2)) {
                     a->host_role_tried = 1;
+                    a->dfp_requested_this_attach = 1;
                     a->state = ChargeHostRole; a->host_ready = 0; a->deadline_ms = now + HostRoleTimeoutMs;
                     break;
                 }
@@ -405,6 +423,7 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
                                     ? (uint32_t)a->diagnostic[ChargePdo2] : 0u;
                 if (!a->host_role_tried && sheng_charge_pdo2_allows_host_role(pdo2)) {
                     a->host_role_tried = 1;
+                    a->dfp_requested_this_attach = 1;
                     a->state = ChargeHostRole; a->host_ready = 0; a->deadline_ms = now + HostRoleTimeoutMs;
                 } else {
                     a->verify_active = 1;
@@ -419,7 +438,11 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
         break;
     }
     case ChargeVerifyEnd:
-        diagnostics(a, a->result);
+        if (a->retry_pending) {
+            prepare_mipps_retry(a, now);
+        } else {
+            diagnostics(a, a->result);
+        }
         break;
     case ChargeVdmWrite:
         a->state = ChargeVdmState; a->deadline_ms = now + VdmStateTimeoutMs;
@@ -465,9 +488,6 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
         break;
     case ChargeVerified:
         a->state = ChargePdMark; a->due_ms = now + 20;
-        break;
-    case ChargeReverse:
-        a->vdm_command = 8; a->state = ChargeVdmState; a->deadline_ms = now + VdmStateTimeoutMs; a->due_ms = now;
         break;
     case ChargePdMark:
         if (!a->adapter_verified && a->mipps_attempts + 1 < MippsMaxAttempts) {

@@ -81,6 +81,7 @@ static void test_ebusy_abort(const ShengChargeCrypto *crypto, uint32_t pdo2) {
     }
     assert(entered_host_role == 1);
     assert(a.state == ChargeFailed && a.result == -16);
+    assert(sheng_charge_auth_holding_dfp(&a) == 0);
 }
 
 int main(void) {
@@ -131,6 +132,7 @@ int main(void) {
         }
         assert(a.state == ChargeDone);
         assert(a.host_role_tried == 0);
+        assert(sheng_charge_auth_holding_dfp(&a) == 0);
         assert(saw_pps_ptf_0xde == 1);
     }
 
@@ -211,6 +213,10 @@ int main(void) {
         assert(post_hmac_n == 4 && post_hmac_ops[0] == 0x13u && post_hmac_ops[1] == 0x12u &&
                post_hmac_ops[2] == 0x18u && post_hmac_ops[3] == 0x0cu);
         assert(a.state == ChargeDone && a.adapter_verified == 1 && a.result == 0);
+        assert(sheng_charge_auth_holding_dfp(&a) == 1);
+        /* Unplugging clears DFP holding immediately */
+        sheng_charge_auth_observe(&a, 0, 0, now + 100);
+        assert(sheng_charge_auth_holding_dfp(&a) == 0);
     }
 
     /* 2b. Xiaomi 67W 5-pin USB-A-to-C charger (id=0xd561, PDO2=0x2d12c, SVID=0x2717 returned immediately):
@@ -272,6 +278,10 @@ int main(void) {
         assert(post_hmac_n == 4 && post_hmac_ops[0] == 0x13u && post_hmac_ops[1] == 0x12u &&
                post_hmac_ops[2] == 0x18u && post_hmac_ops[3] == 0x0cu);
         assert(a.state == ChargeDone && a.adapter_verified == 1 && a.result == 0);
+        assert(sheng_charge_auth_holding_dfp(&a) == 1);
+        /* Unplugging clears DFP holding immediately */
+        sheng_charge_auth_observe(&a, 0, 0, now + 100);
+        assert(sheng_charge_auth_holding_dfp(&a) == 0);
     }
 
     /* 2c. sheng_charge_auth_in_mipps_exchange() state classification checks */
@@ -291,6 +301,82 @@ int main(void) {
     test_ebusy_abort(&crypto, 0x0002D12Cu);
     test_ebusy_abort(&crypto, 0xC901903Cu);
 
-    printf("PASS: charge_auth_host (single-cell FG1, Fixed-9V+PPS HostRole, 5V/USB-comm guard, -EBUSY abort, 0xde PTF)\n");
+    /* 4. MiPPS retry after VDM error while verify_active == 1:
+     *    Must send VerifyProcess=0 (ChargeVerifyEnd) BEFORE retrying ChargeAdapterCheck,
+     *    reset host_role_tried=0 so retry #2 re-checks ChargeHostRole, keep holding_dfp()==1
+     *    across the retry gap, and complete full MiPPS verification cleanly on attempt #2. */
+    {
+        ShengChargeAuth a;
+        sheng_charge_auth_init(&a, &crypto);
+        uint64_t now = 1000;
+        sheng_charge_auth_observe(&a, 1, 6, now);
+
+        int host_role_entries = 0;
+        int verify_starts = 0, verify_ends = 0;
+        int injected_vdm2_err = 0;
+        int saw_retry_verify_end_before_second_host_role = 0;
+        uint32_t last_vdm_cmd = 0;
+
+        for (unsigned step = 0; step < 256; ++step) {
+            if (a.state == ChargeHostRole) {
+                host_role_entries++;
+                if (host_role_entries == 2 && verify_ends >= 1) {
+                    saw_retry_verify_end_before_second_host_role = 1;
+                }
+                a.host_ready = 1;
+            }
+            if (host_role_entries >= 1) {
+                /* Once DFP was requested for this wall charger, holding_dfp stays 1 across retry gap */
+                assert(sheng_charge_auth_holding_dfp(&a) == 1);
+            }
+            uint8_t req[SHENG_CHARGE_REQUEST_BYTES];
+            uint32_t n = sheng_charge_auth_next(&a, now, req);
+            if (!n) {
+                uint32_t w = sheng_charge_auth_wait_ms(&a, now);
+                if (!w) break;
+                now += w;
+                continue;
+            }
+            const uint32_t op = get32(req + 8);
+            const uint32_t prop = get32(req + (n == 24 ? 16 : 12));
+            const uint32_t arg = (n == 24) ? get32(req + 20) : 0u;
+            assert(prop != 0xa5u && prop != 0x14u);
+
+            if (op == 0x51u) {
+                if (prop == 0x0cu && arg == 1u) verify_starts++;
+                if (prop == 0x0cu && arg == 0u) verify_ends++;
+                if (prop == 0x0eu && !injected_vdm2_err) {
+                    /* Fail VDM2 on attempt #1 while verify_active == 1 */
+                    injected_vdm2_err = 1;
+                    reply_scalar(&a, op, prop, 0u, -5, now);
+                    assert(a.state == ChargeVerifyEnd && a.retry_pending == 1);
+                    continue;
+                }
+                if (prop >= 0x0du && prop <= 0x11u) last_vdm_cmd = prop - 0x0cu;
+                reply_scalar(&a, op, prop, arg, 0, now);
+            } else if (prop == 0x11u) {
+                reply_vdm_digest(&a, op, prop, 0xa5u, now);
+            } else {
+                uint32_t val = 0;
+                if (prop == 0x03u) val = 1u;
+                else if (prop == 0x19u) val = 0x0002D12Cu;
+                else if (prop == 0x17u) val = 0x2717u;
+                else if (prop == 0x1au) val = last_vdm_cmd;
+                else if (prop == 0x16u) val = 0x0000d561u;
+                else if (prop == 0x33u) val = 67u;
+                else if (prop == 0x2bu) val = 1u;
+                reply_scalar(&a, op, prop, val, 0, now);
+            }
+        }
+        assert(injected_vdm2_err == 1);
+        assert(verify_starts == 2 && verify_ends == 2);
+        assert(host_role_entries == 2 && saw_retry_verify_end_before_second_host_role == 1);
+        assert(a.state == ChargeDone && a.adapter_verified == 1 && a.result == 0);
+        assert(sheng_charge_auth_holding_dfp(&a) == 1);
+        sheng_charge_auth_reconnect(&a, now + 100);
+        assert(sheng_charge_auth_holding_dfp(&a) == 0);
+    }
+
+    printf("PASS: charge_auth_host (single-cell FG1, Fixed-9V+PPS HostRole, 5V/USB-comm guard, -EBUSY abort, 0xde PTF, VerifyEnd retry, DFP flag)\n");
     return 0;
 }

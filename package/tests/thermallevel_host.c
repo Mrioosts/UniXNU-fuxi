@@ -121,6 +121,18 @@ static void test_wire(void) {
     thermal_level_fill_values(values, level);
     assert((int32_t)values[0] != -1 && (int32_t)values[0] != -12700 && values[0] <= THERMAL_LEVEL_SLEEPING);
   }
+  // V57AP 7-selector table (0..6): selectors 4..6 return 0 for 'MGNT', 'NFCP', 'NFCS'; >= 7 unsupported.
+  assert(THERMAL_LEVEL_SELECTORS == 7);
+  uint32_t key = 0u;
+  uint64_t val = 99ull;
+  assert(thermal_level_scalar_key(THERMAL_LEVEL_SEL_MAGNET, &key, &val) == 1 && key == THERMAL_LEVEL_KEY_MGNT && val == 0ull);
+  val = 99ull;
+  assert(thermal_level_scalar_key(THERMAL_LEVEL_SEL_POWER_PAUSE, &key, &val) == 1 && key == THERMAL_LEVEL_KEY_NFCP && val == 0ull);
+  val = 99ull;
+  assert(thermal_level_scalar_key(THERMAL_LEVEL_SEL_NFC_STATE, &key, &val) == 1 && key == THERMAL_LEVEL_KEY_NFCS && val == 0ull);
+  assert(thermal_level_scalar_key(THERMAL_LEVEL_SEL_COUNT, &key, &val) == 0);
+  assert(thermal_level_scalar_key(THERMAL_LEVEL_SEL_WRITE, &key, &val) == 0);
+  assert(thermal_level_scalar_key(THERMAL_LEVEL_SELECTORS, &key, &val) == 0);
 }
 
 static void test_use(void) {

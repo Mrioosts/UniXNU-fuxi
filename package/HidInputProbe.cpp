@@ -31,6 +31,7 @@ extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
 extern "C" IOService *qcom_qsh_sensor_device_allocate(int kind);
 extern "C" IOService *qcom_qsh_als_hid_allocate(void);
+extern "C" IOService *qcom_qsh_compass_hid_allocate(uint32_t usage);
 extern "C" void qcom_qsh_stamp_proximity_driver(IOService *proxDevice);
 extern "C" IOService *fuxi_hid_buttons_allocate(void);
 extern "C" IOService *fuxi_hid_thermal_allocate(unsigned index);
@@ -45,7 +46,7 @@ extern "C" void sheng_adsp_probe(void);   // AdspProbe.cpp, boot-arg adsp=1 (sur
 extern "C" void fuxi_sensors_start(void); // fuxi_sensors.c, SM8550 ADSP/SSC QSH sensors + FastRPC file service
 extern "C" void sheng_battery_probe(void); // BatteryProbe.cpp, boot-arg battery=1 or adsp=2
 extern "C" void sheng_audio_probe(void);  // AudioProbe.cpp, pure-kernel NativeIOA2Audio + QcomCs35l41Audio
-extern "C" void fuxi_camera_probe(void);  // CameraProbe.cpp, pure-kernel FuxiCamera + FuxiVirtualUvc
+extern "C" void fuxi_camera_probe(void);  // CameraProbe.cpp, pure-kernel FuxiCamera (AppleH16CamIn)
 extern "C" void fuxi_usb_probe(void);     // UsbProbe.cpp, boot-arg usb=1 (native AppleUSBXDCI device stack)
 extern "C" void fuxi_modem_probe(void);   // ModemProbe.cpp, boot-arg modem=1 (SDX70 baseband + GNSS LOC)
 extern "C" void fuxi_cpufreq_wake(void);  // CpuFreqProbe.cpp: wake governor out of idlePoll immediately on input
@@ -177,8 +178,10 @@ static void publishDigitizer(IORegistryEntry *driver) {
 
 static void digitizerPairGuard(void *context, wait_result_t) {
     IORegistryEntry *device = static_cast<IORegistryEntry *>(context);
-    unsigned stopAt = 180000;
-    for (unsigned ms = 0; ms < stopAt; ms += 2) {
+    if (!device) return;
+    constexpr unsigned kStepMs = 50u;
+    constexpr unsigned kMaxMs = 30000u;
+    for (unsigned ms = 0; ms < kMaxMs; ms += kStepMs) {
         if (IORegistryEntry *driver = findEventDriver(device, 4)) {
             if (device->getProperty("Built-In") && !hasDigitizerPair(driver)) {
                 publishDigitizer(driver);
@@ -186,11 +189,14 @@ static void digitizerPairGuard(void *context, wait_result_t) {
                        driver->getMetaClass()->getClassName(), ms);
             }
             IOService *service = OSDynamicCast(IOService, driver);
-            if (stopAt == 180000 && service && (service->getState() & kIOServiceRegisteredState) && ms + 10000 < stopAt)
-                stopAt = ms + 10000;
+            if (service && (service->getState() & kIOServiceRegisteredState) &&
+                (!device->getProperty("Built-In") || hasDigitizerPair(driver))) {
+                break;
+            }
         }
-        IOSleep(2);
+        IOSleep(kStepMs);
     }
+    device->release();
 }
 
 __attribute__((noinline)) void native_hid_live_checkpoint(IOService *device) {
@@ -245,7 +251,7 @@ void native_hid_input_probe(void) {
     fuxi_sensors_start();    // SM8550 ADSP/SSC QSH sensors (accel, gyro, mag, prox, orient, ALS, compass)
     sheng_battery_probe();   // IOPMPowerSource over PMIC GLINK (adsp=2 or battery=1), see BatteryProbe.cpp
     sheng_audio_probe();     // Pure-kernel NativeIOA2Audio + QcomCs35l41Audio + QcomPmicHaptics, see AudioProbe.cpp
-    fuxi_camera_probe();     // Pure-kernel FuxiCamera + FuxiVirtualUvc (cam=1), see CameraProbe.cpp
+    fuxi_camera_probe();     // Pure-kernel FuxiCamera / AppleH16CamIn (cam=1), see CameraProbe.cpp
     fuxi_usb_probe();        // SM8550 DWC3 + AppleUSBXDCI native USB device stack (boot-arg usb=1), see UsbProbe.cpp
     fuxi_modem_probe();      // SDX70 baseband + GNSS LOC (boot-arg modem=1), see ModemProbe.cpp
     native_hid_load_status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
@@ -276,7 +282,9 @@ void native_hid_input_probe(void) {
                     bool btnValid = buttons && buttons->metaCast("IOHIDEventService") && buttons->init();
                     bool btnAttached = btnValid && platform && buttons->attach(platform);
                     btnStarted = btnAttached && buttons->start(platform);
-                    if (!btnStarted && buttons) {
+                    if (btnStarted) {
+                        buttons->release();
+                    } else if (buttons) {
                         if (btnAttached) buttons->detach(platform);
                         OSSafeReleaseNULL(buttons);
                     }
@@ -286,6 +294,7 @@ void native_hid_input_probe(void) {
                         bool tAttached = tValid && platform && therm->attach(platform);
                         if (tAttached && therm->start(platform)) {
                             thermStarted |= 1u << t;
+                            therm->release();
                         } else if (therm) {
                             if (tAttached) therm->detach(platform);
                             OSSafeReleaseNULL(therm);
@@ -321,25 +330,36 @@ void native_hid_input_probe(void) {
                         OSSafeReleaseNULL(device);
                         native_hid_input_object = 0;
                     } else {
+                        device->retain();
                         thread_t guard = nullptr;
                         if (kernel_thread_start(digitizerPairGuard, device, &guard) == KERN_SUCCESS)
                             thread_deallocate(guard);
+                        else
+                            device->release();
+                        device->release();
                     }
                     unsigned touchHid = 0, split = 0;
                     PE_parse_boot_argn("touch-split", &split, sizeof(split));
                     if (started && split == 1 && PE_parse_boot_argn("touch-hid", &touchHid, sizeof(touchHid)) && touchHid == 1) {
                         IOService *touch = native_hid_touch_allocate();
-                        bool touchStarted = touch && touch->metaCast("IOHIDDevice") && touch->init() &&
-                                            touch->attach(resource) && touch->start(resource);
-                        if (!touchStarted && touch) {touch->detach(resource); OSSafeReleaseNULL(touch);}
+                        bool touchValid = touch && touch->metaCast("IOHIDDevice") && touch->init();
+                        bool touchAttached = touchValid && touch->attach(resource);
+                        bool touchStarted = touchAttached && touch->start(resource);
+                        if (touchStarted) {
+                            touch->release();
+                        } else if (touch) {
+                            if (touchAttached) touch->detach(resource);
+                            OSSafeReleaseNULL(touch);
+                        }
                     }
                     // 100% pure-kernel QSH sensor services (zero userspace sensor daemon):
-                    // Accel (0), Gyro (1), Mag (2), Proximity (4), Orientation (6), DeviceMotion/Compass (7)
-                    // as QcomQshSensorDevice (IOHIDDevice), plus ALS (3) as QcomQshAlsHidService (IOHIDEventService).
+                    // Accel (0), Gyro (1), Mag (2), Proximity (4), Barometer (5), Orientation (6)
+                    // as QcomQshSensorDevice (IOHIDDevice), ALS (3) as QcomQshAlsHidService,
+                    // and Compass / 6-DoF DeviceMotion (0xff0c/8, 4, 5) as QcomQshCompassHidService.
                     if (qshReady) {
                         if (char *xml = (char *)IOMallocData(16384)) {
                             OSString *err = nullptr;
-                            OSObject *o = sns_hid_personalities(0xd7u, xml, 16384) ? OSUnserializeXML(xml, &err) : nullptr;
+                            OSObject *o = sns_hid_personalities(0x77u, xml, 16384) ? OSUnserializeXML(xml, &err) : nullptr;
                             OSArray *a = OSDynamicCast(OSArray, o);
                             const bool added = a && gIOCatalogue->addDrivers(a, true);
                             printf("[fuxi-hid] sensor personalities %u added %d %s\n",
@@ -351,35 +371,63 @@ void native_hid_input_probe(void) {
                         IOService *sensorNodes[8] = {};
                         IOService *proxNode = nullptr;
                         unsigned sensorIndex = 0;
-                        static const int kSensorKinds[] = {0, 1, 2, 4, 6, 7};
+                        static const int kSensorKinds[] = {0, 1, 2, 4, 5, 6};
                         unsigned sensorsUp = 0;
                         for (int kind : kSensorKinds) {
                             IOService *s = qcom_qsh_sensor_device_allocate(kind);
-                            bool ok = s && s->metaCast("IOHIDDevice") && s->init() && s->attach(resource) && s->start(resource);
+                            bool sValid = s && s->metaCast("IOHIDDevice") && s->init();
+                            bool sAttached = sValid && s->attach(resource);
+                            bool ok = sAttached && s->start(resource);
                             if (ok) {
                                 sensorsUp |= 1u << kind;
                                 sensorNodes[sensorIndex++] = s;
                                 if (kind == 4) proxNode = s;
                             } else if (s) {
-                                s->detach(resource);
+                                if (sAttached) s->detach(resource);
                                 OSSafeReleaseNULL(s);
                             }
                         }
                         IOService *platform = IOService::getPlatform();
                         IOService *als = qcom_qsh_als_hid_allocate();
-                        bool alsOk = als && als->metaCast("IOHIDEventService") && als->init() &&
-                                     platform && als->attach(platform) && als->start(platform);
+                        bool alsValid = als && als->metaCast("IOHIDEventService") && als->init();
+                        bool alsAttached = alsValid && platform && als->attach(platform);
+                        bool alsOk = alsAttached && als->start(platform);
                         if (alsOk) {
                             sensorsUp |= 1u << 3;
+                            als->release();
                         } else if (als) {
-                            if (platform) als->detach(platform);
+                            if (alsAttached && platform) als->detach(platform);
                             OSSafeReleaseNULL(als);
                         }
-                        printf("[fuxi-hid] pure-kernel sensor devices %#x (als=%u)\n", sensorsUp, alsOk ? 1u : 0u);
-                        IOSleep(1000);
-                        if (proxNode) qcom_qsh_stamp_proximity_driver(proxNode);
-                        for (unsigned i = 0; i < sensorIndex; ++i)
+                        unsigned compassUp = 0;
+                        static const uint32_t kCompassUsages[] = {8u, 4u, 5u};
+                        for (uint32_t cu : kCompassUsages) {
+                            IOService *cmp = qcom_qsh_compass_hid_allocate(cu);
+                            bool cmpValid = cmp && cmp->metaCast("IOHIDEventService") && cmp->init();
+                            bool cmpAttached = cmpValid && platform && cmp->attach(platform);
+                            bool cmpOk = cmpAttached && cmp->start(platform);
+                            if (cmpOk) {
+                                compassUp++;
+                                sensorsUp |= 1u << 7;
+                                cmp->release();
+                            } else if (cmp) {
+                                if (cmpAttached && platform) cmp->detach(platform);
+                                OSSafeReleaseNULL(cmp);
+                            }
+                        }
+                        printf("[fuxi-hid] pure-kernel sensor devices %#x (als=%u compass=%u)\n",
+                               sensorsUp, alsOk ? 1u : 0u, compassUp);
+                        if (proxNode) {
+                            for (unsigned ms = 0; ms < 1000u; ms += 50u) {
+                                if (findEventDriver(proxNode, 4)) break;
+                                IOSleep(50);
+                            }
+                            qcom_qsh_stamp_proximity_driver(proxNode);
+                        }
+                        for (unsigned i = 0; i < sensorIndex; ++i) {
                             printf("[fuxi-hid] sensor %u event driver %d\n", i, findEventDriver(sensorNodes[i], 4) != nullptr);
+                            sensorNodes[i]->release();
+                        }
                     }
                 }
             }

@@ -12,6 +12,8 @@
 #include <cstdio>
 
 #include "../GpuDcvsPolicy.h"
+#include "../GpuIfpc.h"
+#include "../FuxiClpcCore.h"
 
 namespace {
 
@@ -300,6 +302,84 @@ void test_clpc_gpu_hint_coordination() {
     ShengGpuDcvsConfig trap = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 3u, true);
     sheng_gpu_dcvs_apply_clpc_hint(&trap, SHENG_GPU_PM_AUTO, false, 3u, 1u, 0u, 0u);
     assert(trap.max_level == 2u && trap.active_floor == 1u);
+
+    // DPS standalone lifts active_floor to >= L3 and overrides ContextualPowerMode cap.
+    ShengGpuDcvsConfig dpsOnly = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0u, true);
+    sheng_gpu_dcvs_apply_clpc_hint_ex(&dpsOnly, SHENG_GPU_PM_AUTO, false, 0u, 0u, 0u, 1u, 1u, 0u);
+    assert(dpsOnly.active_floor == 3u && dpsOnly.max_level == SHENG_GPU_TOP);
+
+    // Game Mode + DPS lifts active_floor to >= L4 (401 MHz).
+    ShengGpuDcvsConfig gameDps = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0u, true);
+    sheng_gpu_dcvs_apply_clpc_hint_ex(&gameDps, SHENG_GPU_PM_AUTO, false, 0u, 1u, 0u, 0u, 1u, 0u);
+    assert(gameDps.active_floor == 4u && gameDps.max_level == SHENG_GPU_TOP);
+
+    // WorkInterval deadline pressure lifts active_floor to >= L4 and re-enables display_wake in DESKTOP mode.
+    const ShengGpuDcvsConfig macBase = makeFuxiIosBase(SHENG_GPU_DISPLAY_WAKE_DESKTOP);
+    ShengGpuDcvsConfig wiPress = sheng_gpu_dcvs_effective_config_ex(&macBase, SHENG_GPU_PM_AUTO, false, 0u, true);
+    assert(wiPress.display_wake == false);
+    sheng_gpu_dcvs_apply_clpc_hint_ex(&wiPress, SHENG_GPU_PM_AUTO, false, 0u, 0u, 0u, 0u, 0u, 1u);
+    assert(wiPress.active_floor == 4u && wiPress.display_wake == true);
+
+    // Explicit DISPLAY_WAKE_OFF is still honored under WI deadline pressure.
+    const ShengGpuDcvsConfig offBase = makeFuxiIosBase(SHENG_GPU_DISPLAY_WAKE_OFF);
+    ShengGpuDcvsConfig wiOff = sheng_gpu_dcvs_effective_config_ex(&offBase, SHENG_GPU_PM_AUTO, false, 0u, true);
+    sheng_gpu_dcvs_apply_clpc_hint_ex(&wiOff, SHENG_GPU_PM_AUTO, false, 0u, 0u, 0u, 0u, 0u, 1u);
+    assert(wiOff.active_floor == 4u && wiOff.display_wake == false);
+
+    // LPM, PanelOff, and Thermal >= 1/3 still override DPS and WI deadline pressure.
+    ShengGpuDcvsConfig lpmEx = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_LOW_POWER, false, 0u, true);
+    sheng_gpu_dcvs_apply_clpc_hint_ex(&lpmEx, SHENG_GPU_PM_LOW_POWER, false, 0u, 1u, 0u, 0u, 1u, 1u);
+    assert(lpmEx.active_floor == 1u && lpmEx.max_level == 5u && lpmEx.display_wake == false);
+
+    ShengGpuDcvsConfig therm1 = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 1u, true);
+    sheng_gpu_dcvs_apply_clpc_hint_ex(&therm1, SHENG_GPU_PM_AUTO, false, 1u, 1u, 0u, 0u, 1u, 1u);
+    assert(therm1.active_floor == 1u && therm1.display_wake == false);
+}
+
+void test_gx_collapsed_polarity_and_non_display_wake() {
+    // Regression for inverted gxCollapsed polarity in GpuPowerProbe.cpp:
+    // GMU_SPTPRAC_PWR_CLK_STATUS (0x1f8d0) bits [1:0] == 0 means GX is ACTIVE (on),
+    // non-zero (1, 2, 3) means GX is COLLAPSED (off).
+    assert(sheng_gpu_ifpc_gx_is_collapsed(0x0u) == 0);
+    assert(sheng_gpu_ifpc_gx_is_collapsed(0x80000000u) == 0);
+    assert(sheng_gpu_ifpc_gx_is_collapsed(0x1u) == 1);
+    assert(sheng_gpu_ifpc_gx_is_collapsed(0x2u) == 1);
+    assert(sheng_gpu_ifpc_gx_is_collapsed(0x3u) == 1);
+
+    // Active GX (gx_status == 0x0, panel_off == false) MUST report non-zero power & utilization.
+    const int activeCollapsed = sheng_gpu_ifpc_gx_is_collapsed(0x0u);
+    const uint32_t activeMw = fuxi_gpu_instant_power_mw(8u, 500u, activeCollapsed);
+    assert(activeMw == 2290u); // 4500 * 500 / 1000 + 40 leak
+    const FuxiGpuPerfStats activeStats = fuxi_gpu_build_perf_stats(
+        500u, activeCollapsed, 1024ull, 512ull, 256ull, 4u, 3u << 20, 1u, 123456ull);
+    assert(activeStats.device_util_pct == 50u);
+    assert(activeStats.renderer_util_pct == 50u);
+    assert(activeStats.tiler_util_pct == 50u);
+    assert(activeStats.tiled_scene_bytes == (3u << 20));
+
+    // Collapsed GX (gx_status == 0x3) MUST report 0 mW and 0% utilization / 0 TiledSceneBytes.
+    const int offCollapsed = sheng_gpu_ifpc_gx_is_collapsed(0x3u);
+    assert(fuxi_gpu_instant_power_mw(8u, 500u, offCollapsed) == 0u);
+    const FuxiGpuPerfStats offStats = fuxi_gpu_build_perf_stats(
+        500u, offCollapsed, 1024ull, 512ull, 256ull, 4u, 3u << 20, 1u, 123456ull);
+    assert(offStats.device_util_pct == 0u);
+    assert(offStats.renderer_util_pct == 0u);
+    assert(offStats.tiler_util_pct == 0u);
+    assert(offStats.tiled_scene_bytes == 0ull);
+
+    // CLPC/policy wake without a display-wait stamp (disp_age_ns == UINT64_MAX) MUST NOT
+    // spuriously trigger display_bound L8 boost during light 10% load.
+    const ShengGpuDcvsConfig base = makeFuxiIosBase(SHENG_GPU_DISPLAY_WAKE_ALWAYS);
+    const ShengGpuDcvsConfig cfg = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0u, false);
+    ShengGpuDcvsState st = {};
+    const ShengGpuDcvsInput clpcWakeOnly = {
+        1u, 0u, 1u, true, true,
+        2ull * kMs, 16ull * kMs, 55ull, 55ull, 0ull, 0ull, UINT64_MAX,
+        false, false, 45000
+    };
+    const ShengGpuDcvsDecision dec = sheng_gpu_dcvs_decide(&cfg, &clpcWakeOnly, &st);
+    assert(dec.want == 1u);
+    assert(!dec.display_boosted);
 }
 
 } // namespace
@@ -312,6 +392,7 @@ int main() {
     test_poll_intervals_and_thermal_envelope();
     test_fx_t16_idle_compositor_no_wake_boost();
     test_clpc_gpu_hint_coordination();
+    test_gx_collapsed_polarity_and_non_display_wake();
     std::printf("gpu_dcvs_policy_host: ok\n");
     return 0;
 }

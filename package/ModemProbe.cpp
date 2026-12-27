@@ -365,7 +365,8 @@ int tftpWrite(void *, const char *relPath, uint32_t offset, const void *src, uin
     if (!ov) {
         rc = -ENOSPC;
     } else {
-        if (offset == 0u) ov->size = 0u;
+        // Preserve existing tail bytes on partial writes at offset == 0 (RFS/TFTP seek-0 updates);
+        // brand-new slots start with size == 0, and explicit unlink clears the slot via tftpUnlink().
         const uint32_t end = offset + length;
         if (end > ov->capacity) {
             uint32_t want = ov->capacity ? ov->capacity : 4096u;
@@ -486,7 +487,7 @@ bool smmuLockCb(void *) { return sm8550_apps_smmu_lock(); }
 void smmuUnlockCb(void *) { sm8550_apps_smmu_unlock(); }
 
 // ---- Unified GNSS LOC (QMI service 0x10) callbacks ----
-volatile bool gGnssDisplayOn = true;
+volatile uint32_t gModemSleeping = 0u;
 
 void onLocServer(void *, uint32_t instance, uint32_t node, uint32_t port, bool present) {
     native_gnss_loc_stats[0] = present ? 1u : 0u;
@@ -628,8 +629,26 @@ void modemThread(void *, wait_result_t) {
 
 }  // namespace
 
+// Minimal ABI stub: drivers/QcomDsiDcsDisplay/src/QcomDsiBacklight.cpp takes
+// &fuxi_gnss_display_power, and arm64e static kernel link rejects undefined weak_imports.
 extern "C" void fuxi_gnss_display_power(bool on) {
-    __atomic_store_n(&gGnssDisplayOn, on, __ATOMIC_RELEASE);
+    (void)on;
+}
+
+// Weak no-inline fallback overridden if QcomSdx70Baseband provides a strong low-power hook.
+extern "C" __attribute__((weak, noinline)) void qcom_sdx70_sleep_notify(int sleeping) {
+    (void)sleeping;
+}
+
+extern "C" void fuxi_modem_sleep_notify(int sleeping) {
+    const uint32_t want = sleeping ? 1u : 0u;
+    const uint32_t prev = __atomic_exchange_n(&gModemSleeping, want, __ATOMIC_ACQ_REL);
+    if (prev == want) return;
+    __atomic_store_n(&native_modem_probe_stats[7], static_cast<int32_t>(want), __ATOMIC_RELEASE);
+    if (want) {
+        __atomic_fetch_add(&native_modem_probe_stats[6], 1, __ATOMIC_RELAXED);
+    }
+    qcom_sdx70_sleep_notify(sleeping ? 1 : 0);
 }
 
 extern "C" void fuxi_modem_probe(void) {

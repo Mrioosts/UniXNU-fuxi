@@ -524,20 +524,12 @@ extern "C" uint64_t native_legacy_surface_width(OSObject *),native_legacy_surfac
 extern "C" uint64_t native_legacy_surface_stride(OSObject *);
 extern "C" uint32_t native_legacy_surface_format(OSObject *),native_legacy_surface_planes(OSObject *);
 extern "C" void qcom_dsi_backlight_display_power(bool on) __attribute__((weak_import));
+extern "C" bool qcom_dsi_backlight_wait_awake(uint32_t timeout_ms) __attribute__((weak_import));
 extern "C" int32_t qcom_dsi_backlight_set_level(int32_t level_q16);
-extern "C" volatile uint32_t sheng_power_mode;
-// Bridge GopFramebuffer IOMFBBrightnessLevel and QcomDsiBacklight LPM policy hooks (arm64e.kernel
-// static link rejects undefined weak_import function pointers).
+// Bridge GopFramebuffer IOMFBBrightnessLevel to QcomDsiBacklight (sheng_power_read_mode and
+// sheng_backlight_lpm_scale have their single canonical definitions in ShengPowerPolicy.cpp).
 extern "C" IOReturn sheng_backlight_set_level(int32_t level_q16) {{
     return qcom_dsi_backlight_set_level(level_q16) == 0 ? kIOReturnSuccess : kIOReturnIOError;
-}}
-extern "C" uint32_t sheng_power_read_mode(void) {{
-    return __atomic_load_n(&sheng_power_mode, __ATOMIC_ACQUIRE);
-}}
-extern "C" uint32_t sheng_backlight_lpm_scale(uint32_t level) {{
-    if (level == 0u || sheng_power_read_mode() != 1u) return level;
-    const uint32_t scaled = (level * 4u + 2u) / 5u;
-    return scaled ? scaled : 1u;
 }}
 // Planar IOSurface getters (_native_legacy_surface_plane_*) are bound to real V57AP IOSurface
 // symbols via legacy-display-24A446-v57ap.json for DPU 9.0 VIG0 + CSC10 YUV direct scanout.
@@ -599,7 +591,9 @@ extern "C" void sm8550_apps_smmu_unlock(void) {{IOLockUnlock(fuxi_apps_smmu_lock
 extern "C" void sheng_display_standby_notify(bool off) {{
     if (&qcom_dsi_backlight_display_power) qcom_dsi_backlight_display_power(!off);
 }}
-extern "C" void sheng_display_standby_wait_awake(void) {{}}
+extern "C" void sheng_display_standby_wait_awake(void) {{
+    if (&qcom_dsi_backlight_wait_awake) (void)qcom_dsi_backlight_wait_awake(2000u);
+}}
 extern "C" int boot_progress_prepare_scanout(void) {{return 1;}}
 extern "C" void boot_progress_cancel_scanout(void) {{}}
 extern "C" void boot_progress_stage(const char *) {{}}
@@ -744,6 +738,7 @@ sources = [
     pkg / 'AksDiagExport.h',
     board_clock_source,
     pkg / 'BoardClock.h',
+    pkg / 'FuxiSpmiLock.h',
     aes_probe_source,
     netstack_source,
     thermal_probe_source,

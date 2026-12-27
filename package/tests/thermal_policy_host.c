@@ -317,6 +317,20 @@ static void test_idle_framing_and_mem_tier(void)
 
     /* Display off always relaxes memory/L3 to Tier 0. */
     assert(sheng_cpufreq_mem_tier(0, 1, 1, 900u, 900u, 900u, 5000u) == 0u);
+
+    /* Wave B1 debounced DDR/mem_bcm helper (wired in CpuFreqProbe.cpp):
+     * single heavy desktop spike stays at Tier 1 with 240 ms down-hold; 2 consecutive heavy windows
+     * promote to Tier 2; gaming/framing promotes immediately with 960 ms hold. */
+    uint8_t hi_streak = 0u;
+    uint64_t hold_ns = 0ull;
+    assert(sheng_mem_bcm_want_tier_ex(&hi_streak, 1u, 0, 0, 750u, 100u, 900u, &hold_ns) == 1u);
+    assert(hi_streak == 1u && hold_ns == 240000000ull);
+    assert(sheng_mem_bcm_want_tier_ex(&hi_streak, 1u, 0, 0, 750u, 100u, 900u, &hold_ns) == 2u);
+    assert(hi_streak == 2u && hold_ns == 240000000ull);
+    assert(sheng_mem_bcm_want_tier_ex(&hi_streak, 1u, 0, 0, 200u, 100u, 300u, &hold_ns) == 0u);
+    assert(hi_streak == 0u);
+    assert(sheng_mem_bcm_want_tier_ex(&hi_streak, 1u, 1, 0, 100u, 100u, 300u, &hold_ns) == 2u);
+    assert(hold_ns == 960000000ull);
 }
 
 int main(void)

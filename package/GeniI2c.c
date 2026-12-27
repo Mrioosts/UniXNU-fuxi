@@ -19,6 +19,7 @@ int geni_i2c_prepare(GeniI2c *g, const GeniIo *io, uint8_t address, uint32_t *co
     const uint32_t proto = (rd(g, GENI_FW_REVISION) >> 8) & 0xffu, clock = rd(g, GENI_CLK_CFG);
     if (config) *config = (proto << 24) | (clock & 0xffffffu);
     if (proto != GENI_PROTO_I2C || (rd(g, GENI_IF_DISABLE) & 1u) || !(clock & 1u) || !rd(g, GENI_SCL_COUNTERS)) return -1;
+    if (rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE) geni_i2c_recover(g, 0);
     wr(g, GENI_DMA_MODE, 0);
     /* 8-bit words, 4 per FIFO word, least significant byte first on the wire. */
     wr(g, GENI_TX_PACK0, 0x7f8fe); wr(g, GENI_TX_PACK1, 0xffefe);
@@ -187,10 +188,61 @@ static void drain(GeniI2c *g)
     }
 }
 
+/* Releases a stretched I2C bus (GENI_STOP_STRETCH) on error/timeout so SCL/SDA are never left wedged low. */
+static void release_hold(GeniI2c *g)
+{
+    if (!g->hold) return;
+    g->hold = 0;
+    if (rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE) {
+        wr(g, GENI_M_CMD_CTRL, GENI_CMD_CTRL_CANCEL);
+        for (unsigned i = 0; i < 2000u; ++i) {
+            const uint32_t st = rd(g, GENI_M_IRQ_STATUS);
+            if (st) wr(g, GENI_M_IRQ_CLEAR, st);
+            if ((st & GENI_M_CMD_CANCEL) || !(rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE)) break;
+        }
+        if (rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE) {
+            wr(g, GENI_M_CMD_CTRL, GENI_CMD_CTRL_ABORT);
+            for (unsigned i = 0; i < 2000u; ++i) {
+                const uint32_t st = rd(g, GENI_M_IRQ_STATUS);
+                if (st) wr(g, GENI_M_IRQ_CLEAR, st);
+                if ((st & GENI_M_CMD_ABORT) || !(rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE)) break;
+            }
+        }
+    }
+    if (!(rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE)) {
+        wr(g, GENI_M_IRQ_CLEAR, 0xffffffffu);
+        wr(g, GENI_M_CMD0, (GENI_OP_STOP_ON_BUS << 27));
+        for (unsigned i = 0; i < 2000u; ++i) {
+            const uint32_t st = rd(g, GENI_M_IRQ_STATUS);
+            if (st) wr(g, GENI_M_IRQ_CLEAR, st);
+            if (st & (GENI_M_CMD_DONE | GENI_M_ERRORS | GENI_M_CMD_CANCEL | GENI_M_CMD_ABORT)) break;
+        }
+        if (rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE) {
+            wr(g, GENI_M_CMD_CTRL, GENI_CMD_CTRL_CANCEL);
+            for (unsigned i = 0; i < 1000u; ++i) {
+                const uint32_t st = rd(g, GENI_M_IRQ_STATUS);
+                if (st) wr(g, GENI_M_IRQ_CLEAR, st);
+                if ((st & GENI_M_CMD_CANCEL) || !(rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE)) break;
+            }
+            if (rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE) {
+                wr(g, GENI_M_CMD_CTRL, GENI_CMD_CTRL_ABORT);
+                for (unsigned i = 0; i < 1000u && (rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE); ++i) {
+                    const uint32_t st = rd(g, GENI_M_IRQ_STATUS);
+                    if (st) wr(g, GENI_M_IRQ_CLEAR, st);
+                }
+            }
+        }
+        wr(g, GENI_M_IRQ_CLEAR, 0xffffffffu);
+    }
+    wr(g, GENI_M_IRQ_EN, GENI_M_IRQ_WANTED);
+}
+
 static int finish(GeniI2c *g, int error, uint32_t status)
 {
     g->phase = GeniIdle;
     wr(g, GENI_TX_WATERMARK, 0);
+    if (error && g->hold) release_hold(g);
+    g->hold = 0;
     if (g->rx_buffer) {
         /* A failed or cancelled read can leave words behind; the next transfer must not take them. */
         if (error) {uint8_t *keep = g->rx_buffer; g->rx_buffer = 0; drain(g); g->rx_buffer = keep;}
@@ -250,6 +302,7 @@ int geni_i2c_event(GeniI2c *g, uint32_t status)
             wr(g, GENI_RX_LEN, g->rx_total);
         } else wr(g, GENI_RX_LEN, g->rx_length);
         wr(g, GENI_M_CMD0, (GENI_OP_READ << 27) | ((uint32_t)g->address << 9));
+        g->hold = 0;
         g->phase = GeniReadDone;
         return GeniPending;
     }

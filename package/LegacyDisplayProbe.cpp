@@ -151,7 +151,6 @@ struct FuxiH16DiagEntryMirror {
     int32_t  rc;
 };
 extern "C" uint32_t fuxi_apple_h16_get_diag_ring(FuxiH16DiagEntryMirror *out_entries, uint32_t max_entries) __attribute__((weak_import));
-extern "C" volatile uint32_t native_uvc_stats[8] __attribute__((weak_import));
 extern "C" volatile int32_t native_flash_stats[10] __attribute__((weak_import));
 extern "C" volatile int32_t native_audio_stats[16] __attribute__((weak_import));
 extern "C" volatile int32_t native_audio_service[10] __attribute__((weak_import));
@@ -290,6 +289,18 @@ static void fuxiDisplayPmAsync(thread_call_param_t, thread_call_param_t) {
     fuxi_wifi_display_power(on);
 }
 
+// Decouple GPU/Wi-Fi display power transitions off synchronous IOKit PM / backlight workloops
+// so a slow GPU HFI exchange or Wi-Fi state lock can never stall display PM callbacks.
+void fuxi_display_pm_async_notify(bool on) {
+    __atomic_store_n(&gDisplayPmAsyncWant, on ? 1u : 0u, __ATOMIC_RELEASE);
+    if (thread_call_t call = __atomic_load_n(&gDisplayPmAsyncCall, __ATOMIC_ACQUIRE)) {
+        thread_call_enter(call);
+    } else {
+        fuxi_gpu_display_power(on);
+        fuxi_wifi_display_power(on);
+    }
+}
+
 void native_legacy_pm_observed(unsigned stage, IOReturn status, unsigned long ordinal) {
     native_legacy_pm_stage = stage;
     native_legacy_pm_status = status;
@@ -297,24 +308,16 @@ void native_legacy_pm_observed(unsigned stage, IOReturn status, unsigned long or
     native_legacy_pm_calls = native_legacy_pm_calls + 1;
     if (stage == 3) {
         native_legacy_pm_callbacks = native_legacy_pm_callbacks + 1;
-        if (status == kIOReturnSuccess) {
-            const bool on = (ordinal != 0);
-            __atomic_store_n(&native_legacy_panel_off, on ? 0u : 1u, __ATOMIC_RELEASE);
-            if (&qcom_pmic_flash_set_display_power) qcom_pmic_flash_set_display_power(on);
-            if (&qcom_dsi_backlight_display_power) {
-                qcom_dsi_backlight_display_power(on);
-            } else {
-                fuxi_cpufreq_display_power(on);
-                // Decouple GPU/Wi-Fi display power transitions off the synchronous IOKit PM workloop
-                // so a slow GPU HFI exchange or Wi-Fi state lock can never stall display PM callbacks.
-                __atomic_store_n(&gDisplayPmAsyncWant, on ? 1u : 0u, __ATOMIC_RELEASE);
-                if (thread_call_t call = __atomic_load_n(&gDisplayPmAsyncCall, __ATOMIC_ACQUIRE)) {
-                    thread_call_enter(call);
-                } else {
-                    fuxi_gpu_display_power(on);
-                    fuxi_wifi_display_power(on);
-                }
-            }
+    } else if (stage == 4 && status == kIOReturnSuccess) {
+        // NativeLegacyDisplay::setPowerState() has already drained swaps, updated
+        // native_legacy_panel_off (respecting gPanelBlanked), and notified QcomDsiBacklight
+        // once via sheng_display_standby_notify(); avoid a second synchronous backlight call
+        // that would clobber the 185 ms OLED fade-out.
+        const bool on = __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) == 0u;
+        if (&qcom_pmic_flash_set_display_power) qcom_pmic_flash_set_display_power(on);
+        if (!&qcom_dsi_backlight_display_power) {
+            fuxi_cpufreq_display_power(on);
+            fuxi_display_pm_async_notify(on);
         }
     }
 }
@@ -964,8 +967,8 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
                        &native_mic_stats ? (int)native_mic_stats[0] : -1,
                        &native_mic_capture ? (int)native_mic_capture[3] : 0);
             }
-            if (&native_camera_stats || &native_uvc_stats || &native_flash_stats) {
-                printf("[fuxi-cam t=%us] cam=%d(%d/%d/%d/%d) id=%#x/%#x perr=%d/%d rpmh=%#x fr=%d/%d | uvc=%u p=%u d=%u ep=%u c=%u pr=%u/%u f=%u | flash=%d ppid=%#x apid=%d lvl=%d ma=%d st=%#x\n",
+            if (&native_camera_stats || &native_flash_stats) {
+                printf("[fuxi-cam t=%us] cam=%d(%d/%d/%d/%d) id=%#x/%#x perr=%d/%d rpmh=%#x fr=%d/%d | flash=%d ppid=%#x apid=%d lvl=%d ma=%d st=%#x\n",
                        sec,
                        &native_camera_stats ? (int)native_camera_stats[0] : -1,
                        &native_camera_stats ? (int)native_camera_stats[2] : 0,
@@ -979,14 +982,6 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
                        &native_camera_stats ? (unsigned)native_camera_stats[1] : 0u,
                        &native_camera_stats ? (int)native_camera_stats[10] : 0,
                        &native_camera_stats ? (int)native_camera_stats[11] : 0,
-                       &native_uvc_stats ? native_uvc_stats[0] : 0u,
-                       &native_uvc_stats ? native_uvc_stats[1] : 0u,
-                       &native_uvc_stats ? native_uvc_stats[2] : 0u,
-                       &native_uvc_stats ? native_uvc_stats[3] : 0u,
-                       &native_uvc_stats ? native_uvc_stats[4] : 0u,
-                       &native_uvc_stats ? native_uvc_stats[5] : 0u,
-                       &native_uvc_stats ? native_uvc_stats[6] : 0u,
-                       &native_uvc_stats ? native_uvc_stats[7] : 0u,
                        &native_flash_stats ? (int)native_flash_stats[0] : -1,
                        &native_flash_stats ? (unsigned)native_flash_stats[1] : 0u,
                        &native_flash_stats ? (int)native_flash_stats[2] : -1,

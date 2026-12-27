@@ -16,9 +16,10 @@
 // keeps logging "Couldn't connect to smc!" for its sensor exchange and goes on.
 //
 // What a client gets: selector 0 the number of keys (1), selector 1 their codes (mTPL), selector 2 their values (the level, computed
-// at that moment, at most twice a second), selector 3 accepts a write request and does nothing with it. Any other key is simply not in
-// the list, which the daemon reads as "no such key" (-1). Selectors 4 to 6 of the original (three more SMC keys) and anything above
-// are unsupported. A caller must hold the entitlement the original requires, com.apple.private.smcsensor.user-access.
+// at that moment, at most twice a second), selector 3 accepts a write request and does nothing with it, and selectors 4 to 6 return
+// 0 for the V57AP scalar SMC keys ('MGNT', 'NFCP', 'NFCS'). Any other key is simply not in the list, which the daemon reads as "no
+// such key" (-1). Selectors 7 and above are unsupported. A caller must hold the entitlement the original requires,
+// com.apple.private.smcsensor.user-access.
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOKitKeys.h>
@@ -61,6 +62,7 @@ unsigned sheng_thermal_level_row(char *row, unsigned size);
 namespace {
 constexpr uint64_t kMinIntervalNs = 500 * 1000 * 1000ull;   // the daemon asks once a second; nobody makes the sensors be read faster
 IOLock *gLock;
+IOLock *gLockPub;
 thermal_level_state gLevel;
 thermal_level_ext_state gExt;
 thermal_level_use gUse;
@@ -133,8 +135,8 @@ void notifyThermalRootDomain(unsigned level) {
     }
 }
 
-// The level now. Called with gLock held.
-unsigned currentLevel(bool sampleProbe) {
+// The level now. Called with gLock held; never invokes sheng_thermal_sample() under gLock.
+unsigned currentLevel() {
     const uint64_t now = mach_absolute_time();
     if (gLevel.rounds && now - gLastAbs < gMinIntervalAbs) return gLevel.level;
     gLastAbs = now;
@@ -142,13 +144,17 @@ unsigned currentLevel(bool sampleProbe) {
     absolutetime_to_nanoseconds(now, &nowNs);
     int32_t groups[THERMAL_GROUPS];
     for (unsigned g = 0; g < THERMAL_GROUPS; ++g) groups[g] = THERMAL_NONE;
-    if (sampleProbe) sheng_thermal_sample();
-    const bool sampled = native_thermal_info[0] == 2;
-    const uint32_t samples = native_thermal_info[1];
-    if (sampled) for (unsigned g = 0; g < THERMAL_GROUPS; ++g) groups[g] = native_thermal_now[g];
+    const bool sampled = __atomic_load_n(&native_thermal_info[0], __ATOMIC_ACQUIRE) == 2u;
+    const uint32_t samples = __atomic_load_n(&native_thermal_info[1], __ATOMIC_ACQUIRE);
+    if (sampled) {
+        for (unsigned g = 0; g < THERMAL_GROUPS; ++g)
+            groups[g] = __atomic_load_n(&native_thermal_now[g], __ATOMIC_ACQUIRE);
+    }
     thermal_level_ext_input extIn = {THERMAL_NONE, THERMAL_NONE, nowNs};
-    extIn.batt_mc = thermal_level_batt_mc_from_stats(
-        native_battery_stats[0], native_battery_stats[5], native_battery_stats[4]);
+    const int32_t battStage = __atomic_load_n(&native_battery_stats[0], __ATOMIC_ACQUIRE);
+    const int32_t battFlags = __atomic_load_n(&native_battery_stats[5], __ATOMIC_ACQUIRE);
+    const int32_t battTemp = __atomic_load_n(&native_battery_stats[4], __ATOMIC_ACQUIRE);
+    extIn.batt_mc = thermal_level_batt_mc_from_stats(battStage, battFlags, battTemp);
     // MiCode parity: BATT_CHG_CTRL_LIM (native_charger_stats[10]) throttles charging current only
     // via ShengChargeThermal.h; do not feed it into OSThermalPressureLevel.
     const uint32_t xoTier = __atomic_load_n(&native_fuxi_xo_tier, __ATOMIC_ACQUIRE);
@@ -174,6 +180,7 @@ class AppleSMCSensorDispatcherUserClient : public IOUserClient {
     int32_t pid = 0;
 
     static IOReturn sCount(OSObject *, void *, IOExternalMethodArguments *args) {
+        if (!args || args->scalarOutputCount < 1u) return kIOReturnBadArgument;
         args->scalarOutput[0] = THERMAL_LEVEL_KEYS;
         IOLockLock(gLock);
         gUse.counts++;
@@ -193,8 +200,13 @@ class AppleSMCSensorDispatcherUserClient : public IOUserClient {
     static IOReturn sValues(OSObject *target, void *, IOExternalMethodArguments *args) {
         if (!args->structureOutput) return kIOReturnBadArgument;
         uint32_t values[THERMAL_LEVEL_SLOTS];
+        const uint64_t now = mach_absolute_time();
         IOLockLock(gLock);
-        const unsigned level = currentLevel(true);
+        const bool needSample = (!gLevel.rounds || (now - gLastAbs) >= gMinIntervalAbs);
+        IOLockUnlock(gLock);
+        if (needSample) sheng_thermal_sample();
+        IOLockLock(gLock);
+        const unsigned level = currentLevel();
         thermal_level_fill_values(values, level);
         thermal_level_use_read(&gUse, static_cast<AppleSMCSensorDispatcherUserClient *>(target)->pid);
         IOLockUnlock(gLock);
@@ -209,6 +221,27 @@ class AppleSMCSensorDispatcherUserClient : public IOUserClient {
         const int good = thermal_level_use_write(&gUse, static_cast<const uint8_t *>(args->structureInput));
         IOLockUnlock(gLock);
         return good ? kIOReturnSuccess : kIOReturnBadArgument;
+    }
+    static IOReturn sGetMagnetKey(OSObject *, void *, IOExternalMethodArguments *args) {
+        if (!args || args->scalarOutputCount < 1u) return kIOReturnBadArgument;
+        uint64_t val = 0;
+        (void)thermal_level_scalar_key(THERMAL_LEVEL_SEL_MAGNET, nullptr, &val);
+        args->scalarOutput[0] = val;
+        return kIOReturnSuccess;
+    }
+    static IOReturn sGetPowerPauseKey(OSObject *, void *, IOExternalMethodArguments *args) {
+        if (!args || args->scalarOutputCount < 1u) return kIOReturnBadArgument;
+        uint64_t val = 0;
+        (void)thermal_level_scalar_key(THERMAL_LEVEL_SEL_POWER_PAUSE, nullptr, &val);
+        args->scalarOutput[0] = val;
+        return kIOReturnSuccess;
+    }
+    static IOReturn sGetNfcStateKey(OSObject *, void *, IOExternalMethodArguments *args) {
+        if (!args || args->scalarOutputCount < 1u) return kIOReturnBadArgument;
+        uint64_t val = 0;
+        (void)thermal_level_scalar_key(THERMAL_LEVEL_SEL_NFC_STATE, nullptr, &val);
+        args->scalarOutput[0] = val;
+        return kIOReturnSuccess;
     }
 
 public:
@@ -242,13 +275,16 @@ public:
         terminate();
         return kIOReturnSuccess;
     }
-    // The original's table for selectors 0 to 3: the exact scalar counts and structure sizes, checked by IOUserClient::externalMethod.
+    // The original V57AP table for selectors 0 to 6: exact scalar counts and structure sizes, checked by IOUserClient::externalMethod.
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *, void *) override {
         static const IOExternalMethodDispatch methods[THERMAL_LEVEL_SELECTORS] = {
-            {&AppleSMCSensorDispatcherUserClient::sCount, 0, 0, 1, 0},
-            {&AppleSMCSensorDispatcherUserClient::sKeys, 0, 0, 0, THERMAL_LEVEL_ARRAY_BYTES},
-            {&AppleSMCSensorDispatcherUserClient::sValues, 0, 0, 0, THERMAL_LEVEL_ARRAY_BYTES},
-            {&AppleSMCSensorDispatcherUserClient::sWrite, 0, THERMAL_LEVEL_WRITE_BYTES, 0, 0},
+            {&AppleSMCSensorDispatcherUserClient::sCount,            0, 0, 1, 0},
+            {&AppleSMCSensorDispatcherUserClient::sKeys,             0, 0, 0, THERMAL_LEVEL_ARRAY_BYTES},
+            {&AppleSMCSensorDispatcherUserClient::sValues,           0, 0, 0, THERMAL_LEVEL_ARRAY_BYTES},
+            {&AppleSMCSensorDispatcherUserClient::sWrite,            0, THERMAL_LEVEL_WRITE_BYTES, 0, 0},
+            {&AppleSMCSensorDispatcherUserClient::sGetMagnetKey,     0, 0, 1, 0},
+            {&AppleSMCSensorDispatcherUserClient::sGetPowerPauseKey, 0, 0, 1, 0},
+            {&AppleSMCSensorDispatcherUserClient::sGetNfcStateKey,   0, 0, 1, 0},
         };
         if (selector >= THERMAL_LEVEL_SELECTORS) {
             IOLockLock(gLock);
@@ -265,13 +301,12 @@ OSDefineMetaClassAndStructors(AppleSMCSensorDispatcherUserClient, IOUserClient)
 extern "C" void sheng_thermal_level_probe(void) {
     unsigned mode = 0;
     PE_parse_boot_argn("thermal-level", &mode, sizeof mode);
-    if (native_thermal_level_state) return;
+    if (__atomic_load_n(&native_thermal_level_state, __ATOMIC_ACQUIRE)) return;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     if (mode != 1) return;
 #else
-    // On iOS (fuxi), enable in-kernel multi-source pressure fusion (state=2, feeding CpuFreqProbe/GpuPowerProbe)
-    // automatically whenever ThermalProbe is running, without publishing macOS's AppleSMCSensorDispatcher unless
-    // thermal-level=1 is explicitly requested.
+    // On iOS (fuxi), enable in-kernel multi-source pressure fusion (state=2) automatically whenever ThermalProbe
+    // is running, and publish AppleSMCSensorDispatcher (state=1) when thermal-level=1 is set.
     if (mode > 1) return;
 #endif
     thermal_level_init(&gLevel);
@@ -282,70 +317,95 @@ extern "C" void sheng_thermal_level_probe(void) {
     __atomic_store_n(&gOverTempSent, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&sheng_thermal_pressure_level, THERMAL_LEVEL_NOMINAL, __ATOMIC_RELEASE);
     // Without readings there is nothing to say: the level stays unwritten, as without this file.
-    if (native_thermal_info[0] != 1 && native_thermal_info[0] != 2) {
-        native_thermal_level_state = -1;
+    const uint32_t probeStage = __atomic_load_n(&native_thermal_info[0], __ATOMIC_ACQUIRE);
+    if (probeStage != 1u && probeStage != 2u) {
+        __atomic_store_n(&native_thermal_level_state, -1, __ATOMIC_RELEASE);
         return;
     }
     nanoseconds_to_absolutetime(kMinIntervalNs, &gMinIntervalAbs);
     gLock = IOLockAlloc();
-    if (!gLock) {native_thermal_level_state = -2; return;}
-    if (mode == 0) {
-        IOLockLock(gLock);
-        const unsigned initialLevel = currentLevel(false);
-        IOLockUnlock(gLock);
-        notifyThermalRootDomain(initialLevel);
-        native_thermal_level_state = 2;
+    if (!gLock) {
+        __atomic_store_n(&native_thermal_level_state, -2, __ATOMIC_RELEASE);
         return;
     }
-    // The class names are Apple's. They must be free: the original kext is not in the image, and nothing ran the initializer before.
+    __atomic_store_n(&gLockPub, gLock, __ATOMIC_RELEASE);
+    if (mode == 0) {
+        IOLockLock(gLock);
+        const unsigned initialLevel = currentLevel();
+        IOLockUnlock(gLock);
+        notifyThermalRootDomain(initialLevel);
+        __atomic_store_n(&native_thermal_level_state, 2, __ATOMIC_RELEASE);
+        return;
+    }
+    // The class names are Apple's. If another kext already registered them on a profile, keep in-kernel fusion (state=2).
     static const char *const kClassNames[2] = {"AppleSMCSensorDispatcher", "AppleSMCSensorDispatcherUserClient"};
     for (const char *name : kClassNames) {
         const OSSymbol *symbol = OSSymbol::withCString(name);
         const bool taken = symbol && OSMetaClass::getMetaClassWithName(symbol);
         OSSafeReleaseNULL(symbol);
-        if (taken) {native_thermal_level_state = -12; return;}
+        if (taken) {
+            IOLog("[fuxi-thermal] %s already registered, keeping in-kernel pressure fusion (state=2)\n", name);
+            IOLockLock(gLock);
+            const unsigned initialLevel = currentLevel();
+            IOLockUnlock(gLock);
+            notifyThermalRootDomain(initialLevel);
+            __atomic_store_n(&native_thermal_level_state, 2, __ATOMIC_RELEASE);
+            return;
+        }
     }
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
-    if (!handle) {native_thermal_level_state = -10; return;}
+    if (!handle) {__atomic_store_n(&native_thermal_level_state, -10, __ATOMIC_RELEASE); return;}
     sheng_thermal_level_static_init();
-    if (OSMetaClass::postModLoad(handle)) {native_thermal_level_state = -11; return;}
+    if (OSMetaClass::postModLoad(handle)) {__atomic_store_n(&native_thermal_level_state, -11, __ATOMIC_RELEASE); return;}
+    sheng_thermal_sample();
     IOLockLock(gLock);
-    const unsigned initialLevel = currentLevel(true);
+    const unsigned initialLevel = currentLevel();
     IOLockUnlock(gLock);
     notifyThermalRootDomain(initialLevel);
     AppleSMCSensorDispatcher *service = OSTypeAlloc(AppleSMCSensorDispatcher);
     if (!service || !service->init()) {
         OSSafeReleaseNULL(service);
-        native_thermal_level_state = -2;
+        __atomic_store_n(&native_thermal_level_state, -2, __ATOMIC_RELEASE);
         return;
     }
     if (!service->attach(IOService::getPlatform())) {
         service->release();
-        native_thermal_level_state = -3;
+        __atomic_store_n(&native_thermal_level_state, -3, __ATOMIC_RELEASE);
         return;
     }
     if (!service->start(IOService::getPlatform()) || !service->publish()) {
         service->detach(IOService::getPlatform());
         service->release();
-        native_thermal_level_state = -3;
+        __atomic_store_n(&native_thermal_level_state, -3, __ATOMIC_RELEASE);
         return;
     }
-    native_thermal_level_state = 1;
+    __atomic_store_n(&native_thermal_level_state, 1, __ATOMIC_RELEASE);
     service->release();   // the platform's attachment keeps it
 }
 
 extern "C" void sheng_thermal_level_tick(void) {
-    if ((native_thermal_level_state != 1 && native_thermal_level_state != 2) || !gLock) return;
+    const int32_t state = __atomic_load_n(&native_thermal_level_state, __ATOMIC_ACQUIRE);
+    if ((state != 1 && state != 2) || !gLock) return;
     if (__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) return;
     IOLockLock(gLock);
-    const unsigned level = currentLevel(false);
+    const unsigned level = currentLevel();
     IOLockUnlock(gLock);
     notifyThermalRootDomain(level);
 }
 
-// The boot log's row (ThermalLevel.h thermal_level_row). Returns its length, 0 while the feature is off. The row is read without
-// the lock: a number may be one request behind.
+// The boot log's row (ThermalLevel.h thermal_level_row). Returns its length, 0 while the feature is off.
 extern "C" unsigned sheng_thermal_level_row(char *row, unsigned size) {
-    if (!native_thermal_level_state || !row || size < 2) return 0;
-    return thermal_level_row(row, size, native_thermal_level_state, &gLevel, &gUse);
+    const int32_t state = __atomic_load_n(&native_thermal_level_state, __ATOMIC_ACQUIRE);
+    if (!state || !row || size < 2) return 0;
+    thermal_level_state levelCopy = {};
+    thermal_level_use useCopy = {};
+    if (IOLock *lock = __atomic_load_n(&gLockPub, __ATOMIC_ACQUIRE)) {
+        IOLockLock(lock);
+        levelCopy = gLevel;
+        useCopy = gUse;
+        IOLockUnlock(lock);
+    } else {
+        thermal_level_init(&levelCopy);
+    }
+    return thermal_level_row(row, size, state, &levelCopy, &useCopy);
 }

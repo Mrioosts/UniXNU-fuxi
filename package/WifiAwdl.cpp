@@ -543,6 +543,14 @@ extern "C" void sheng_wifi_awdl_sleep_quiesce(void) {
   awdlLog(6, "wifi-awdl: synchronous sleep quiesce complete");
 }
 
+extern "C" void sheng_wifi_awdl_sleep_resume(void);
+extern "C" void sheng_wifi_awdl_sleep_resume(void) {
+  if (!gAwdlStarted || !gAwdlLock || !gAwdlState) return;
+  IOLockLock(gAwdlLock);
+  sheng_awdl_handle_wake(gAwdlState, &kAwdlOps);
+  IOLockUnlock(gAwdlLock);
+}
+
 extern "C" void sheng_wifi_awdl_radio_power(int on) {
   if (!gAwdlStarted || !gAwdlLock || !gAwdlState) return;
   IOLockLock(gAwdlLock);

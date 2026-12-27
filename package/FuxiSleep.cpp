@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Xiaomi 13 (fuxi, SM8550) platform sleep & idle parity with UniXNU-sheng/package/ShengSleep.cpp.
-// Registers PMK8550 power button (PDC pin 1 -> GIC SPI 481, INTID 513), ST FTM5 tap-to-wake touch
-// (TLMM GPIO 25 -> GIC SPI 208, INTID 240, plus direct SM8550 PDC pin 57 -> GIC SPI 537, INTID 569
-// armed strictly across PSCI sleep), and ADSP/QSH raise-to-wake (IPCC SPI 229, INTID 261)
-// with ArmCpu (platform-sleep=1), defaults PSCI deep wait to core-level 0x40000004, pings/suspends
-// the boot watchdog cleanly, and quiesces OLED display (120 Hz wake restore), GPU, Audio, and Wi-Fi
-// across IOPMrootDomain sleep/wake notifications.
+// Registers PMK8550 power button (PDC pin 1 -> GIC SPI 481, INTID 513) and ST FTM5 tap-to-wake
+// touch (TLMM GPIO 25 -> GIC SPI 208, INTID 240, plus direct SM8550 PDC pin 57 -> GIC SPI 537,
+// INTID 569 armed strictly across PSCI sleep) with ArmCpu (platform-sleep=1), defaults PSCI deep
+// wait to core-level 0x40000004, pings/suspends the boot watchdog cleanly, distinguishes Dark Wake
+// from Full Wake so display/RTW/TTW state is never corrupted on background wakes, and quiesces
+// OLED display (waiting for DCS 0x28/0x10), GPU, Audio, BT, Wi-Fi/AWDL/SN7, Camera, Video, USB,
+// Modem, Sensors, and MM rails across IOPMrootDomain sleep/wake notifications.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOMessage.h>
@@ -38,15 +39,30 @@ extern "C" int fuxi_sensors_sleep_should_wake(void) __attribute__((weak_import))
 extern "C" void fuxi_hid_send_wake_pulse(void) __attribute__((weak_import));
 extern "C" volatile uint32_t fuxi_buttons_wake_pulses __attribute__((weak_import));
 
+extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern "C" volatile int32_t native_backlight_stats[16] __attribute__((weak_import));
 extern "C" void qcom_dsi_backlight_display_power(bool on) __attribute__((weak_import));
 extern "C" void qcom_pmic_flash_sleep_quiesce(void) __attribute__((weak_import));
 extern "C" void qcom_camera_idle(void) __attribute__((weak_import));
-extern "C" void sheng_wifi_awdl_sleep_quiesce(void) __attribute__((weak_import));
+extern "C" void fuxi_video_sleep_notify(bool sleeping) __attribute__((weak_import));
+extern "C" void fuxi_usb_sleep_notify(bool sleeping) __attribute__((weak_import));
+extern "C" void fuxi_modem_sleep_notify(int sleeping) __attribute__((weak_import));
+extern "C" int fuxi_mm_rails_program_sleep_wake(int panel_off) __attribute__((weak_import));
 extern "C" void sheng_wifi_sleep_radio(int sleeping) __attribute__((weak_import));
 extern "C" void sheng_bt_sleep_resume(void) __attribute__((weak_import));
 extern "C" void boot_reset_watchdog_ping(void) __attribute__((weak_import));
 extern "C" int boot_reset_watchdog_sleep_suspend(void) __attribute__((weak_import));
 extern "C" void boot_reset_watchdog_sleep_resume(void) __attribute__((weak_import));
+
+// Weak no-inline fallbacks overridden at static link time when the corresponding driver
+// modules provide their strong definitions (arm64e static kernel link rejects unresolved
+// weak_import function pointers).
+extern "C" __attribute__((weak, noinline)) void fuxi_apple_h16_sleep_quiesce(int sleeping) {
+    if (sleeping && &qcom_camera_idle) qcom_camera_idle();
+}
+extern "C" __attribute__((weak, noinline)) void fuxi_sensors_sleep_quiesce(int sleeping) {
+    (void)sleeping;
+}
 
 // [0] state (0 unused, 1 probing, 2 registered, negative error), [1] prepares, [2] restores,
 // [3] button wakes, [4] touch wakes, [5] rejected checks, [6] last wake intid
@@ -84,17 +100,22 @@ enum FuxiWakeSource {
 
 volatile int gWakeSource = FuxiWakeNone;
 volatile uint32_t gWakePulsesAtSleep = 0;
+volatile uint32_t gPanelWasOnBeforeSleep = 0;
 IOMemoryMap *gPdcMap = nullptr;
 volatile uint32_t *gPdcVa = nullptr;
 uint32_t gPdcVersion = 0;
 bool gTouchPdcReady = false;
 volatile uint32_t gTouchPdcIrqs = 0;
 
+// Deliberately exclude kSensorsWakeIntid (SM8550 IPCC SPI 229, INTID 261) from kFuxiWakeSpis:
+// SPI 229 is the shared level-triggered ADSP IPCC interrupt (battery GLINK, audio, sensors).
+// Leaving INTID 261 unmasked across PSCI sleep triggers 40 ms / 2 s spurious wake storms and
+// steals wake attribution from Power Button (INTID 513) in ArmCpu::sleepDeepFinish (261 < 513).
+// Raise-to-Wake remains active whenever AP is awake/screen-off and is preserved across Dark Wake.
 const uint32_t kFuxiWakeSpis[] = {
     kButtonsWakeIntid,
     kTouchWakeIntid,
     kTouchPdcWakeIntid,
-    kSensorsWakeIntid,
 };
 
 void setTouchPdcEnabled(bool enable) {
@@ -125,7 +146,10 @@ bool setupTouchPdcWake(void) {
     gPdcMap = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
     if (memory) memory->release();
     gPdcVa = gPdcMap ? reinterpret_cast<volatile uint32_t *>(gPdcMap->getVirtualAddress()) : nullptr;
-    if (!gPdcVa) return false;
+    if (!gPdcVa) {
+        OSSafeReleaseNULL(gPdcMap);
+        return false;
+    }
     gPdcVersion = gPdcVa[kPdcVersion / 4u];
     // Keep PDC pin 57 masked while awake so it never generates extra interrupts during normal use.
     setTouchPdcEnabled(false);
@@ -137,6 +161,8 @@ bool setupTouchPdcWake(void) {
     }
     if (rc != 0) {
         IOLog("[fuxi-sleep] touch PDC SPI %u attach failed (%d)\n", kTouchPdcWakeIntid, rc);
+        gPdcVa = nullptr;
+        OSSafeReleaseNULL(gPdcMap);
         return false;
     }
     gTouchPdcReady = true;
@@ -144,8 +170,10 @@ bool setupTouchPdcWake(void) {
 }
 
 void fuxiSleepPrepare(void) {
-    gWakeSource = FuxiWakeNone;
-    gWakePulsesAtSleep = (&fuxi_buttons_wake_pulses) ? fuxi_buttons_wake_pulses : 0u;
+    __atomic_store_n(&gWakeSource, FuxiWakeNone, __ATOMIC_RELEASE);
+    const uint32_t pulses = (&fuxi_buttons_wake_pulses)
+        ? __atomic_load_n(&fuxi_buttons_wake_pulses, __ATOMIC_ACQUIRE) : 0u;
+    __atomic_store_n(&gWakePulsesAtSleep, pulses, __ATOMIC_RELEASE);
     if (gTouchPdcReady) setTouchPdcEnabled(true);
     native_sleep_board_stats[1] = native_sleep_board_stats[1] + 1;
     sheng_sleep_stats[1] = sheng_sleep_stats[1] + 1;
@@ -154,7 +182,7 @@ void fuxiSleepPrepare(void) {
 int fuxiSleepShouldWake(uint32_t intid) {
     if (intid == kButtonsWakeIntid) {
         if (&fuxi_buttons_sleep_should_wake && fuxi_buttons_sleep_should_wake()) {
-            gWakeSource = FuxiWakePower;
+            __atomic_store_n(&gWakeSource, FuxiWakePower, __ATOMIC_RELEASE);
             native_sleep_board_stats[3] = native_sleep_board_stats[3] + 1;
             native_sleep_board_stats[6] = static_cast<int32_t>(intid);
             sheng_sleep_stats[3] = sheng_sleep_stats[3] + 1;
@@ -165,7 +193,7 @@ int fuxiSleepShouldWake(uint32_t intid) {
     }
     if (intid == kTouchWakeIntid || intid == kTouchPdcWakeIntid) {
         if (&fuxi_touch_sleep_should_wake && fuxi_touch_sleep_should_wake()) {
-            gWakeSource = FuxiWakeTouch;
+            __atomic_store_n(&gWakeSource, FuxiWakeTouch, __ATOMIC_RELEASE);
             native_sleep_board_stats[4] = native_sleep_board_stats[4] + 1;
             native_sleep_board_stats[6] = static_cast<int32_t>(intid);
             sheng_sleep_stats[2] = sheng_sleep_stats[2] + 1;
@@ -176,7 +204,7 @@ int fuxiSleepShouldWake(uint32_t intid) {
     }
     if (intid == kSensorsWakeIntid) {
         if (&fuxi_sensors_sleep_should_wake && fuxi_sensors_sleep_should_wake()) {
-            gWakeSource = FuxiWakeRaise;
+            __atomic_store_n(&gWakeSource, FuxiWakeRaise, __ATOMIC_RELEASE);
             native_sleep_board_stats[6] = static_cast<int32_t>(intid);
             return 1;
         }
@@ -223,38 +251,95 @@ const char *wakeReasonName(int source) {
     }
 }
 
+// Synchronously wait (up to 400 ms in 10 ms steps) for QcomDsiBacklight's OLED fade + HS DCS
+// 0x28/0x10 sleep-in sequence (or legacy panel-off flag) to complete before ml_arm_sleep()
+// halts timers and cores. Returns true when the panel is confirmed off.
+bool waitForPanelOff(bool panelWasOn) {
+    for (unsigned waited = 0u; waited < 400u; waited += 10u) {
+        const bool blActive = (&native_backlight_stats) &&
+            (__atomic_load_n(&native_backlight_stats[0], __ATOMIC_ACQUIRE) >= 3);
+        const bool blOff = !blActive ||
+            (__atomic_load_n(&native_backlight_stats[2], __ATOMIC_ACQUIRE) == 0 &&
+             (!panelWasOn || waited > 0u ||
+              __atomic_load_n(&native_backlight_stats[7], __ATOMIC_ACQUIRE) > 0));
+        const bool legacyOff = !(&native_legacy_panel_off) ||
+            (__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u);
+        if (blActive ? blOff : legacyOff) {
+            return true;
+        }
+        IOSleep(10);
+    }
+    if (&native_backlight_stats && __atomic_load_n(&native_backlight_stats[0], __ATOMIC_ACQUIRE) >= 3) {
+        return __atomic_load_n(&native_backlight_stats[2], __ATOMIC_ACQUIRE) == 0;
+    }
+    return !(&native_legacy_panel_off) ||
+           (__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u);
+}
+
 IOReturn fuxiSleepWake(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
     IOPMrootDomain *root = IOService::getPMRootDomain();
     switch (message) {
-    case kIOMessageSystemWillSleep:
+    case kIOMessageSystemWillSleep: {
+        const bool panelWasOn = (&native_legacy_panel_off)
+            ? (__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) == 0u)
+            : true;
+        __atomic_store_n(&gPanelWasOnBeforeSleep, panelWasOn ? 1u : 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
+        // Kick off panel sleep-in early so its 185 ms fade + DCS 0x28/0x10 overlaps with other quiesces.
+        if (&qcom_dsi_backlight_display_power) qcom_dsi_backlight_display_power(false);
         if (&sheng_audio_sleep_quiesce) sheng_audio_sleep_quiesce();
         if (&sheng_bt_sleep_quiesce) sheng_bt_sleep_quiesce();
         if (&sheng_gpu_sleep_quiesce) sheng_gpu_sleep_quiesce();
         if (&sheng_cpufreq_sleep_quiesce) sheng_cpufreq_sleep_quiesce();
-        if (&sheng_wifi_awdl_sleep_quiesce) sheng_wifi_awdl_sleep_quiesce();
+        // Single Wi-Fi/AWDL/SN7 sleep entry point (avoids double-quiescing AWDL and clobbering state).
         if (&sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(1);
         if (&qcom_pmic_flash_sleep_quiesce) qcom_pmic_flash_sleep_quiesce();
-        if (&qcom_camera_idle) qcom_camera_idle();
-        if (&qcom_dsi_backlight_display_power) qcom_dsi_backlight_display_power(false);
+        fuxi_apple_h16_sleep_quiesce(1);
+        if (&fuxi_video_sleep_notify) fuxi_video_sleep_notify(true);
+        if (&fuxi_usb_sleep_notify) fuxi_usb_sleep_notify(true);
+        if (&fuxi_modem_sleep_notify) fuxi_modem_sleep_notify(1);
+        fuxi_sensors_sleep_quiesce(1);
+        const bool panelOff = waitForPanelOff(panelWasOn);
+        if (&fuxi_mm_rails_program_sleep_wake) (void)fuxi_mm_rails_program_sleep_wake(panelOff ? 1 : 0);
         sheng_sleep_stats[6] = sheng_sleep_stats[6] + 1;
         break;
-    case kIOMessageSystemWillNotSleep:
+    }
+    case kIOMessageSystemWillNotSleep: {
+        const bool restorePanel = (__atomic_load_n(&gPanelWasOnBeforeSleep, __ATOMIC_ACQUIRE) != 0u);
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
-        if (&qcom_dsi_backlight_display_power) qcom_dsi_backlight_display_power(true);
+        if (&fuxi_mm_rails_program_sleep_wake) (void)fuxi_mm_rails_program_sleep_wake(0);
+        if (restorePanel && &qcom_dsi_backlight_display_power) qcom_dsi_backlight_display_power(true);
+        fuxi_sensors_sleep_quiesce(0);
+        if (&fuxi_modem_sleep_notify) fuxi_modem_sleep_notify(0);
+        if (&fuxi_usb_sleep_notify) fuxi_usb_sleep_notify(false);
+        if (&fuxi_video_sleep_notify) fuxi_video_sleep_notify(false);
+        fuxi_apple_h16_sleep_quiesce(0);
         if (&sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(0);
         if (&sheng_bt_sleep_resume) sheng_bt_sleep_resume();
         if (&sheng_audio_sleep_resume) sheng_audio_sleep_resume();
         break;
-    case kIOMessageSystemWillPowerOn:
-        if (root && gWakeSource != FuxiWakeNone)
-            root->claimSystemWakeEvent(root, kWakeEventSource, wakeReasonName(gWakeSource));
+    }
+    case kIOMessageSystemWillPowerOn: {
+        const int wakeSource = __atomic_load_n(&gWakeSource, __ATOMIC_ACQUIRE);
+        if (root && wakeSource != FuxiWakeNone)
+            root->claimSystemWakeEvent(root, kWakeEventSource, wakeReasonName(wakeSource));
         break;
+    }
     case kIOMessageSystemHasPoweredOn: {
-        const int wakeSource = gWakeSource;
-        gWakeSource = FuxiWakeNone;
+        const int wakeSource = __atomic_exchange_n(&gWakeSource, FuxiWakeNone, __ATOMIC_ACQ_REL);
+        const uint32_t pulsesAtSleep = __atomic_load_n(&gWakePulsesAtSleep, __ATOMIC_ACQUIRE);
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
-        if (&qcom_dsi_backlight_display_power) qcom_dsi_backlight_display_power(true);
+        if (&fuxi_mm_rails_program_sleep_wake) (void)fuxi_mm_rails_program_sleep_wake(0);
+        // Full Wake (Power Button, Tap-to-Wake, Raise-to-Wake) turns the OLED back on.
+        // Dark Wake (wakeSource == FuxiWakeNone: timer / battery / alarm) MUST keep the display OFF
+        // so FuxiRaiseToWakeCore.display_on and FuxiTapToWakeCore.asleep are never corrupted.
+        if (wakeSource != FuxiWakeNone && &qcom_dsi_backlight_display_power)
+            qcom_dsi_backlight_display_power(true);
+        fuxi_sensors_sleep_quiesce(0);
+        if (&fuxi_modem_sleep_notify) fuxi_modem_sleep_notify(0);
+        if (&fuxi_usb_sleep_notify) fuxi_usb_sleep_notify(false);
+        if (&fuxi_video_sleep_notify) fuxi_video_sleep_notify(false);
+        fuxi_apple_h16_sleep_quiesce(0);
         if (&sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(0);
         if (&sheng_bt_sleep_resume) sheng_bt_sleep_resume();
         if (&sheng_audio_sleep_resume) sheng_audio_sleep_resume();
@@ -262,8 +347,9 @@ IOReturn fuxiSleepWake(void *, void *, natural_t message, IOService *, void *, v
         if (root && wakeSource != FuxiWakeNone)
             root->requestUserActive(root, wakeReasonName(wakeSource));
         if ((wakeSource == FuxiWakeTouch || wakeSource == FuxiWakeRaise) && &fuxi_hid_send_wake_pulse) {
-            const uint32_t curPulses = (&fuxi_buttons_wake_pulses) ? fuxi_buttons_wake_pulses : 0u;
-            if (curPulses == gWakePulsesAtSleep) {
+            const uint32_t curPulses = (&fuxi_buttons_wake_pulses)
+                ? __atomic_load_n(&fuxi_buttons_wake_pulses, __ATOMIC_ACQUIRE) : 0u;
+            if (curPulses == pulsesAtSleep) {
                 fuxi_hid_send_wake_pulse();
             }
         }
@@ -303,7 +389,7 @@ void fuxiSleepThread(void *, wait_result_t) {
     }
     native_sleep_board_stats[0] = 2;
     sheng_sleep_stats[0] = notifier ? 2 : -4;
-    IOLog("[fuxi-sleep] registered SM8550 platform sleep (wake INTIDs: %u power, %u touch, %u touch-pdc[%u,pdc=0x%x], %u sensors)\n",
+    IOLog("[fuxi-sleep] registered SM8550 platform sleep (wake INTIDs: %u power, %u touch, %u touch-pdc[%u,pdc=0x%x]; ipcc %u excluded)\n",
           kButtonsWakeIntid, kTouchWakeIntid, kTouchPdcWakeIntid, pdcTouchOk ? 1u : 0u, gPdcVersion, kSensorsWakeIntid);
 }
 }  // namespace

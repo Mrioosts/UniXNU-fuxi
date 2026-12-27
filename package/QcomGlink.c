@@ -5,11 +5,26 @@
 #define FULL_RESERVE 8u
 #define BLOCKED_RESERVE 16u
 #define GLINK_VERSION_1 1u
+#define LOCAL_IDLE 0u
+#define LOCAL_IN_CALLBACK 1u
+#define LOCAL_RX_DONE_PENDING 2u
 
 static void barrier(void)
 {
 #if defined(__aarch64__) && defined(KERNEL)
     __asm__ volatile("dmb osh" ::: "memory");
+#endif
+}
+static void read_barrier(void)
+{
+#if defined(__aarch64__) && defined(KERNEL)
+    __asm__ volatile("dmb oshld" ::: "memory");
+#endif
+}
+static void write_barrier(void)
+{
+#if defined(__aarch64__) && defined(KERNEL)
+    __asm__ volatile("dmb oshst" ::: "memory");
 #endif
 }
 static uint32_t align8(uint32_t v) {return (v + 7u) & ~7u;}
@@ -21,13 +36,16 @@ uint32_t qcom_glink_rx_avail(const QcomGlinkFifo *f)
 {
     if (!f->data || !f->length) return 0;
     const uint32_t head = *f->head, tail = *f->tail;
+    read_barrier();
     if (head >= f->length || tail >= f->length) return 0;
     return head >= tail ? head - tail : f->length - tail + head;
 }
 
 uint32_t qcom_glink_tx_avail(const QcomGlinkFifo *f)
 {
+    if (!f->data || !f->length) return 0;
     const uint32_t head = *f->head, tail = *f->tail;
+    read_barrier();
     if (head >= f->length || tail >= f->length) return 0;
     const uint32_t avail = tail <= head ? f->length - head + tail : tail - head;
     return avail < FULL_RESERVE + BLOCKED_RESERVE ? 0 : avail - FULL_RESERVE - BLOCKED_RESERVE;
@@ -49,28 +67,49 @@ static void rx_advance(QcomGlinkFifo *f, uint32_t count)
     if (tail >= f->length) tail -= f->length;
     barrier();
     *f->tail = tail;
+    write_barrier();
 }
 
-/* Writes header and payload as one message (padded to 8 bytes); the caller checked the room. */
+/* Writes header and payload as one message (zero-padded to 8 bytes); the caller checked the aligned room. */
 static void tx_write(QcomGlink *g, const uint8_t *header, uint32_t header_length, const uint8_t *data, uint32_t data_length)
 {
     QcomGlinkFifo *f = &g->tx;
     uint32_t head = *f->head;
+    const uint32_t total = header_length + data_length;
+    const uint32_t pad = align8(total) - total;
     for (uint32_t i = 0; i < header_length; ++i) {f->data[head] = header[i]; if (++head == f->length) head = 0;}
     for (uint32_t i = 0; i < data_length; ++i) {f->data[head] = data[i]; if (++head == f->length) head = 0;}
-    head = align8(head);
-    if (head >= f->length) head -= f->length;
+    for (uint32_t i = 0; i < pad; ++i) {f->data[head] = 0; if (++head == f->length) head = 0;}
     barrier();
     *f->head = head;
+    write_barrier();
     g->tx_messages++;
     g->kick_pending = 1;
 }
 
 static int tx(QcomGlink *g, const uint8_t *header, uint32_t header_length, const uint8_t *data, uint32_t data_length)
 {
-    if (align8(header_length + data_length) > qcom_glink_tx_avail(&g->tx)) return QcomGlinkAgain;
+    if (header_length > UINT32_MAX - data_length) return QcomGlinkTooBig;
+    const uint32_t total = header_length + data_length;
+    const uint32_t padded = align8(total);
+    if (padded < total || padded > qcom_glink_tx_avail(&g->tx)) return QcomGlinkAgain;
     tx_write(g, header, header_length, data, data_length);
     return QcomGlinkOk;
+}
+
+static void request_read_notif(QcomGlink *g)
+{
+    if (g->notify_sent || !g->tx.data || !g->tx.length) return;
+    const uint32_t head = *g->tx.head, tail = *g->tx.tail;
+    read_barrier();
+    if (head < g->tx.length && tail < g->tx.length) {
+        uint8_t m[8] = {QCOM_GLINK_READ_NOTIF, 0, 0, 0, 0, 0, 0, 0};
+        const uint32_t raw = tail <= head ? g->tx.length - head + tail : tail - head;
+        if (raw >= FULL_RESERVE + 8u) {
+            tx_write(g, m, 8, 0, 0);
+            g->notify_sent = 1;
+        }
+    }
 }
 
 static int command(QcomGlink *g, uint16_t cmd, uint16_t param1, uint32_t param2)
@@ -158,8 +197,7 @@ static int send_open(QcomGlink *g, QcomGlinkChannel *c)
     const uint32_t n = (uint32_t)name_length(c->name) + 1;
     m[0] = QCOM_GLINK_OPEN; m[1] = 0; m[2] = (uint8_t)c->lcid; m[3] = (uint8_t)(c->lcid >> 8);
     put32(m + 4, n);
-    if (align8(8 + n) > qcom_glink_tx_avail(&g->tx)) return QcomGlinkAgain;
-    tx_write(g, m, 8, (const uint8_t *)c->name, n);
+    if (tx(g, m, 8, (const uint8_t *)c->name, n)) return QcomGlinkAgain;
     c->open_sent = 1;
     return QcomGlinkOk;
 }
@@ -172,15 +210,42 @@ static int advertise(QcomGlink *g, QcomGlinkChannel *c, unsigned index)
     put32(m + 8, c->intent_size);
     put32(m + 12, index + 1);
     const int rc = tx(g, m, 16, 0, 0);
-    if (!rc) {c->local[index].advertised = 1; c->local[index].fill = 0;}
+    if (!rc) {c->local[index].advertised = 1; c->local[index].busy = LOCAL_IDLE; c->local[index].fill = 0;}
     return rc;
+}
+
+static int send_rx_done(QcomGlink *g, QcomGlinkChannel *c, unsigned index)
+{
+    const int reuse = (g->features & QCOM_GLINK_FEATURE_INTENT_REUSE) != 0;
+    const int rc = command(g, reuse ? QCOM_GLINK_RX_DONE_W_REUSE : QCOM_GLINK_RX_DONE, c->lcid, index + 1u);
+    if (rc != QcomGlinkOk) return rc;
+    c->local[index].busy = LOCAL_IDLE;
+    if (!reuse) c->local[index].advertised = 0;
+    return QcomGlinkOk;
+}
+
+/* Flushes any RX_DONE replies that were deferred when the TX FIFO was full, so no local intent is ever leaked. */
+static int flush_rx_done(QcomGlink *g)
+{
+    for (unsigned i = 0; i < QCOM_GLINK_MAX_CHANNELS; ++i) {
+        QcomGlinkChannel *c = &g->channel[i];
+        if (!c->used || !c->up) continue;
+        for (unsigned k = 0; k < c->intent_count; ++k) {
+            if (c->local[k].busy != LOCAL_RX_DONE_PENDING) continue;
+            if (send_rx_done(g, c, k)) {
+                request_read_notif(g);
+                return QcomGlinkAgain;
+            }
+        }
+    }
+    return QcomGlinkOk;
 }
 
 static void reset_channel(QcomGlinkChannel *c)
 {
     c->open_acked = c->remote_open = c->up = c->intent_asked = 0;
     c->open_sent = c->initiator ? 0 : 2;
-    for (unsigned i = 0; i < QCOM_GLINK_MAX_LOCAL_INTENTS; ++i) c->local[i].advertised = c->local[i].busy = 0, c->local[i].fill = 0;
+    for (unsigned i = 0; i < QCOM_GLINK_MAX_LOCAL_INTENTS; ++i) c->local[i].advertised = 0, c->local[i].busy = LOCAL_IDLE, c->local[i].fill = 0;
     for (unsigned i = 0; i < QCOM_GLINK_MAX_REMOTE_INTENTS; ++i) c->remote[i].valid = 0;
 }
 
@@ -192,6 +257,7 @@ static void progress(QcomGlink *g)
         g->version_sent = 1;
     }
     if (!g->version_agreed) return;
+    if (flush_rx_done(g)) return;
     for (unsigned p = 0; p < QCOM_GLINK_MAX_CHANNELS; ++p) {
         if (!g->pending_open[p].used) continue;
         for (unsigned i = 0; i < QCOM_GLINK_MAX_CHANNELS; ++i) {
@@ -224,21 +290,23 @@ static void progress(QcomGlink *g)
         }
         if (c->up)
             for (unsigned k = 0; k < c->intent_count; ++k)
-                if (!c->local[k].advertised && !c->local[k].busy && advertise(g, c, k)) return;
+                if (!c->local[k].advertised && c->local[k].busy == LOCAL_IDLE && advertise(g, c, k)) return;
     }
 }
 
 static int handle_data(QcomGlink *g, uint16_t cmd, uint32_t rcid, uint32_t liid, uint32_t avail)
 {
     uint8_t h[16];
-    if (avail < 16) return 0;
+    if (avail < 16u) return 0;
     rx_peek(&g->rx, 0, h, 16);
     const uint32_t chunk = le32(h + 8), left = le32(h + 12);
-    if (chunk > g->rx.length || align8(16 + chunk) < chunk) return QcomGlinkCorrupt;
-    if (avail < 16 + chunk) return 0;  /* not all there yet */
+    if (chunk > g->rx.length || 16u + chunk < chunk) return QcomGlinkCorrupt;
+    const uint32_t total = align8(16u + chunk);
+    if (total < 16u + chunk || total >= g->rx.length) return QcomGlinkCorrupt;
+    if (avail < total) return 0;  /* wait for the full 8-byte aligned frame before advancing tail */
     QcomGlinkChannel *c = by_rcid(g, rcid);
     const unsigned index = liid - 1;
-    if (!c || !liid || index >= c->intent_count || !c->local[index].advertised) {
+    if (!c || !liid || index >= c->intent_count || !c->local[index].advertised || c->local[index].busy != LOCAL_IDLE) {
         g->dropped++;
     } else {
         uint32_t fill = cmd == QCOM_GLINK_TX_DATA ? 0 : c->local[index].fill;
@@ -249,20 +317,20 @@ static int handle_data(QcomGlink *g, uint16_t cmd, uint32_t rcid, uint32_t liid,
             rx_peek(&g->rx, 16, c->storage + (size_t)index * c->intent_size + fill, chunk);
             fill += chunk;
             if (!left) {
-                c->local[index].busy = 1;
+                c->local[index].busy = LOCAL_IN_CALLBACK;
                 g->rx_data++;
                 if (c->client.receive) c->client.receive(c->context, c, c->storage + (size_t)index * c->intent_size, fill);
-                c->local[index].busy = 0;
                 fill = 0;
-                /* The intent is ours again once the remote knows it is done; with reuse it stays advertised. */
-                const int reuse = (g->features & QCOM_GLINK_FEATURE_INTENT_REUSE) != 0;
-                if (command(g, reuse ? QCOM_GLINK_RX_DONE_W_REUSE : QCOM_GLINK_RX_DONE, c->lcid, liid) == QcomGlinkOk && !reuse)
-                    c->local[index].advertised = 0;
+                /* If the TX FIFO is full right now, keep the intent marked pending so flush_rx_done() retries it. */
+                if (send_rx_done(g, c, index) != QcomGlinkOk) {
+                    c->local[index].busy = LOCAL_RX_DONE_PENDING;
+                    request_read_notif(g);
+                }
             }
         }
         c->local[index].fill = fill;
     }
-    rx_advance(&g->rx, align8(16 + chunk));
+    rx_advance(&g->rx, total);
     return 1;
 }
 
@@ -312,9 +380,10 @@ static int receive_one(QcomGlink *g)
         g->version_agreed = param1 != 0;
         break;
     case QCOM_GLINK_OPEN: {
-        const uint32_t n = param2 & 0xffff;
-        if (n > g->rx.length || n == 0) return QcomGlinkCorrupt;
-        if (avail < 8 + n) return 0;
+        const uint32_t n = param2 & 0xffffu;
+        const uint32_t total = align8(8u + n);
+        if (n == 0 || total >= g->rx.length) return QcomGlinkCorrupt;
+        if (avail < total) return 0;
         char name[QCOM_GLINK_NAME] = {0};
         rx_peek(&g->rx, 8, (uint8_t *)name, n < QCOM_GLINK_NAME ? n : QCOM_GLINK_NAME - 1);
         name[QCOM_GLINK_NAME - 1] = 0;
@@ -348,35 +417,40 @@ static int receive_one(QcomGlink *g)
         } else {
             if (c->remote_open && c->up && c->client.state) c->client.state(c->context, c, 0);
             if (c->remote_open) reset_channel(c);
-            if (command(g, QCOM_GLINK_OPEN_ACK, param1, 0)) return 0;
+            if (command(g, QCOM_GLINK_OPEN_ACK, param1, 0)) {request_read_notif(g); return 0;}
             c->rcid = param1;
             c->remote_open = 1;
         }
-        rx_advance(&g->rx, align8(8 + n));
+        rx_advance(&g->rx, total);
         g->rx_messages++;
         return 1;
     }
     case QCOM_GLINK_OPEN_ACK:
         if ((c = by_lcid(g, param1)) && c->open_sent == 1) c->open_acked = 1;
         break;
-    case QCOM_GLINK_CLOSE:
-        if (command(g, QCOM_GLINK_CLOSE_ACK, param1, 0)) return 0;
+    case QCOM_GLINK_CLOSE: {
+        c = by_rcid(g, param1);
+        const uint32_t need = (c && c->open_sent == 1) ? 16u : 8u;
+        if (qcom_glink_tx_avail(&g->tx) < need) {request_read_notif(g); return 0;}
+        if (command(g, QCOM_GLINK_CLOSE_ACK, param1, 0)) {request_read_notif(g); return 0;}
         for (unsigned i = 0; i < QCOM_GLINK_MAX_CHANNELS; ++i)
             if (g->pending_open[i].used && g->pending_open[i].rcid == param1) g->pending_open[i].used = 0;
-        if ((c = by_rcid(g, param1))) {
+        if (c) {
             const int was = c->up;
-            if (c->open_sent == 1 && command(g, QCOM_GLINK_CLOSE, c->lcid, 0)) return 0;
+            if (c->open_sent == 1) (void)command(g, QCOM_GLINK_CLOSE, c->lcid, 0);
             reset_channel(c);
             if (was && c->client.state) c->client.state(c->context, c, 0);
         }
         break;
+    }
     case QCOM_GLINK_CLOSE_ACK:
         if (param1 < 32) g->pending_closes &= ~(1u << param1);
         break;
     case QCOM_GLINK_INTENT: {
-        if (param2 > (g->rx.length - 8) / 8) return QcomGlinkCorrupt;
-        const uint32_t bytes = 8 + 8 * param2;
-        if (avail < bytes) return 0;
+        if (g->rx.length < 8u || param2 > (g->rx.length - 8u) / 8u) return QcomGlinkCorrupt;
+        const uint32_t total = align8(8u + 8u * param2);
+        if (total >= g->rx.length) return QcomGlinkCorrupt;
+        if (avail < total) return 0;
         c = by_rcid(g, param1);
         for (uint32_t i = 0; i < param2; ++i) {
             uint8_t pair[8];
@@ -397,7 +471,7 @@ static int receive_one(QcomGlink *g)
             c->remote[slot].busy = 0;
         }
         if (c) c->intent_asked = 0;
-        rx_advance(&g->rx, align8(bytes));
+        rx_advance(&g->rx, total);
         g->rx_messages++;
         return 1;
     }
@@ -414,14 +488,18 @@ static int receive_one(QcomGlink *g)
     case QCOM_GLINK_RX_INTENT_REQ: {
         /* Grant it if a buffer of ours that is big enough is not advertised (all are, normally: then refuse). */
         int granted = 0;
-        if ((c = by_rcid(g, param1)) && c->up && param2 <= c->intent_size)
+        unsigned grant_idx = QCOM_GLINK_MAX_LOCAL_INTENTS;
+        if ((c = by_rcid(g, param1)) && c->up && param2 <= c->intent_size) {
             for (unsigned k = 0; k < c->intent_count; ++k)
-                if (!c->local[k].advertised && !c->local[k].busy) {
-                    if (advertise(g, c, k)) return 0;
-                    granted = 1;
+                if (!c->local[k].advertised && c->local[k].busy == LOCAL_IDLE) {
+                    grant_idx = k;
                     break;
                 }
-        if (command(g, QCOM_GLINK_RX_INTENT_REQ_ACK, c ? c->lcid : param1, (uint32_t)granted)) return 0;
+        }
+        const uint32_t need = grant_idx < QCOM_GLINK_MAX_LOCAL_INTENTS ? 24u : 8u;
+        if (qcom_glink_tx_avail(&g->tx) < need) {request_read_notif(g); return 0;}
+        if (grant_idx < QCOM_GLINK_MAX_LOCAL_INTENTS && !advertise(g, c, grant_idx)) granted = 1;
+        if (command(g, QCOM_GLINK_RX_INTENT_REQ_ACK, c ? c->lcid : param1, (uint32_t)granted)) {request_read_notif(g); return 0;}
         break;
     }
     case QCOM_GLINK_RX_INTENT_REQ_ACK:
@@ -468,7 +546,13 @@ int qcom_glink_send(QcomGlink *g, QcomGlinkChannel *c, const void *data, uint32_
 {
     if (!g || !c || (!data && length)) return QcomGlinkArgument;
     if (g->broken || !c->up) return QcomGlinkNotOpen;
-    if (align8(16 + length) > g->tx.length / 2) return QcomGlinkTooBig;
+    if (length > g->tx.length / 2u || align8(16u + length) < 16u + length || align8(16u + length) > g->tx.length / 2u)
+        return QcomGlinkTooBig;
+    /* Prioritize pending RX_DONE returns ahead of new outgoing data so the remote never starves on intents. */
+    if (flush_rx_done(g)) {
+        if (g->kick_pending && g->kick) {g->kick_pending = 0; g->kick(g->kick_context);}
+        return QcomGlinkAgain;
+    }
     unsigned best = QCOM_GLINK_MAX_REMOTE_INTENTS;
     for (unsigned k = 0; k < QCOM_GLINK_MAX_REMOTE_INTENTS; ++k)
         if (c->remote[k].valid && !c->remote[k].busy && c->remote[k].size >= length &&
@@ -486,12 +570,7 @@ int qcom_glink_send(QcomGlink *g, QcomGlinkChannel *c, const void *data, uint32_
     put32(h + 12, 0);
     if (tx(g, h, 16, (const uint8_t *)data, length)) {
         /* Ask the remote to ring us once it has read, so the owner retries then. */
-        const uint32_t head = *g->tx.head, tail = *g->tx.tail;
-        if (!g->notify_sent && head < g->tx.length && tail < g->tx.length) {
-            uint8_t m[8] = {QCOM_GLINK_READ_NOTIF, 0, 0, 0, 0, 0, 0, 0};
-            const uint32_t raw = tail <= head ? g->tx.length - head + tail : tail - head;
-            if (raw >= FULL_RESERVE + 8) {tx_write(g, m, 8, 0, 0); g->notify_sent = 1;}
-        }
+        request_read_notif(g);
         if (g->kick_pending && g->kick) {g->kick_pending = 0; g->kick(g->kick_context);}
         return QcomGlinkAgain;
     }

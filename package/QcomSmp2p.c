@@ -15,6 +15,12 @@ static void barrier(void)
     __asm__ volatile("dmb oshst" ::: "memory");
 #endif
 }
+static void read_barrier(void)
+{
+#if defined(__aarch64__) && defined(KERNEL)
+    __asm__ volatile("dmb oshld" ::: "memory");
+#endif
+}
 static int same_name(const volatile uint32_t *entry, const char *name)
 {
     for (unsigned i = 0; i < 16; ++i) {
@@ -71,9 +77,13 @@ int qcom_smp2p_check_in(const volatile uint32_t *in, uint16_t local_pid, uint16_
 {
     if (!in || in[0] != QCOM_SMP2P_MAGIC) return -1;
     if ((in[W_VERSION] & 0xff) != QCOM_SMP2P_VERSION) return -2;
+    /* Acquire after observing the remote's published version word before reading header fields. */
+    read_barrier();
+    if (in[0] != QCOM_SMP2P_MAGIC) return -1;
     /* The remote writes its own pid as local. */
     if (in[W_PIDS] != (remote_pid | (uint32_t)local_pid << 16)) return -3;
     const uint32_t counts = in[W_COUNTS];
+    read_barrier();
     if ((counts & 0xffff) > QCOM_SMP2P_MAX_ENTRIES || (counts >> 16) > (counts & 0xffff)) return -4;
     return 0;
 }
@@ -82,12 +92,18 @@ int qcom_smp2p_find_in(const QcomSmp2p *s, const char *name)
 {
     if (!s->in) return -1;
     const uint32_t valid = s->in[W_COUNTS] >> 16;
+    read_barrier();
     for (uint32_t i = 0; i < valid && i < QCOM_SMP2P_MAX_ENTRIES; ++i)
         if (same_name(&s->in[W_ENTRY(i)], name)) return (int)i;
     return -1;
 }
 
-uint32_t qcom_smp2p_in_value(const QcomSmp2p *s, int index) {return s->in[W_ENTRY(index) + 4];}
+uint32_t qcom_smp2p_in_value(const QcomSmp2p *s, int index)
+{
+    const uint32_t value = s->in[W_ENTRY(index) + 4];
+    read_barrier();
+    return value;
+}
 
 int qcom_smp2p_service(QcomSmp2p *s, const char *entry, uint32_t *value, uint32_t *changed)
 {
@@ -97,6 +113,7 @@ int qcom_smp2p_service(QcomSmp2p *s, const char *entry, uint32_t *value, uint32_
     if (qcom_smp2p_check_in(s->in, s->local_pid, s->remote_pid)) return 0;
     if (!s->negotiated) {
         const uint32_t ours = s->out[W_VERSION], theirs = s->in[W_VERSION];
+        read_barrier();
         if ((ours & 0xff) == (theirs & 0xff)) {
             const uint32_t features = (ours >> 8) & (theirs >> 8);
             if (features != ours >> 8) {s->out[W_VERSION] = (ours & 0xff) | features << 8; barrier(); ring = 1;}
@@ -106,6 +123,7 @@ int qcom_smp2p_service(QcomSmp2p *s, const char *entry, uint32_t *value, uint32_
     }
     if (s->ssr_ack_enabled) {
         const uint8_t done = (s->in[W_FLAGS] & QCOM_SMP2P_FLAG_RESTART_DONE) != 0;
+        read_barrier();
         if (done != s->ssr_acked) {
             s->ssr_acked = done;
             const uint32_t flags = s->out[W_FLAGS];
