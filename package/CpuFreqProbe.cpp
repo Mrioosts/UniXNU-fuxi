@@ -48,6 +48,7 @@
 #include <string.h>
 #include "AppsSmmuLock.h"
 #include "CpuFreqSnapshot.h"
+#include "FuxiClpcCore.h"
 #include "QcomRpmh.h"
 #include "ShengPowerPolicy.h"
 #include "ThermalProbe.h"
@@ -95,6 +96,9 @@ uint32_t sheng_sched_cpu_running_role(int cpuid) __attribute__((weak_import));
 bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) __attribute__((weak_import));
 extern volatile uint32_t armcpu_cpu_init_completed __attribute__((weak_import));
 void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores) __attribute__((weak_import));
+void fuxi_clpc_consume_window(FuxiClpcWindowHint *out) __attribute__((weak_import));
+void fuxi_clpc_apply_sfi(uint32_t thermal_level, int low_power_mode, int panel_off, int sched_ready) __attribute__((weak_import));
+void fuxi_clpc_reset_sfi(void) __attribute__((weak_import));
 void armcpu_psci_set_parked_mask(uint32_t mask) __attribute__((weak_import));
 int armcpu_spi_park_to_boot(int park) __attribute__((weak_import));
 uint64_t sheng_cpu_idle_mach(int cpu);
@@ -937,6 +941,7 @@ void quiesceForSleep() {
         sched_perfcontrol_update_recommended_cores(SHENG_CPU_MASK_ALL);
         __atomic_store_n(&gAppliedRecMask, SHENG_CPU_MASK_ALL, __ATOMIC_RELEASE);
     }
+    if (&fuxi_clpc_reset_sfi) fuxi_clpc_reset_sfi();
 }
 
 void governorThread(void *, wait_result_t) {
@@ -1234,6 +1239,8 @@ void governorThread(void *, wait_result_t) {
         __atomic_store_n(&gBrightQuietActive, brightQuiet ? 1u : 0u, __ATOMIC_RELEASE);
         const uint32_t effEFloorKHz = sheng_cpufreq_effective_e_floor_khz_ex(
             gEFloorKHz, panelOff, gPanelOffSave ? 1u : 0u, brightSave, brightQuiet ? 1 : 0);
+        FuxiClpcWindowHint clpcHint = {};
+        if (&fuxi_clpc_consume_window) fuxi_clpc_consume_window(&clpcHint);
         for (unsigned d = 0; d < 3; ++d) {
             Window &w = gDomain[d];
             if (!w.va || !(rd32(w.va, kRegEnable) & 1)) {
@@ -1305,6 +1312,17 @@ void governorThread(void *, wait_result_t) {
                     while (want < effMax && (uint64_t)l.khz[want] * 100ull < (uint64_t)l.khz[effMax] * 75ull) ++want;
                 }
             }
+            const FuxiClpcDomainAdvice clpcAdv = fuxi_clpc_domain_advice(
+                d, &clpcHint, boost ? 1 : 0, panelOff ? 1 : 0, activeGpuLoad ? 1 : 0);
+            if (clpcAdv.min_pct > 0u) {
+                while (want < effMax && (uint64_t)l.khz[want] * 100ull < (uint64_t)l.khz[effMax] * clpcAdv.min_pct) ++want;
+            }
+            if (clpcAdv.max_pct < 100u) {
+                const uint64_t clpcCapKHz = ((uint64_t)l.khz[nonTurboMax] * clpcAdv.max_pct) / 100ull;
+                const unsigned minSafe = sheng_cpufreq_min_safe_index(l.khz, l.count, d, effEFloorKHz);
+                if (want > nonTurboMax) want = nonTurboMax;
+                while (want > minSafe && l.khz[want] > clpcCapKHz) --want;
+            }
             if (want > effMax) want = effMax;
             // On SM8550 VDD_APC1 is shared by d1 (4xGold) and d2 (1xX3): voting d2 3187.2 MHz turbo
             // while >= 2 Gold cores are active never delivers 3187 MHz, only lifts Gold voltage/clocks
@@ -1316,6 +1334,7 @@ void governorThread(void *, wait_result_t) {
             const bool d2MultiGoldRailBlock = (!gThermalLegacy && d == 2 && gD1LmhCapKHz && heavyFraming &&
                 ((d1HotCores >= 2u && !d2ShedTurboOk) || (goldShedSt.active && d2Clipped)));
             const bool boostAllowed = policy.allow_turbo != 0 && gBoostEnabled && l.hasBoost &&
+                !clpcAdv.block_turbo &&
                 boostAdmitted(d, thermNowNs, stateKHz, w.voted >= 0 ? w.votedKHz : 0,
                               &sheng_thermal_boost_snapshot ? &tsnap : nullptr, tsnapHave) &&
                 !d2MultiGoldRailBlock && !((gameKneeActive || antiLmhActive) && d > 0u);
@@ -1509,6 +1528,10 @@ void governorThread(void *, wait_result_t) {
             if (spiParked && !sleepingNow && &armcpu_spi_park_to_boot) {
                 if (armcpu_spi_park_to_boot(0) == 0) spiParked = false;
             }
+        }
+        if (&fuxi_clpc_apply_sfi) {
+            fuxi_clpc_apply_sfi(effPressure, powerMode == SHENG_PM_LOW_POWER ? 1 : 0,
+                                panelOff ? 1 : 0, schedReady ? 1 : 0);
         }
         active = heavyFraming || boost || (!panelOff && (busy[1] >= 350 || busy[2] >= 350));
         if (gMemBcm.ready) {

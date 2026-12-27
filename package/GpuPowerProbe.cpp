@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "BootLatencyTrace.h"
+#include "FuxiClpcCore.h"
 #include "GpuDcvsPolicy.h"
 #include "ThermalProbe.h"
 #include "ThermalPolicy.h"
@@ -2131,6 +2132,7 @@ unsigned bootArg(const char *name, unsigned fallback) {
 }
 volatile uint32_t gMetalStage = 0, gMetalRegistered = 0;
 volatile int gMetalKext = -99, gMetalStatus = 0;
+IOService *volatile gAgxAccelerator = nullptr;
 // Stages: 1 kext load attempted, 2 parent metaclass found, 3 own class registered, 4 object created and initialised, 5 published.
 void publishMetal() {
     gMetalStage = 1;
@@ -2183,11 +2185,16 @@ void publishMetal() {
     accelerator->setProperty("IOGLESDefaultUseMetal", kOSBooleanTrue);
     accelerator->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
 #endif
+    // Expose initial GPU power properties before registerService() so iOS 27 thermalmonitord
+    // finds FilteredGPUPower and GPUMaxPower on its very first poll.
+    accelerator->setProperty("GPUMaxPower", static_cast<unsigned long long>(FUXI_GPU_MAX_POWER_MW), 64);
+    accelerator->setProperty("FilteredGPUPower", 0ULL, 64);
     gMetalStage = 4;
     native_gpu_metal_stage = 4;
     IOService *attachParent = native_adreno_published_service ? native_adreno_published_service() : nullptr;
     if (!attachParent) attachParent = IOService::getPlatform();
     if (!accelerator->attach(attachParent)) {accelerator->release(); gMetalStatus = kIOReturnNotAttached; return;}
+    __atomic_store_n(&gAgxAccelerator, accelerator, __ATOMIC_RELEASE);
     accelerator->registerService();
     gMetalRegistered = 1;
     gMetalStage = 5;
@@ -2885,6 +2892,7 @@ extern volatile int32_t native_keyboard_hid_stats[6] __attribute__((weak_import)
 extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_import));
 uint32_t native_adreno_submit_count(void) __attribute__((weak_import));
 bool sheng_sched_has_active_gpu_render(void) __attribute__((weak_import));
+uint32_t fuxi_clpc_game_mode_active(void) __attribute__((weak_import));
 extern volatile uint32_t native_thermal_info[9] __attribute__((weak_import));
 extern volatile int32_t native_thermal_now[8] __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
@@ -3118,6 +3126,9 @@ void gpuDcvsThread(void *, wait_result_t) {
     const bool tracePerf=bootArg("gpu-perf",0)==1;unsigned perfTick=0;
     uint64_t floorIdleSince = lastT;
     uint64_t lightNs = 0;
+    uint32_t filteredPowerMw = 0;
+    uint32_t lastPublishedPowerMw = UINT32_MAX;
+    uint64_t powerPubNs = 0;
     unsigned sleepMs = 16;
     for (;;) {
         if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) {
@@ -3201,8 +3212,9 @@ void gpuDcvsThread(void *, wait_result_t) {
             __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) && !extActive;
         const uint32_t thermLevel = &sheng_thermal_pressure_level
             ? __atomic_load_n(&sheng_thermal_pressure_level, __ATOMIC_ACQUIRE) : 0u;
-        const bool activeGpuRender = (&sheng_sched_has_active_gpu_render != nullptr) &&
-            sheng_sched_has_active_gpu_render();
+        const bool activeGpuRender = ((&sheng_sched_has_active_gpu_render != nullptr) &&
+            sheng_sched_has_active_gpu_render()) ||
+            ((&fuxi_clpc_game_mode_active != nullptr) && fuxi_clpc_game_mode_active() != 0u);
         cfg = sheng_gpu_dcvs_effective_config_ex(&baseCfg, powerMode, panelOff, thermLevel, activeGpuRender);
         const bool brightSaveOn = (&sheng_bright_save != nullptr &&
             __atomic_load_n(&sheng_bright_save, __ATOMIC_ACQUIRE) != 0u);
@@ -3296,6 +3308,21 @@ void gpuDcvsThread(void *, wait_result_t) {
                     panelOff ? 1 : 0, quietNs, lightNs, pausedNow ? 1 : 0) != 0;
                 if (wantPause && !pausedNow) ifpcPauseForLoad();
                 else if (!wantPause && pausedNow) ifpcResumeFromLoad();
+            }
+        }
+        {
+            const bool gxCollapsed = (panelOff || (native_gpu_ifpc[2] & 3u) == 0u);
+            const uint32_t instMw = fuxi_gpu_instant_power_mw(cur, spanSample.busy_pm, gxCollapsed ? 1 : 0);
+            filteredPowerMw = fuxi_gpu_filter_power_mw(filteredPowerMw, instMw);
+            powerPubNs += ns;
+            if (powerPubNs >= 1000000000ull) {
+                powerPubNs = 0;
+                if (filteredPowerMw != lastPublishedPowerMw) {
+                    if (IOService *agx = __atomic_load_n(&gAgxAccelerator, __ATOMIC_ACQUIRE)) {
+                        agx->setProperty("FilteredGPUPower", static_cast<unsigned long long>(filteredPowerMw), 64);
+                        lastPublishedPowerMw = filteredPowerMw;
+                    }
+                }
             }
         }
         eligible = sheng_gpu_dcvs_eligible(&cfg, dcvsState.cooling, gpuMc, cur);
