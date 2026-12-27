@@ -78,6 +78,12 @@ class FuxiHidButtons : public IOHIDEventService {
         return kIOReturnSuccess;
     }
 
+    static uint64_t nowNs() {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+        return ns;
+    }
+
     static IOReturn wakePulseEdge(OSObject *owner, void *arg0, void *, void *, void *) {
         FuxiHidButtons *self = OSDynamicCast(FuxiHidButtons, owner);
         if (!self) return kIOReturnError;
@@ -92,12 +98,26 @@ class FuxiHidButtons : public IOHIDEventService {
 public:
     bool emitWakePulse() {
         if (!buttonLoop) return false;
-        if (buttonLoop->runAction(&FuxiHidButtons::wakePulseEdge, this, reinterpret_cast<void *>(1)) != kIOReturnSuccess) {
+        static volatile uint32_t sInFlight = 0;
+        static volatile uint64_t sLastPulseNs = 0;
+        constexpr uint64_t kCooldownNs = 500000000ULL;
+        if (__atomic_exchange_n(&sInFlight, 1u, __ATOMIC_ACQ_REL) != 0u) return false;
+        const uint64_t now = nowNs();
+        const uint64_t prev = __atomic_load_n(&sLastPulseNs, __ATOMIC_ACQUIRE);
+        if (prev != 0ULL && now >= prev && (now - prev) < kCooldownNs) {
+            __atomic_store_n(&sInFlight, 0u, __ATOMIC_RELEASE);
             return false;
         }
+        if (buttonLoop->runAction(&FuxiHidButtons::wakePulseEdge, this, reinterpret_cast<void *>(1)) != kIOReturnSuccess) {
+            __atomic_store_n(&sInFlight, 0u, __ATOMIC_RELEASE);
+            return false;
+        }
+        // Increment before the 25 ms hold so FuxiSleep wake-pulse deduplication sees an in-flight pulse.
+        fuxi_buttons_wake_pulses = fuxi_buttons_wake_pulses + 1;
+        __atomic_store_n(&sLastPulseNs, now, __ATOMIC_RELEASE);
         IOSleep(25);
         buttonLoop->runAction(&FuxiHidButtons::wakePulseEdge, this, reinterpret_cast<void *>(0));
-        fuxi_buttons_wake_pulses = fuxi_buttons_wake_pulses + 1;
+        __atomic_store_n(&sInFlight, 0u, __ATOMIC_RELEASE);
         return true;
     }
     IOWorkLoop *getWorkLoop() const override { return buttonLoop; }

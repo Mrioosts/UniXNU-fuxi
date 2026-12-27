@@ -1,7 +1,7 @@
 diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 --- a/bsd/kern/kern_memorystatus.c
 +++ b/bsd/kern/kern_memorystatus.c
-@@ -3310,6 +3310,29 @@
+@@ -3310,6 +3310,35 @@
  	}
  #endif /* DEVELOPMENT || DEBUG */
  
@@ -9,7 +9,9 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 +	/*
 +	 * fuxi: optional Jetsam memory-limit floor (jetsam-min-mb=<N>) so Turnip/Metal daemons
 +	 * such as iconservicesagent (15 MiB stock inactive limit) and UI extensions do not
-+	 * crash-loop and block Settings/SpringBoard on synchronous XPC waits.
++	 * crash-loop and block Settings/SpringBoard on synchronous XPC waits. cameracaptured
++	 * additionally compiles 25+ iOS 27 VideoProcessor Metal shader libraries (~466 MB peak)
++	 * on first launch and crash-loops every ~17 s under a 256 MB cap.
 +	 */
 +	{
 +		static int32_t fuxi_jetsam_min_mb = -1;
@@ -18,11 +20,15 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 +			fuxi_jetsam_min_mb = PE_parse_boot_argn("jetsam-min-mb", &v, sizeof(v)) ? (int32_t)v : 0;
 +		}
 +		if (fuxi_jetsam_min_mb > 0) {
-+			if (active_limit > 0 && active_limit < fuxi_jetsam_min_mb) {
-+				active_limit = fuxi_jetsam_min_mb;
++			int32_t eff_min_mb = fuxi_jetsam_min_mb;
++			if (p != PROC_NULL && !strcmp(p->p_name, "cameracaptured") && eff_min_mb < 640) {
++				eff_min_mb = 640;
 +			}
-+			if (inactive_limit > 0 && inactive_limit < fuxi_jetsam_min_mb) {
-+				inactive_limit = fuxi_jetsam_min_mb;
++			if (active_limit > 0 && active_limit < eff_min_mb) {
++				active_limit = eff_min_mb;
++			}
++			if (inactive_limit > 0 && inactive_limit < eff_min_mb) {
++				inactive_limit = eff_min_mb;
 +			}
 +		}
 +	}
