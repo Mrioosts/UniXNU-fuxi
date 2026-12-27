@@ -1,0 +1,47 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index c64f463..4ceb755 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -41449,8 +41449,7 @@ static inline Class nm_v2_device_superclass(void) {
+             // back to PingPong multi-pass render encoders (~168 renderEnc/f and ~91 heapTex/f in
+             // Weather / Liquid Glass); with Apple4=YES it uses explicit compute imageblock shaders
+             // (`BlurStateCompute`, `backdrop_capture_compute_tile_lp{h,f}`, `variable_blur_*_compute`)
+-            // while `supportsTileShaders` stays NO. Scoped strictly to WindowServer so other apps
+-            // never assume unsupported render-pass tile shaders.
++            // while `supportsTileShaders` stays NO.
+             static const BOOL sWsApple4 = []() {
+                 if (!nm_v2_is_window_server_proc()) return NO;
+                 const char *dis = getenv("NM_V2_DISABLE_WS_APPLE4");
+@@ -41458,7 +41457,31 @@ static inline Class nm_v2_device_superclass(void) {
+                 if (access("/tmp/nm_disable_ws_apple4", F_OK) == 0) return NO;
+                 return YES;
+             }();
+-            return sWsApple4;
++            if (sWsApple4) return YES;
++#if !TARGET_OS_OSX
++            // On iOS/iPadOS 27, third-party Metal engines (e.g. Godot 4 Metal renderer) require
++            // highestFamily >= MTLGPUFamilyApple4 (for Tier-2 argument buffers, cube arrays, and
++            // non-uniform threadgroup dispatches, all supported by NativeAdrenoMetalV2 while
++            // supportsTileShaders remains NO). Keep Apple system frameworks (/System/Library/,
++            // /usr/lib/) at Apple3 so RenderBox/CoreImage/MPS/CMCapture never select unsupported
++            // render-pass tile shaders.
++            static const BOOL sDisableAppApple4 = []() {
++                const char *dis = getenv("NM_V2_DISABLE_APP_APPLE4");
++                return (dis && dis[0] != '\0' && dis[0] != '0') ? YES : NO;
++            }();
++            if (!sDisableAppApple4) {
++                void *bt[2] = {nullptr, nullptr};
++                if (backtrace(bt, 2) >= 2 && bt[1]) {
++                    Dl_info caller{};
++                    if (dladdr(bt[1], &caller) && caller.dli_fname &&
++                        strncmp(caller.dli_fname, "/System/Library/", 16) != 0 &&
++                        strncmp(caller.dli_fname, "/usr/lib/", 9) != 0) {
++                        return YES;
++                    }
++                }
++            }
++#endif
++            return NO;
+         }
+         default: {
+             static const int sTestAppleFam = []() {

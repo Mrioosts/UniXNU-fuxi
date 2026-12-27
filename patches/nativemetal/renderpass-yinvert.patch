@@ -1,0 +1,172 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 4ceb755..a084823 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -13509,6 +13509,7 @@ struct NMV2SingleSampleResolveCopy {
+     uint32_t _depthClipClamp;
+     BOOL _depthBiasDirty;
+     BOOL _passOpenGLModeEnabled;
++    BOOL _passYInvert;
+     BOOL _viewportTransformEnabled;
+     BOOL _pipelineStateDirty;
+     BOOL _depthStencilDirty;
+@@ -31687,9 +31688,27 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
+         } else {
+             enc->_passOpenGLModeEnabled = NO;
+         }
+-    }
+-    // When pass-level openGLModeEnabled is set, force emitting the [-1,1] Z-clip flags.
+-    if (enc->_passOpenGLModeEnabled) {
++        BOOL passYInvert = NO;
++        static SEL sYInvSel = nullptr;
++        if (!sYInvSel) sYInvSel = sel_registerName("yInvert");
++        auto attHasYInvert = [&](id attObj) -> BOOL {
++            return (attObj && [attObj respondsToSelector:sYInvSel] &&
++                    ((BOOL (*)(id, SEL))objc_msgSend)(attObj, sYInvSel));
++        };
++        for (NSUInteger i = 0; i < 8 && !passYInvert; ++i) {
++            if (!colorTextures[i]) continue;
++            MTLRenderPassColorAttachmentDescriptor *att = useFastSlots
++                ? (__bridge MTLRenderPassColorAttachmentDescriptor *)fastColorSlots[i]
++                : (colorArr ? colorArr[i] : nil);
++            if (attHasYInvert(att)) passYInvert = YES;
++        }
++        if (!passYInvert && depth0Tex && attHasYInvert(depthAtt)) passYInvert = YES;
++        if (!passYInvert && stencil0Tex && attHasYInvert(stencilAtt)) passYInvert = YES;
++        enc->_passYInvert = passYInvert;
++    }
++    // When pass-level openGLModeEnabled or attachment yInvert is set, force emitting the
++    // [-1,1] Z-clip / Y-inverted viewport, scissor, and winding state before the first draw.
++    if (enc->_passOpenGLModeEnabled || enc->_passYInvert) {
+         enc->_viewportScissorDirty = YES;
+         enc->_depthBiasDirty = YES;
+     } else {
+@@ -37320,9 +37339,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+         const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
+         const MTLScissorRect &sc = _slots->scissors[(i < scCount) ? i : (scCount - 1u)];
+         entries[i].origin_x = (float)vp.originX;
+-        entries[i].origin_y = (float)vp.originY;
++        if (_passYInvert && _renderHeight > 0u) {
++            entries[i].origin_y = (float)_renderHeight - (float)vp.originY;
++            entries[i].height = -(float)vp.height;
++        } else {
++            entries[i].origin_y = (float)vp.originY;
++            entries[i].height = (float)vp.height;
++        }
+         entries[i].width = (float)vp.width;
+-        entries[i].height = (float)vp.height;
+         entries[i].znear = (float)vp.znear;
+         entries[i].zfar = (float)vp.zfar;
+         uint64_t sx = (uint64_t)sc.x;
+@@ -37340,6 +37364,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+                 const uint64_t maxH = (uint64_t)_renderHeight - sy;
+                 if (sw > maxW) sw = maxW;
+                 if (sh > maxH) sh = maxH;
++                if (_passYInvert && sh > 0u) {
++                    sy = (uint64_t)_renderHeight - (sy + sh);
++                }
+             }
+         }
+         entries[i].scissor_x = (uint32_t)sx;
+@@ -37959,12 +37986,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+             if (_pipeline->_binningSdsSlab) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_binningSdsSlab);
+             if (_pipeline->_binningVsShaderSlab) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_binningVsShaderSlab);
+             bnd.cached_pso = _pipeline->_rustCachedPso;
++            const uint32_t effFrontCw = _passYInvert ? (_frontFacingCw ^ 1u) : _frontFacingCw;
+             bnd.cached_cull_mode = _cullMode;
+-            bnd.cached_front_facing_cw = _frontFacingCw;
++            bnd.cached_front_facing_cw = effFrontCw;
+         } else {
++            const uint32_t effFrontCw = _passYInvert ? (_frontFacingCw ^ 1u) : _frontFacingCw;
+             pipeDesc = _pipeline->_descTemplate;
+             pipeDesc.cull_mode = _cullMode;
+-            pipeDesc.front_facing_cw = _frontFacingCw;
++            pipeDesc.front_facing_cw = effFrontCw;
+             const NmV2ResourceInfo vsPvt = _pipeline->_vsPvtMemBO ? _pipeline->_vsPvtMemBO->_res : NmV2ResourceInfo{};
+             const NmV2ResourceInfo fsPvt = _pipeline->_fsPvtMemBO ? _pipeline->_fsPvtMemBO->_res : NmV2ResourceInfo{};
+             bnd.pipe_desc = &pipeDesc;
+@@ -38037,7 +38066,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+             bnd.fs_prefetch = &_pipeline->_fsPrefetch;
+         }
+         if (_depthBias != 0.0f || _depthSlopeScale != 0.0f || _depthClipClamp != 0u ||
+-            _passOpenGLModeEnabled || !_viewportTransformEnabled) {
++            _passOpenGLModeEnabled || _passYInvert || !_viewportTransformEnabled) {
+             needDepthBias = YES;
+         }
+     }
+@@ -38052,9 +38081,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+             const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
+             const MTLScissorRect &sc = _slots->scissors[(i < scCount) ? i : (scCount - 1u)];
+             vpEntries[i].origin_x = (float)vp.originX;
+-            vpEntries[i].origin_y = (float)vp.originY;
++            if (_passYInvert && _renderHeight > 0u) {
++                vpEntries[i].origin_y = (float)_renderHeight - (float)vp.originY;
++                vpEntries[i].height = -(float)vp.height;
++            } else {
++                vpEntries[i].origin_y = (float)vp.originY;
++                vpEntries[i].height = (float)vp.height;
++            }
+             vpEntries[i].width = (float)vp.width;
+-            vpEntries[i].height = (float)vp.height;
+             vpEntries[i].znear = (float)vp.znear;
+             vpEntries[i].zfar = (float)vp.zfar;
+             uint64_t sx = (uint64_t)sc.x;
+@@ -38069,6 +38103,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+                     const uint64_t maxH = (uint64_t)_renderHeight - sy;
+                     if (sw > maxW) sw = maxW;
+                     if (sh > maxH) sh = maxH;
++                    if (_passYInvert && sh > 0u) {
++                        sy = (uint64_t)_renderHeight - (sy + sh);
++                    }
+                 }
+             }
+             vpEntries[i].scissor_x = (uint32_t)sx;
+@@ -38092,10 +38129,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+     }
+ 
+     if (needDepthBias) {
++        const uint32_t effFrontCw = _passYInvert ? (_frontFacingCw ^ 1u) : _frontFacingCw;
+         uint32_t dbFlags = NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE |
+                            NM_DEPTH_BIAS_FLAG_HAS_CULL_STATE |
+                            ((_cullMode & NM_DEPTH_BIAS_CULL_MASK) << NM_DEPTH_BIAS_CULL_SHIFT) |
+-                           (_frontFacingCw ? NM_DEPTH_BIAS_FLAG_FRONT_CW : 0u);
++                           (effFrontCw ? NM_DEPTH_BIAS_FLAG_FRONT_CW : 0u);
+         if (_depthBias != 0.0f || _depthSlopeScale != 0.0f) {
+             dbFlags |= NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN;
+         }
+@@ -40092,7 +40130,7 @@ regularIndexed:
+     _depthClipClamp = 0u;
+     _viewportTransformEnabled = YES;
+     _depthBiasDirty = YES;
+-    if (_passOpenGLModeEnabled) {
++    if (_passOpenGLModeEnabled || _passYInvert) {
+         _viewportScissorDirty = YES;
+     }
+     _pipelineStateDirty = NO;
+@@ -40236,6 +40274,14 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+         });
+     }
+ }
++- (void)setColorResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level yInvert:(BOOL)yInvert atIndex:(NSUInteger)index {
++    if (yInvert && !_passYInvert) {
++        _passYInvert = YES;
++        _viewportScissorDirty = YES;
++        _depthBiasDirty = YES;
++    }
++    [self setColorResolveTexture:texture slice:slice depthPlane:depthPlane level:level atIndex:index];
++}
+ - (void)setDepthResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level {
+     (void)texture; (void)slice; (void)depthPlane; (void)level;
+ }
+@@ -40682,6 +40728,11 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+         });
+     }
+ }
++- (void)setColorResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level yInvert:(BOOL)yInvert atIndex:(NSUInteger)index {
++    [self _push:^(NMV2RenderCommandEncoder *e) {
++        [e setColorResolveTexture:texture slice:slice depthPlane:depthPlane level:level yInvert:yInvert atIndex:index];
++    }];
++}
+ - (void)setDepthResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level {
+     (void)texture; (void)slice; (void)depthPlane; (void)level;
+ }

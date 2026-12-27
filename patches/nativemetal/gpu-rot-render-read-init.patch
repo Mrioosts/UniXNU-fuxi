@@ -1,0 +1,108 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 0cfbf9d..e9b388a 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -30008,6 +30008,79 @@ static BOOL nm_v2_init_gpu_rot_logical_from_phys(NMV2CommandBuffer *cb, NMV2Text
+     return YES;
+ }
+ 
++// CPU fallback for initializing a GPU-rotated IOSurface logical BO when it is first sampled
++// inside an already-open render pass (where emitting a GPU A2D blit would split the pass).
++static void nm_v2_init_gpu_rot_logical_cpu_fallback(NMV2Texture *rotRoot) {
++    if (!rotRoot || rotRoot->_gpuRotLogicalInitialized || rotRoot->_gpuRotMode == 0u ||
++        !rotRoot->_iosurface || !rotRoot->_res.cpu_ptr || rotRoot->_res.token_id == 0ULL) {
++        return;
++    }
++    const uint32_t bpp = nm_v2_bytes_per_pixel(rotRoot->_nmPixelFormat);
++    if (bpp != 4u && bpp != 8u) return;
++    const size_t logW = (size_t)rotRoot->_desc.width;
++    const size_t logH = (size_t)rotRoot->_desc.height;
++    const size_t expPhysW = (rotRoot->_gpuRotMode == 1u || rotRoot->_gpuRotMode == 3u) ? logH : logW;
++    const size_t expPhysH = (rotRoot->_gpuRotMode == 1u || rotRoot->_gpuRotMode == 3u) ? logW : logH;
++    if (logW == 0 || logH == 0 || rotRoot->_bytesPerRow < logW * (size_t)bpp) return;
++    NmV2Device *dev = nm_v2_dev_ptr(rotRoot->_device, rotRoot->_backendBox);
++    if (dev && rotRoot->_gpuRotPhysView.token_id != 0ULL) {
++        if (nm_v2_resource_is_self_gpu_dirty(dev,
++                                             rotRoot->_gpuRotPhysView.token_id,
++                                             rotRoot->_gpuRotPhysView.token_generation,
++                                             rotRoot->_gpuRotPhysView.token_kind,
++                                             rotRoot->_gpuRotPhysView.token_flags) != 0) {
++            (void)nm_v2_resource_wait_idle(dev,
++                                           rotRoot->_gpuRotPhysView.token_id,
++                                           rotRoot->_gpuRotPhysView.token_generation,
++                                           rotRoot->_gpuRotPhysView.token_kind,
++                                           rotRoot->_gpuRotPhysView.token_flags,
++                                           nm_v2_fence_wait_timeout_ns());
++        }
++        (void)nm_v2_resource_prepare_cpu_read(dev,
++                                              rotRoot->_gpuRotPhysView.token_id,
++                                              rotRoot->_gpuRotPhysView.token_generation,
++                                              rotRoot->_gpuRotPhysView.token_kind,
++                                              rotRoot->_gpuRotPhysView.token_flags);
++    }
++    IOSurfaceRef surf = rotRoot->_iosurface;
++    if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) return;
++    const size_t planeCount = IOSurfaceGetPlaneCount(surf);
++    const void *physBase = (planeCount > 0)
++        ? IOSurfaceGetBaseAddressOfPlane(surf, rotRoot->_iosurfacePlane)
++        : IOSurfaceGetBaseAddress(surf);
++    const size_t physBpr = (planeCount > 0)
++        ? IOSurfaceGetBytesPerRowOfPlane(surf, rotRoot->_iosurfacePlane)
++        : IOSurfaceGetBytesPerRow(surf);
++    const size_t physW = (planeCount > 0)
++        ? IOSurfaceGetWidthOfPlane(surf, rotRoot->_iosurfacePlane)
++        : IOSurfaceGetWidth(surf);
++    const size_t physH = (planeCount > 0)
++        ? IOSurfaceGetHeightOfPlane(surf, rotRoot->_iosurfacePlane)
++        : IOSurfaceGetHeight(surf);
++    BOOL copied = NO;
++    if (physBase && physW == expPhysW && physH == expPhysH && physBpr >= physW * (size_t)bpp) {
++        nm_v2_rotate_upload_plane((uint8_t *)rotRoot->_res.cpu_ptr,
++                                  (size_t)rotRoot->_bytesPerRow,
++                                  logW, logH,
++                                  (const uint8_t *)physBase,
++                                  physBpr, physW, physH,
++                                  bpp, rotRoot->_gpuRotMode);
++        copied = YES;
++    }
++    IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, nullptr);
++    if (copied) {
++        if (dev) {
++            (void)nm_v2_resource_mark_cpu_written(dev,
++                                                  rotRoot->_res.token_id,
++                                                  rotRoot->_res.token_generation,
++                                                  rotRoot->_res.token_kind,
++                                                  rotRoot->_res.token_flags);
++        }
++        rotRoot->_gpuRotLogicalInitialized = YES;
++        rotRoot->_diagGpuRotInitBlits += 1u;
++    }
++}
++
+ // v354: Hot-promote a WindowServer 'BGRA' display swapchain NMV2Texture (and any pixel-format
+ // child view) to WC UBWC 4.0 once SM8650 DPU directSlot confirms its physical backing via "DPUQ".
+ // Counts distinct command buffers (not per-pass) so multi-pass Frame 1 never exhausts retries
+@@ -37524,6 +37597,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
++    if (NMV2Texture *tRotRoot = nm_v2_texture_gpu_rot_root(t)) {
++        if (!tRotRoot->_gpuRotLogicalInitialized) {
++            nm_v2_init_gpu_rot_logical_cpu_fallback(tRotRoot);
++        }
++    }
+     if (_slots->vertexTextures[index] == t) return;
+     _slots->vertexTextures[index] = t;
+     if (index < 64u) _vsTexMaskLo |= (1ULL << index);
+@@ -37708,6 +37786,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+     }
+     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
+     if (!t) return;
++    if (NMV2Texture *tRotRoot = nm_v2_texture_gpu_rot_root(t)) {
++        if (!tRotRoot->_gpuRotLogicalInitialized) {
++            nm_v2_init_gpu_rot_logical_cpu_fallback(tRotRoot);
++        }
++    }
+     if (_slots->fragmentTextures[index] == t) return;
+     _slots->fragmentTextures[index] = t;
+     if (index < 64u) _fsTexMaskLo |= (1ULL << index);
