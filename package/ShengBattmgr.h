@@ -66,8 +66,9 @@ typedef struct {
     int last_timeout;
     uint32_t sdp_limit_ua;
     int32_t limit_port;
-    uint32_t limit_due, limit_in_flight, limit_tries, limit_sets;
+    uint32_t limit_due, limit_in_flight, limit_tries, limit_sets, limit_written_ua;
     int32_t limit_result;
+    uint8_t sdp_confirm;
     uint8_t charge_limit_pct;
     uint8_t charge_suspended_by_us;
     uint8_t charge_limit_faulted;

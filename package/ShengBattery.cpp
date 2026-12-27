@@ -125,7 +125,7 @@ class AppleSmartBattery : public IOPMPowerSource {
     bool chargeAuthEnabled = true;
     bool cableKnown = false, usbDisconnected = false, sawUsbOffline = false;
     bool reauthTriedThisAttach = false;
-    uint32_t cableGeneration = 0;
+    uint32_t cableGeneration = 0, lastLoggedAuthGen = 0, lastLoggedAuthState = ChargeIdle;
     uint64_t lastReauthMs = 0;
     int bootVoltageMv = 0;
     char serialBuf[24] = {};
@@ -170,8 +170,9 @@ class AppleSmartBattery : public IOPMPowerSource {
         const int connected = ((status >> 19) & 1) && !usbDisconnected;
         const int pd_sink = ((status >> 16) & 7) == 3 && !((status >> 20) & 1);
         const int real_type = ((bm.valid >> BmRealType) & 1u) ? bm.value[BmRealType] : 0;
+        const int adap_type = ((bm.valid >> BmUsbAdapter) & 1u) ? bm.value[BmUsbAdapter] : 0;
         const int xm_pd = ((bm.valid >> BmUsbOnline) & 1u) && bm.value[BmUsbOnline] != 0 &&
-                          real_type >= 6 && real_type <= 8;
+                          ((real_type >= 6 && real_type <= 8) || (adap_type >= 6 && adap_type <= 8));
         sheng_charge_auth_observe(&auth, connected, (pd_sink || xm_pd) ? 6 : 5, now);
         return true;
     }
@@ -852,6 +853,24 @@ class AppleSmartBattery : public IOPMPowerSource {
         for (unsigned i = 0; i < ChargeDiagnosticCount; ++i)
             native_charger_auth_stats[14 + i] = (auth.diagnostic_valid >> i) & 1 ? auth.diagnostic[i] : -1;
         recordChargeThermalStats();
+        if ((auth.state == ChargeDone || auth.state == ChargeFailed) &&
+            (auth.generation != lastLoggedAuthGen || auth.state != lastLoggedAuthState)) {
+            lastLoggedAuthGen = auth.generation;
+            lastLoggedAuthState = auth.state;
+            uint32_t ucsiGen = 0, ucsiSt = 0;
+            if (qcom_ucsi_connection) (void)qcom_ucsi_connection(&ucsiGen, &ucsiSt);
+            const bool usbHost = (&qcom_dwc3_usb_host_attached && qcom_dwc3_usb_host_attached());
+            printf("[fuxi-charge] %s gen=%u fg=%#x adp=%u svid=%#x pdo2=%#x pwr=%dW mode=%d pdver=%d icl=%dmA ucsi=%u/%#x host=%d/%u res=%d err=%u\n",
+                   auth.state == ChargeDone ? "OK" : "FAIL",
+                   auth.generation, auth.gauge_verified, auth.adapter_verified,
+                   (unsigned)((auth.diagnostic_valid >> ChargeAdapterSvid) & 1u ? auth.diagnostic[ChargeAdapterSvid] : 0),
+                   (unsigned)((auth.diagnostic_valid >> ChargePdo2) & 1u ? auth.diagnostic[ChargePdo2] : 0),
+                   (int)((auth.diagnostic_valid >> ChargePowerMax) & 1u ? auth.diagnostic[ChargePowerMax] : -1),
+                   (int)((auth.diagnostic_valid >> ChargeFastMode) & 1u ? auth.diagnostic[ChargeFastMode] : -1),
+                   (int)(((bm.valid >> BmPdVerified) & 1u) ? bm.value[BmPdVerified] : -1),
+                   (int)(((bm.valid >> BmUsbLimit) & 1u) ? bm.value[BmUsbLimit] / 1000 : -1),
+                   ucsiGen, ucsiSt, auth.host_ready, usbHost ? 1u : 0u, auth.result, auth.errors);
+        }
     }
 
     void handle(int result) {
@@ -867,14 +886,19 @@ class AppleSmartBattery : public IOPMPowerSource {
             const bool isPd = (realType >= 6 && realType <= 8) || (adapType >= 6 && adapType <= 8);
             const bool highSoc = (capCenti >= 9000) || (batStatus == 4);
             const bool vbusCollapsed = ((bm.valid >> BmUsbVoltage) & 1u) && bm.value[BmUsbVoltage] < 500000;
+            const bool usbHostBusy = (&qcom_dwc3_usb_host_attached && qcom_dwc3_usb_host_attached());
+            const bool canRecoverAuth =
+                (auth.state == ChargeDone && auth.adapter_verified) ||
+                (auth.state == ChargeFailed && auth.result == -16 && !usbHostBusy) ||
+                (auth.state == ChargeFailed && auth.result == -60);
             if (usbOn == 0 && !usbDisconnected && vbusCollapsed) {
                 usbDisconnected = true;
                 reauthTriedThisAttach = false;
                 sheng_charge_auth_observe(&auth, 0, 0, now);
                 authTimer->cancelTimeout();
-            } else if (usbOn > 0 && isPd && pdVer == 0 && auth.state == ChargeDone && auth.adapter_verified &&
+            } else if (usbOn > 0 && isPd && pdVer == 0 && canRecoverAuth &&
                        !reauthTriedThisAttach && !highSoc &&
-                       (lastReauthMs == 0 || now - lastReauthMs >= 10000)) {
+                       (lastReauthMs == 0 || now - lastReauthMs >= 15000)) {
                 reauthTriedThisAttach = true;
                 lastReauthMs = now;
                 sheng_charge_auth_reconnect(&auth, now);
@@ -916,6 +940,7 @@ class AppleSmartBattery : public IOPMPowerSource {
                 sheng_battmgr_init(&self->bm);
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = self->reauthTriedThisAttach = false;
+                self->lastLoggedAuthGen = 0; self->lastLoggedAuthState = ChargeIdle;
                 self->bm.sdp_limit_ua = self->sdpLimit;
                 self->wasUp = false;
             }
@@ -953,6 +978,7 @@ class AppleSmartBattery : public IOPMPowerSource {
                 sheng_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = self->reauthTriedThisAttach = false;
+                self->lastLoggedAuthGen = 0; self->lastLoggedAuthState = ChargeIdle;
             }
         }
         if (__atomic_exchange_n(&self->sleepPending, 0u, __ATOMIC_ACQ_REL)) {
@@ -964,6 +990,7 @@ class AppleSmartBattery : public IOPMPowerSource {
             self->systemSleeping = false;
             self->lastCtMs = 0;
             self->hasLastStatusKey = false;
+            self->reauthTriedThisAttach = false;
             if (self->wasUp) {
                 if (self->auth.state == ChargeDone || self->auth.state == ChargeFailed)
                     self->auth.due_ms = chargeNowMs();
@@ -1127,4 +1154,48 @@ extern "C" void sheng_battery_start(void) {
 extern "C" void sheng_battery_charge_limit_refresh(void) {
     IOInterruptEventSource *event = __atomic_load_n(&gBatteryInbox, __ATOMIC_ACQUIRE);
     if (event) event->interruptOccurred(nullptr, nullptr, 0);
+}
+
+extern "C" int fuxi_charger_diag(char *out, size_t cap) {
+    if (!out || cap < 2) return -1;
+    uint32_t ucsiGen = 0, ucsiSt = 0;
+    const bool ucsiOk = (&qcom_ucsi_connection && qcom_ucsi_connection(&ucsiGen, &ucsiSt));
+    const bool usbHost = (&qcom_dwc3_usb_host_attached && qcom_dwc3_usb_host_attached());
+    const uint32_t lvlPack = (uint32_t)native_charge_thermal_stats[7];
+    const uint32_t limPack = (uint32_t)native_charger_stats[14];
+    snprintf(out, cap,
+             "usb: on=%d type=%d adap=%d real=%d icl=%dmA max=%dmA v=%dmV i=%dmA pwr=%dW st=%d ct=%d tl=%d fcc=%dmA flg=%#x lim=%u/%u/%d/%d\n"
+             "auth: st=%d gen=%d res=%d/%d fg=%#x adp=%d host=%d/%u ucsi=%d/%u/%#x svid=%#x pdo2=%#x id=%#x apdo=%d fm=%d ptf=%d cp1=%d/%dmA/%dmV/%dmV\n"
+             "therm: flg=%#x vskin=%d q=%d xo=%d w=%d c=%d u=%d lvl=%u/%u/%u fcc=%d/%dmA",
+             (int)native_charger_stats[0], (int)native_charger_stats[1],
+             (int)native_charger_stats[2], (int)native_charger_stats[3],
+             (int)native_charger_stats[4], (int)native_charger_stats[5],
+             (int)native_charger_stats[6], (int)native_charger_stats[7],
+             (int)native_charger_stats[12], (int)native_charger_stats[8],
+             (int)native_charger_stats[9], (int)native_charger_stats[10],
+             (int)native_charger_stats[11], (unsigned)native_charger_stats[13],
+             limPack & 0xffu, (limPack >> 8) & 0xffu, (int)(int8_t)((limPack >> 16) & 0xffu),
+             (int)native_charger_stats[15],
+             (int)native_charger_auth_stats[0], (int)native_charger_auth_stats[1],
+             (int)native_charger_auth_stats[2], (int)native_charger_auth_stats[3],
+             (unsigned)native_charger_auth_stats[4], (int)native_charger_auth_stats[5],
+             (int)native_charger_auth_stats[12], usbHost ? 1u : 0u,
+             ucsiOk ? 1 : 0, ucsiGen, ucsiSt,
+             (unsigned)native_charger_auth_stats[14 + ChargeAdapterSvid],
+             (unsigned)native_charger_auth_stats[14 + ChargePdo2],
+             (unsigned)native_charger_auth_stats[14 + ChargeAdapterIdValue],
+             (int)native_charger_auth_stats[14 + ChargeApdoMax],
+             (int)native_charger_auth_stats[14 + ChargeFastMode],
+             (int)native_charger_auth_stats[14 + ChargePpsPtf],
+             (int)native_charger_auth_stats[14 + ChargePump1Ok],
+             (int)native_charger_auth_stats[14 + ChargePump1Current],
+             (int)native_charger_auth_stats[14 + ChargePumpVoltage],
+             (int)native_charger_auth_stats[14 + ChargePumpBatteryVoltage],
+             (unsigned)native_charge_thermal_stats[0],
+             (int)native_charge_thermal_stats[1], (int)native_charge_thermal_stats[2],
+             (int)native_charge_thermal_stats[3], (int)native_charge_thermal_stats[4],
+             (int)native_charge_thermal_stats[5], (int)native_charge_thermal_stats[6],
+             lvlPack & 0xffu, (lvlPack >> 8) & 0xffu, (lvlPack >> 16) & 0xffu,
+             (int)native_charge_thermal_stats[8], (int)native_charge_thermal_stats[9]);
+    return 0;
 }

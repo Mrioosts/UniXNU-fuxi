@@ -287,13 +287,56 @@ static uint32_t wanted_limit(const ShengBattmgr *b, int port)
 
 static void check_limit(ShengBattmgr *b)
 {
+    if (!((b->valid >> BmUsbOnline) & 1u)) return;
+    if (b->value[BmUsbOnline] == 0) {
+        b->limit_port = -1;
+        b->limit_tries = 0;
+        b->sdp_confirm = 0;
+        b->limit_written_ua = 0;
+        return;
+    }
     const int adap = (b->valid >> BmUsbAdapter) & 1u ? b->value[BmUsbAdapter] : 0;
-    if (adap == 6 || adap == 7 || adap == 8) return;
     const int real_type = (b->valid >> BmRealType) & 1u ? b->value[BmRealType] : 0;
+    const int vbus_uv = (b->valid >> BmUsbVoltage) & 1u ? b->value[BmUsbVoltage] : 0;
+    const int is_pd = (adap >= 6 && adap <= 8) || (real_type >= 6 && real_type <= 8);
+    const int is_high_v = vbus_uv >= 6000000;
     const int port = real_type > 0 ? real_type : (adap > 0 ? adap : ((b->valid >> BmUsbType) & 1u ? b->value[BmUsbType] : 0));
-    if (port != b->limit_port) {b->limit_port = port; b->limit_tries = 0;}
+
+    /* If we previously applied a low SDP ICL cap (< 1.5 A) during this attach and the port has
+     * since upgraded to PD/PPS, DCP, or >6V while ADSP's ICL is still stuck at our cap, lift it
+     * back to the charger's advertised ceiling so charging never stalls at 500 mA until replug. */
+    if (b->limit_written_ua > 0u && b->limit_written_ua < 1500000u && (is_pd || is_high_v || port == 2)) {
+        b->sdp_confirm = 0;
+        const int target_port = is_pd ? (real_type >= 6 && real_type <= 8 ? real_type : adap) : (port > 0 ? port : 6);
+        if (target_port != b->limit_port) {b->limit_port = target_port; b->limit_tries = 0;}
+        if ((b->valid >> BmUsbLimit) & 1u) {
+            if (b->value[BmUsbLimit] > (int32_t)b->limit_written_ua + 100000) {
+                b->limit_written_ua = 0;
+            } else if (b->limit_tries < 3u) {
+                uint32_t restore = (is_pd || is_high_v) ? 3000000u : 2000000u;
+                if (((b->valid >> BmUsbMax) & 1u) && b->value[BmUsbMax] >= 1500000) {
+                    restore = (uint32_t)b->value[BmUsbMax];
+                    if (restore > 3000000u) restore = 3000000u;
+                }
+                b->limit_due = restore;
+            }
+        }
+        return;
+    }
+
+    if (is_pd || is_high_v) {
+        b->sdp_confirm = 0;
+        return;
+    }
+    if (port != b->limit_port) {b->limit_port = port; b->limit_tries = 0; b->sdp_confirm = 0;}
     const uint32_t want = wanted_limit(b, port);
     if (!want || b->limit_tries >= 3) return;
+    /* Debounce SDP (port == 1) across 2 consecutive stable cycles so a brief BC1.2 SDP transient
+     * during charger attach / PD negotiation never stamps a 500 mA ICL cap on a wall charger. */
+    if (port == 1 && b->sdp_confirm < 2u) {
+        b->sdp_confirm++;
+        return;
+    }
     if ((b->valid >> BmUsbLimit) & 1u && b->value[BmUsbLimit] >= (int32_t)want - 100000) return;
     b->limit_due = want;
 }
@@ -568,7 +611,10 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
     if (opcode == SHENG_BATTMGR_OP_USB_SET) {
         if (!b->limit_in_flight || length < 24 || le32(data + 12) != 5) {b->ignored++; return BmIgnored;}
         b->limit_result = (int32_t)le32(data + 20);
-        if (!b->limit_result) b->limit_sets++;
+        if (!b->limit_result) {
+            b->limit_sets++;
+            b->limit_written_ua = b->limit_in_flight;
+        }
         b->limit_in_flight = 0;
         sheng_battmgr_refresh(b, 0);
         return BmAnswer;

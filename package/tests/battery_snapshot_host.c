@@ -38,6 +38,9 @@ typedef struct {
 	int fg1_full_mah;
 	int usb_online;
 	int usb_type;
+	int usb_adapter;
+	int real_type;
+	int usb_limit_ua;
 	int usb_uv;
 	int usb_ua;
 	int wls_online;
@@ -93,9 +96,9 @@ feed_cycle_spec(ShengBattmgr *bm, const CycleSpec *c)
 			case 1: val = c->usb_uv; break;
 			case 3: val = c->usb_ua; break;
 			case 4: val = c->usb_ua; break;
-			case 5: val = 500000; break;
+			case 5: val = c->usb_limit_ua > 0 ? c->usb_limit_ua : 500000; break;
 			case 6: val = c->usb_type; break;
-			case 7: val = c->usb_type; break;
+			case 7: val = c->usb_adapter != 0 ? c->usb_adapter : c->usb_type; break;
 			default: val = 0; break;
 			}
 		} else if (op == SHENG_BATTMGR_OP_WLS_GET) {
@@ -108,7 +111,7 @@ feed_cycle_spec(ShengBattmgr *bm, const CycleSpec *c)
 			}
 		} else if (op == SHENG_BATTMGR_OP_BOARD_GET) {
 			switch (prop) {
-			case 0x07: val = c->usb_type; break;
+			case 0x07: val = c->real_type != 0 ? c->real_type : c->usb_type; break;
 			case 0x18: val = c->pd_verified; break;
 			case 0x33: val = c->power_max_w; break;
 			case 0x8a: val = c->fg1_rem_mah; break;
@@ -303,6 +306,99 @@ main(void)
 	assert(sheng_battmgr_should_notify_status(&base, &changed, 1, 2000u, 1000u, SHENG_BATTMGR_STATUS_HEARTBEAT_MS) == 1);
 	assert(sheng_battmgr_should_notify_status(&base, NULL, 1, 35000u, 1000u, SHENG_BATTMGR_STATUS_HEARTBEAT_MS) == 0);
 
-	printf("PASS: battery_snapshot_host (single-cell BP4G + Mac SDP + 50W Qi + prop 11 + WLS 0x47 + nominal mV + status notify)\n");
+	/* 9. SDP ICL debounce & sticky 500 mA recovery when upgrading to 9V PD */
+	{
+		ShengBattmgr lbm;
+		sheng_battmgr_init(&lbm);
+
+		/* 9a. Transient 1-cycle SDP (100 mA unconfigured) right at wall-charger attach MUST NOT write 500 mA */
+		CycleSpec sdp_100ma = mac_sdp;
+		sdp_100ma.usb_limit_ua = 100000;
+		feed_cycle_spec(&lbm, &sdp_100ma);
+		assert(lbm.limit_due == 0u && lbm.sdp_confirm == 1u);
+
+		/* Upgrading to 9V PD on cycle 2 cancels SDP debounce cleanly */
+		CycleSpec pd_9v = mipps;
+		pd_9v.usb_type = 1;      /* Xiaomi 13 live ADSP reports BmUsbType=1 even on PD */
+		pd_9v.usb_adapter = 6;
+		pd_9v.real_type = 6;
+		pd_9v.usb_uv = 9000000;
+		pd_9v.usb_ua = 2000000;
+		pd_9v.usb_limit_ua = 100000;
+		feed_cycle_spec(&lbm, &pd_9v);
+		assert(lbm.limit_due == 0u && lbm.sdp_confirm == 0u);
+
+		/* 9b. High-voltage (>6V) with stale BmUsbType=1 never caps ICL to 500 mA */
+		CycleSpec hv_stale = sdp_100ma;
+		hv_stale.usb_uv = 9000000;
+		feed_cycle_spec(&lbm, &hv_stale);
+		feed_cycle_spec(&lbm, &hv_stale);
+		feed_cycle_spec(&lbm, &hv_stale);
+		assert(lbm.limit_due == 0u);
+
+		/* 9c. Stable 5V Mac SDP (3 cycles) writes 500 mA ICL, then upgrading to 9V PD while ADSP
+		 *     is still stuck at 500 mA lifts our vote back to BmUsbMax (2000 mA)! */
+		feed_cycle_spec(&lbm, &sdp_100ma);
+		assert(lbm.limit_due == 0u && lbm.sdp_confirm == 1u);
+		feed_cycle_spec(&lbm, &sdp_100ma);
+		assert(lbm.limit_due == 0u && lbm.sdp_confirm == 2u);
+		feed_cycle_spec(&lbm, &sdp_100ma);
+		assert(lbm.limit_due == 500000u);
+
+		uint8_t lreq[SHENG_BATTMGR_REQUEST_BYTES];
+		assert(sheng_battmgr_next(&lbm, lreq) == SHENG_BATTMGR_REQUEST_BYTES);
+		assert(get32_le(lreq + 8) == SHENG_BATTMGR_OP_USB_SET);
+		assert(get32_le(lreq + 16) == 5u && get32_le(lreq + 20) == 500000u);
+		uint8_t lrsp[24];
+		put32_le(lrsp + 0, SHENG_BATTMGR_OWNER);
+		put32_le(lrsp + 4, SHENG_BATTMGR_TYPE_REQUEST);
+		put32_le(lrsp + 8, SHENG_BATTMGR_OP_USB_SET);
+		put32_le(lrsp + 12, 5u);
+		put32_le(lrsp + 16, 500000u);
+		put32_le(lrsp + 20, 0u);
+		assert(sheng_battmgr_receive(&lbm, lrsp, sizeof(lrsp)) == BmAnswer);
+		assert(lbm.limit_written_ua == 500000u && lbm.limit_sets == 1u);
+
+		/* Drain the refresh triggered by USB_SET with 9V PD stuck at 500 mA ICL */
+		CycleSpec pd_stuck = pd_9v;
+		pd_stuck.usb_limit_ua = 500000;
+		for (unsigned step = 0; step < 96; ++step) {
+			uint8_t req[SHENG_BATTMGR_REQUEST_BYTES];
+			uint32_t n = sheng_battmgr_next(&lbm, req);
+			if (!n) break;
+			uint32_t op = get32_le(req + 8), prop = get32_le(req + 16);
+			int32_t val = 0;
+			if (op == SHENG_BATTMGR_OP_USB_GET) {
+				if (prop == 0) val = 1;
+				else if (prop == 1) val = pd_stuck.usb_uv;
+				else if (prop == 3 || prop == 4) val = pd_stuck.usb_ua;
+				else if (prop == 5) val = pd_stuck.usb_limit_ua;
+				else if (prop == 6) val = pd_stuck.usb_type;
+				else if (prop == 7) val = pd_stuck.usb_adapter;
+			} else if (op == SHENG_BATTMGR_OP_BOARD_GET && prop == 0x07u) {
+				val = pd_stuck.real_type;
+			}
+			uint8_t rsp[24];
+			put32_le(rsp + 0, SHENG_BATTMGR_OWNER);
+			put32_le(rsp + 4, SHENG_BATTMGR_TYPE_REQUEST);
+			put32_le(rsp + 8, op);
+			put32_le(rsp + 12, prop);
+			put32_le(rsp + 16, (uint32_t)val);
+			put32_le(rsp + 20, 0u);
+			if (sheng_battmgr_receive(&lbm, rsp, sizeof(rsp)) == BmCycleDone) break;
+		}
+		assert(lbm.limit_due == 2000000u);
+		assert(sheng_battmgr_next(&lbm, lreq) == SHENG_BATTMGR_REQUEST_BYTES);
+		assert(get32_le(lreq + 8) == SHENG_BATTMGR_OP_USB_SET && get32_le(lreq + 20) == 2000000u);
+		put32_le(lrsp + 16, 2000000u);
+		assert(sheng_battmgr_receive(&lbm, lrsp, sizeof(lrsp)) == BmAnswer);
+		assert(lbm.limit_written_ua == 2000000u && lbm.limit_sets == 2u);
+
+		/* 9d. Unplug resets limit tracking cleanly */
+		feed_cycle_spec(&lbm, &unplugged);
+		assert(lbm.limit_port == -1 && lbm.limit_tries == 0u && lbm.sdp_confirm == 0u && lbm.limit_written_ua == 0u);
+	}
+
+	printf("PASS: battery_snapshot_host (single-cell BP4G + Mac SDP + 50W Qi + prop 11 + WLS 0x47 + nominal mV + status notify + SDP ICL guard)\n");
 	return 0;
 }

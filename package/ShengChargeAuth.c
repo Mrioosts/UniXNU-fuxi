@@ -50,6 +50,23 @@ static const char *const adapter_keys[] = {
     "b5f704a75d0db54a0b5e731779949b321105adc9d5c0858c50efc9bf92892cf4",
     "df47cc3249833bdefeb4a04a257489fc7500d827b2b66b2689bded7ffe49465e"
 };
+int sheng_charge_pdo2_allows_host_role(uint32_t pdo2) {
+    if (!pdo2) return 0;
+    const uint32_t type = (pdo2 >> 30) & 3u;
+    if (type == 3u) return 1; /* USB-PD 3.0 PPS APDO */
+    if (type == 0u) {
+        /* Fixed Supply PDO (USB-PD 3.0 Table 6-9 / 6-10):
+         * Reject USB Communications Capable hosts/hubs (bit 26) and 5V hosts (<= 5000 mV,
+         * e.g. Mac/PC USB-C 0x08019096). Allow dedicated high-voltage PD wall chargers whose
+         * PDO2 is Fixed 9V/12V/15V/20V (standard USB-PD 3.0 ordering puts Fixed 9V in PDO2
+         * and PPS APDOs in PDO4+, including Xiaomi original 67W/120W chargers). */
+        if (pdo2 & (1u << 26)) return 0;
+        const uint32_t voltage_50mv = (pdo2 >> 10) & 0x3ffu;
+        return voltage_50mv > 100u;
+    }
+    return 1; /* Battery / Variable Supply PDO */
+}
+
 static uint32_t get32(const uint8_t *p) {return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;}
 static void put32(uint8_t *p, uint32_t v) {p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);}
 static unsigned nibble(char c) {return c <= '9' ? (unsigned)(c - '0') : (unsigned)(c - 'a' + 10);}
@@ -343,12 +360,12 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
         } else {
             if (!value && a->tries < 5) {
                 a->tries++; a->retries++;
-                /* Only request UCSI SET_UOR(DFP) if PDO2 is a USB-PD 3.0 PPS APDO (bits 31:30 == 3);
-                 * never issue a data-role swap against a Mac/PC USB host or fixed-PDO hub. */
+                /* Request UCSI SET_UOR(DFP) for dedicated PD chargers (PPS APDO or >5V Fixed PDO2
+                 * without USB Communications Capable); never swap data role on 5V Mac/PC hosts or
+                 * USB-comm-capable hubs (DWC3 qcom_dwc3_usb_host_attached() also guards at runtime). */
                 const uint32_t pdo2 = (a->diagnostic_valid & (1u << ChargePdo2))
                                     ? (uint32_t)a->diagnostic[ChargePdo2] : 0u;
-                const int is_pps_apdo = ((pdo2 >> 30) & 3u) == 3u;
-                if (a->tries == 3 && !a->host_role_tried && is_pps_apdo) {
+                if (a->tries == 3 && !a->host_role_tried && sheng_charge_pdo2_allows_host_role(pdo2)) {
                     a->host_role_tried = 1;
                     a->state = ChargeHostRole; a->host_ready = 0; a->deadline_ms = now + HostRoleTimeoutMs;
                     break;
