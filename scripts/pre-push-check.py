@@ -148,6 +148,8 @@ def check_configs():
         ('fuxi-memwired-booter-size-accounting.patch', 'memwired-booter-size-accounting.patch'),
         ('fuxi-swapin-io-priority.patch', 'swapin-io-priority.patch'),
         ('fuxi-shared-region-size.patch', 'shared-region-size.patch'),
+        ('fuxi-vm-apple-protect-decrypt-err.patch', 'vm-apple-protect-decrypt-err.patch'),
+        ('fuxi-csops-entitlements-teamid.patch', 'csops-entitlements-teamid.patch'),
     ):
         if dup in series_text.splitlines() or (DEVICE / 'patches/xnu' / dup).exists():
             raise CheckFailure(f'{dup} duplicates upstream UniXNU {upstream} (UniXNU#435)')
