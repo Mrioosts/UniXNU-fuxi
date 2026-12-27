@@ -47,6 +47,7 @@ void sheng_charge_auth_reconnect(ShengChargeAuth *, uint64_t now_ms);
 void sheng_charge_auth_observe(ShengChargeAuth *, int online, int usb_type, uint64_t now_ms);
 /* All requests share the battery manager's serialized GLINK queue. */
 int sheng_charge_pdo2_allows_host_role(uint32_t pdo2);
+int sheng_charge_auth_in_mipps_exchange(uint32_t state);
 uint32_t sheng_charge_auth_next(ShengChargeAuth *, uint64_t now_ms, uint8_t out[SHENG_CHARGE_REQUEST_BYTES]);
 int sheng_charge_auth_receive(ShengChargeAuth *, const uint8_t *, uint32_t, uint64_t now_ms);
 void sheng_charge_auth_timeout(ShengChargeAuth *, uint64_t now_ms);

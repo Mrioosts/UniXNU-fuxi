@@ -2,8 +2,11 @@
 /* Host ASan/UBSan test for ShengChargeAuth.c (single-cell Xiaomi 13 BP4G + Mac USB host guard):
  *  - Verifies FG1 auth goes directly to ChargeCheckPdVerified (NEVER probes 0xa5 SlaveAuthentic).
  *  - Verifies 5V Fixed PDO2 (Mac USB-C 0x08019096) and USB-comm-capable PDO2 (bit 26) NEVER enter ChargeHostRole.
- *  - Verifies Xiaomi 67W Fixed 9V PDO2 (0x0002D12C / 0x0802D12C) enters ChargeHostRole on SVID retry 3,
- *    completes full MiPPS VDM1..5 + HMAC + 0x12/0x13/0x18 (skipping 0x14), and sets adapter_verified=1.
+ *  - Verifies Xiaomi 67W Fixed 9V PDO2 (0x0002D12C / 0x0802D12C) enters ChargeHostRole both when
+ *    SVID is initially 0 (on retry 3) AND when SVID=0x2717 is reported immediately (USB-A 5-pin 0xd561),
+ *    completes full MiPPS VDM1..5 + HMAC + stock Android 7->6 order (0x13 REMOVE_COMPENSATION BEFORE
+ *    0x12 VERIFIED, skipping 0x14), then 0x18 PD_VERIFED and 0x0c=0, setting adapter_verified=1.
+ *  - Verifies SET_UOR(DFP) rejection (-95) on an already-confirmed SVID=0x2717 still completes MiPPS.
  *  - Verifies both Fixed 9V PDO2 and PPS APDO PDO2 abort cleanly without disrupting USB when host_ready == -16 (-EBUSY).
  *  - Verifies diagnostic properties use XM_PROP_PPS_PTF (0xde) and never OOB 0xe7 or dual-CP 0x1c/0x1e/0x31. */
 #include <assert.h>
@@ -131,9 +134,8 @@ int main(void) {
         assert(saw_pps_ptf_0xde == 1);
     }
 
-    /* 2. Xiaomi original 67W charger (PDO2 = Fixed 9V 3A = 0x0002D12C, APDO is in PDO4+):
-     *    SVID (0x17) returns 0 until ChargeHostRole (SET_UOR DFP) succeeds, then returns 0x2717.
-     *    Must complete full MiPPS VDM1..5 + HMAC + 0x12/0x13/0x18 (skipping 0x14) and verify adapter! */
+    /* 2. Xiaomi original 67W C-to-C charger (PDO2 = Fixed 9V 3A = 0x0002D12C, SVID=0 until SET_UOR DFP):
+     *    Must complete full MiPPS VDM1..5 + HMAC + stock Android 7->6 (0x13 BEFORE 0x12, skipping 0x14) + 0x18! */
     {
         ShengChargeAuth a;
         sheng_charge_auth_init(&a, &crypto);
@@ -143,8 +145,10 @@ int main(void) {
         int entered_host_role = 0;
         int host_swapped = 0;
         int saw_pd_verified_set = 0;
-        int saw_comp_set = 0;
+        int saw_comp_set = 0, saw_verified_set = 0;
         int saw_verify_start = 0, saw_verify_end = 0;
+        uint32_t post_hmac_ops[8] = {0};
+        unsigned post_hmac_n = 0;
         uint32_t last_vdm_cmd = 0;
 
         for (unsigned step = 0; step < 128; ++step) {
@@ -168,10 +172,23 @@ int main(void) {
 
             if (op == 0x51u) {
                 if (prop == 0x0cu && arg == 1u) saw_verify_start = 1;
-                if (prop == 0x0cu && arg == 0u) saw_verify_end = 1;
+                if (prop == 0x0cu && arg == 0u) {
+                    saw_verify_end = 1;
+                    if (post_hmac_n < 8) post_hmac_ops[post_hmac_n++] = prop;
+                }
                 if (prop >= 0x0du && prop <= 0x11u) last_vdm_cmd = prop - 0x0cu;
-                if (prop == 0x13u && arg == 1u) saw_comp_set = 1;
-                if (prop == 0x18u && arg == 1u) saw_pd_verified_set = 1;
+                if (prop == 0x13u && arg == 1u) {
+                    saw_comp_set = 1;
+                    if (post_hmac_n < 8) post_hmac_ops[post_hmac_n++] = prop;
+                }
+                if (prop == 0x12u && arg == 1u) {
+                    saw_verified_set = 1;
+                    if (post_hmac_n < 8) post_hmac_ops[post_hmac_n++] = prop;
+                }
+                if (prop == 0x18u && arg == 1u) {
+                    saw_pd_verified_set = 1;
+                    if (post_hmac_n < 8) post_hmac_ops[post_hmac_n++] = prop;
+                }
                 reply_scalar(&a, op, prop, arg, 0, now);
             } else if (prop == 0x11u) {
                 reply_vdm_digest(&a, op, prop, 0xa5u, now);
@@ -189,9 +206,85 @@ int main(void) {
         }
         assert(entered_host_role == 1);
         assert(saw_verify_start == 1 && saw_verify_end == 1);
-        assert(saw_comp_set == 1 && saw_pd_verified_set == 1);
+        assert(saw_comp_set == 1 && saw_verified_set == 1 && saw_pd_verified_set == 1);
+        /* Stock Android batterysecret order: 0x13 (VDM7 REMOVE_COMP) -> 0x12 (VDM6 VERIFIED) -> 0x18 (PD_VERIFED) -> 0x0c (VERIFY_END) */
+        assert(post_hmac_n == 4 && post_hmac_ops[0] == 0x13u && post_hmac_ops[1] == 0x12u &&
+               post_hmac_ops[2] == 0x18u && post_hmac_ops[3] == 0x0cu);
         assert(a.state == ChargeDone && a.adapter_verified == 1 && a.result == 0);
     }
+
+    /* 2b. Xiaomi 67W 5-pin USB-A-to-C charger (id=0xd561, PDO2=0x2d12c, SVID=0x2717 returned immediately):
+     *     Must STILL request ChargeHostRole (SET_UOR DFP) before VDM1..5, then run 7->6->0x18->0x0c=0.
+     *     Verify both host_ready=+1 (DR_Swap accepted) AND host_ready=-95 (DR_Swap refused) succeed cleanly. */
+    const int32_t host_outcomes[2] = { 1, -95 };
+    for (unsigned hi = 0; hi < 2; ++hi) {
+        ShengChargeAuth a;
+        sheng_charge_auth_init(&a, &crypto);
+        uint64_t now = 1000;
+        sheng_charge_auth_observe(&a, 1, 6, now);
+
+        int host_role_count = 0;
+        uint32_t post_hmac_ops[8] = {0};
+        unsigned post_hmac_n = 0;
+        uint32_t last_vdm_cmd = 0;
+        for (unsigned step = 0; step < 128; ++step) {
+            if (a.state == ChargeHostRole) {
+                host_role_count++;
+                a.host_ready = host_outcomes[hi];
+            }
+            uint8_t req[SHENG_CHARGE_REQUEST_BYTES];
+            uint32_t n = sheng_charge_auth_next(&a, now, req);
+            if (!n) {
+                uint32_t w = sheng_charge_auth_wait_ms(&a, now);
+                if (!w) break;
+                now += w;
+                continue;
+            }
+            const uint32_t op = get32(req + 8);
+            const uint32_t prop = get32(req + (n == 24 ? 16 : 12));
+            const uint32_t arg = (n == 24) ? get32(req + 20) : 0u;
+            assert(prop != 0xa5u && prop != 0x14u);
+            if (op == 0x51u) {
+                if (prop >= 0x0du && prop <= 0x11u) {
+                    assert(host_role_count == 1); /* Host role requested BEFORE VDM1..5 */
+                    last_vdm_cmd = prop - 0x0cu;
+                }
+                if ((prop == 0x13u || prop == 0x12u || prop == 0x18u) && arg == 1u && post_hmac_n < 8)
+                    post_hmac_ops[post_hmac_n++] = prop;
+                if (prop == 0x0cu && arg == 0u && post_hmac_n < 8)
+                    post_hmac_ops[post_hmac_n++] = prop;
+                reply_scalar(&a, op, prop, arg, 0, now);
+            } else if (prop == 0x11u) {
+                reply_vdm_digest(&a, op, prop, 0xa5u, now);
+            } else {
+                uint32_t val = 0;
+                if (prop == 0x03u) val = 1u;
+                else if (prop == 0x19u) val = 0x0002D12Cu;
+                else if (prop == 0x17u) val = 0x2717u; /* Immediate Xiaomi SVID */
+                else if (prop == 0x1au) val = last_vdm_cmd;
+                else if (prop == 0x16u) val = 0x0000d561u; /* Xiaomi 67W USB-A id=0xd561 */
+                else if (prop == 0x33u) val = 67u;
+                else if (prop == 0x2bu) val = 1u;
+                reply_scalar(&a, op, prop, val, 0, now);
+            }
+        }
+        assert(host_role_count == 1);
+        assert(post_hmac_n == 4 && post_hmac_ops[0] == 0x13u && post_hmac_ops[1] == 0x12u &&
+               post_hmac_ops[2] == 0x18u && post_hmac_ops[3] == 0x0cu);
+        assert(a.state == ChargeDone && a.adapter_verified == 1 && a.result == 0);
+    }
+
+    /* 2c. sheng_charge_auth_in_mipps_exchange() state classification checks */
+    assert(sheng_charge_auth_in_mipps_exchange(ChargeIdle) == 0);
+    assert(sheng_charge_auth_in_mipps_exchange(ChargeGaugeCheck) == 0);
+    assert(sheng_charge_auth_in_mipps_exchange(ChargeDone) == 0);
+    assert(sheng_charge_auth_in_mipps_exchange(ChargeFailed) == 0);
+    assert(sheng_charge_auth_in_mipps_exchange(ChargeHostRole) == 1);
+    assert(sheng_charge_auth_in_mipps_exchange(ChargeVerifyStart) == 1);
+    assert(sheng_charge_auth_in_mipps_exchange(ChargeCompensation) == 1);
+    assert(sheng_charge_auth_in_mipps_exchange(ChargeVerified) == 1);
+    assert(sheng_charge_auth_in_mipps_exchange(ChargePdMark) == 1);
+    assert(sheng_charge_auth_in_mipps_exchange(ChargeVerifyEnd) == 1);
 
     /* 3. Both Fixed 9V PDO2 (0x0002D12C) and PPS APDO PDO2 (0xC901903C) enter ChargeHostRole on retry 3
      *    and cleanly abort to ChargeDiagnostics/ChargeFailed when host_ready == -16 (-EBUSY). */

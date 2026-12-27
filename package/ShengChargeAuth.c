@@ -66,6 +66,14 @@ int sheng_charge_pdo2_allows_host_role(uint32_t pdo2) {
     }
     return 1; /* Battery / Variable Supply PDO */
 }
+int sheng_charge_auth_in_mipps_exchange(uint32_t state) {
+    return state == ChargeHostRole || state == ChargeVerifyStart ||
+           state == ChargeVdmWrite || state == ChargeVdmState ||
+           state == ChargeVdmDigest || state == ChargeAdapterId ||
+           state == ChargeCompensation || state == ChargeVerified ||
+           state == ChargeReverse || state == ChargePdMark ||
+           state == ChargeVerifyEnd;
+}
 
 static uint32_t get32(const uint8_t *p) {return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;}
 static void put32(uint8_t *p, uint32_t v) {p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);}
@@ -112,7 +120,7 @@ static void retry_mipps_or_diag(ShengChargeAuth *a, int result, uint64_t now) {
         a->tries = 0;
         a->id_tries = 0;
         a->result = 0;
-        a->diagnostic_valid &= ~(1u << ChargePdo2);
+        a->diagnostic_valid &= ~((1u << ChargePdo2) | (1u << ChargeAdapterSvid));
         a->state = ChargeAdapterCheck;
         a->due_ms = now + MippsRetryMs;
         memset(a->challenge, 0, sizeof a->challenge);
@@ -151,8 +159,12 @@ static void failure(ShengChargeAuth *a, int result, uint64_t now) {
     if (a->state == ChargeVerifyEnd) {
         a->verify_active = 0; diagnostics(a, a->result); return;
     }
+    if (a->state == ChargeCompensation) {
+        /* Non-fatal if an adapter does not support REMOVE_COMPENSATION (VDM7): still send VERIFIED (VDM6). */
+        a->state = ChargeVerified; a->due_ms = now + 100; return;
+    }
     if (a->state == ChargeReverse || (a->state == ChargeVdmState && a->vdm_command == 8)) {
-        a->state = ChargeCompensation; a->due_ms = now; return;
+        a->state = ChargeVerified; a->due_ms = now; return;
     }
     if (a->state == ChargeVdmWrite || a->state == ChargeVdmState ||
         a->state == ChargeVdmDigest || a->state == ChargeAdapterId) {
@@ -234,22 +246,31 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
         return scalar(a, out, Get, FastchgMode, 0);
     case ChargeAdapterCheck:
         return scalar(a, out, Get, a->diagnostic_valid & (1u << ChargePdo2) ? 0x17 : 0x19, 0);
-    case ChargeHostRole:
+    case ChargeHostRole: {
+        const int have_svid = (a->diagnostic_valid & (1u << ChargeAdapterSvid)) &&
+                              a->diagnostic[ChargeAdapterSvid] == 0x2717;
         if (a->host_ready > 0) {
-            a->tries = 0; a->state = ChargeAdapterCheck; a->due_ms = now + HostRoleSettleMs;
+            a->tries = 0;
+            if (have_svid) { a->verify_active = 1; a->state = ChargeVerifyStart; }
+            else a->state = ChargeAdapterCheck;
+            a->due_ms = now + HostRoleSettleMs;
             return 0;
         }
-        /* Active DP Alt-Mode guard (-16): abort cleanly without disrupting display output. */
+        /* Active DP Alt-Mode / USB host guard (-16): abort cleanly without disrupting USB/display output. */
         if (a->host_ready == -16) {
             diagnostics(a, -16);
             return sheng_charge_auth_next(a, now, out);
         }
-        /* SharkyWoA: on SET_UOR error or 3000 ms timeout, fall back to probing SVID (0x17). */
+        /* On SET_UOR error or 3000 ms timeout, continue to VDM (if SVID 0x2717 already seen) or probe SVID. */
         if (a->host_ready < 0 || now >= a->deadline_ms) {
-            a->tries = 0; a->state = ChargeAdapterCheck; a->due_ms = now;
+            a->tries = 0;
+            if (have_svid) { a->verify_active = 1; a->state = ChargeVerifyStart; }
+            else a->state = ChargeAdapterCheck;
+            a->due_ms = now;
             return sheng_charge_auth_next(a, now, out);
         }
         a->due_ms = now + 50; return 0;
+    }
     case ChargeVerifyStart:
         return scalar(a, out, Set, VerifyProcess, 1);
     case ChargeVerifyEnd:
@@ -377,8 +398,18 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
             a->tries = 0;
             if (value != 0x2717) diagnostics(a, 0);
             else {
-                a->verify_active = 1;
-                a->state = ChargeVerifyStart;
+                /* Xiaomi SVID 0x2717 confirmed: take Type-C host (DFP) data role before VDM1..5
+                 * (matching stock batterysecret / liuqin-mipps-auth --role-first on Xiaomi 67W USB-A
+                 * and C-to-C adapters) when PDO2 permits and no USB host is attached. */
+                const uint32_t pdo2 = (a->diagnostic_valid & (1u << ChargePdo2))
+                                    ? (uint32_t)a->diagnostic[ChargePdo2] : 0u;
+                if (!a->host_role_tried && sheng_charge_pdo2_allows_host_role(pdo2)) {
+                    a->host_role_tried = 1;
+                    a->state = ChargeHostRole; a->host_ready = 0; a->deadline_ms = now + HostRoleTimeoutMs;
+                } else {
+                    a->verify_active = 1;
+                    a->state = ChargeVerifyStart;
+                }
             }
         }
         break;
@@ -421,19 +452,22 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
         memcpy(a->expected, digest, 32);
         memset(key, 0, sizeof key); memset(message, 0, sizeof message); memset(digest, 0, sizeof digest);
         if (!a->adapter_verified) {a->result = -74; a->errors++;}
-        a->state = ChargeVerified;
+        /* Stock Xiaomi batterysecret completion order (validated on Xiaomi 67W USB-A & C-to-C):
+         * REMOVE_COMPENSATION (VDM7, 0x13) -> settle 100 ms -> VERIFIED (VDM6, 0x12) -> settle 20 ms
+         * -> PD_VERIFED (0x18) -> VERIFY_PROCESS=0 (0x0c), skipping VDM8 (0x14).
+         * Sending VERIFIED (0x12) before REMOVE_COMPENSATION (0x13) causes Xiaomi 67W USB-A
+         * adapters (e.g. id=0xd561) to trigger a USB-PD Hard Reset (vSafe0V 0 mV) loop. */
+        a->state = ChargeCompensation;
         break;
     }
+    case ChargeCompensation:
+        a->state = ChargeVerified; a->due_ms = now + 100;
+        break;
     case ChargeVerified:
-        /* fuxi 67W C-to-C: skip ChargeReverse (0x14 / VDM8) which wedges CP at 5V/8V cpi=3mA;
-         * send ChargeCompensation (0x13=1) then PdVerified (0x18=1) so 4:1 MiPPS starts cleanly. */
-        a->state = ChargeCompensation; a->due_ms = now + 100;
+        a->state = ChargePdMark; a->due_ms = now + 20;
         break;
     case ChargeReverse:
         a->vdm_command = 8; a->state = ChargeVdmState; a->deadline_ms = now + VdmStateTimeoutMs; a->due_ms = now;
-        break;
-    case ChargeCompensation:
-        a->state = ChargePdMark; a->due_ms = now + 100;
         break;
     case ChargePdMark:
         if (!a->adapter_verified && a->mipps_attempts + 1 < MippsMaxAttempts) {

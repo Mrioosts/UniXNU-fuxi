@@ -124,9 +124,10 @@ class AppleSmartBattery : public IOPMPowerSource {
     ShengChargeAuth auth;
     bool chargeAuthEnabled = true;
     bool cableKnown = false, usbDisconnected = false, sawUsbOffline = false;
-    bool reauthTriedThisAttach = false;
+    bool reauthTriedThisAttach = false, mippsBlockedThisAttach = false;
+    uint8_t authHardResetsThisAttach = 0, lastHardResetState = 0;
     uint32_t cableGeneration = 0, lastLoggedAuthGen = 0, lastLoggedAuthState = ChargeIdle;
-    uint64_t lastReauthMs = 0;
+    uint64_t lastReauthMs = 0, lastMippsActiveMs = 0;
     int bootVoltageMv = 0;
     char serialBuf[24] = {};
     IOTimerEventSource *authTimer = nullptr;
@@ -156,6 +157,37 @@ class AppleSmartBattery : public IOPMPowerSource {
             sleepNotifier = registerSleepWakeInterest(&AppleSmartBattery::sleepWake, this, nullptr);
     }
 
+    void resetHardResetGuard() {
+        authHardResetsThisAttach = 0;
+        lastHardResetState = 0;
+        mippsBlockedThisAttach = false;
+        lastMippsActiveMs = 0;
+    }
+
+    void noteUsbDrop(bool ucsiGone, bool vbusCollapsed, uint64_t now) {
+        if (ucsiGone) {
+            resetHardResetGuard();
+        } else if (!usbDisconnected && vbusCollapsed && cableKnown) {
+            const bool duringOrAfterMipps =
+                sheng_charge_auth_in_mipps_exchange(auth.state) ||
+                (lastMippsActiveMs != 0 && now >= lastMippsActiveMs && now - lastMippsActiveMs <= 6000);
+            if (duringOrAfterMipps) {
+                lastHardResetState = (uint8_t)auth.state;
+                if (authHardResetsThisAttach < 255) authHardResetsThisAttach++;
+                if (authHardResetsThisAttach >= 2 && !mippsBlockedThisAttach) {
+                    mippsBlockedThisAttach = true;
+                    printf("[fuxi-charge] hard-reset loop breaker tripped (resets=%u st=%u adp=%u ucsi=%u); holding standard PD\n",
+                           (unsigned)authHardResetsThisAttach, (unsigned)auth.state,
+                           (unsigned)auth.adapter_verified, cableGeneration);
+                }
+            }
+        }
+        usbDisconnected = true;
+        reauthTriedThisAttach = false;
+        sheng_charge_auth_observe(&auth, 0, 0, now);
+        authTimer->cancelTimeout();
+    }
+
     bool observeCable() {
         uint32_t generation = 0, status = 0;
         if (!qcom_ucsi_connection || !qcom_ucsi_connection(&generation, &status)) return false;
@@ -163,17 +195,21 @@ class AppleSmartBattery : public IOPMPowerSource {
         if (!cableKnown || generation != cableGeneration) {
             cableKnown = true; cableGeneration = generation; usbDisconnected = false;
             reauthTriedThisAttach = false;
+            resetHardResetGuard();
             sheng_charge_auth_reconnect(&auth, now);
             authTimer->cancelTimeout();
             sheng_battmgr_refresh(&bm, 1);
         }
-        const int connected = ((status >> 19) & 1) && !usbDisconnected;
+        const int ucsiConnected = (status >> 19) & 1;
+        if (!ucsiConnected) resetHardResetGuard();
+        const int connected = ucsiConnected && !usbDisconnected;
         const int pd_sink = ((status >> 16) & 7) == 3 && !((status >> 20) & 1);
         const int real_type = ((bm.valid >> BmRealType) & 1u) ? bm.value[BmRealType] : 0;
         const int adap_type = ((bm.valid >> BmUsbAdapter) & 1u) ? bm.value[BmUsbAdapter] : 0;
         const int xm_pd = ((bm.valid >> BmUsbOnline) & 1u) && bm.value[BmUsbOnline] != 0 &&
                           ((real_type >= 6 && real_type <= 8) || (adap_type >= 6 && adap_type <= 8));
-        sheng_charge_auth_observe(&auth, connected, (pd_sink || xm_pd) ? 6 : 5, now);
+        const int auth_type = (!mippsBlockedThisAttach && (pd_sink || xm_pd)) ? 6 : 5;
+        sheng_charge_auth_observe(&auth, connected, auth_type, now);
         return true;
     }
 
@@ -567,6 +603,7 @@ class AppleSmartBattery : public IOPMPowerSource {
                 }
             }
             n = sheng_charge_auth_next(&auth, chargeNowMs(), out);
+            if (sheng_charge_auth_in_mipps_exchange(auth.state)) lastMippsActiveMs = chargeNowMs();
         }
         if (!n) {
             const uint32_t delay = sheng_charge_auth_wait_ms(&auth, chargeNowMs());
@@ -852,6 +889,9 @@ class AppleSmartBattery : public IOPMPowerSource {
         native_charger_auth_stats[13] = (int32_t)auth.diagnostic_valid;
         for (unsigned i = 0; i < ChargeDiagnosticCount; ++i)
             native_charger_auth_stats[14 + i] = (auth.diagnostic_valid >> i) & 1 ? auth.diagnostic[i] : -1;
+        native_charger_auth_stats[29] = (int32_t)((uint32_t)authHardResetsThisAttach |
+                                                  (mippsBlockedThisAttach ? 0x100u : 0u) |
+                                                  ((uint32_t)lastHardResetState << 16));
         recordChargeThermalStats();
         if ((auth.state == ChargeDone || auth.state == ChargeFailed) &&
             (auth.generation != lastLoggedAuthGen || auth.state != lastLoggedAuthState)) {
@@ -892,12 +932,9 @@ class AppleSmartBattery : public IOPMPowerSource {
                 (auth.state == ChargeFailed && auth.result == -16 && !usbHostBusy) ||
                 (auth.state == ChargeFailed && auth.result == -60);
             if (usbOn == 0 && !usbDisconnected && vbusCollapsed) {
-                usbDisconnected = true;
-                reauthTriedThisAttach = false;
-                sheng_charge_auth_observe(&auth, 0, 0, now);
-                authTimer->cancelTimeout();
+                noteUsbDrop(ucsiExplicitlyDisconnected(), true, now);
             } else if (usbOn > 0 && isPd && pdVer == 0 && canRecoverAuth &&
-                       !reauthTriedThisAttach && !highSoc &&
+                       !reauthTriedThisAttach && !mippsBlockedThisAttach && !highSoc &&
                        (lastReauthMs == 0 || now - lastReauthMs >= 15000)) {
                 reauthTriedThisAttach = true;
                 lastReauthMs = now;
@@ -908,6 +945,7 @@ class AppleSmartBattery : public IOPMPowerSource {
                 int type = adapType;
                 if (!type && ((bm.valid >> BmUsbType) & 1u)) type = bm.value[BmUsbType];
                 if (type < 6 && realType >= 6 && realType <= 8) type = realType;
+                if (mippsBlockedThisAttach && type >= 6 && type <= 8) type = 5;
                 sheng_charge_auth_observe(&auth, usbOn, type, now);
             }
         }
@@ -940,6 +978,7 @@ class AppleSmartBattery : public IOPMPowerSource {
                 sheng_battmgr_init(&self->bm);
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = self->reauthTriedThisAttach = false;
+                self->resetHardResetGuard();
                 self->lastLoggedAuthGen = 0; self->lastLoggedAuthState = ChargeIdle;
                 self->bm.sdp_limit_ua = self->sdpLimit;
                 self->wasUp = false;
@@ -978,6 +1017,7 @@ class AppleSmartBattery : public IOPMPowerSource {
                 sheng_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = self->reauthTriedThisAttach = false;
+                self->resetHardResetGuard();
                 self->lastLoggedAuthGen = 0; self->lastLoggedAuthState = ChargeIdle;
             }
         }
@@ -991,6 +1031,7 @@ class AppleSmartBattery : public IOPMPowerSource {
             self->lastCtMs = 0;
             self->hasLastStatusKey = false;
             self->reauthTriedThisAttach = false;
+            self->resetHardResetGuard();
             if (self->wasUp) {
                 if (self->auth.state == ChargeDone || self->auth.state == ChargeFailed)
                     self->auth.due_ms = chargeNowMs();
@@ -1028,8 +1069,12 @@ class AppleSmartBattery : public IOPMPowerSource {
             }
             if (sheng_charge_auth_receive(&self->auth, data, length, chargeNowMs())) {
                 self->request->cancelTimeout();
-                if (self->auth.state == ChargeDiagnostics && !self->auth.diagnostic_cursor)
+                if (sheng_charge_auth_in_mipps_exchange(self->auth.state))
+                    self->lastMippsActiveMs = chargeNowMs();
+                if (self->auth.state == ChargeDiagnostics && !self->auth.diagnostic_cursor) {
+                    if (self->auth.adapter_verified) self->lastMippsActiveMs = chargeNowMs();
                     sheng_battmgr_refresh(&self->bm, 1);
+                }
                 self->handle(BmAnswer);
                 continue;
             }
@@ -1046,11 +1091,9 @@ class AppleSmartBattery : public IOPMPowerSource {
                     const int32_t vbusUv = vbusValid ? self->bm.value[BmUsbVoltage] : 0;
                     const bool vbusCollapsed = vbusValid && vbusUv < 500000;
                     const bool vbusHigh = vbusValid && vbusUv >= 3500000;
-                    if (self->ucsiExplicitlyDisconnected() || vbusCollapsed || (self->sawUsbOffline && !vbusHigh)) {
-                        self->usbDisconnected = true;
-                        self->reauthTriedThisAttach = false;
-                        sheng_charge_auth_observe(&self->auth, 0, 0, chargeNowMs());
-                        self->authTimer->cancelTimeout();
+                    const bool ucsiGone = self->ucsiExplicitlyDisconnected();
+                    if (ucsiGone || vbusCollapsed || (self->sawUsbOffline && !vbusHigh)) {
+                        self->noteUsbDrop(ucsiGone, vbusCollapsed, chargeNowMs());
                     }
                     self->sawUsbOffline = true;
                 }
@@ -1163,9 +1206,10 @@ extern "C" int fuxi_charger_diag(char *out, size_t cap) {
     const bool usbHost = (&qcom_dwc3_usb_host_attached && qcom_dwc3_usb_host_attached());
     const uint32_t lvlPack = (uint32_t)native_charge_thermal_stats[7];
     const uint32_t limPack = (uint32_t)native_charger_stats[14];
+    const uint32_t hrPack = (uint32_t)native_charger_auth_stats[29];
     snprintf(out, cap,
              "usb: on=%d type=%d adap=%d real=%d icl=%dmA max=%dmA v=%dmV i=%dmA pwr=%dW st=%d ct=%d tl=%d fcc=%dmA flg=%#x lim=%u/%u/%d/%d\n"
-             "auth: st=%d gen=%d res=%d/%d fg=%#x adp=%d host=%d/%u ucsi=%d/%u/%#x svid=%#x pdo2=%#x id=%#x apdo=%d fm=%d ptf=%d cp1=%d/%dmA/%dmV/%dmV\n"
+             "auth: st=%d gen=%d res=%d/%d fg=%#x adp=%d host=%d/%u pend=%#x rw=%d/%d hr=%u/%u/%u ucsi=%d/%u/%#x svid=%#x pdo2=%#x id=%#x apdo=%d fm=%d ptf=%d cp1=%d/%dmA/%dmV/%dmV\n"
              "therm: flg=%#x vskin=%d q=%d xo=%d w=%d c=%d u=%d lvl=%u/%u/%u fcc=%d/%dmA",
              (int)native_charger_stats[0], (int)native_charger_stats[1],
              (int)native_charger_stats[2], (int)native_charger_stats[3],
@@ -1180,6 +1224,9 @@ extern "C" int fuxi_charger_diag(char *out, size_t cap) {
              (int)native_charger_auth_stats[2], (int)native_charger_auth_stats[3],
              (unsigned)native_charger_auth_stats[4], (int)native_charger_auth_stats[5],
              (int)native_charger_auth_stats[12], usbHost ? 1u : 0u,
+             (unsigned)native_charger_auth_stats[6],
+             (int)native_charger_auth_stats[7], (int)native_charger_auth_stats[8],
+             hrPack & 0xffu, (hrPack >> 8) & 1u, (hrPack >> 16) & 0xffu,
              ucsiOk ? 1 : 0, ucsiGen, ucsiSt,
              (unsigned)native_charger_auth_stats[14 + ChargeAdapterSvid],
              (unsigned)native_charger_auth_stats[14 + ChargePdo2],
