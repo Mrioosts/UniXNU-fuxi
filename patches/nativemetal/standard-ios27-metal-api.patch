@@ -240,7 +240,7 @@ index 613300c..4b64495 100644
  - (id)newGLDrawable {
      return [[NMV2GLDrawable alloc] initWithDevice:self];
  }
-@@ -41301,8 +41387,28 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -41301,8 +41387,25 @@ static inline Class nm_v2_device_superclass(void) {
  - (float)maxLineWidth { return 1.0f; }
  - (float)maxPointSize { return 511.0f; }
  - (NSUInteger)commandQueueLimit { return 64; }
@@ -257,20 +257,17 @@ index 613300c..4b64495 100644
 +- (BOOL)supportsMemoryOrderAtomics { return YES; }
 +- (BOOL)supportsPartialRenderMemoryBarrier { return YES; }
 +- (BOOL)supportsBufferBoundsChecking { return NO; }
-+- (BOOL)supportsTessellation { return NO; }
-+- (BOOL)supportsIndirectTessellation { return NO; }
 +- (BOOL)supportsFP32TessFactors { return NO; }
 +- (BOOL)isRGB10A2GammaSupported { return NO; }
 +- (BOOL)supportsRGBA10A2Gamma { return NO; }
 +- (BOOL)supportsAnisoSampleFix { return YES; }
 +- (BOOL)isAnisoSampleFixSupported { return YES; }
-+- (BOOL)supportsPerformanceStateAssertion { return NO; }
 +- (NSUInteger)currentPerformanceState { return 0; }
 +- (MTLCommandBufferErrorOption)getSupportedCommandBufferErrorOptions { return MTLCommandBufferErrorOptionNone; }
  - (NSUInteger)bufferRobustnessSupport { return 0; }
  - (NSUInteger)sparseTexturesSupport { return 0; }
  - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
-@@ -45015,6 +45121,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -45015,6 +45118,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                                            nm_v2_state_chip_id(st), &fgPrio, &bgPrio);
      q->_gpuPriority = fgPrio;
      q->_bgPriority = bgPrio;
@@ -281,7 +278,7 @@ index 613300c..4b64495 100644
      if (nm_v2_is_window_server_proc()) {
          nm_v2_ws_register_queue(q);
      }
-@@ -45044,6 +45154,36 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -45044,6 +45151,36 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
          if ([descriptor respondsToSelector:glModeSel]) {
              nq->_openGLModeEnabled = ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, glModeSel);
          }
@@ -318,7 +315,7 @@ index 613300c..4b64495 100644
      }
      return q;
  }
-@@ -50396,6 +50536,10 @@ static Class nm_v2_metal_device_class(void) {
+@@ -50396,6 +50533,10 @@ static Class nm_v2_metal_device_class(void) {
      objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
                               OBJC_ASSOCIATION_RETAIN_NONATOMIC);
      nm_v2_fill_base_limits(deviceObj);
