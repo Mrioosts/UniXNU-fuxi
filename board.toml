@@ -336,6 +336,11 @@ model = "V57AP"
 "udid-version" = 2
 "thin-bezel" = 1
 "artwork-device-subtype" = 2622
+# Stock V57AP /product/island-notch-location (u32, 144 = 0x90): required by
+# libMobileGestalt DeviceSupportsDynamicIsland (YlEtTtHlNesRBMal1CqRaA) and
+# SpringBoard +[SBApplication _deviceHasDynamicIsland] so 3rd-party apps run
+# natively at 402x874 instead of falling back to 390x844 classic mode (mode 8).
+"island-notch-location" = 144
 "ui-reachability" = 1
 "ui-pip" = 1
 

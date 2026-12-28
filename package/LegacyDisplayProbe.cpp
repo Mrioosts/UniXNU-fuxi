@@ -1166,10 +1166,11 @@ void native_legacy_display_late_probe(void) {
                     const char type[] = "display-subsystem";
                     OSData *data = OSData::withBytes(type, sizeof(type));
                     if (displayTreeParent && data && nub->setProperty("device_type", data)) {
-                        // Xiaomi 13 (fuxi) 6.36" panel active width is 66.28 mm (1080x2400 -> 414 ppi,
-                        // 1125x2436 -> 431 ppi, 1170x2532 -> 448 ppi, 1206x2622 V57AP virtual canvas -> 462 ppi).
-                        // Match NativeLegacyDisplay's default V57AP 1206x2622 canvas (overridable via fuxi-canvas=)
-                        // so IOMFB, MobileGestalt main-screen-pitch, and UIScreen._nativePointsPerMillimeter stay aligned.
+                        // Match NativeLegacyDisplay's default V57AP 1206x2622 canvas (overridable via fuxi-canvas=).
+                        // libMobileGestalt MainScreenStaticInfo (oBbtJ8x+s1q0OkaiocPuog) matches packed
+                        // (width, height, scale, dot-pitch) by exact equality: (1206, 2622, 3, 460) ->
+                        // main-screen-class=36 (SBHScreenType=16, iPhone 17), (1170, 2532, 3, 460),
+                        // (1125, 2436, 3, 458). Using physical 462 ppi misses the table and yields -1.
                         unsigned canvasW = (video.v_width == 1080u && video.v_height == 2400u)
                                                ? 1206u
                                                : static_cast<unsigned>(video.v_width);
@@ -1179,7 +1180,10 @@ void native_legacy_display_late_probe(void) {
                                           ? 1206u
                                           : static_cast<unsigned>(video.v_width);
                         }
-                        const uint32_t dotPitch = (canvasW * 254u + 331u) / 663u;
+                        const uint32_t dotPitch =
+                            (canvasW == 1206u || canvasW == 1170u) ? 460u :
+                            (canvasW == 1125u)                     ? 458u :
+                                                                     (canvasW * 254u + 331u) / 663u;
                         if (OSData *pitchData = OSData::withBytes(&dotPitch, sizeof(dotPitch))) {
                             nub->setProperty("dot-pitch", pitchData);
                             pitchData->release();
