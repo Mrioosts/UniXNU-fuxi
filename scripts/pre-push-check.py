@@ -155,6 +155,8 @@ def check_configs():
             raise CheckFailure(f'{dup} duplicates upstream UniXNU {upstream} (UniXNU#435)')
     if 'fuxi-jetpack-cache-sandbox.patch' not in series_text.splitlines():
         raise CheckFailure('patches/xnu/series must include fuxi-jetpack-cache-sandbox.patch for AppStore/Music JetPackCache read access')
+    if 'fuxi-cmcapture-v57-overlay.patch' not in series_text.splitlines():
+        raise CheckFailure('patches/xnu/series must include fuxi-cmcapture-v57-overlay.patch for V57 CMCapture hardware-capability overlay')
     fw_tools = rt.get('firmware_tools', [])
     if 'scripts/stage-camera-firmware.py' not in fw_tools:
         raise CheckFailure('board.toml [payload.runtime].firmware_tools must include scripts/stage-camera-firmware.py')
@@ -244,7 +246,7 @@ def check_patches():
     for p in nm_patches:
         run_cmd(['git', 'apply', '--stat', p], cwd=DEVICE)
     nm_dir = DEVICE / 'drivers/NativeMetal'
-    if (nm_dir / 'src').is_dir() and nm_patches:
+    if (nm_dir / 'objc').is_dir() and nm_patches:
         with tempfile.TemporaryDirectory(prefix='fuxi-nm-patch-') as td:
             staged_nm = Path(td) / 'NativeMetal'
             shutil.copytree(nm_dir, staged_nm, ignore=shutil.ignore_patterns('.git', 'build', 'out', 'deps'))
@@ -274,6 +276,7 @@ def check_scripts():
     for path in py_scripts:
         py_compile.compile(str(path), doraise=True)
     run_cmd(['bash', '-n', DEVICE / 'scripts/package.sh'])
+    run_cmd([sys.executable, DEVICE / 'scripts/stage-cmcapture-v57.py', '--self-test'], cwd=DEVICE)
     if (DEVICE / 'drivers/QcomDwc3/QcomDwc3.cpp').is_file():
         with tempfile.TemporaryDirectory(prefix='fuxi-usb-stage-') as td:
             run_cmd([sys.executable, DEVICE / 'scripts/build-fuxi-usb-27.py', '--stage-only', td], cwd=DEVICE)
