@@ -162,6 +162,17 @@ text_fixups = [
   "VirtualAudio,173350,801d0035,1f2003d5",
   "VirtualAudio,1464e0,81870054,1f2003d5",
   "VirtualAudio,31caac,f80a0994,000080d2",
+  # V57AP (24A446, AID8023) VirtualAudio HAL Closed-Loop Speaker Protection ('clhs') -> 'dflt'
+  # DSPGraphChain/DSPChain: Xiaomi 13 CS35L41 amps run protection in ADSP AudioReach and
+  # NativeIOA2Device("Speaker") has no Apple IV-sense telemetry input stream (stream 0) or FDR
+  # Thiele-Small data. Without this, DSPGraphChain_HAL_SpeakerProtection -> DSPHALInterface::Load
+  # sets 'hdsp' (speaker_hal.dspg + input_stream_busses=[0]) on Speaker, making CoreAudio
+  # HALS_IOStreamDSP::Process (HALS_IOStreamDSP.cpp:756) fail 375x/s (~15-20% CPU in audiomxd).
+  # Redirecting 'clhs' in RouteUtilities (0x130bf4 -> 0x130b6c DSPGraphChain) and DSPChain.mm
+  # (0x15a0a0 -> 0x15a1b0 default DSPChain) keeps full VAD speaker_general.dspg EQ & vtvs volume
+  # while never attaching broken HALS_IOStreamDSP to Speaker.
+  "VirtualAudio,130bf4,400b0054,c0fbff54",
+  "VirtualAudio,15a0a0,00170054,80080054",
   # V57AP (24A446) dasd -[_APRSMLFreezerRecommendation loadModel]: when loadTrialFreezerModel returns nil
   # (freezer_app_ranking_model.mlmodelc absent on 24A446), branch to clean epilogue 0x1000b78e0 instead of
   # passing nil to +[NSURL fileURLWithPath:] (restores functional dasd under lite=0 & fixes Preferences XPC hang).
