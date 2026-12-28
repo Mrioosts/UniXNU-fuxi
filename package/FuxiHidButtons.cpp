@@ -15,7 +15,6 @@
 static_assert(sizeof(IOHIDEventService) == 0xc8, "V57AP 24A446 IOHIDEventService instance size");
 
 extern "C" {
-extern uint64_t mach_continuous_time(void);
 void fuxi_buttons_set_sink(void (*sink)(void *, uint32_t), void *context);
 volatile uint32_t fuxi_buttons_hid_events;
 volatile uint32_t fuxi_buttons_wake_pulses;
@@ -35,8 +34,9 @@ constexpr uint32_t kMaskPower = 1u << 1;
 constexpr uint32_t kMaskVolumeUp = 1u << 2;
 constexpr uint32_t kMaskVolumeDown = 1u << 3;
 
-// IOHIDEvent::_options bit 7 (verified in 24A446 IOHIDEvent::setTimeStamp / keyboardEvent).
-constexpr IOOptionBits kHidEventOptionContinuousTime = 0x80u;
+// Stock AppleM68Buttons passes mach_absolute_time() and options = 0u to dispatchKeyboardEvent();
+// passing 0x80 sets kIOHIDEventPhaseCancelled bits in keyboard event data and drops Volume keys.
+constexpr IOOptionBits kHidKeyboardEventOptions = 0u;
 constexpr uint32_t kWakePulseHoldMs = 25u;
 constexpr uint64_t kWakeCooldownNs = 500000000ULL;
 }  // namespace
@@ -55,7 +55,7 @@ class FuxiHidButtons : public IOHIDEventService {
 
     static uint64_t nowNs() {
         uint64_t ns = 0;
-        absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
+        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
         return ns;
     }
 
@@ -66,7 +66,7 @@ class FuxiHidButtons : public IOHIDEventService {
         if (wantPowerDown != emittedPowerDown) {
             emittedPowerDown = wantPowerDown;
             dispatchKeyboardEvent(ts, kUsagePageConsumer, kUsagePower,
-                                  wantPowerDown ? 1u : 0u, kHidEventOptionContinuousTime);
+                                  wantPowerDown ? 1u : 0u, kHidKeyboardEventOptions);
             fuxi_buttons_hid_events = fuxi_buttons_hid_events + 1;
         }
     }
@@ -88,7 +88,7 @@ class FuxiHidButtons : public IOHIDEventService {
         const uint32_t changed = next ^ self->lastMask;
         if (!changed) return kIOReturnSuccess;
         self->lastMask = next;
-        const AbsoluteTime ts = mach_continuous_time();
+        const AbsoluteTime ts = mach_absolute_time();
         if (changed & kMaskPower) {
             self->syncPowerEdge(ts);
         }
@@ -103,7 +103,7 @@ class FuxiHidButtons : public IOHIDEventService {
             if (changed & entry.bit) {
                 const UInt32 down = (next & entry.bit) ? 1u : 0u;
                 self->dispatchKeyboardEvent(ts, kUsagePageConsumer, entry.usage,
-                                            down, kHidEventOptionContinuousTime);
+                                            down, kHidKeyboardEventOptions);
                 fuxi_buttons_hid_events = fuxi_buttons_hid_events + 1;
             }
         }
@@ -124,7 +124,7 @@ class FuxiHidButtons : public IOHIDEventService {
         self->wakePulseDown = true;
         self->lastWakePulseNs = now;
         fuxi_buttons_wake_pulses = fuxi_buttons_wake_pulses + 1;
-        self->syncPowerEdge(mach_continuous_time());
+        self->syncPowerEdge(mach_absolute_time());
         self->wakeReleaseTimer->setTimeoutMS(kWakePulseHoldMs);
         if (accepted) *accepted = true;
         return kIOReturnSuccess;
@@ -134,7 +134,7 @@ class FuxiHidButtons : public IOHIDEventService {
         FuxiHidButtons *self = OSDynamicCast(FuxiHidButtons, owner);
         if (!self || !self->wakePulseDown) return;
         self->wakePulseDown = false;
-        self->syncPowerEdge(mach_continuous_time());
+        self->syncPowerEdge(mach_absolute_time());
     }
 
 public:
@@ -162,7 +162,6 @@ public:
         if (!transportStr || !manufacturerStr || !productStr) return false;
         // Built-In must be published before IOHIDEventService::start() checks HIDRM state.
         setProperty("Built-In", kOSBooleanTrue);
-        setProperty("UseMachContinuousTime", kOSBooleanTrue);
         return true;
     }
 

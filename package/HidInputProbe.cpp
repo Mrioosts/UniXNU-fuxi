@@ -176,12 +176,34 @@ static void publishDigitizer(IORegistryEntry *driver) {
     }
 }
 
+static const char kTouchDigitizerPersonalityXml[] =
+    "<array><dict>"
+    "<key>IOClass</key><string>IOHIDEventDriver</string>"
+    "<key>IOProviderClass</key><string>IOHIDInterface</string>"
+    "<key>CFBundleIdentifier</key><string>com.apple.iokit.IOHIDFamily</string>"
+    "<key>IOProbeScore</key><integer>50000</integer>"
+    "<key>IOPropertyMatch</key><dict><key>Product</key><string>Offline touch digitizer</string></dict>"
+    "<key>DeviceUsagePairs</key><array><dict>"
+    "<key>DeviceUsagePage</key><integer>13</integer>"
+    "<key>DeviceUsage</key><integer>4</integer>"
+    "</dict></array>"
+    "<key>PrimaryUsagePage</key><integer>13</integer>"
+    "<key>PrimaryUsage</key><integer>4</integer>"
+    "<key>Built-In</key><true/>"
+    "<key>DisplayIntegrated</key><true/>"
+    "<key>DigitizerCollectionDispatch</key><true/>"
+    "</dict></array>";
+
 static void digitizerPairGuard(void *context, wait_result_t) {
     IORegistryEntry *device = static_cast<IORegistryEntry *>(context);
     if (!device) return;
-    constexpr unsigned kStepMs = 50u;
-    constexpr unsigned kMaxMs = 30000u;
-    for (unsigned ms = 0; ms < kMaxMs; ms += kStepMs) {
+    constexpr unsigned kFastWindowMs = 10000u;
+    constexpr unsigned kMaxMs = 60000u;
+    constexpr unsigned kPostRegHoldMs = 5000u;
+    unsigned postRegMs = 0u;
+    bool registeredSeen = false;
+    for (unsigned ms = 0; ms < kMaxMs;) {
+        const unsigned stepMs = (ms < kFastWindowMs) ? 2u : 25u;
         if (IORegistryEntry *driver = findEventDriver(device, 4)) {
             if (device->getProperty("Built-In") && !hasDigitizerPair(driver)) {
                 publishDigitizer(driver);
@@ -191,10 +213,17 @@ static void digitizerPairGuard(void *context, wait_result_t) {
             IOService *service = OSDynamicCast(IOService, driver);
             if (service && (service->getState() & kIOServiceRegisteredState) &&
                 (!device->getProperty("Built-In") || hasDigitizerPair(driver))) {
-                break;
+                registeredSeen = true;
+                postRegMs += stepMs;
+                if (postRegMs >= kPostRegHoldMs) {
+                    break;
+                }
+            } else if (registeredSeen) {
+                postRegMs = 0u;
             }
         }
-        IOSleep(kStepMs);
+        IOSleep(stepMs);
+        ms += stepMs;
     }
     device->release();
 }
@@ -317,39 +346,78 @@ void native_hid_input_probe(void) {
                 if (qshReady) qcom_qsh_hid_static_init();
                 native_hid_input_meta_status = OSMetaClass::postModLoad(handle);
                 if (!native_hid_input_meta_status) {
-                    IOService *device = native_hid_input_allocate();
-                    native_hid_input_object = (uintptr_t)device;
-                    bool valid = device && device->metaCast("IOHIDDevice") && device->init();
-                    native_hid_input_observed(0, valid ? 0 : kIOReturnError);
-                    bool attached = valid && device->attach(resource);
-                    native_hid_input_observed(1, attached ? 0 : kIOReturnError);
-                    started = attached && device->start(resource);
-                    if (!started) {
-                        native_hid_input_observed(7, kIOReturnError);
-                        if (attached) device->detach(resource);
-                        OSSafeReleaseNULL(device);
-                        native_hid_input_object = 0;
-                    } else {
-                        device->retain();
-                        thread_t guard = nullptr;
-                        if (kernel_thread_start(digitizerPairGuard, device, &guard) == KERN_SUCCESS)
-                            thread_deallocate(guard);
-                        else
-                            device->release();
-                        device->release();
-                    }
-                    unsigned touchHid = 0, split = 0;
+                    unsigned touchHid = 0, split = 1, autoHome = 0;
+                    PE_parse_boot_argn("touch-hid", &touchHid, sizeof(touchHid));
                     PE_parse_boot_argn("touch-split", &split, sizeof(split));
-                    if (started && split == 1 && PE_parse_boot_argn("touch-hid", &touchHid, sizeof(touchHid)) && touchHid == 1) {
+                    PE_parse_boot_argn("offline-hid-auto-home", &autoHome, sizeof(autoHome));
+                    const bool pureTouchMode = (touchHid == 1 && split != 0);
+                    bool touchStarted = false;
+                    if (pureTouchMode) {
+                        // Register a dedicated in-kernel IOHIDEventDriver personality for the pure
+                        // {0x0d, 0x04} touch digitizer so it attaches immediately without DriverKit
+                        // races and without advertising a fake {1, 6} USB hardware keyboard (which
+                        // triggers UIKit _UITypeSelectKeyInput keyboard popups on Home Screen long-press).
+                        OSString *tErr = nullptr;
+                        OSObject *tObj = OSUnserializeXML(kTouchDigitizerPersonalityXml, &tErr);
+                        OSArray *tArr = OSDynamicCast(OSArray, tObj);
+                        const bool tAdded = tArr && gIOCatalogue->addDrivers(tArr, true);
+                        printf("[fuxi-hid] touch digitizer personality added=%d %s\n",
+                               tAdded ? 1 : 0, tErr ? tErr->getCStringNoCopy() : "");
+                        OSSafeReleaseNULL(tObj);
+                        OSSafeReleaseNULL(tErr);
+
                         IOService *touch = native_hid_touch_allocate();
+                        native_hid_input_object = (uintptr_t)touch;
                         bool touchValid = touch && touch->metaCast("IOHIDDevice") && touch->init();
+                        native_hid_input_observed(0, touchValid ? 0 : kIOReturnError);
                         bool touchAttached = touchValid && touch->attach(resource);
-                        bool touchStarted = touchAttached && touch->start(resource);
+                        native_hid_input_observed(1, touchAttached ? 0 : kIOReturnError);
+                        touchStarted = touchAttached && touch->start(resource);
                         if (touchStarted) {
+                            started = true;
+                            touch->retain();
+                            thread_t guard = nullptr;
+                            if (kernel_thread_start(digitizerPairGuard, touch, &guard) == KERN_SUCCESS)
+                                thread_deallocate(guard);
+                            else
+                                touch->release();
                             touch->release();
                         } else if (touch) {
+                            native_hid_input_observed(7, kIOReturnError);
                             if (touchAttached) touch->detach(resource);
                             OSSafeReleaseNULL(touch);
+                            native_hid_input_object = 0;
+                        }
+                    }
+                    // Only instantiate the legacy combined keyboard+digitizer NativeHidInput when
+                    // pure-digitizer mode is disabled (touch-split=0), touch-hid!=1, pure touch
+                    // failed to start, or offline-hid-auto-home explicitly requests synthetic Home.
+                    if (!touchStarted || autoHome != 0) {
+                        IOService *device = native_hid_input_allocate();
+                        if (!native_hid_input_object) native_hid_input_object = (uintptr_t)device;
+                        bool valid = device && device->metaCast("IOHIDDevice") && device->init();
+                        if (!touchStarted) native_hid_input_observed(0, valid ? 0 : kIOReturnError);
+                        bool attached = valid && device->attach(resource);
+                        if (!touchStarted) native_hid_input_observed(1, attached ? 0 : kIOReturnError);
+                        const bool kbdStarted = attached && device->start(resource);
+                        if (!kbdStarted) {
+                            if (!touchStarted) {
+                                native_hid_input_observed(7, kIOReturnError);
+                                native_hid_input_object = 0;
+                            }
+                            if (attached) device->detach(resource);
+                            OSSafeReleaseNULL(device);
+                        } else {
+                            started = true;
+                            if (!touchStarted) {
+                                device->retain();
+                                thread_t guard = nullptr;
+                                if (kernel_thread_start(digitizerPairGuard, device, &guard) == KERN_SUCCESS)
+                                    thread_deallocate(guard);
+                                else
+                                    device->release();
+                            }
+                            device->release();
                         }
                     }
                     // 100% pure-kernel QSH sensor services (zero userspace sensor daemon):

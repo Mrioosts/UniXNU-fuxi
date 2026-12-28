@@ -17,11 +17,10 @@
 #define FUXI_HID_THERMAL_USAGE_PAGE         0xff00u /* kHIDPage_AppleVendor */
 #define FUXI_HID_THERMAL_USAGE              5u      /* kHIDUsage_AppleVendor_TemperatureSensor */
 #define FUXI_HID_EVENT_TYPE_TEMPERATURE     15u     /* kIOHIDEventTypeTemperature */
-/* V57AP 24A446 IOHIDFamily binary-verified continuous-time bit in IOHIDEvent::_options (+0x48 bit 7):
- * IOHIDEvent::setTimeStamp(ts, 1) (0xfffffe000a0e4cb0) sets 0x80, IOHIDEvent::getTimeStamp /
- * getTimeStampOfType (0xfffffe000a0e4c30/70) test bit 7, and temperatureEvent (0xfffffe000a0e5858)
- * stores its options argument directly into _options (+0x48). */
-#define FUXI_HID_EVENT_OPT_CONTINUOUS_TIME  0x80u
+/* V57AP 24A446 IOHIDEvent::temperatureEvent (0xfffffe000a0e57c8) copies its options arg into
+ * BOTH event->_options (+0x48) AND event->_data->options (+0x08). Pass 0u with mach_absolute_time()
+ * so _data->options is never polluted by bit 7. */
+#define FUXI_HID_EVENT_OPT_NONE             0u
 #define FUXI_HID_THERMAL_SENSOR_COUNT       2u
 #define FUXI_HID_THERMAL_MIN_MC             (-40000)
 #define FUXI_HID_THERMAL_MAX_MC             150000

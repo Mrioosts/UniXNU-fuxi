@@ -201,6 +201,14 @@ static void test_domain_advice(void)
     a2 = fuxi_clpc_domain_advice(2, &h, 0, 0, 0);
     CHECK(a1.max_pct == 85u && a1.block_turbo == 1u, "sustained caps d1 at 85%");
     CHECK(a2.max_pct == 80u && a2.block_turbo == 1u, "sustained caps d2 at 80%");
+
+    /* ContextualPowerMode (sel 9) is set during normal foreground use and must NOT cap CPU/turbo. */
+    h.sustained_mode = 0u;
+    h.contextual_lpm = 1u;
+    a1 = fuxi_clpc_domain_advice(1, &h, 0, 0, 0);
+    a2 = fuxi_clpc_domain_advice(2, &h, 0, 0, 0);
+    CHECK(a1.max_pct == 100u && a1.block_turbo == 0u, "contextual power mode does not cap d1");
+    CHECK(a2.max_pct == 100u && a2.block_turbo == 0u, "contextual power mode does not cap d2");
 }
 
 static void test_sfi_policy(void)

@@ -888,6 +888,7 @@
   "__ZTV17IOHIDEventService": "0xfffffe00083197d0",
   "__ZN10IOHIDEvent23ambientLightSensorEventEyjjjjjj": "0xfffffe000a0e53d8",
   "__ZN10IOHIDEvent16temperatureEventEyij": "0xfffffe000a0e57c8",
-  "__ZN10IOHIDEvent18vendorDefinedEventEyjjjPhjj": "0xfffffe000a0e61dc"
+  "__ZN10IOHIDEvent18vendorDefinedEventEyjjjPhjj": "0xfffffe000a0e61dc",
+  "__ZN10IOHIDEvent12setTimeStampEyj": "0xfffffe000a0e4c8c"
  }
 }

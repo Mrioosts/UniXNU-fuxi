@@ -361,13 +361,10 @@ static inline void sheng_gpu_dcvs_apply_clpc_hint_ex(
     uint8_t dps_active,
     uint8_t wi_deadline_pressure)
 {
+    (void)contextual_lpm;
     if (!cfg || panel_off || power_mode == SHENG_GPU_PM_LOW_POWER || thermal_level >= 3u) return;
 
     if (sustained_mode && power_mode == SHENG_GPU_PM_AUTO) {
-        if (cfg->max_level > 6u) cfg->max_level = 6u;
-    }
-    if (contextual_lpm && !game_mode && !dps_active && power_mode == SHENG_GPU_PM_AUTO) {
-        if (cfg->floor > 1u) cfg->floor = 1u;
         if (cfg->max_level > 6u) cfg->max_level = 6u;
     }
     if (game_mode && thermal_level == 0u) {

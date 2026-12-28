@@ -65,7 +65,6 @@ public:
         // Publish Built-In and matching properties before IOHIDEventService::start() checks HIDRM state.
         setProperty("Built-In", kOSBooleanTrue);
         setProperty("HIDServiceSupport", kOSBooleanTrue);
-        setProperty("UseMachContinuousTime", kOSBooleanTrue);
         setProperty("PrimaryUsagePage", static_cast<unsigned long long>(FUXI_HID_THERMAL_USAGE_PAGE), 32);
         setProperty("PrimaryUsage", static_cast<unsigned long long>(FUXI_HID_THERMAL_USAGE), 32);
         setProperty("LocationID", static_cast<unsigned long long>(locationId), 32);
@@ -103,7 +102,7 @@ public:
         if (type != kIOHIDEventTypeTemperature) {
             return IOHIDEventService::copyEvent(type, matching, options);
         }
-        const uint64_t ts = mach_continuous_time();
+        const uint64_t ts = mach_absolute_time();
         uint64_t nowNs = 0;
         absolutetime_to_nanoseconds(ts, &nowNs);
         const int32_t liveMc = sampleMilliC();
@@ -116,7 +115,7 @@ public:
         }
         if (mc == THERMAL_NONE) return nullptr;
         return IOHIDEvent::temperatureEvent(
-            ts, fuxi_hid_thermal_mc_to_fixed(mc), FUXI_HID_EVENT_OPT_CONTINUOUS_TIME);
+            ts, fuxi_hid_thermal_mc_to_fixed(mc), FUXI_HID_EVENT_OPT_NONE);
     }
 
     IOHIDEvent *copyMatchingEvent(OSDictionary *matching) override {

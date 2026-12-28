@@ -282,10 +282,10 @@ void test_clpc_gpu_hint_coordination() {
     sheng_gpu_dcvs_apply_clpc_hint(&sustained, SHENG_GPU_PM_AUTO, false, 0u, 0u, 1u, 0u);
     assert(sustained.max_level == 6u);
 
-    // ContextualPowerMode (outside Game Mode) keeps idle floor at L1 and caps max_level to L6.
+    // ContextualPowerMode (sel 9, asserted routinely during normal foreground use) does NOT cap GPU.
     ShengGpuDcvsConfig contextual = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0u, false);
     sheng_gpu_dcvs_apply_clpc_hint(&contextual, SHENG_GPU_PM_AUTO, false, 0u, 0u, 0u, 1u);
-    assert(contextual.floor == 1u && contextual.max_level == 6u);
+    assert(contextual.floor == 1u && contextual.max_level == SHENG_GPU_TOP);
 
     // Game Mode lifts active_floor to >= L3 (348 MHz) and overrides ContextualPowerMode cap.
     ShengGpuDcvsConfig game = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0u, true);

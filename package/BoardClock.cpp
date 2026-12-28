@@ -66,6 +66,7 @@ volatile uint32_t gModeState;             // 0 unread, 1 initializing, 2 ready
 volatile uint32_t gMode;
 bool gOpened;
 uint32_t gOffset;                         // persisted 32-bit SDAM seconds offset: 0 none
+uint32_t gBootAcceptedCell;               // non-zero when boot clockRead accepted this SDAM cell
 int64_t gSignedOffsetUs;                  // authoritative signed microsecond offset
 bool gHasOffsetUs;
 volatile uint8_t gBusy;
@@ -139,7 +140,13 @@ void sdamPersistOffsetLocked(uint32_t mode, uint32_t counter, uint32_t offset, u
     if (!fuxi_spmi_sdam_acquire()) return;
     uint32_t cell = 0;
     if (!bc_read_stable(gObs.va, &gArbiter, gSdam, BC_OFFSET_CELL, 4, &cell)) {
-        const int held = bc_cell(counter, cell, latestWall);
+        int held = bc_cell(counter, cell, latestWall);
+        // If boot clockRead already accepted this exact cell as a wall-clock offset (even if
+        // ahead by more than BC_SET_BACK), allow timed/NTP to correct it rather than wedging
+        // permanently at BC_FOREIGN.
+        if (held == BC_FOREIGN && gBootAcceptedCell != 0u && cell == gBootAcceptedCell) {
+            held = BC_OK;
+        }
         native_board_clock[13] = cell;
         native_board_clock[15] = held == BC_OK ? offset - cell : 0;
         if (mode & kStore) {
@@ -151,7 +158,10 @@ void sdamPersistOffsetLocked(uint32_t mode, uint32_t counter, uint32_t offset, u
                                bc_store(gObs.va, gChannel.va, &gArbiter, gSdam, gSdamOwner, offset, &after);
             native_board_clock[12] = (uint32_t)stored;
             native_board_clock[13] = after;
-            if (stored == BC_OK) native_board_clock[14] = native_board_clock[14] + 1;
+            if (stored == BC_OK) {
+                gBootAcceptedCell = after;
+                native_board_clock[14] = native_board_clock[14] + 1;
+            }
         }
     }
     fuxi_spmi_sdam_release();
@@ -215,6 +225,7 @@ int clockRead(uint64_t *seconds) {
         if (!rc) rc = bc_time(counter, cell, &now);
         if (!rc && (m & kUseStored)) {
             gOffset = cell;
+            gBootAcceptedCell = cell;
             gSignedOffsetUs = (int64_t)cell * 1000000LL;
             gHasOffsetUs = true;
         }

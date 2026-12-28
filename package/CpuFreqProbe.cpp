@@ -1123,12 +1123,11 @@ void governorThread(void *, wait_result_t) {
             fuxi_clpc_power_budget_limits(&cpuBudgetMw, nullptr, nullptr);
         }
         const bool clpcSustained = (clpcHint.sustained_mode != 0u && powerMode == SHENG_PM_AUTO);
-        const bool clpcContextualLpm = (clpcHint.contextual_lpm != 0u && !clpcHint.game_mode &&
-                                        !clpcHint.dps_active && powerMode == SHENG_PM_AUTO);
-        const uint8_t effHidBoostMode = (clpcContextualLpm && policy.hid_boost_mode == SHENG_CPUFREQ_HID_FULL)
-            ? SHENG_CPUFREQ_HID_GENTLE : policy.hid_boost_mode;
+        // ContextualPowerMode (sel 9) is set by ospredictiond / powerexperienced during normal
+        // foreground use; do not downgrade HID boost or force E-core scheduler LPM for it.
+        const uint8_t effHidBoostMode = policy.hid_boost_mode;
         if (&sheng_sched_low_power) {
-            const uint32_t schedLpm = (policy.sched_low_power || clpcContextualLpm ||
+            const uint32_t schedLpm = (policy.sched_low_power ||
                                        (cpuBudgetMw > 0u && cpuBudgetMw < 4500u)) ? 1u : 0u;
             __atomic_store_n(&sheng_sched_low_power, schedLpm, __ATOMIC_RELEASE);
         }
@@ -1352,10 +1351,10 @@ void governorThread(void *, wait_result_t) {
                 }
                 // Desktop HID burst: lift A510 (independent VDD_APC0 rail) floor to ~75% effMax (~1.5 GHz)
                 // so synchronous XPC daemons (cfprefsd/lsd/tccd/runningboardd) do not stall ExtensionKit/UI clicks.
-                // Suppressed during active GPU render (gaming), LPM, contextual LPM, tight power budget, panel-off, or thermal pressure.
+                // Suppressed during active GPU render (gaming), LPM, tight power budget, panel-off, or thermal pressure.
                 if (gD0HidBoost && boost && effHidBoostMode == SHENG_CPUFREQ_HID_FULL &&
                     !hasGpuRender && !panelOff && effPressure == 0u && powerMode == SHENG_PM_AUTO &&
-                    !clpcContextualLpm && (cpuBudgetMw == 0u || cpuBudgetMw >= 6000u)) {
+                    (cpuBudgetMw == 0u || cpuBudgetMw >= 6000u)) {
                     while (want < effMax && (uint64_t)l.khz[want] * 100ull < (uint64_t)l.khz[effMax] * 75ull) ++want;
                 }
             }
@@ -1385,7 +1384,7 @@ void governorThread(void *, wait_result_t) {
                 const unsigned minSafe = sheng_cpufreq_min_safe_index(l.khz, l.count, d, effEFloorKHz);
                 if (want > nonTurboMax) want = nonTurboMax;
                 while (want > minSafe && l.khz[want] > clpcCapKHz) --want;
-                if ((cpuBudgetMw > 0u || clpcSustained || clpcContextualLpm) && curKHz > clpcCapKHz) {
+                if ((cpuBudgetMw > 0u || clpcSustained) && curKHz > clpcCapKHz) {
                     clpcCapUrgent = true;
                 }
             }
@@ -1501,7 +1500,7 @@ void governorThread(void *, wait_result_t) {
         }
         if (gL3.va && gMode >= 3 && (rd32(gL3.va, kRegEnable) & 1)) {
             uint8_t effL3Mode = policy.l3_mode;
-            if (clpcContextualLpm || (cpuBudgetMw > 0u && cpuBudgetMw < 4500u)) {
+            if (cpuBudgetMw > 0u && cpuBudgetMw < 4500u) {
                 effL3Mode = sheng_cpufreq_u8_min(effL3Mode, SHENG_CPUFREQ_L3_ADAPTIVE);
             }
             const int l3IdleSave = (gIdleL3Save && powerMode == SHENG_PM_AUTO) ? 1 : 0;
@@ -1631,7 +1630,7 @@ void governorThread(void *, wait_result_t) {
                       policy.mem_bcm_max_tier);
             if (cpuBudgetMw > 0u && cpuBudgetMw < 3000u) {
                 maxMemTier = 0u;
-            } else if ((cpuBudgetMw > 0u && cpuBudgetMw < 6000u) || clpcSustained || clpcContextualLpm) {
+            } else if ((cpuBudgetMw > 0u && cpuBudgetMw < 6000u) || clpcSustained) {
                 if (maxMemTier > 1u) maxMemTier = 1u;
             }
             // MiCode kalama-thermal.dtsi ddr0-config (90 C / 5 C hyst -> &ddr_cdev): cap DDR tier unconditionally.
@@ -1838,7 +1837,7 @@ extern "C" int sheng_cpufreq_bright_save_control(int set, int value) {
 }
 
 extern "C" void sheng_cpufreq_probe(void) {
-    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 180, frameMs = 300, framePct = 60, primeFramePct = 100, hidBoost = 1;
+    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 300, frameMs = 300, framePct = 60, primeFramePct = 100, hidBoost = 1;
     unsigned boostEn = 0, boostMaxC = FUXI_THERM_BOOST_MAX_MC / 1000, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));

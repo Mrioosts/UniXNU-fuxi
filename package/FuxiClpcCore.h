@@ -336,16 +336,15 @@ static inline FuxiClpcDomainAdvice fuxi_clpc_domain_advice(
 
     if (panel_off) return out;
 
-    /* 1b. Sustained Execution Mode (sel 4 Mode 3) & ContextualPowerMode (sel 9):
-     *     trim P/Prime peaks and disable turbo to avoid thermal oscillation. */
+    /* 1b. Sustained Execution Mode (sel 4 Mode 3):
+     *     trim P/Prime peaks and disable turbo to avoid thermal oscillation.
+     *     NOTE: ContextualPowerMode (sel 9) is asserted routinely by ospredictiond /
+     *     powerexperienced during normal active foreground use and must NOT act as
+     *     quasi-LPM throttling; reserve throttling for real LPM (Mode 1), Sustained
+     *     Mode (Mode 3), and explicit mW budgets (sel 2/8). */
     if (h->sustained_mode) {
         static const uint8_t kSustCap[FUXI_CLPC_DOMAINS] = {100u, 85u, 80u};
         if (kSustCap[domain] < out.max_pct) out.max_pct = kSustCap[domain];
-        out.block_turbo = 1u;
-    }
-    if (h->contextual_lpm && !h->game_mode) {
-        static const uint8_t kCtxCap[FUXI_CLPC_DOMAINS] = {90u, 80u, 75u};
-        if (kCtxCap[domain] < out.max_pct) out.max_pct = kCtxCap[domain];
         out.block_turbo = 1u;
     }
 

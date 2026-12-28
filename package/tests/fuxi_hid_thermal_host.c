@@ -36,8 +36,8 @@ int main(void)
 	assert(fuxi_hid_thermal_matching_accepts(1, FUXI_HID_EVENT_TYPE_TEMPERATURE) == 1);
 	assert(fuxi_hid_thermal_matching_accepts(1, 12u) == 0);
 
-	/* 5. Continuous-time option bit (V57AP IOHIDEvent::_options bit 7) and ReportInterval bounds */
-	assert(FUXI_HID_EVENT_OPT_CONTINUOUS_TIME == 0x80u);
+	/* 5. Clean options=0 (never pollute _data->options with 0x80) and ReportInterval bounds */
+	assert(FUXI_HID_EVENT_OPT_NONE == 0u);
 	assert(fuxi_hid_thermal_clamp_report_interval_us(0u) == FUXI_HID_THERMAL_DEFAULT_INTERVAL_US);
 	assert(fuxi_hid_thermal_clamp_report_interval_us(1000u) == FUXI_HID_THERMAL_MIN_INTERVAL_US);
 	assert(fuxi_hid_thermal_clamp_report_interval_us(2000000u) == 2000000u);

@@ -66,10 +66,12 @@ static const char lite_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
 // Hardware-verified on Xiaomi 13 iOS 27.0.1: gpu-ifpc=1 (paired with safe zeroed CB0_TTBR1),
 // cpufreq-panel-off-park=1 (parks 5 P/Prime cores 1 s after panel-off with 0 ms wake restore),
 // platform-sleep=1 (SM8550 Idle Sleep + clean full wake), armcpu-edge=1, armcpu-psci-idle=2,
-// thermal-level=1 (multi-source pressure + AppleSMCSensorDispatcher), board-clock=7 (PMK8550 RTC
-// + SDAM2 offset persistence), cpufreq-boost-max-c=90 (aligned with ThermalPolicy 85/90/95 C
-// envelope instead of premature 75 C clip), and lite=1 (disables 18 background analytics/indexing
-// daemons). macOS-only gop-timed-present=1 stays gated to XNU_TARGET_OS_OSX.
+// board-clock=1 (PMK8550 monotonic RTC + in-memory wall offset without trusting or clobbering
+// Android HyperOS's dual-boot SDAM2 0xbc cell), cpufreq-boost-max-c=90 (aligned with ThermalPolicy
+// 85/90/95 C envelope), and lite=1 (disables 18 background analytics/indexing daemons). On iOS,
+// ThermalLevel runs full in-kernel multi-source pressure fusion automatically (state=2) without
+// exposing macOS's 1-key AppleSMCSensorDispatcher stub to iOS thermalmonitord; macOS-only
+// gop-timed-present=1, thermal-level=1, and board-clock=7 stay gated to XNU_TARGET_OS_OSX.
 // NOTE: vmm-hide is intentionally NOT set here because fuxi-vmm-present-proc-filter.patch defines
 // the complete 47-process iOS 27 native_vmm_hide_default[] (including Weather/WeatherWidget,
 // corebrightnessd, ControlCenter, wifip2pd, sharingd, rapportd, backboardd, CommCenter*, AppStore,
@@ -78,7 +80,7 @@ char PE_builtin_boot_args[] =
     "owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=0 log=1 "
     "sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040 "
     "timebase-user=1 cs-lazy=1 boot-payload-release=1 "
-    "thermal=1 thermal-ms=100 thermal-level=1 board-clock=7 "
+    "thermal=1 thermal-ms=100 board-clock=1 "
     "cpufreq-boost=1 cpufreq-boost-max-c=90 gpu-pool=0 "
     "gpu-ifpc=1 gpu-dcvs-boost-ms=100 gpu-dcvs-hid-boost=1 "
     "cpufreq-panel-off-park=1 platform-sleep=1 "
@@ -89,7 +91,7 @@ char PE_builtin_boot_args[] =
     "lite=1 no-lc=1 jetsam-min-mb=256 "
     "ios-auth-compat=1 ios-store-compat=1 unixnu-fp-pager=1 thid_should_crash=0"
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    " gop-timed-present=1"
+    " gop-timed-present=1 thermal-level=1 board-clock=7"
 #endif
     ;
 
