@@ -8,14 +8,21 @@
 //     lines (rate limited, no disk writes, INFO/DEBUG omitted to keep boot overhead minimal).
 // Optional: /private/var/ngpu/etc/logdump/processes.txt, one process name (or path part) per line, replaces the built-in list.
 #import <Foundation/Foundation.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
 #include <notify.h>
+#include <objc/message.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/qos.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -278,15 +285,288 @@ static void ensurePurpleBuddyComplete(const char *bootargs)
           needsUpdate || before == 1, before, after);
 }
 
+/* One-shot device-side Clang metal_stdlib PCM prewarm into /private/var/ngpu/addons/msl-modules
+ * (exposed read-only to every sandboxed process at /System/Library/Extensions/msl-modules via
+ * bindfs). Strict iOS 27 Seatbelt sandboxes like com.apple.WebKit.GPU cannot write .pcm files,
+ * so without a prebuilt shared module cache every cold WebGL2/WebGPU shader re-parses
+ * metal_stdlib from scratch (~1.1-2.6 s per shader). Runs once per kern.osversion on a
+ * low-priority 8 MiB stack thread (Clang recursive-descent parser needs >1 MiB stack), then
+ * becomes a <0.1 ms stamp check on every subsequent boot. */
+typedef void (^FuxiMtlCodeGenReply)(int32_t status, const void *reply, size_t length, const char *why);
+
+static void *fuxiOpenMtlCompiler(char *outPath, size_t outCap)
+{
+    static const char kFramework[] = "/System/Library/PrivateFrameworks/MTLCompiler.framework";
+    char path[256];
+    snprintf(path, sizeof(path), "%s/MTLCompiler", kFramework);
+    void *lib = dlopen(path, RTLD_NOW);
+    if (!lib) {
+        static const char kPrefix[] = "/System/Library/PrivateFrameworks/MTLCompiler.framework/Versions/";
+        const size_t prefixLen = sizeof(kPrefix) - 1;
+        const uint32_t imgCount = _dyld_image_count();
+        for (uint32_t i = 0; i < imgCount && !lib; ++i) {
+            const char *imgName = _dyld_get_image_name(i);
+            const char *slash = imgName ? strrchr(imgName, '/') : NULL;
+            if (!imgName || !strstr(imgName, "/Metal.framework/") || !slash || strcmp(slash, "/Metal") != 0) {
+                continue;
+            }
+            unsigned long secSize = 0;
+            const char *strings = (const char *)getsectiondata(
+                (const struct mach_header_64 *)_dyld_get_image_header(i), "__TEXT", "__cstring", &secSize);
+            for (unsigned long at = 0; strings && at + prefixLen < secSize; ) {
+                const char *text = strings + at;
+                const size_t len = strnlen(text, secSize - at);
+                if (strncmp(text, kPrefix, prefixLen) == 0 &&
+                    len > prefixLen + 12 &&
+                    len < sizeof(path) &&
+                    strcmp(text + len - 12, "/MTLCompiler") == 0) {
+                    memcpy(path, text, len + 1);
+                    lib = dlopen(path, RTLD_NOW);
+                    if (lib) break;
+                }
+                at += len + 1;
+            }
+        }
+    }
+    if (!lib) {
+        snprintf(path, sizeof(path), "%s/Versions/Current/MTLCompiler", kFramework);
+        if (access(path, R_OK) == 0) lib = dlopen(path, RTLD_NOW);
+    }
+    if (!lib) {
+        char verDir[256];
+        snprintf(verDir, sizeof(verDir), "%s/Versions", kFramework);
+        DIR *d = opendir(verDir);
+        if (d) {
+            unsigned long highest = 0;
+            struct dirent *de = NULL;
+            while ((de = readdir(d)) != NULL) {
+                char *end = NULL;
+                unsigned long v = strtoul(de->d_name, &end, 10);
+                if (v > highest && end && *end == '\0') highest = v;
+            }
+            closedir(d);
+            if (highest > 0) {
+                snprintf(path, sizeof(path), "%s/Versions/%lu/MTLCompiler", kFramework, highest);
+                lib = dlopen(path, RTLD_NOW);
+            }
+        }
+    }
+    if (lib && outPath && outCap > 0) strlcpy(outPath, path, outCap);
+    return lib;
+}
+
+static unsigned fuxiChmodTreeReadable(const char *rootPath)
+{
+    unsigned pcmCount = 0;
+    struct stat st;
+    if (lstat(rootPath, &st) != 0) return 0;
+    if (S_ISDIR(st.st_mode)) {
+        (void)chmod(rootPath, 0755);
+        DIR *d = opendir(rootPath);
+        if (!d) return 0;
+        struct dirent *de = NULL;
+        while ((de = readdir(d)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            char child[512];
+            int n = snprintf(child, sizeof(child), "%s/%s", rootPath, de->d_name);
+            if (n > 0 && (size_t)n < sizeof(child)) {
+                pcmCount += fuxiChmodTreeReadable(child);
+            }
+        }
+        closedir(d);
+    } else if (S_ISREG(st.st_mode)) {
+        (void)chmod(rootPath, 0644);
+        const size_t len = strlen(rootPath);
+        if (len >= 4 && strcmp(rootPath + len - 4, ".pcm") == 0) pcmCount = 1;
+    }
+    return pcmCount;
+}
+
+typedef struct {
+    char osVersion[64];
+} FuxiMslPrewarmCtx;
+
+static void *fuxiMslPrewarmThread(void *arg)
+{
+    @autoreleasepool {
+        FuxiMslPrewarmCtx *ctx = (FuxiMslPrewarmCtx *)arg;
+        const double t0 = now();
+        const mode_t oldMask = umask(0022);
+
+        static const char kModDir[] = "/private/var/ngpu/addons/msl-modules";
+        static const char kTsPath[] = "/private/var/ngpu/addons/msl-modules/modules.timestamp";
+        static const char kStampPath[] = "/private/var/ngpu/addons/msl-modules/.fuxi-prewarm-v1";
+
+        NSFileManager *fm = [NSFileManager defaultManager];
+        (void)[fm removeItemAtPath:@(kModDir) error:nil];
+        if (mkdir(kModDir, 0755) != 0 && errno != EEXIST) {
+            fxlog("[fuxi-msl] mkdir %s failed errno=%d", kModDir, errno);
+            umask(oldMask);
+            return NULL;
+        }
+        (void)chmod(kModDir, 0755);
+
+        (void)dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY);
+        char compilerPath[256] = {0};
+        void *mcLib = fuxiOpenMtlCompiler(compilerPath, sizeof(compilerPath));
+        void *(*createFn)(const char *) = mcLib ? (void *(*)(const char *))dlsym(mcLib, "MTLCodeGenServiceCreate") : NULL;
+        void (*buildFn)(void *, void *, uint32_t, const void *, size_t, FuxiMtlCodeGenReply) =
+            mcLib ? (void (*)(void *, void *, uint32_t, const void *, size_t, FuxiMtlCodeGenReply))dlsym(mcLib, "MTLCodeGenServiceBuildRequest") : NULL;
+        void (*destroyFn)(void *) = mcLib ? (void (*)(void *))dlsym(mcLib, "MTLCodeGenServiceDestroy") : NULL;
+        if (!createFn || !buildFn) {
+            fxlog("[fuxi-msl] MTLCompiler unavailable (lib=%p path=%s)", mcLib, compilerPath);
+            umask(oldMask);
+            return NULL;
+        }
+
+        void *svc = createFn("fuxi-msl-prewarm");
+        if (!svc) {
+            fxlog("[fuxi-msl] MTLCodeGenServiceCreate failed");
+            umask(oldMask);
+            return NULL;
+        }
+
+        // Mirror NativeAdrenoMetalV2.mm nm_v2_msl_compile_args() default languageVersion resolution.
+        NSUInteger defaultVer = (3u << 16) | 1u;
+        Class optCls = NSClassFromString(@"MTLCompileOptions");
+        if (optCls) {
+            id opts = [[optCls alloc] init];
+            const SEL langSel = sel_registerName("languageVersion");
+            if (opts && [opts respondsToSelector:langSel]) {
+                NSUInteger v = ((NSUInteger (*)(id, SEL))objc_msgSend)(opts, langSel);
+                if (v != 0) defaultVer = v;
+            }
+        }
+        const unsigned defMaj = (unsigned)(defaultVer >> 16);
+        const unsigned defMin = (unsigned)(defaultVer & 0xffffu);
+        NSString *defaultStd = [NSString stringWithFormat:(defMaj >= 3u ? @"-std=metal%u.%u" : @"-std=ios-metal%u.%u"), defMaj, defMin];
+
+        NSMutableArray<NSString *> *profiles = [NSMutableArray arrayWithCapacity:16];
+        void (^addProfile)(NSString *, NSString *) = ^(NSString *stdFlag, NSString *extraFlags) {
+            NSString *cmd = [NSString stringWithFormat:@"--driver-mode=metal -x metal %@ %@ -fmodules-cache-path=%s",
+                             stdFlag, extraFlags, kModDir];
+            if (![profiles containsObject:cmd]) [profiles addObject:cmd];
+        };
+
+        // Exact iOS 27 ANGLE WebGL2, WebGPU (MTLMathModeRelaxed + __wgslMetalAppleGPUFamily=7),
+        // invariant VS, and default Metal compile option combinations.
+        addProfile(defaultStd, @"-fmetal-math-mode=fast -fmetal-math-fp32-functions=fast");
+        addProfile(defaultStd, @"-fmetal-math-mode=safe -fmetal-math-fp32-functions=precise");
+        addProfile(defaultStd, @"-fmetal-math-mode=relaxed -fmetal-math-fp32-functions=fast");
+        addProfile(defaultStd, @"-fmetal-math-mode=relaxed -fmetal-math-fp32-functions=fast -D__wgslMetalAppleGPUFamily=7");
+        addProfile(defaultStd, @"-fmetal-math-mode=fast -fmetal-math-fp32-functions=fast -fpreserve-invariance");
+        addProfile(defaultStd, @"-ffast-math");
+
+        NSArray<NSString *> *extraStds = @[@"-std=metal3.1", @"-std=metal3.2", @"-std=metal3.0", @"-std=ios-metal2.4"];
+        for (NSString *stdFlag in extraStds) {
+            addProfile(stdFlag, @"-fmetal-math-mode=fast -fmetal-math-fp32-functions=fast");
+            addProfile(stdFlag, @"-fmetal-math-mode=safe -fmetal-math-fp32-functions=precise");
+        }
+        addProfile(@"-std=metal3.1", @"-ffast-math");
+        addProfile(@"-std=metal3.1", @"-fmetal-math-mode=relaxed -fmetal-math-fp32-functions=fast -D__wgslMetalAppleGPUFamily=7");
+
+        static const char kDummySrc[] =
+            "#include <metal_stdlib>\n"
+            "using namespace metal;\n"
+            "kernel void _fuxi_prewarm() {}\n";
+        const size_t srcLen = sizeof(kDummySrc) - 1;
+        const uint64_t sourceBytes = ((uint64_t)srcLen + 1ULL + 3ULL) & ~3ULL;
+
+        unsigned okCount = 0;
+        const unsigned total = (unsigned)profiles.count;
+        for (NSString *optObj in profiles) {
+            const char *optStr = optObj.UTF8String;
+            if (!optStr) continue;
+            const uint64_t optionBytes = (uint64_t)strlen(optStr) + 1ULL;
+            const size_t reqLen = (size_t)(16ULL + sourceBytes + optionBytes);
+            uint8_t *req = (uint8_t *)calloc(1, reqLen);
+            if (!req) continue;
+            memcpy(req, &sourceBytes, 8);
+            memcpy(req + 8, &optionBytes, 8);
+            memcpy(req + 16, kDummySrc, srcLen);
+            memcpy(req + 16 + sourceBytes, optStr, (size_t)optionBytes);
+            __block BOOL ok = NO;
+            buildFn(svc, NULL, 13u, req, reqLen,
+                    ^(int32_t status, const void *reply, size_t length, const char *why) {
+                (void)why;
+                if (status == 0 && reply != NULL && length >= 16) ok = YES;
+            });
+            free(req);
+            if (ok) ++okCount;
+        }
+        if (destroyFn) destroyFn(svc);
+
+        const unsigned pcmCount = fuxiChmodTreeReadable(kModDir);
+        const BOOL haveTs = (access(kTsPath, R_OK) == 0);
+        if (okCount > 0 && haveTs) {
+            int fd = open(kStampPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd >= 0) {
+                char stampBuf[128];
+                int n = snprintf(stampBuf, sizeof(stampBuf), "%s\n", ctx->osVersion);
+                if (n > 0) (void)write(fd, stampBuf, (size_t)n);
+                close(fd);
+                (void)chmod(kStampPath, 0644);
+            }
+        }
+        umask(oldMask);
+        fxlog("[fuxi-msl] prewarmed %u/%u profiles (%u pcm, ts=%d, default=%s) in %.0f ms",
+              okCount, total, pcmCount, haveTs ? 1 : 0, defaultStd.UTF8String ?: "?", (now() - t0) * 1000.0);
+    }
+    return NULL;
+}
+
+static void ensureMslModulesPrewarmed(void)
+{
+    static const char kAddonsDir[] = "/private/var/ngpu/addons";
+    static const char kTsPath[] = "/private/var/ngpu/addons/msl-modules/modules.timestamp";
+    static const char kStampPath[] = "/private/var/ngpu/addons/msl-modules/.fuxi-prewarm-v1";
+    struct stat st;
+    if (stat(kAddonsDir, &st) != 0 || !S_ISDIR(st.st_mode)) return;
+
+    FuxiMslPrewarmCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    size_t verLen = sizeof(ctx.osVersion) - 1;
+    if (sysctlbyname("kern.osversion", ctx.osVersion, &verLen, NULL, 0) != 0 || ctx.osVersion[0] == '\0') {
+        strlcpy(ctx.osVersion, "unknown", sizeof(ctx.osVersion));
+    }
+
+    if (access(kTsPath, R_OK) == 0) {
+        FILE *f = fopen(kStampPath, "r");
+        if (f) {
+            char line[64] = {0};
+            if (fgets(line, sizeof(line), f)) {
+                line[strcspn(line, "\r\n")] = '\0';
+                if (strcmp(line, ctx.osVersion) == 0) {
+                    fclose(f);
+                    return;
+                }
+            }
+            fclose(f);
+        }
+    }
+
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) return;
+    (void)pthread_attr_setstacksize(&attr, 8u * 1024u * 1024u);
+    (void)pthread_attr_set_qos_class_np(&attr, QOS_CLASS_UTILITY, 0);
+    pthread_t tid;
+    if (pthread_create(&tid, &attr, fuxiMslPrewarmThread, &ctx) == 0) {
+        (void)pthread_join(tid, NULL);
+    }
+    pthread_attr_destroy(&attr);
+}
+
 int main(void)
 {
     @autoreleasepool {
         char bootargs[1024] = {0};
         size_t bootargs_len = sizeof(bootargs) - 1;
         const bool haveBootargs = (sysctlbyname("kern.bootargs", bootargs, &bootargs_len, NULL, 0) == 0);
-        // One-shot PurpleBuddy completion sync runs once at boot even on non-debug builds,
-        // then exits 0 immediately (KeepAlive: {SuccessfulExit: False} -> zero resident daemon).
+        // One-shot PurpleBuddy completion sync and shared Clang metal_stdlib PCM prewarm
+        // run once at boot even on non-debug builds, then exit 0 immediately
+        // (KeepAlive: {SuccessfulExit: False} -> zero resident daemon).
         ensurePurpleBuddyComplete(haveBootargs ? bootargs : NULL);
+        ensureMslModulesPrewarmed();
         // Only run live console os_log streaming on usb_debug=true diagnostic builds.
         if (!haveBootargs || !strstr(bootargs, "qcom-usb-debug=1")) {
             return 0;

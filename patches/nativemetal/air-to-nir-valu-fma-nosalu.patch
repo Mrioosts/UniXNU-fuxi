@@ -1,5 +1,5 @@
 diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
-index 2297679..2d5f1a8 100644
+index dd5eaad..8ac9c49 100644
 --- a/cpp/air-to-nir/src/air_cache.cpp
 +++ b/cpp/air-to-nir/src/air_cache.cpp
 @@ -582,6 +582,10 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
@@ -14,15 +14,15 @@ index 2297679..2d5f1a8 100644
      for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
      put_u32(buf, req->global_addr_buffer_mask);
 diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-index 240b59e..f64cea8 100644
+index 8f29c63..d119da5 100644
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-@@ -614,9 +614,17 @@ const char *nm_air_compiler_revision(void) {
-             return e && e[0] != '\0' && e[0] != '0';
-         };
-         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
--        std::string tag = "air-to-nir-v122-tpcap" + std::to_string(fstpcap) +
-+        std::string tag = "air-to-nir-v123-valufma-tpcap" + std::to_string(fstpcap) +
+@@ -617,9 +617,17 @@ const char *nm_air_compiler_revision(void) {
+         // v123: bump past both upstream PR#137 (v122) and local v536 (v122) so unified upstream
+         // + Mesa ir3 passes (dedup-preamble, fuse-reduce, opt-hoist-simplify-imul) never collide
+         // with pre-merge disk caches.
+-        std::string tag = "air-to-nir-v123-tpcap" + std::to_string(fstpcap) +
++        std::string tag = "air-to-nir-v124-valufma-tpcap" + std::to_string(fstpcap) +
                            "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                            "w4i" + std::to_string(w128_w4i);
 +        const char *cs_nosalu_env = std::getenv("NM_AIR_CS_NOSALU");
@@ -33,10 +33,10 @@ index 240b59e..f64cea8 100644
 +        if (fs_nosalu_env && (fs_nosalu_env[0] == '0' || fs_nosalu_env[0] == '1')) {
 +            tag += (fs_nosalu_env[0] == '1') ? "-fsns1" : "-fsns0";
 +        }
-         if (force_fine_deriv) tag += "-finederiv";
-         if (no_par_imgblk) tag += "-noparimgblk";
-         if (no_shfl_deriv) tag += "-noshflderiv";
-@@ -2638,18 +2646,106 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+         if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";
+         if (env_off("NM_IR3_FUSE_REDUCE_CLUSTERS")) tag += "-nofusered";
+         if (env_off("NM_IR3_OPT_IMUL_HOIST")) tag += "-noimulopt";
+@@ -2646,18 +2654,106 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
          compiler->ir3_gfx != nullptr &&
          (entry->stage == nm::air::AirStage::Vertex || entry->stage == nm::air::AirStage::Fragment);
      bool use_cs_nosalu = false;

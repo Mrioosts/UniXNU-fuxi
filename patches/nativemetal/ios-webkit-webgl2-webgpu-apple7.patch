@@ -1,5 +1,5 @@
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 7b68308..732541a 100644
+index f185a63..c15ad86 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -148,6 +148,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
@@ -10,7 +10,7 @@ index 7b68308..732541a 100644
  #include <unordered_map>
  #include <unordered_set>
  #include <utility>
-@@ -43698,6 +43699,94 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -45209,6 +45210,94 @@ static inline Class nm_v2_device_superclass(void) {
  }
  - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
  - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
@@ -105,7 +105,7 @@ index 7b68308..732541a 100644
  - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
      switch (gpuFamily) {
          case MTLGPUFamilyCommon1:
-@@ -43724,10 +43813,15 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -45235,10 +45324,15 @@ static inline Class nm_v2_device_superclass(void) {
              }();
              return sEnableMetal3;
  #else
@@ -125,7 +125,7 @@ index 7b68308..732541a 100644
  #endif
          }
  #if !TARGET_OS_OSX
-@@ -43767,6 +43861,9 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -45297,6 +45391,9 @@ static inline Class nm_v2_device_superclass(void) {
          }
  #endif
          case MTLGPUFamilyApple4: {
@@ -135,7 +135,7 @@ index 7b68308..732541a 100644
              // In WindowServer, QuartzCore checks `supportsFamily:Apple4` (MetalContext+3821 bit 3)
              // at 4 sites: `create_variable_blur_mip_surface`, `capture_backdrop`,
              // `create_blur_surface_internal`, and `add_path_buffer_texture`. With Apple4=NO it falls
-@@ -43807,6 +43904,15 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -45337,6 +45434,15 @@ static inline Class nm_v2_device_superclass(void) {
  #endif
              return NO;
          }
@@ -151,7 +151,7 @@ index 7b68308..732541a 100644
          default: {
              static const int sTestAppleFam = []() {
                  const char *e = getenv("NM_V2_TEST_APPLE_FAMILY");
-@@ -47498,7 +47604,13 @@ typedef void (^NMV2CodeGenReply)(int32_t status, const void *reply, size_t lengt
+@@ -49272,7 +49378,13 @@ typedef void (^NMV2CodeGenReply)(int32_t status, const void *reply, size_t lengt
  // and priority-orders waiters with pthread_override_qos_class_start_np active boost.
  static inline qos_class_t nm_v2_floor_live_qos(qos_class_t qos) {
      if (qos == QOS_CLASS_UNSPECIFIED) return QOS_CLASS_USER_INTERACTIVE;
@@ -166,59 +166,100 @@ index 7b68308..732541a 100644
  }
  
  static constexpr uint32_t kNMV2MaxCompilerWorkers = 8u;
-@@ -47972,8 +48084,49 @@ static NSString *nm_v2_msl_modules_cache_dir(void) {
-     static NSString *sDir = nil;
+@@ -49742,14 +49854,87 @@ static NSString *nm_v2_msl_cache_dir(BOOL *outMetalSandboxNaming) {
+     return sDir;
+ }
+ 
+-static NSString *nm_v2_msl_modules_cache_dir(void) {
+-    static NSString *sDir = nil;
++static NSString *nm_v2_msl_modules_writable_dir(void) {
++    static NSString *sWritable = nil;
      static dispatch_once_t once;
      dispatch_once(&once, ^{
 -        sDir = [nm_v2_pick_writable_cache_dir(@"NativeAdrenoMetalV2-msl-modules",
 -                                              nullptr, YES, nullptr) copy];
-+        NSString *writable = nm_v2_pick_writable_cache_dir(@"NativeAdrenoMetalV2-msl-modules",
-+                                                           nullptr, YES, nullptr);
-+#if !TARGET_OS_OSX
-+        // On iOS/iPadOS 27, strict Seatbelt sandboxes (such as com.apple.WebKit.GPU) cannot write
-+        // Clang's monolithic_metal.pcm into process-private directories, causing every cold shader
-+        // compile to re-parse metal_stdlib from scratch (~1.1s each). Clang cleanly consumes a
-+        // read-only prebuilt module cache (-fmodules-cache-path), so prefer a ready shared system
-+        // or bundle msl-modules cache whenever the process-private dir is unavailable or cold.
-+        BOOL writableReady = NO;
-+        if (writable.length > 0) {
-+            NSString *ts = [writable stringByAppendingPathComponent:@"modules.timestamp"];
-+            writableReady = (access(ts.fileSystemRepresentation, R_OK) == 0);
-+        }
-+        if (!writableReady) {
-+            static constexpr const char *kSharedMslModDir =
-+                "/var/mobile/Library/Caches/com.apple.backboardd/msl-modules";
-+            static constexpr const char *kSharedMslModTs =
-+                "/var/mobile/Library/Caches/com.apple.backboardd/msl-modules/modules.timestamp";
-+            if (access(kSharedMslModTs, R_OK) == 0 && access(kSharedMslModDir, R_OK | X_OK) == 0) {
-+                sDir = [[NSString stringWithUTF8String:kSharedMslModDir] copy];
-+                return;
-+            }
-+            static constexpr const char *kSysExtMslModDir =
-+                "/System/Library/Extensions/msl-modules";
-+            static constexpr const char *kSysExtMslModTs =
-+                "/System/Library/Extensions/msl-modules/modules.timestamp";
-+            if (access(kSysExtMslModTs, R_OK) == 0 && access(kSysExtMslModDir, R_OK | X_OK) == 0) {
-+                sDir = [[NSString stringWithUTF8String:kSysExtMslModDir] copy];
-+                return;
-+            }
-+            NSBundle *bundle = [NSBundle bundleForClass:[NMV2Function class]];
-+            NSString *resPath = bundle ? bundle.resourcePath : nil;
-+            if (resPath.length > 0) {
-+                NSString *bundleModDir = [resPath stringByAppendingPathComponent:@"msl-modules"];
-+                NSString *bundleModTs = [bundleModDir stringByAppendingPathComponent:@"modules.timestamp"];
-+                if (access(bundleModTs.fileSystemRepresentation, R_OK) == 0) {
-+                    sDir = [bundleModDir copy];
-+                    return;
-+                }
-+            }
-+        }
-+#endif
-+        sDir = [writable copy];
++        sWritable = [nm_v2_pick_writable_cache_dir(@"NativeAdrenoMetalV2-msl-modules",
++                                                   nullptr, YES, nullptr) copy];
      });
-     return sDir;
+-    return sDir;
++    return sWritable;
++}
++
++static NSString *nm_v2_msl_modules_cache_dir(void) {
++#if !TARGET_OS_OSX
++    // On iOS/iPadOS 27, strict Seatbelt sandboxes (such as com.apple.WebKit.GPU) cannot write
++    // Clang's monolithic_metal.pcm into process-private directories, causing every cold shader
++    // compile to re-parse metal_stdlib from scratch (~1.1-2.6s each). fuxi-logdump prewarms a
++    // world-readable shared msl-modules cache at /System/Library/Extensions/msl-modules (backed
++    // by /private/var/ngpu/addons/msl-modules over bindfs). Do not permanently latch nil during
++    // early boot before prewarming finishes; latch as soon as a ready module cache is visible.
++    static os_unfair_lock sModLock = OS_UNFAIR_LOCK_INIT;
++    static NSString *sLatchedDir = nil;
++    os_unfair_lock_lock(&sModLock);
++    NSString *latched = sLatchedDir;
++    os_unfair_lock_unlock(&sModLock);
++    if (latched.length > 0) return latched;
++
++    NSString *writable = nm_v2_msl_modules_writable_dir();
++    if (writable.length > 0) {
++        NSString *ts = [writable stringByAppendingPathComponent:@"modules.timestamp"];
++        if (access(ts.fileSystemRepresentation, R_OK) == 0) {
++            os_unfair_lock_lock(&sModLock);
++            if (!sLatchedDir) sLatchedDir = [writable copy];
++            latched = sLatchedDir;
++            os_unfair_lock_unlock(&sModLock);
++            return latched;
++        }
++    }
++    static constexpr const char *kSysExtMslModDir =
++        "/System/Library/Extensions/msl-modules";
++    static constexpr const char *kSysExtMslModTs =
++        "/System/Library/Extensions/msl-modules/modules.timestamp";
++    static constexpr const char *kSysExtMslModReady =
++        "/System/Library/Extensions/msl-modules/.fuxi-prewarm-v1";
++    if (access(kSysExtMslModReady, R_OK) == 0 &&
++        access(kSysExtMslModTs, R_OK) == 0 &&
++        access(kSysExtMslModDir, R_OK | X_OK) == 0) {
++        NSString *picked = [NSString stringWithUTF8String:kSysExtMslModDir];
++        os_unfair_lock_lock(&sModLock);
++        if (!sLatchedDir) sLatchedDir = [picked copy];
++        latched = sLatchedDir;
++        os_unfair_lock_unlock(&sModLock);
++        return latched;
++    }
++    static constexpr const char *kSharedMslModDir =
++        "/var/mobile/Library/Caches/com.apple.backboardd/msl-modules";
++    static constexpr const char *kSharedMslModTs =
++        "/var/mobile/Library/Caches/com.apple.backboardd/msl-modules/modules.timestamp";
++    if (access(kSharedMslModTs, R_OK) == 0 && access(kSharedMslModDir, R_OK | X_OK) == 0) {
++        NSString *picked = [NSString stringWithUTF8String:kSharedMslModDir];
++        os_unfair_lock_lock(&sModLock);
++        if (!sLatchedDir) sLatchedDir = [picked copy];
++        latched = sLatchedDir;
++        os_unfair_lock_unlock(&sModLock);
++        return latched;
++    }
++    NSBundle *bundle = [NSBundle bundleForClass:[NMV2Function class]];
++    NSString *resPath = bundle ? bundle.resourcePath : nil;
++    if (resPath.length > 0) {
++        NSString *bundleModDir = [resPath stringByAppendingPathComponent:@"msl-modules"];
++        NSString *bundleModTs = [bundleModDir stringByAppendingPathComponent:@"modules.timestamp"];
++        if (access(bundleModTs.fileSystemRepresentation, R_OK) == 0) {
++            os_unfair_lock_lock(&sModLock);
++            if (!sLatchedDir) sLatchedDir = [bundleModDir copy];
++            latched = sLatchedDir;
++            os_unfair_lock_unlock(&sModLock);
++            return latched;
++        }
++    }
++    return writable;
++#else
++    return nm_v2_msl_modules_writable_dir();
++#endif
  }
-@@ -48166,7 +48319,7 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
+ 
+ static NSString *nm_v2_msl_compile_args(MTLCompileOptions *options,
+@@ -49940,7 +50125,7 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
      BOOL metalNaming = NO;
      NSString *cacheDir = nm_v2_msl_cache_dir(&metalNaming);
      if (outMetalSandboxNaming) *outMetalSandboxNaming = metalNaming;
@@ -227,7 +268,7 @@ index 7b68308..732541a 100644
      CC_SHA256_CTX ctx;
      CC_SHA256_Init(&ctx);
      static const char kTag[] = "nm-v2-msl-v2\0";
-@@ -48183,6 +48336,7 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
+@@ -49957,6 +50142,7 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
      if (outDigest) {
          memcpy(outDigest, digest, CC_SHA256_DIGEST_LENGTH);
      }
@@ -235,7 +276,7 @@ index 7b68308..732541a 100644
      if (metalNaming) {
          // Match Chromium / macOS Seatbelt allow-metal-shader-cache regex:
          //   ^<dir>/com\.apple\.metal/[^/]+/libraries[0-9]*\.data(\.tmp)?$
-@@ -48203,6 +48357,70 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
+@@ -49977,6 +50163,70 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
      return [cacheDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.mtlb", hex]];
  }
  
@@ -306,7 +347,7 @@ index 7b68308..732541a 100644
  static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8) {
      return nm_v2_msl_cache_path_and_digest(cacheKeyArgs, sourceUtf8, nullptr, nullptr);
  }
-@@ -48303,6 +48521,16 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+@@ -50077,6 +50327,16 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
          uint8_t cacheDigest[CC_SHA256_DIGEST_LENGTH] = {0};
          BOOL metalNaming = NO;
          NSString *cachePath = nm_v2_msl_cache_path_and_digest(cacheKeyArgs, srcUtf8, cacheDigest, &metalNaming);
@@ -323,7 +364,7 @@ index 7b68308..732541a 100644
          if (cachePath.length > 0) {
              // Read non-mmapped from writable cache dir to avoid SIGBUS on concurrent replacement.
              NSData *cached = [NSData dataWithContentsOfFile:cachePath options:0 error:nil];
-@@ -48326,6 +48554,7 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+@@ -50100,6 +50360,7 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
                      ? [self _newLibraryFromMetallibNSData:cachedMtlb error:&cacheErr]
                      : nil;
                  if (cachedLib) {
@@ -331,35 +372,54 @@ index 7b68308..732541a 100644
                      if ([cachedLib isKindOfClass:[NMV2Library class]]) {
                          nm_v2_library_adopt_compile_options((NMV2Library *)cachedLib, options);
                      }
-@@ -48387,6 +48616,27 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+@@ -50161,6 +50422,46 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
          } else {
              metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
          }
 +        // If Clang failed while using a read-only shared -fmodules-cache-path (e.g. an exotic
-+        // language version or macro combination whose PCM hash is not pre-populated), retry once
-+        // without -fmodules-cache-path so compilation never fails on a read-only module cache.
++        // language version or macro combination whose PCM hash is not pre-populated), retry first
++        // with the process's own writable msl-modules cache (if available) so future compiles hit
++        // disk, and finally without -fmodules-cache-path so compilation never fails on read-only.
 +        if ((!metallib || metallib.length < 4u) &&
 +            cacheKeyArgs.length > 0 && ![cacheKeyArgs isEqualToString:compileArgs]) {
-+            const char *fallbackOptStr = cacheKeyArgs.UTF8String ?: "";
-+            const uint64_t fbOptBytes = (uint64_t)strlen(fallbackOptStr) + 1ULL;
-+            std::vector<uint8_t> fbReq((size_t)(16ULL + sourceBytes + fbOptBytes), 0u);
-+            memcpy(fbReq.data(), &sourceBytes, 8);
-+            memcpy(fbReq.data() + 8, &fbOptBytes, 8);
-+            memcpy(fbReq.data() + 16, srcUtf8.bytes, srcUtf8.length);
-+            memcpy(fbReq.data() + 16 + sourceBytes, fallbackOptStr, (size_t)fbOptBytes);
-+            NSString *fbWarn = nil;
-+            NSString *fbFail = nil;
-+            NSData *fbMtlb = nm_v2_mtlcompiler_codegen(13u, fbReq, &fbWarn, &fbFail);
-+            if (fbMtlb && fbMtlb.length >= 4u) {
-+                metallib = fbMtlb;
-+                warnings = fbWarn;
-+                failure = nil;
++            auto retryCodegen = [&](NSString *retryArgs) -> BOOL {
++                const char *fbOptStr = retryArgs.UTF8String ?: "";
++                const uint64_t fbOptBytes = (uint64_t)strlen(fbOptStr) + 1ULL;
++                std::vector<uint8_t> fbReq((size_t)(16ULL + sourceBytes + fbOptBytes), 0u);
++                memcpy(fbReq.data(), &sourceBytes, 8);
++                memcpy(fbReq.data() + 8, &fbOptBytes, 8);
++                memcpy(fbReq.data() + 16, srcUtf8.bytes, srcUtf8.length);
++                memcpy(fbReq.data() + 16 + sourceBytes, fbOptStr, (size_t)fbOptBytes);
++                NSString *fbWarn = nil;
++                NSString *fbFail = nil;
++                NSData *fbMtlb = nm_v2_mtlcompiler_codegen(13u, fbReq, &fbWarn, &fbFail);
++                if (fbMtlb && fbMtlb.length >= 4u) {
++                    metallib = fbMtlb;
++                    warnings = fbWarn;
++                    failure = nil;
++                    return YES;
++                }
++                return NO;
++            };
++            BOOL recovered = NO;
++#if !TARGET_OS_OSX
++            NSString *writableMod = nm_v2_msl_modules_writable_dir();
++            if (writableMod.length > 0) {
++                NSString *writableFlag = nm_v2_msl_quote_arg([@"-fmodules-cache-path=" stringByAppendingString:writableMod]);
++                NSString *writableArgs = [cacheKeyArgs stringByAppendingFormat:@" %@", writableFlag];
++                if (![writableArgs isEqualToString:compileArgs]) {
++                    recovered = retryCodegen(writableArgs);
++                }
++            }
++#endif
++            if (!recovered) {
++                (void)retryCodegen(cacheKeyArgs);
 +            }
 +        }
          if (metallib && metallib.length >= 4u) {
              id<MTLLibrary> lib = [self _newLibraryFromMetallibNSData:metallib error:error];
              if (lib) {
-@@ -48397,7 +48647,10 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+@@ -50171,7 +50472,10 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
                      nm_v2_diag_logf("newLibraryWithSource warnings (in-process MTLCompiler): %.240s",
                                      warnings.UTF8String ?: "");
                  }
@@ -371,7 +431,7 @@ index 7b68308..732541a 100644
                  if (memcmp(metallib.bytes, "MTLB", 4) == 0 && cachePath.length > 0) {
                      const char *finalFs = cachePath.fileSystemRepresentation;
                      if (metalNaming) {
-@@ -52531,6 +52784,14 @@ static Class nm_v2_metal_device_class(void) {
+@@ -54384,6 +54688,14 @@ static Class nm_v2_metal_device_class(void) {
                          (IMP)nm_v2_resolve_iogpu_instance_method, "B24@0:8:16");
          objc_registerClassPair(cls);
          deviceCls = cls;
