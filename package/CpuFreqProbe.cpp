@@ -78,7 +78,7 @@ volatile uint32_t native_cpufreq_count;
 volatile uint32_t sheng_bright_save = 0u;
 // Lock-free bright-screen UI/touch/render activity hint read by ArmCpu::psciIdleEnter to prevent
 // rapid Gold/Prime 0x40000004 power-down cycling during active UI/touch/animations.
-volatile uint32_t fuxi_cpufreq_ui_active = 0u;
+volatile uint32_t sheng_cpufreq_ui_active = 0u;
 extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_import));
 uint32_t native_adreno_submit_count(void) __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
@@ -1022,7 +1022,7 @@ void governorThread(void *, wait_result_t) {
                 memBcmHiStreak = 0u;
                 __atomic_store_n(&gGovActive, 0u, __ATOMIC_RELEASE);
                 __atomic_store_n(&gGovBoostActive, 0u, __ATOMIC_RELEASE);
-                __atomic_store_n(&fuxi_cpufreq_ui_active, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&sheng_cpufreq_ui_active, 0u, __ATOMIC_RELEASE);
                 wasSleeping = true;
             }
             IOSleep(50);
@@ -1605,7 +1605,7 @@ void governorThread(void *, wait_result_t) {
             (clpcHint.active != 0u && clpcHint.render_wi_active != 0u));
         __atomic_store_n(&gGovActive, active ? 1u : 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gGovBoostActive, boost ? 1u : 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&fuxi_cpufreq_ui_active, uiActive ? 1u : 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&sheng_cpufreq_ui_active, uiActive ? 1u : 0u, __ATOMIC_RELEASE);
         if (gMemBcm.ready) {
             lockMemBcm();
             const bool sleepEntered = (&sheng_system_sleeping != nullptr &&
@@ -1820,7 +1820,7 @@ extern "C" void fuxi_cpufreq_display_power(bool on) {
 
 extern "C" void fuxi_cpufreq_wake(void) {
     if (!readPanelOff()) {
-        __atomic_store_n(&fuxi_cpufreq_ui_active, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&sheng_cpufreq_ui_active, 1u, __ATOMIC_RELEASE);
     }
     const bool isActive = __atomic_load_n(&gGovActive, __ATOMIC_ACQUIRE) != 0u;
     const bool isBoosted = __atomic_load_n(&gGovBoostActive, __ATOMIC_ACQUIRE) != 0u;

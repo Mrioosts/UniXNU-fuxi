@@ -7,7 +7,7 @@ index 943bcbf..1264944 100644
  extern "C" volatile uint32_t native_external_display_active __attribute__((weak_import));
  extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 +extern "C" volatile uint32_t native_touch_contacts __attribute__((weak_import));
-+extern "C" volatile uint32_t fuxi_cpufreq_ui_active __attribute__((weak_import));
++extern "C" volatile uint32_t sheng_cpufreq_ui_active __attribute__((weak_import));
  extern "C" bool sheng_sched_has_active_gpu_render (void) __attribute__((weak_import));
  extern "C" void ml_arm_sleep (void) __attribute__ ((noreturn));
  extern "C" boolean_t ml_is_quiescing (void);
@@ -18,8 +18,8 @@ index 943bcbf..1264944 100644
 +  const bool touchActive = (&native_touch_contacts != nullptr &&
 +                            __atomic_load_n (&native_touch_contacts, __ATOMIC_RELAXED) != 0);
 +  const bool uiActive = touchActive ||
-+                        (&fuxi_cpufreq_ui_active != nullptr &&
-+                         __atomic_load_n (&fuxi_cpufreq_ui_active, __ATOMIC_RELAXED) != 0);
++                        (&sheng_cpufreq_ui_active != nullptr &&
++                         __atomic_load_n (&sheng_cpufreq_ui_active, __ATOMIC_RELAXED) != 0);
 +  const bool isPCore = (gCoreClusterType[id] == static_cast<uint8_t> (CLUSTER_TYPE_P));
    const uint32_t parkedMask = __atomic_load_n (&gPsciParkedMask, __ATOMIC_ACQUIRE);
    const bool debugSync = debuggerRendezvous ();
