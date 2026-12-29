@@ -76,8 +76,8 @@ void setPdcPinEnabled(bool enable) {
         gPdc.va[(kPdcCfg + 4u * kPdcPin) / 4u] = 4u;
         const uint32_t idx = (kPdcEnableBank + 4u * (kPdcPin / 32u)) / 4u;
         const uint32_t bit = 1u << (kPdcPin % 32u);
-        if (enable) gPdc.va[idx] |= bit;
-        else gPdc.va[idx] &= ~bit;
+        if (enable) gPdc.va[idx] = gPdc.va[idx] | bit;
+        else gPdc.va[idx] = gPdc.va[idx] & ~bit;
     }
     __asm__ volatile("dsb sy" ::: "memory");
 }
@@ -101,6 +101,8 @@ int brWrite8Bounded(volatile uint32_t *chn, int apid, uint8_t byteAddr, uint8_t 
     return 1;
 }
 
+volatile uint32_t *apidReg(int apid, uint32_t reg) {return gChn.va + (BR_CHNL_APID_STRIDE * static_cast<uint32_t>(apid) + reg) / 4u;}
+
 void finishDeferredApid(int apid, uint32_t deferFlag, volatile uint32_t *pendingBitsVar) {
     if (apid < 0 || !(__atomic_load_n(&gDeferredMask, __ATOMIC_ACQUIRE) & deferFlag)) return;
     const uint8_t bits = static_cast<uint8_t>(__atomic_exchange_n(pendingBitsVar, 0u, __ATOMIC_ACQ_REL));
@@ -122,7 +124,6 @@ bool mapWindow(Window &w, uint64_t base, uint64_t size) {
     w.va = w.map ? reinterpret_cast<volatile uint32_t *>(w.map->getVirtualAddress()) : nullptr;
     return w.va != nullptr;
 }
-volatile uint32_t *apidReg(int apid, uint32_t reg) {return gChn.va + (BR_CHNL_APID_STRIDE * (uint32_t)apid + reg) / 4;}
 void fail(int step, int error) {native_buttons_stats[8] = error; native_buttons_stats[0] = -step; printf("[fuxi-buttons] setup failed step=%d error=%d\n", step, error);}
 
 // The APID that serves ppid with its interrupts owned by this EE, as the mainline driver chooses it; -1 when there is none.
@@ -308,7 +309,7 @@ void buttonsThread(void *, wait_result_t) {
                 fuxi_gpu_display_power(true);
                 fuxi_wifi_display_power(true);
             }
-            gMissed += __builtin_popcount(missed);
+            gMissed += static_cast<uint32_t>(__builtin_popcount(missed));
             void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
             if (sink) {
                 sink(gSinkContext, last | missed);

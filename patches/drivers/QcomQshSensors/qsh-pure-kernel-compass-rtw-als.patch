@@ -966,7 +966,7 @@ index 2cc0cd2..f45f562 100644
 +    return svc;
 +}
 diff --git a/SensorsCore.c b/SensorsCore.c
-index 914fec2..768fb3e 100644
+index 914fec2..891449d 100644
 --- a/SensorsCore.c
 +++ b/SensorsCore.c
 @@ -21,6 +21,7 @@ enum {
@@ -995,11 +995,12 @@ index 914fec2..768fb3e 100644
          break;
      case PaganiSensorLight:
 -        interval = 200000;          /* always on: auto-brightness; 5 Hz if it only streams */
-+        if (!s->demand_us) return;
-+        interval = s->demand_us > 1u ? s->demand_us : 200000u;
++        if (!interval) return;
++        interval = interval > 1u ? interval : 200000u;
          break;
      case PaganiSensorProximity:
-         if (!c->cfg.prox_always && !s->demand_us) return;
+-        if (!c->cfg.prox_always && !s->demand_us) return;
++        if (!c->cfg.prox_always && !interval) return;
          interval = 200000;
          break;
      case PaganiSensorRotv:
@@ -1052,7 +1053,7 @@ index 914fec2..768fb3e 100644
          if (c->rotv_bounce_phase == 2 && c->rotv_bounce_at > t) SOONER(c->rotv_bounce_at);
          const SnsSensor *rotv = &c->sensor[PaganiSensorRotv];
 -        if (c->cfg.compass && c->cfg.mode >= 3 && rotv->found && !rotv->failed &&
-+        if (c->cfg.compass && c->cfg.compass_mode == SNS_COMPASS_MODE_ROTV && c->cfg.mode >= 3 &&
++        if (!c->sleeping && c->cfg.compass && c->cfg.compass_mode == SNS_COMPASS_MODE_ROTV && c->cfg.mode >= 3 &&
 +            rotv->found && !rotv->failed &&
              rotv->attr_state >= 2 && rotv->active == SNS_OFF && c->rotv_bounce_phase == 0 &&
              (c->compass_demand_us || c->cfg.motion_hz)) {

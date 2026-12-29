@@ -148,6 +148,7 @@ bool ensureFatChainIndexLocked(uint32_t wantIdx) {
 
 int readCachedFatLocked(uint64_t offset, void *dst, size_t length) {
     if (!gFatVol || !gFatCachedValid) return -ENOENT;
+    if (gFatCachedFile.directory) return -EISDIR;
     if (offset > gFatCachedFile.size || length > gFatCachedFile.size - offset) return -EINVAL;
     if (!length) return 0;
     const uint32_t cb = gFatVol->cluster_bytes;
@@ -157,7 +158,7 @@ int readCachedFatLocked(uint64_t offset, void *dst, size_t length) {
             FatFile sub{};
             sub.first_cluster = gFatChain[static_cast<uint32_t>(idx64)];
             sub.size = gFatCachedFile.size - static_cast<uint32_t>(idx64 * cb);
-            sub.directory = 0;
+            sub.directory = gFatCachedFile.directory;
             return fat_read(gFatVol, &sub, offset % cb, dst, length) == 0 ? 0 : -EIO;
         }
     }

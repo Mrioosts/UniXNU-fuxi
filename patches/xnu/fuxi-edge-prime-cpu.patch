@@ -512,7 +512,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
 index b2aae03..38c42f2 100644
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
-@@ -166,6 +166,364 @@ TUNABLE_DEV_WRITEABLE(int, safe_fixed_multiplier, "safe_fixed_multiplier", SAFE_
+@@ -166,6 +166,363 @@ TUNABLE_DEV_WRITEABLE(int, safe_fixed_multiplier, "safe_fixed_multiplier", SAFE_
  
  #define         MAX_POLL_QUANTA                 2
  TUNABLE(int, max_poll_quanta, "poll", MAX_POLL_QUANTA);
@@ -564,12 +564,9 @@ index b2aae03..38c42f2 100644
 +	const uint64_t expire = now + lease;
 +#if CONFIG_SCHED_EDGE
 +	const uint64_t prev_exp = os_atomic_load(&self->th_sheng_gpu_render_expire, relaxed);
-+	os_atomic_store(&self->th_sheng_gpu_render_expire, expire, relaxed);
-+#else
-+	const uint64_t prev_exp = 0;
-+#endif
 +	/* Fast path: when this thread's lease and global max_expire still have > half-lease
-+	 * remaining, skip wlock/slot churn and just ensure the current CPU role reflects 3. */
++	 * remaining, skip wlock/slot churn and just ensure the current CPU role reflects 3.
++	 * Do NOT extend th_sheng_gpu_render_expire here so the TG slot refreshes every ~half-lease. */
 +	if (prev_exp > now && (prev_exp - now) > (lease >> 1) &&
 +	    os_atomic_load(&sheng_gpu_render_max_expire, relaxed) > now + (lease >> 1)) {
 +		disable_preemption();
@@ -581,6 +578,8 @@ index b2aae03..38c42f2 100644
 +		enable_preemption();
 +		return;
 +	}
++	os_atomic_store(&self->th_sheng_gpu_render_expire, expire, relaxed);
++#endif
 +	uint64_t tg_id = 0;
 +#if CONFIG_THREAD_GROUPS
 +	struct thread_group *tg = thread_group_get(self);

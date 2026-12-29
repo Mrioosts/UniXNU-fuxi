@@ -36,6 +36,7 @@ extern "C" {
 #include "FuxiAudioCapture.h"
 }
 #include "AppsSmmuLock.h"
+#include "FuxiMmRails.h"
 
 extern "C" bool sm8550_gcc_update32(volatile uint32_t *, uint32_t, uint32_t) __attribute__((weak_import));
 extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, integer_t priority, thread_t *new_thread);
@@ -929,7 +930,8 @@ bool micRail() {
     native_mic_stats[2] = 1;
     if (!mapRegion(0x17a20000ULL, 0x10000, rsc)) return false;
     const QcomRscLayout layout = qcom_rsc_layout(rd32(rsc.va, 0));
-    AppsSmmuLock tcsOwner;
+    FuxiRpmhTcsLock tcsOwner;
+    if (!tcsOwner.ready()) return false;
     auto sendRpmh = [&](uint32_t address, uint32_t value) {
         QcomRpmhWrite writes[16];
         const unsigned n = qcom_rpmh_active_request(&layout, 2, &address, &value, 1, writes, 16);

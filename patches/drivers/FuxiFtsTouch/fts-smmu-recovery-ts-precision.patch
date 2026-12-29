@@ -61,7 +61,7 @@ index 411032f..cc4000f 100644
      st->wake_pulses++;
      return FUXI_TTW_WAKE;
 diff --git a/FuxiTouchProbe.cpp b/FuxiTouchProbe.cpp
-index 6860726..85a8fd7 100644
+index 6860726..5bfc67c 100644
 --- a/FuxiTouchProbe.cpp
 +++ b/FuxiTouchProbe.cpp
 @@ -10,6 +10,7 @@
@@ -72,7 +72,12 @@ index 6860726..85a8fd7 100644
  #include <kern/clock.h>
  #include <mach/mach_time.h>
  #include <mach/vm_param.h>
-@@ -28,10 +29,14 @@ extern "C" {
+@@ -24,14 +25,19 @@ extern "C" {
+ #include "FuxiTapToWakeCore.h"
+ }
+ #include "AppsSmmuLock.h"
++#include "FuxiMmRails.h"
+ 
  extern "C" void fuxi_hid_send_wake_pulse(void);
  extern "C" void fuxi_cpufreq_wake(void);
  extern "C" void fuxi_gpu_dcvs_wake(void);
@@ -89,7 +94,7 @@ index 6860726..85a8fd7 100644
  
  extern "C" {
  char native_touch_rows[4][120];
-@@ -43,6 +48,9 @@ volatile int native_touch_last_x = -1, native_touch_last_y = -1;
+@@ -43,6 +49,9 @@ volatile int native_touch_last_x = -1, native_touch_last_y = -1;
  // Latest finger set for the HID digitizer source; sequence is odd while written.
  volatile uint32_t native_touch_seq;
  volatile uint32_t native_touch_count;
@@ -99,7 +104,7 @@ index 6860726..85a8fd7 100644
  volatile int native_touch_xs[kPublishSlots], native_touch_ys[kPublishSlots], native_touch_ids[kPublishSlots];
  // [0] 0 not armed, 1 armed, 2 attach failed, [1] interrupts, [2] spurious, [3] attach status
  volatile uint32_t native_touch_irq_stats[4];
-@@ -138,8 +146,9 @@ struct Session {
+@@ -138,8 +147,9 @@ struct Session {
      unsigned level, div;
      uint64_t actualHz;
      uint32_t reads, drained, idleWakes, rearms, loggedEvents, keepalives;
@@ -111,7 +116,7 @@ index 6860726..85a8fd7 100644
  };
  
  int busXfer(void *ctx, const uint8_t *tx, uint8_t *rx, size_t len) {
-@@ -220,37 +229,34 @@ static void ttwUnlock(TtwLockState st) {
+@@ -220,37 +230,34 @@ static void ttwUnlock(TtwLockState st) {
      if (st.lock) IOSimpleLockUnlockEnableInterrupt(st.lock, st.irq);
  }
  
@@ -162,7 +167,16 @@ index 6860726..85a8fd7 100644
  bool snapshot(Session &s) {
      mark(s, 1);
      if (!mapRegion(FTB_GCC_BASE + 0x0000, 0x1000, s.gccLow) || !mapRegion(FTB_GCC_BASE + 0x18000, 0x1000, s.gccS4) ||
-@@ -411,12 +417,16 @@ bool prepareDma(Session &s) {
+@@ -296,7 +303,7 @@ bool snapshot(Session &s) {
+ }
+ 
+ int rpmhSend(Session &s, const QcomRscLayout &layout, const uint32_t *addresses, const uint32_t *values, unsigned count) {
+-    AppsSmmuLock tcsOwner;
++    FuxiRpmhTcsLock tcsOwner;
+     if (!tcsOwner.ready()) return -16;
+     /* Shared TCS 2 must never leave RSC_DRV_IRQ_ENABLE bit 2 set (SPI 5 only services TCS 1). */
+     const uint32_t irqEn = rd32(s.rsc.va, kTcsOffset);
+@@ -411,12 +418,16 @@ bool prepareDma(Session &s) {
      memset(virt, 0, 2 * kDmaBytes);
      cacheRange(virt, 2 * kDmaBytes, 1);
      if (!mapRegion(FTB_APPS_SMMU_BASE, FTB_APPS_SMMU_SIZE, s.smmu)) { fail(43, -12); return false; }
@@ -185,7 +199,7 @@ index 6860726..85a8fd7 100644
      s.spi.use_dma = 1;
      s.spi.dma.ctx = nullptr;
      s.spi.dma.clean = dmaClean;
-@@ -432,6 +442,7 @@ bool prepareDma(Session &s) {
+@@ -432,6 +443,7 @@ bool prepareDma(Session &s) {
  
  bool openBus(Session &s, unsigned hz) {
      mark(s, 4);
@@ -193,7 +207,7 @@ index 6860726..85a8fd7 100644
      s.spi.poll_limit = 400000;
      s.spi.poll_only = 2;
      if (s.spi.info.fifo_disabled && !prepareDma(s)) return false;
-@@ -448,6 +459,16 @@ bool openBus(Session &s, unsigned hz) {
+@@ -448,6 +460,16 @@ bool openBus(Session &s, unsigned hz) {
      if (r) { fail(5, r); return false; }
      return true;
  }
@@ -210,7 +224,7 @@ index 6860726..85a8fd7 100644
  }  // namespace
  
  extern "C" void native_touch_set_sink(void (*sink)(void *), void *context) {
-@@ -456,10 +477,14 @@ extern "C" void native_touch_set_sink(void (*sink)(void *), void *context) {
+@@ -456,10 +478,14 @@ extern "C" void native_touch_set_sink(void (*sink)(void *), void *context) {
  }
  
  static volatile uint32_t gTouchIrqEvents;
@@ -225,7 +239,7 @@ index 6860726..85a8fd7 100644
      native_touch_irq_stats[1] = native_touch_irq_stats[1] + 1;
      __atomic_fetch_add(&gTouchIrqEvents, 1, __ATOMIC_RELEASE);
      thread_wakeup((event_t)&gTouchIrqEvents);
-@@ -488,11 +513,18 @@ static void report(const Session &s) {
+@@ -488,11 +514,18 @@ static void report(const Session &s) {
             native_touch_rows[0], native_touch_rows[1], native_touch_rows[2], native_touch_rows[3]);
  }
  
@@ -246,7 +260,7 @@ index 6860726..85a8fd7 100644
          ++s.reads;
          if (!count) return true;
          s.drained += count;
-@@ -505,7 +537,6 @@ static bool drain(Session &s) {
+@@ -505,7 +538,6 @@ static bool drain(Session &s) {
              native_touch_contacts = n;
              if (n) { native_touch_last_x = pts[0].x; native_touch_last_y = pts[0].y; }
              native_touch_frames = native_touch_frames + 1;
@@ -254,7 +268,7 @@ index 6860726..85a8fd7 100644
              // Tap-to-Wake operates in native fuxi FTM5 coordinates [0, 10800) x [0, 24000).
              int ttwX = 0, ttwY = 0;
              if (n) {
-@@ -516,12 +547,14 @@ static bool drain(Session &s) {
+@@ -516,12 +548,14 @@ static bool drain(Session &s) {
                  if (ttwY < 0) ttwY = 0;
                  if (ttwY >= FUXI_TTW_Y_MAX) ttwY = FUXI_TTW_Y_MAX - 1;
              }
@@ -270,7 +284,7 @@ index 6860726..85a8fd7 100644
              } else if (ttwAct == FUXI_TTW_WAKE) {
                  printf("[fuxi-touch] tap-to-wake #%u at raw=(%d,%d)\n",
                         wakeCount, native_touch_last_x, native_touch_last_y);
-@@ -605,27 +638,67 @@ static void touchThread(void *, wait_result_t) {
+@@ -605,27 +639,67 @@ static void touchThread(void *, wait_result_t) {
          report(*s);
          printf("[fuxi-touch] ready: irqArmed=%u dma=%d fifo_dis=%d smmu=%d/%d\n",
                 irqArmed ? 1u : 0u, s->spi.use_dma, s->spi.info.fifo_disabled, s->smmuSlot, s->smmuBank);
@@ -349,7 +363,7 @@ index 6860726..85a8fd7 100644
              if ((++tick & 15) == 0) rows(*s);
          }
      } while (0);
-@@ -636,6 +709,10 @@ extern "C" void fuxi_touch_display_power(bool on) {
+@@ -636,6 +710,10 @@ extern "C" void fuxi_touch_display_power(bool on) {
      const TtwLockState ttwState = ttwLock();
      fuxi_ttw_on_display_power(&gTtw, on ? 1u : 0u, ttwNowNs(), native_touch_contacts);
      ttwUnlock(ttwState);
@@ -360,7 +374,7 @@ index 6860726..85a8fd7 100644
  }
  
  extern "C" int fuxi_touch_sleep_should_wake(void) {
-@@ -653,6 +730,6 @@ extern "C" void native_touch_probe(void) {
+@@ -653,6 +731,6 @@ extern "C" void native_touch_probe(void) {
      (void)ttwEnsureLock();
      native_touch_stage_req = stage;
      thread_t thread = nullptr;

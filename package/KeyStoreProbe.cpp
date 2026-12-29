@@ -17,6 +17,7 @@
 #endif
 #if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST) && __has_include("NativeKeyStoreKeybagFile.h")
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <kern/clock.h>
 #include <libkern/OSAtomic.h>
 #include "NativeKeyStoreKeybagFile.h"

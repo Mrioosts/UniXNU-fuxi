@@ -158,6 +158,63 @@ index 21d9ad1..6f5e85f 100644
  /* Copy snapshot of the 16 summary counters above. */
  void fuxi_apple_h16_get_stats(int32_t out_stats[16]);
  
+diff --git a/kernel/QcomCameraDarwin.cpp b/kernel/QcomCameraDarwin.cpp
+index 6adf547..0dc812c 100644
+--- a/kernel/QcomCameraDarwin.cpp
++++ b/kernel/QcomCameraDarwin.cpp
+@@ -27,6 +27,8 @@
+ extern "C" {
+ bool sm8550_apps_smmu_lock(void) __attribute__((weak_import));
+ void sm8550_apps_smmu_unlock(void) __attribute__((weak_import));
++bool fuxi_rpmh_tcs_lock(void) __attribute__((weak_import));
++void fuxi_rpmh_tcs_unlock(void) __attribute__((weak_import));
+ int  armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *ctx,
+                        uint32_t *out_intid, uint64_t *out_flags) __attribute__((weak_import));
+ int  armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
+@@ -369,6 +371,34 @@ void opsSmmuUnlock(void *)
+     if (&sm8550_apps_smmu_unlock) sm8550_apps_smmu_unlock();
+ }
+ 
++int opsRpmhTcsLock(void *ctx)
++{
++    if (&fuxi_rpmh_tcs_lock && &fuxi_rpmh_tcs_unlock) {
++        return fuxi_rpmh_tcs_lock() ? 1 : 0;
++    }
++    return opsSmmuLock(ctx);
++}
++
++void opsRpmhTcsUnlock(void *ctx)
++{
++    if (&fuxi_rpmh_tcs_unlock) {
++        fuxi_rpmh_tcs_unlock();
++        return;
++    }
++    opsSmmuUnlock(ctx);
++}
++
++int opsRpmhSend(void *ctx, uint32_t addr, uint32_t data)
++{
++    auto *b = static_cast<CameraBridge *>(ctx);
++    if (!b) return 0;
++    QcomCamOps tmp = b->pipe.ops;
++    tmp.rpmh_send = nullptr;
++    tmp.smmu_lock = opsRpmhTcsLock;
++    tmp.smmu_unlock = opsRpmhTcsUnlock;
++    return qcom_cam_rpmh_send_tcs(&tmp, kDefaultTcsIdx, addr, data);
++}
++
+ void opsCciLock(void *ctx, uint32_t cci_idx)
+ {
+     auto *b = static_cast<CameraBridge *>(ctx);
+@@ -1345,7 +1375,7 @@ extern "C" int qcom_camera_probe(void)
+         opsUdelay,
+         opsMsleep,
+         nullptr,
+-        nullptr,
++        opsRpmhSend,
+         opsSmmuLock,
+         opsSmmuUnlock,
+         opsCciLock,
 diff --git a/tests/h16_camin_zc_host.cpp b/tests/h16_camin_zc_host.cpp
 index 079f1cc..f7ca3ae 100644
 --- a/tests/h16_camin_zc_host.cpp

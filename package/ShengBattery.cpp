@@ -90,6 +90,8 @@ void adc5DelayUs(void *ctx, uint32_t us) {
     if (d->sleepAccumUs >= 200u) {
         d->sleepAccumUs = 0u;
         IOSleep(1);
+    } else {
+        IODelay(us);
     }
 }
 int statusQuantizeAdapterMa(int ma) {

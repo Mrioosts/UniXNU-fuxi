@@ -44,6 +44,7 @@ extern "C" volatile uint32_t native_touch_contacts __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern "C" volatile int32_t native_backlight_stats[16] __attribute__((weak_import));
 extern "C" void qcom_dsi_backlight_display_power(bool on) __attribute__((weak_import));
+extern "C" bool qcom_dsi_backlight_wait_fade_out(uint32_t timeout_ms) __attribute__((weak_import));
 extern "C" void qcom_pmic_flash_sleep_quiesce(void) __attribute__((weak_import));
 extern "C" void qcom_camera_idle(void) __attribute__((weak_import));
 extern "C" void fuxi_video_sleep_notify(bool sleeping) __attribute__((weak_import));
@@ -261,6 +262,9 @@ const char *wakeReasonName(int source) {
 // 0x28/0x10 sleep-in sequence (or legacy panel-off flag) to complete before ml_arm_sleep()
 // halts timers and cores. Returns true when the panel is confirmed off.
 bool waitForPanelOff(bool panelWasOn) {
+    if (&qcom_dsi_backlight_wait_fade_out) {
+        (void)qcom_dsi_backlight_wait_fade_out(400u);
+    }
     for (unsigned waited = 0u; waited < 400u; waited += 10u) {
         const bool blActive = (&native_backlight_stats) &&
             (__atomic_load_n(&native_backlight_stats[0], __ATOMIC_ACQUIRE) >= 3);
@@ -291,7 +295,7 @@ IOReturn fuxiSleepWake(void *, void *, natural_t message, IOService *, void *, v
             : true;
         __atomic_store_n(&gPanelWasOnBeforeSleep, panelWasOn ? 1u : 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
-        // Kick off panel sleep-in early so its 185 ms fade + DCS 0x28/0x10 overlaps with other quiesces.
+        // Kick off panel sleep-in early so its 220 ms fade + DCS 0x28/0x10 overlaps with other quiesces.
         if (&qcom_dsi_backlight_display_power) qcom_dsi_backlight_display_power(false);
         if (&sheng_audio_sleep_quiesce) sheng_audio_sleep_quiesce();
         if (&sheng_bt_sleep_quiesce) sheng_bt_sleep_quiesce();

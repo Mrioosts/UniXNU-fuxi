@@ -2524,8 +2524,12 @@ void metalRows() {
     char tail[48] = {};
     const unsigned total = d.marks_total, shown = total < 7 ? total : 7;
     size_t at = 0;
-    for (unsigned i = 0; i < shown && at < sizeof tail - 6; ++i)
-        at += snprintf(tail + at, sizeof tail - at, " %x", d.marks[(total - shown + i) & 15]);
+    for (unsigned i = 0; i < shown && at < sizeof tail - 6; ++i) {
+        const int n = snprintf(tail + at, sizeof tail - at, " %x", d.marks[(total - shown + i) & 15]);
+        if (n <= 0) break;
+        const size_t adv = static_cast<size_t>(n);
+        at += (adv < sizeof tail - at) ? adv : (sizeof tail - 1u - at);
+    }
     snprintf(row, sizeof row, "K%u%s", total, tail);
     setRow(7, row);
     // GPU7/GPU8 (wide): the raw test's report line and the Turnip phase's line (T result or W watchdog sample).
@@ -2538,7 +2542,10 @@ void metalRows() {
         size_t used = 0;
         for (unsigned i = 0; i < show && used < sizeof list - 12; ++i) {
             const NativeAdrenoOpenRecordView &r = native_adreno_open_log[(count - 1 - i) & 7];
-            used += snprintf(list + used, sizeof list - used, " %.6s%c%x", r.name, r.foreign ? 'F' : 'P', r.macf);
+            const int n = snprintf(list + used, sizeof list - used, " %.6s%c%x", r.name, r.foreign ? 'F' : 'P', r.macf);
+            if (n <= 0) break;
+            const size_t adv = static_cast<size_t>(n);
+            used += (adv < sizeof list - used) ? adv : (sizeof list - 1u - used);
         }
         static const char kFmtSRow[] GP_RO_CONST = "S%s x%u c%u f%u l%u/%x g%u u%u";
         snprintf(row, sizeof row, kFmtSRow, list, d.ext_entries, d.calls, d.inflight, d.last_selector,

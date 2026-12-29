@@ -127,7 +127,7 @@ static void describeInput(IORegistryEntry *entry, unsigned depth, size_t &used) 
     int count = snprintf(native_hid_input_registry + used, sizeof(native_hid_input_registry) - used,
         "%u %s [%s]\n", depth, entry->getName(), entry->getMetaClass()->getClassName());
     if (count <= 0 || (size_t)count >= sizeof(native_hid_input_registry) - used) return;
-    used += count;
+    used += static_cast<size_t>(count);
     OSIterator *it = entry->getChildIterator(gIOServicePlane);
     if (!it) return;
     while (OSObject *child = it->getNextObject()) {

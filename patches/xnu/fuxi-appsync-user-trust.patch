@@ -303,10 +303,10 @@ index 0000000..c5d4e9a
 +			if (new_slots == NULL || new_cap < want_cap) {
 +				lck_rw_unlock_exclusive(&trust_cache_rt_lock);
 +				if (new_slots != NULL) {
-+					kfree_data(new_slots, (size_t)new_cap * sizeof(*new_slots));
++					kfree_type(struct appsync_ht_slot, new_cap, new_slots);
 +				}
 +				new_cap = want_cap;
-+				new_slots = kalloc_data((size_t)new_cap * sizeof(*new_slots), Z_WAITOK_ZERO);
++				new_slots = kalloc_type(struct appsync_ht_slot, new_cap, Z_WAITOK_ZERO);
 +				if (new_slots == NULL) {
 +					result = KERN_RESOURCE_SHORTAGE;
 +					break;
@@ -339,10 +339,10 @@ index 0000000..c5d4e9a
 +		break;
 +	}
 +	if (old_slots != NULL) {
-+		kfree_data(old_slots, (size_t)old_cap * sizeof(*old_slots));
++		kfree_type(struct appsync_ht_slot, old_cap, old_slots);
 +	}
 +	if (new_slots != NULL) {
-+		kfree_data(new_slots, (size_t)new_cap * sizeof(*new_slots));
++		kfree_type(struct appsync_ht_slot, new_cap, new_slots);
 +	}
 +	/* The private runtime owns successfully linked storage for the rest of this boot. */
 +	if (!linked) {

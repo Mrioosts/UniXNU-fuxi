@@ -556,10 +556,10 @@ index 9a9783d..4c48d47 100644
      gHostUbwcLock = nullptr;
      gHostUbwcUnlock = nullptr;
 diff --git a/src/QcomDsiBacklight.cpp b/src/QcomDsiBacklight.cpp
-index 70e6a19..f9d1d99 100644
+index 70e6a19..a434582 100644
 --- a/src/QcomDsiBacklight.cpp
 +++ b/src/QcomDsiBacklight.cpp
-@@ -158,11 +158,44 @@ bool qcom_dsi_backlight_wake_cleared_need_on(int rc, bool was_awake, bool now_aw
+@@ -158,11 +158,45 @@ bool qcom_dsi_backlight_wake_cleared_need_on(int rc, bool was_awake, bool now_aw
  {
      return rc == QCOM_DSI_OK || (!was_awake && now_awake);
  }
@@ -601,10 +601,11 @@ index 70e6a19..f9d1d99 100644
  
  #include <IOKit/IOLib.h>
 +#include <IOKit/IOLocks.h>
++#include <kern/thread.h>
  #include <IOKit/IOPlatformExpert.h>
  #include <IOKit/IOService.h>
  #include <IOKit/IOTimerEventSource.h>
-@@ -175,6 +208,7 @@ bool qcom_dsi_backlight_wake_cleared_need_on(int rc, bool was_awake, bool now_aw
+@@ -175,6 +209,7 @@ bool qcom_dsi_backlight_wake_cleared_need_on(int rc, bool was_awake, bool now_aw
  #include <libkern/c++/OSString.h>
  #include <libkern/c++/OSSymbol.h>
  #include <mach/kmod.h>
@@ -612,7 +613,7 @@ index 70e6a19..f9d1d99 100644
  #include <pexpert/pexpert.h>
  #include <string.h>
  
-@@ -184,6 +218,7 @@ uint64_t mach_continuous_time(void);
+@@ -184,6 +219,7 @@ uint64_t mach_continuous_time(void);
  void fuxi_cpufreq_display_power(bool on) __attribute__((weak_import));
  void fuxi_gpu_display_power(bool on) __attribute__((weak_import));
  void fuxi_wifi_display_power(bool on) __attribute__((weak_import));
@@ -620,7 +621,7 @@ index 70e6a19..f9d1d99 100644
  void fuxi_touch_display_power(bool on) __attribute__((weak_import));
  void fuxi_sensors_display_power(int on) __attribute__((weak_import));
  void fuxi_gnss_display_power(bool on) __attribute__((weak_import));
-@@ -207,6 +242,7 @@ volatile bool gForceSend = false;
+@@ -207,6 +243,7 @@ volatile bool gForceSend = false;
  volatile bool gWakePending = false;
  volatile bool gNeedDisplayOn = false;
  volatile bool gSleepPending = false;
@@ -628,7 +629,7 @@ index 70e6a19..f9d1d99 100644
  volatile uint64_t gRequest = 0u;
  volatile uint64_t gQuietUntil = 0u;
  uint32_t gLastSentDbv = 0xffffffffu;
-@@ -277,6 +313,9 @@ int sendDbv(uint32_t dbv) {
+@@ -277,6 +314,9 @@ int sendDbv(uint32_t dbv) {
  class QcomDsiBacklight : public IOService {
      OSDeclareDefaultStructors(QcomDsiBacklight)
      IOWorkLoop *loop = nullptr;
@@ -638,7 +639,7 @@ index 70e6a19..f9d1d99 100644
      IOTimerEventSource *fade = nullptr, *request = nullptr, *retry = nullptr, *sleepPower = nullptr;
      unsigned retries = 0, wakeRetries = 0, sleepRetries = 0;
      uint32_t level = 0, from = 0, to = 0;
-@@ -284,6 +323,30 @@ class QcomDsiBacklight : public IOService {
+@@ -284,6 +324,30 @@ class QcomDsiBacklight : public IOService {
  
      static uint64_t now() { return mach_absolute_time(); }
  
@@ -669,7 +670,7 @@ index 70e6a19..f9d1d99 100644
      /* Serialize panel wake (DCS 0x29 + 120 Hz lock + TE ON) exclusively on the workloop.
       * Never silently drop wake failures: retry until panel->awake && panel->locked_120hz
       * so the display can never remain stuck in DCS 0x28 Display OFF while powered ON. */
-@@ -302,6 +365,7 @@ class QcomDsiBacklight : public IOService {
+@@ -302,6 +366,7 @@ class QcomDsiBacklight : public IOService {
          }
  
          int rc = QCOM_DSI_OK;
@@ -677,7 +678,7 @@ index 70e6a19..f9d1d99 100644
          if (needOn) {
              const bool wasAwake = panel->awake;
              if (targetDbv >= kMinDbv) {
-@@ -345,8 +409,10 @@ class QcomDsiBacklight : public IOService {
+@@ -345,8 +410,10 @@ class QcomDsiBacklight : public IOService {
          wakeRetries = 0u;
          __atomic_store_n(&gNeedDisplayOn, false, __ATOMIC_RELEASE);
          __atomic_store_n(&gWakePending, false, __ATOMIC_RELEASE);
@@ -689,7 +690,7 @@ index 70e6a19..f9d1d99 100644
          return true;
      }
  
-@@ -414,6 +480,9 @@ class QcomDsiBacklight : public IOService {
+@@ -414,6 +481,9 @@ class QcomDsiBacklight : public IOService {
              __atomic_load_n(&gSleepPending, __ATOMIC_ACQUIRE)) {
              if (self->tryPanelSleep()) {
                  self->applyDbv(0u);
@@ -699,7 +700,7 @@ index 70e6a19..f9d1d99 100644
              }
              return;
          }
-@@ -424,11 +493,8 @@ class QcomDsiBacklight : public IOService {
+@@ -424,11 +494,8 @@ class QcomDsiBacklight : public IOService {
          auto *self = static_cast<QcomDsiBacklight *>(owner);
          if (!self) return;
          const uint64_t elapsed = now() - self->start;
@@ -713,7 +714,7 @@ index 70e6a19..f9d1d99 100644
          const bool powered = __atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
          if (next == 0u && !powered && next == self->to) {
              self->level = 0u;
-@@ -436,8 +502,11 @@ class QcomDsiBacklight : public IOService {
+@@ -436,8 +503,11 @@ class QcomDsiBacklight : public IOService {
              __atomic_store_n(&gSleepPending, true, __ATOMIC_RELEASE);
              self->sleepRetries = 0u;
              if (self->tryPanelSleep()) {
@@ -726,7 +727,7 @@ index 70e6a19..f9d1d99 100644
              }
              return;
          }
-@@ -455,6 +524,13 @@ class QcomDsiBacklight : public IOService {
+@@ -455,6 +525,13 @@ class QcomDsiBacklight : public IOService {
  
      void beginFade(uint32_t goal, uint32_t milliseconds) {
          fade->cancelTimeout();
@@ -740,7 +741,7 @@ index 70e6a19..f9d1d99 100644
          from = level;
          to = goal;
          start = now();
-@@ -475,8 +551,7 @@ class QcomDsiBacklight : public IOService {
+@@ -475,8 +552,7 @@ class QcomDsiBacklight : public IOService {
      static void sleepPowerFired(OSObject *, IOTimerEventSource *) {
          if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
              if (&fuxi_cpufreq_display_power) fuxi_cpufreq_display_power(false);
@@ -750,7 +751,7 @@ index 70e6a19..f9d1d99 100644
          }
      }
  
-@@ -628,11 +703,12 @@ public:
+@@ -628,11 +704,12 @@ public:
  
      bool startBacklight() {
          loop = IOWorkLoop::workLoop();
@@ -764,7 +765,7 @@ index 70e6a19..f9d1d99 100644
              loop->addEventSource(fade) || loop->addEventSource(request) ||
              loop->addEventSource(retry) || loop->addEventSource(sleepPower)) {
              return false;
-@@ -671,31 +747,94 @@ public:
+@@ -671,31 +748,94 @@ public:
          return true;
      }
  
@@ -869,7 +870,7 @@ index 70e6a19..f9d1d99 100644
  
              const uint32_t wakeBase = qcom_dsi_backlight_wake_dbv(
                  __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE),
-@@ -716,17 +855,23 @@ public:
+@@ -716,17 +856,23 @@ public:
          } else {
              __atomic_store_n(&gNeedDisplayOn, false, __ATOMIC_RELEASE);
              __atomic_store_n(&gWakePending, false, __ATOMIC_RELEASE);
@@ -898,7 +899,7 @@ index 70e6a19..f9d1d99 100644
              __atomic_store_n(&gForceSend, true, __ATOMIC_RELEASE);
              __atomic_store_n(&gRequest, (1ull << 63) | (uint64_t)fadeMs, __ATOMIC_RELEASE);
              __atomic_store_n(&gReqScheduled, true, __ATOMIC_RELEASE);
-@@ -842,15 +987,16 @@ public:
+@@ -842,15 +988,16 @@ public:
              if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
                  onDisplayPower(true);
              }
@@ -917,7 +918,7 @@ index 70e6a19..f9d1d99 100644
              const int32_t raw = (int32_t)lvl->unsigned32BitValue();
              goal = qcom_dsi_backlight_dbv_for_level(raw, QCOM_DSI_BL_MAX_NITS_Q16, kMaxDbv);
              if (goal && !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) onDisplayPower(true);
-@@ -890,6 +1036,20 @@ extern "C" void qcom_dsi_backlight_display_power(bool on) {
+@@ -890,6 +1037,20 @@ extern "C" void qcom_dsi_backlight_display_power(bool on) {
      }
  }
  
@@ -938,7 +939,7 @@ index 70e6a19..f9d1d99 100644
  extern "C" void qcom_dsi_backlight_start(void) {
      qcom_dsi_cmd_dma_t *dma = qcom_dsi0_kernel_dma();
      if (!dma) {
-@@ -953,6 +1113,7 @@ extern "C" void qcom_dsi_backlight_probe(void) {
+@@ -953,6 +1114,7 @@ extern "C" void qcom_dsi_backlight_probe(void) {
  extern "C" int32_t qcom_dsi_backlight_set_level(int32_t level_q16) {
      QcomDsiBacklight *bl = __atomic_load_n(&QcomDsiBacklight::gInstance, __ATOMIC_ACQUIRE);
      if (!bl) return kIOReturnNotReady;
@@ -946,7 +947,7 @@ index 70e6a19..f9d1d99 100644
      const uint32_t goal = qcom_dsi_backlight_dbv_for_level(level_q16, QCOM_DSI_BL_MAX_NITS_Q16, kMaxDbv);
      if (goal && !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
          bl->onDisplayPower(true);
-@@ -964,6 +1125,7 @@ extern "C" int32_t qcom_dsi_backlight_set_level(int32_t level_q16) {
+@@ -964,6 +1126,7 @@ extern "C" int32_t qcom_dsi_backlight_set_level(int32_t level_q16) {
  extern "C" int32_t qcom_dsi_backlight_set_nits(int32_t nits_q16) {
      QcomDsiBacklight *bl = __atomic_load_n(&QcomDsiBacklight::gInstance, __ATOMIC_ACQUIRE);
      if (!bl) return kIOReturnNotReady;
@@ -955,7 +956,7 @@ index 70e6a19..f9d1d99 100644
      if (goal && !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
          bl->onDisplayPower(true);
 diff --git a/src/QcomDsiCmdDma.c b/src/QcomDsiCmdDma.c
-index 9b7da94..4ed173a 100644
+index 9b7da94..f8baa08 100644
 --- a/src/QcomDsiCmdDma.c
 +++ b/src/QcomDsiCmdDma.c
 @@ -4,10 +4,15 @@
@@ -997,7 +998,27 @@ index 9b7da94..4ed173a 100644
  /* Read & clear underlying SM8550 DSI0 error status registers and W1C DSI_INTR_CTRL BIT 24
   * (QCOM_DSI_INT_ERROR) while keeping all polled-only IRQ enable mask bits cleared to 0. */
  static void dsi_clear_link_errors_locked(qcom_dsi_cmd_dma_t *dma)
-@@ -159,6 +180,44 @@ void qcom_dsi_cmd_dma_set_busy_hook(
+@@ -132,6 +153,9 @@ void qcom_dsi_cmd_dma_mask_irqs(qcom_dsi_cmd_dma_t *dma)
+     if (!dma || !dma->initialized) {
+         return;
+     }
++    if (dma->tx_lock) {
++        dma->tx_lock(dma->tx_lock_cookie);
++    }
+     if (dma->io.lock) {
+         dma->io.lock(dma->io.cookie);
+     }
+@@ -139,6 +163,9 @@ void qcom_dsi_cmd_dma_mask_irqs(qcom_dsi_cmd_dma_t *dma)
+     if (dma->io.unlock) {
+         dma->io.unlock(dma->io.cookie);
+     }
++    if (dma->tx_unlock) {
++        dma->tx_unlock(dma->tx_lock_cookie);
++    }
+ }
+ 
+ void qcom_dsi_cmd_dma_set_busy_hook(
+@@ -159,6 +186,44 @@ void qcom_dsi_cmd_dma_set_busy_hook(
      }
  }
  
@@ -1042,7 +1063,7 @@ index 9b7da94..4ed173a 100644
  int qcom_dsi_pack_short(
      uint8_t vc,
      uint8_t dt,
-@@ -284,18 +343,30 @@ static bool dsi_wait_mdp_idle_locked(qcom_dsi_cmd_dma_t *dma, uint32_t budget_us
+@@ -284,18 +349,30 @@ static bool dsi_wait_mdp_idle_locked(qcom_dsi_cmd_dma_t *dma, uint32_t budget_us
              }
              return false;
          }
@@ -1083,7 +1104,7 @@ index 9b7da94..4ed173a 100644
          st0 = dsi_rd(dma, QCOM_DSI_REG_STATUS0);
      }
      dma->stats.last_status0 = st0;
-@@ -330,7 +401,8 @@ static int tx_words_locked(
+@@ -330,7 +407,8 @@ static int tx_words_locked(
          return QCOM_DSI_ERR_NOT_CMD_MODE;
      }
  
@@ -1093,7 +1114,7 @@ index 9b7da94..4ed173a 100644
      if (dma->is_kickoff_pending) {
          uint32_t kickoff_wait_us = 0u;
          bool saw_pending = false;
-@@ -339,15 +411,20 @@ static int tx_words_locked(
+@@ -339,15 +417,20 @@ static int tx_words_locked(
              if (kickoff_wait_us >= QCOM_DSI_KICKOFF_QUIESCE_US) {
                  break;
              }
@@ -1119,7 +1140,7 @@ index 9b7da94..4ed173a 100644
          }
      }
  
-@@ -358,6 +435,10 @@ static int tx_words_locked(
+@@ -358,6 +441,10 @@ static int tx_words_locked(
          return QCOM_DSI_ERR_MDP_BUSY;
      }
  
@@ -1130,7 +1151,7 @@ index 9b7da94..4ed173a 100644
      /* Finish any TPG/DMA teardown safely deferred when MDP_BUSY was active on a prior TX. */
      if (dma->pending_restore) {
          dsi_restore_tpg_dma_locked(dma, dma->saved_dma, dma->saved_sched, dma->saved_len);
-@@ -423,11 +504,16 @@ static int tx_words_locked(
+@@ -423,11 +510,16 @@ static int tx_words_locked(
              rc = QCOM_DSI_OK;
              break;
          }
@@ -1151,7 +1172,7 @@ index 9b7da94..4ed173a 100644
      }
  
      /* Acknowledge CMD_DMA_DONE and clear sticky BIT 24 (ERROR) + underlying error registers
-@@ -474,6 +560,9 @@ int qcom_dsi_cmd_dma_tx_words(
+@@ -474,6 +566,9 @@ int qcom_dsi_cmd_dma_tx_words(
      if (!dma || !dma->initialized || !words || !word_count || word_count > QCOM_DSI_MAX_TPG_WORDS) {
          return QCOM_DSI_ERR_INVALID_ARG;
      }
@@ -1161,7 +1182,7 @@ index 9b7da94..4ed173a 100644
      if (dma->io.lock) {
          dma->io.lock(dma->io.cookie);
      }
-@@ -481,6 +570,9 @@ int qcom_dsi_cmd_dma_tx_words(
+@@ -481,6 +576,9 @@ int qcom_dsi_cmd_dma_tx_words(
      if (dma->io.unlock) {
          dma->io.unlock(dma->io.cookie);
      }
@@ -1171,7 +1192,7 @@ index 9b7da94..4ed173a 100644
      return rc;
  }
  
-@@ -513,8 +605,8 @@ int qcom_dsi_cmd_dma_tx_batch(
+@@ -513,8 +611,8 @@ int qcom_dsi_cmd_dma_tx_batch(
      if (!dma || !dma->initialized || !cmds || !count) {
          return QCOM_DSI_ERR_INVALID_ARG;
      }
@@ -1182,7 +1203,7 @@ index 9b7da94..4ed173a 100644
      }
      int rc = QCOM_DSI_OK;
      for (size_t i = 0; i < count; ++i) {
-@@ -526,16 +618,23 @@ int qcom_dsi_cmd_dma_tx_batch(
+@@ -526,16 +624,23 @@ int qcom_dsi_cmd_dma_tx_batch(
          if (rc != QCOM_DSI_OK) {
              break;
          }
@@ -1208,7 +1229,7 @@ index 9b7da94..4ed173a 100644
      }
      return rc;
  }
-@@ -545,16 +644,19 @@ typedef struct {
+@@ -545,16 +650,19 @@ typedef struct {
      IOMemoryMap *map;
      volatile uint8_t *va;
      IOLock *lock;
@@ -1230,7 +1251,7 @@ index 9b7da94..4ed173a 100644
      if (lock) {
          return lock;
      }
-@@ -563,7 +665,7 @@ static IOLock *dsi0_ensure_shared_lock(void)
+@@ -563,7 +671,7 @@ static IOLock *dsi0_ensure_shared_lock(void)
          return NULL;
      }
      IOLock *expected = NULL;
@@ -1239,7 +1260,7 @@ index 9b7da94..4ed173a 100644
                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
          IOLockFree(fresh);
          return expected;
-@@ -571,6 +673,11 @@ static IOLock *dsi0_ensure_shared_lock(void)
+@@ -571,6 +679,11 @@ static IOLock *dsi0_ensure_shared_lock(void)
      return fresh;
  }
  
@@ -1251,7 +1272,7 @@ index 9b7da94..4ed173a 100644
  void qcom_dsi_cmd_lock(void)
  {
      IOLock *lock = dsi0_ensure_shared_lock();
-@@ -602,15 +709,51 @@ static void k_dsi0_wr32(void *cookie, uint32_t off, uint32_t val)
+@@ -602,15 +715,51 @@ static void k_dsi0_wr32(void *cookie, uint32_t off, uint32_t val)
  static void k_dsi0_delay_us(void *cookie, uint32_t us)
  {
      (void)cookie;
@@ -1306,7 +1327,7 @@ index 9b7da94..4ed173a 100644
  static void k_dsi0_barrier(void *cookie)
  {
      (void)cookie;
-@@ -633,13 +776,30 @@ static void k_dsi0_unlock(void *cookie)
+@@ -633,13 +782,30 @@ static void k_dsi0_unlock(void *cookie)
      }
  }
  
@@ -1338,7 +1359,7 @@ index 9b7da94..4ed173a 100644
          return NULL;
      }
      IOLockLock(lock);
-@@ -656,6 +816,7 @@ qcom_dsi_cmd_dma_t *qcom_dsi0_kernel_dma(void)
+@@ -656,6 +822,7 @@ qcom_dsi_cmd_dma_t *qcom_dsi0_kernel_dma(void)
                  g_dsi0_kernel.map = map;
                  g_dsi0_kernel.va = (volatile uint8_t *)(map->getVirtualAddress() + off);
                  g_dsi0_kernel.lock = lock;
@@ -1346,7 +1367,7 @@ index 9b7da94..4ed173a 100644
                  qcom_dsi_io_ops_t ops = {
                      &g_dsi0_kernel,
                      k_dsi0_rd32,
-@@ -666,6 +827,11 @@ qcom_dsi_cmd_dma_t *qcom_dsi0_kernel_dma(void)
+@@ -666,6 +833,11 @@ qcom_dsi_cmd_dma_t *qcom_dsi0_kernel_dma(void)
                      k_dsi0_unlock,
                  };
                  qcom_dsi_cmd_dma_init_common(&g_dsi0_kernel.dma, &ops, false);

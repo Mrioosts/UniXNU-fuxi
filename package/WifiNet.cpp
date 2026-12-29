@@ -33,6 +33,7 @@ extern "C" {
 #include <sys/kpi_mbuf.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <sys/systm.h>

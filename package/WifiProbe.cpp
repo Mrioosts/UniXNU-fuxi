@@ -20,6 +20,7 @@
 #include <string.h>
 #include "QcomRpmh.h"
 #include "AppsSmmuLock.h"
+#include "FuxiMmRails.h"
 #include "BootResetCore.h"
 #include "nw_abi.h"
 #include "WifiFirmware.h"
@@ -493,7 +494,7 @@ extern "C" void fuxi_wifi_sn7_sleep(int sleeping) {
     const uint32_t addr = __atomic_load_n(&gSn7.addr, __ATOMIC_ACQUIRE);
     const uint32_t activeCmd = __atomic_load_n(&gSn7.activeCmd, __ATOMIC_ACQUIRE);
     if (!addr || !activeCmd) return;
-    AppsSmmuLock guard;
+    FuxiRpmhTcsLock guard;
     if (!guard.ready()) return;
     const bool wantSleep = (sleeping != 0);
     if (gSn7.sleeping == wantSleep) return;
