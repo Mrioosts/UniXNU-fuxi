@@ -22,6 +22,7 @@ fuxi-apple-auth-store-mount.patch
 fuxi-apple-auth-store-inject.patch
 fuxi-vmm-present-proc-filter.patch
 fuxi-virtual-timebase-24m.patch
+fuxi-cs-bitmap-skip-fixup.patch
 fuxi-window-memory-excluded-ranges.patch
 fuxi-jetpack-cache-sandbox.patch
 fuxi-cmcapture-v57-overlay.patch
