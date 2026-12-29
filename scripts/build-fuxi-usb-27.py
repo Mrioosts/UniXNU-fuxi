@@ -276,6 +276,14 @@ def stage_qcom_dwc3(src_dir, dst_dir):
     cpp_src = (src_dir / 'QcomDwc3.cpp').read_text()
     cpp_src = replace_once(
         cpp_src,
+        '#include "AppsSmmuLock.h"',
+        '#include "AppsSmmuLock.h"\n'
+        '#include "FuxiMmRails.h"\n'
+        '#include <IOKit/IOLocks.h>',
+        'include FuxiMmRails.h and IOLocks.h',
+    )
+    cpp_src = replace_once(
+        cpp_src,
         'bool sm8550_gcc_update32(volatile uint32_t *, uint32_t, uint32_t);',
         'bool sm8550_gcc_update32(volatile uint32_t *, uint32_t, uint32_t);\n'
         'bool fuxi_charge_auth_dfp_active(void) __attribute__((weak_import));',
@@ -292,13 +300,26 @@ def stage_qcom_dwc3(src_dir, dst_dir):
         '            const unsigned m = qcom_rpmh_finish(&layout, kOwnedTcs, writes, 16);\n'
         '            for (unsigned i = 0; i < m; ++i) rsc.va[(0xd00 + writes[i].offset) / 4] = writes[i].value;\n'
         '        };',
-        '        AppsSmmuLock guard;\n'
+        '        FuxiRpmhTcsLock guard;\n'
         '        if (!guard.ready()) ok = false;\n'
+        '        const uint32_t bit = 1u << kOwnedTcs;\n'
+        '        const uint32_t statusOff = (0xd00u + qcom_rpmh_tcs_status_offset(&layout, kOwnedTcs)) / 4u;\n'
+        '        const uint32_t irqStatusOff = (0xd00u + layout.irq_status) / 4u;\n'
+        '        const uint32_t cmdStatusOff = (0xd00u + qcom_rpmh_cmd_status_offset(&layout, kOwnedTcs, 0u)) / 4u;\n'
         '        auto send = [&](uint32_t address, uint32_t value) {\n'
         '            if (!ok) return;\n'
-        '            // Keep TCS 2 IRQ enable masked and poll completion instead of blind 2 ms sleep.\n'
-        '            rsc.va[0xd00 / 4] = rsc.va[0xd00 / 4] & ~(1u << kOwnedTcs);\n'
-        '            barrier();\n'
+        '            // Keep TCS 2 IRQ enable masked and wait for CONTROLLER_IDLE before issuing.\n'
+        '            const uint32_t irqEn = rsc.va[0xd00 / 4];\n'
+        '            if (irqEn & bit) {\n'
+        '                rsc.va[0xd00 / 4] = irqEn & ~bit;\n'
+        '                barrier();\n'
+        '            }\n'
+        '            bool idle = false;\n'
+        '            for (unsigned us = 0; us < 10000u; us += 10u) {\n'
+        '                if (qcom_rpmh_tcs_idle(rsc.va[statusOff])) { idle = true; break; }\n'
+        '                IODelay(10);\n'
+        '            }\n'
+        '            if (!idle && !qcom_rpmh_tcs_idle(rsc.va[statusOff])) { ok = false; return; }\n'
         '            QcomRpmhWrite writes[16];\n'
         '            const unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, &address, &value, 1, writes, 16);\n'
         '            if (!n) { ok = false; return; }\n'
@@ -306,12 +327,12 @@ def stage_qcom_dwc3(src_dir, dst_dir):
         '                rsc.va[(0xd00 + writes[i].offset) / 4] = writes[i].value;\n'
         '                barrier();\n'
         '            }\n'
-        '            const uint32_t bit = 1u << kOwnedTcs;\n'
-        '            const uint32_t cmdStatusOff = layout.tcs_stride * kOwnedTcs + layout.cmd_data + 4u;\n'
+        '            IODelay(10);\n'
         '            bool done = false;\n'
         '            for (unsigned us = 0; us < 50000u; us += 100u) {\n'
-        '                if ((rsc.va[(0xd00 + layout.irq_status) / 4] & bit) != 0u ||\n'
-        '                    (rsc.va[(0xd00 + cmdStatusOff) / 4] & (1u << 16)) != 0u) {\n'
+        '                if ((rsc.va[irqStatusOff] & bit) != 0u ||\n'
+        '                    (qcom_rpmh_tcs_idle(rsc.va[statusOff]) &&\n'
+        '                     (rsc.va[cmdStatusOff] & QCOM_RPMH_CMD_STATUS_COMPL) != 0u)) {\n'
         '                    done = true;\n'
         '                    break;\n'
         '                }\n'
@@ -325,7 +346,7 @@ def stage_qcom_dwc3(src_dir, dst_dir):
         '            }\n'
         '            if (!done) ok = false;\n'
         '        };',
-        'poll RPMh TCS completion in powerRails',
+        'poll RPMh TCS 2 completion under FuxiRpmhTcsLock in powerRails',
     )
     cpp_src = replace_once(
         cpp_src,
@@ -399,6 +420,36 @@ def stage_qcom_dwc3(src_dir, dst_dir):
     )
     cpp_src = replace_once(
         cpp_src,
+        'QcomUcsi gUcsi;',
+        'static IOSimpleLock *volatile gUcsiLock = nullptr;\n'
+        'static IOSimpleLock *ucsiLock() {\n'
+        '    IOSimpleLock *lk = __atomic_load_n(&gUcsiLock, __ATOMIC_ACQUIRE);\n'
+        '    if (!lk) {\n'
+        '        IOSimpleLock *created = IOSimpleLockAlloc();\n'
+        '        if (!created) return nullptr;\n'
+        '        IOSimpleLock *expected = nullptr;\n'
+        '        if (__atomic_compare_exchange_n(&gUcsiLock, &expected, created, false,\n'
+        '                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {\n'
+        '            lk = created;\n'
+        '        } else {\n'
+        '            IOSimpleLockFree(created);\n'
+        '            lk = expected;\n'
+        '        }\n'
+        '    }\n'
+        '    return lk;\n'
+        '}\n'
+        'struct UcsiLockGuard {\n'
+        '    IOSimpleLock *lk;\n'
+        '    UcsiLockGuard() : lk(ucsiLock()) { if (lk) IOSimpleLockLock(lk); }\n'
+        '    ~UcsiLockGuard() { if (lk) IOSimpleLockUnlock(lk); }\n'
+        '    UcsiLockGuard(const UcsiLockGuard &) = delete;\n'
+        '    UcsiLockGuard &operator=(const UcsiLockGuard &) = delete;\n'
+        '};\n'
+        'QcomUcsi gUcsi;',
+        'add leaf IOSimpleLock guard for gUcsi',
+    )
+    cpp_src = replace_once(
+        cpp_src,
         'QcomDwc3Xhci *gHost;',
         '#if !defined(FUXI_USB_DEVICE_ONLY)\nQcomDwc3Xhci *gHost;\n#endif\nstatic volatile bool gUsbSleeping = false;',
         'guard gHost and add gUsbSleeping',
@@ -406,37 +457,53 @@ def stage_qcom_dwc3(src_dir, dst_dir):
     cpp_src = replace_once(
         cpp_src,
         'void cableChanged() {\n'
-        '    if (gUsbHostOnly) {',
+        '    if (gUsbHostOnly) {\n'
+        '        wantRole(kRoleHost);\n'
+        '        return;\n'
+        '    }\n'
+        '    int role = gVbusOn > 0 ? kRoleDevice : kRoleNone;\n'
+        '    if (gUcsi.status_valid && gUcsi.state != kUcsiFailed) {\n'
+        '        role = kRoleNone;\n'
+        '        if (gUcsi.connected && gUcsi.usb) {\n'
+        '            if (gUcsi.partner == kUcsiPartnerDfp) role = kRoleDevice;\n'
+        '            else if (gUcsi.partner == kUcsiPartnerUfp || gUcsi.partner == kUcsiPartnerCableUfp) role = kRoleHost;\n'
+        '        }\n'
+        '    }\n'
+        '    wantRole(gForceHost ? kRoleHost : role);\n'
+        '}',
         'void cableChanged() {\n'
         '    if (__atomic_load_n(&gUsbSleeping, __ATOMIC_ACQUIRE)) {\n'
         '        wantRole(kRoleNone);\n'
         '        return;\n'
         '    }\n'
-        '    if (gUsbHostOnly) {',
-        'suppress USB role during system sleep',
-    )
-    cpp_src = replace_once(
-        cpp_src,
-        '            if (gUcsi.partner == kUcsiPartnerDfp) role = kRoleDevice;\n'
-        '            else if (gUcsi.partner == kUcsiPartnerUfp || gUcsi.partner == kUcsiPartnerCableUfp) role = kRoleHost;',
-        '            const bool chargeAuthDfp = (&fuxi_charge_auth_dfp_active != nullptr) && fuxi_charge_auth_dfp_active();\n'
-        '            if (gUcsi.partner == kUcsiPartnerDfp) role = kRoleDevice;\n'
+        '    if (gUsbHostOnly) {\n'
+        '        wantRole(kRoleHost);\n'
+        '        return;\n'
+        '    }\n'
+        '    int role = kRoleNone;\n'
+        '    {\n'
+        '        UcsiLockGuard ucsiGuard;\n'
+        '        role = gVbusOn > 0 ? kRoleDevice : kRoleNone;\n'
+        '        if (gUcsi.status_valid && gUcsi.state != kUcsiFailed) {\n'
+        '            role = kRoleNone;\n'
+        '            if (gUcsi.connected && gUcsi.usb) {\n'
+        '                const bool chargeAuthDfp = (&fuxi_charge_auth_dfp_active != nullptr) && fuxi_charge_auth_dfp_active();\n'
+        '                if (gUcsi.partner == kUcsiPartnerDfp) role = kRoleDevice;\n'
         '#if !defined(FUXI_USB_DEVICE_ONLY)\n'
-        '            else if (!chargeAuthDfp && (gUcsi.partner == kUcsiPartnerUfp || gUcsi.partner == kUcsiPartnerCableUfp)) role = kRoleHost;\n'
+        '                else if (!chargeAuthDfp && (gUcsi.partner == kUcsiPartnerUfp || gUcsi.partner == kUcsiPartnerCableUfp)) role = kRoleHost;\n'
         '#else\n'
-        '            else if (chargeAuthDfp) role = kRoleNone;\n'
-        '#endif',
-        'guard UCSI host role with MiPPS DFP isolation',
-    )
-    cpp_src = replace_once(
-        cpp_src,
-        '    wantRole(gForceHost ? kRoleHost : role);',
+        '                else if (chargeAuthDfp) role = kRoleNone;\n'
+        '#endif\n'
+        '            }\n'
+        '        }\n'
+        '    }\n'
         '#if defined(FUXI_USB_DEVICE_ONLY)\n'
         '    wantRole(role);\n'
         '#else\n'
         '    wantRole(gForceHost ? kRoleHost : role);\n'
-        '#endif',
-        'guard forceHost in cableChanged',
+        '#endif\n'
+        '}',
+        'protect gUcsi in cableChanged with sleep & MiPPS DFP guards',
     )
     cpp_src = replace_once(
         cpp_src,
@@ -506,7 +573,11 @@ def stage_qcom_dwc3(src_dir, dst_dir):
     )
     cpp_src = replace_once(
         cpp_src,
-        'extern "C" void qcom_dwc3_vbus(int online) {',
+        'extern "C" void qcom_dwc3_vbus(int online) {\n'
+        '    gVbusOn = online != 0;\n'
+        '    qcom_dwc3_host_tracker_set_vbus(&gUsbHostTracker, gVbusOn, &gUcsi);\n'
+        '    cableChanged();\n'
+        '}',
         'extern "C" void fuxi_usb_sleep_notify(bool sleeping) {\n'
         '    const bool prev = __atomic_exchange_n(&gUsbSleeping, sleeping, __ATOMIC_ACQ_REL);\n'
         '    if (prev == sleeping) return;\n'
@@ -521,8 +592,168 @@ def stage_qcom_dwc3(src_dir, dst_dir):
         '        if (gRoleLock) cableChanged();\n'
         '    }\n'
         '}\n'
-        'extern "C" void qcom_dwc3_vbus(int online) {',
-        'export fuxi_usb_sleep_notify',
+        'extern "C" void qcom_dwc3_vbus(int online) {\n'
+        '    {\n'
+        '        UcsiLockGuard ucsiGuard;\n'
+        '        gVbusOn = online != 0;\n'
+        '        qcom_dwc3_host_tracker_set_vbus(&gUsbHostTracker, gVbusOn, &gUcsi);\n'
+        '    }\n'
+        '    cableChanged();\n'
+        '}',
+        'export fuxi_usb_sleep_notify and lock gUcsi in qcom_dwc3_vbus',
+    )
+    cpp_src = replace_once(
+        cpp_src,
+        'extern "C" bool qcom_dwc3_usb_host_attached(void) {\n'
+        '    const bool canReadRegs = gGlobals.va != nullptr &&\n'
+        '                             !__atomic_load_n(&gCoreTransitioning, __ATOMIC_ACQUIRE) &&\n'
+        '                             !__atomic_load_n(&gHostRoleActive, __ATOMIC_ACQUIRE) &&\n'
+        '                             __atomic_load_n(&gCoreRole, __ATOMIC_ACQUIRE) == kRoleDevice &&\n'
+        '                             __atomic_load_n(&gUsbHostTracker.device_role, __ATOMIC_ACQUIRE) &&\n'
+        '                             __atomic_load_n(&gUsbHostTracker.powered_on, __ATOMIC_ACQUIRE);\n'
+        '    uint32_t dcfg = 0, dctl = 0, dsts = 0, dalepena = 0;\n'
+        '    if (canReadRegs) {\n'
+        '        dcfg = gGlobals.va[0x700 / 4];\n'
+        '        dctl = gGlobals.va[0x704 / 4];\n'
+        '        dsts = gGlobals.va[0x70c / 4];\n'
+        '        dalepena = gGlobals.va[0x720 / 4];\n'
+        '    }\n'
+        '    return qcom_dwc3_host_tracker_attached(&gUsbHostTracker, &gUcsi, canReadRegs,\n'
+        '                                           dcfg, dctl, dsts, dalepena);\n'
+        '}\n'
+        '// The USB-C owner on the PMIC channel; the board\'s battery service owns the channel and its work loop, and calls these there.\n'
+        'extern "C" uint32_t qcom_ucsi_start(uint8_t *out) {\n'
+        '    qcom_dwc3_host_tracker_reset_ucsi(&gUsbHostTracker);\n'
+        '    return ucsi_start(&gUcsi, out);\n'
+        '}\n'
+        'static void ucsiStats() {\n'
+        '    native_usb_stats[40] = (uint32_t)gUcsi.state | gUcsi.version << 16;\n'
+        '    native_usb_stats[41] = gUcsi.status;\n'
+        '    native_usb_stats[42] = gUcsi.cci;\n'
+        '    native_usb_stats[43] = gUcsi.changes | gUcsi.errors << 16;\n'
+        '}\n'
+        'extern "C" uint32_t qcom_ucsi_receive(const uint8_t *data, uint32_t length, uint8_t *out) {\n'
+        '    const uint32_t n = ucsi_receive(&gUcsi, data, length, out);\n'
+        '    qcom_dwc3_host_tracker_sync_ucsi(&gUsbHostTracker, &gUcsi);\n'
+        '    ucsiStats();\n'
+        '    if (gUcsi.state == kUcsiReady && !n) cableChanged();\n'
+        '    return n;\n'
+        '}\n'
+        'extern "C" uint32_t qcom_ucsi_tick(uint8_t *out) {\n'
+        '    const uint32_t n = ucsi_tick(&gUcsi, out);\n'
+        '    ucsiStats();\n'
+        '    return n;\n'
+        '}\n'
+        'extern "C" bool qcom_ucsi_polling(void) {return gUcsi.polling != 0;}\n'
+        'extern "C" uint32_t qcom_ucsi_request_data_host(uint8_t *out) {\n'
+        '    ucsi_set_usb_host_attached(&gUcsi, qcom_dwc3_usb_host_attached() ? 1 : 0);\n'
+        '    const uint32_t bytes = ucsi_request_data_host(&gUcsi, out);\n'
+        '    ucsiStats();\n'
+        '    return bytes;\n'
+        '}\n'
+        'extern "C" int qcom_ucsi_data_host(void) {\n'
+        '    ucsi_set_usb_host_attached(&gUcsi, qcom_dwc3_usb_host_attached() ? 1 : 0);\n'
+        '    return ucsi_data_host(&gUcsi);\n'
+        '}\n'
+        'extern "C" bool qcom_ucsi_connection(uint32_t *generation, uint32_t *status) {\n'
+        '    if (!gUcsi.status_valid || !gUcsi.ready || gUcsi.state == kUcsiFailed) return false;\n'
+        '    *generation = gUcsi.connection_generation;\n'
+        '    *status = gUcsi.status;\n'
+        '    return true;\n'
+        '}',
+        'static bool usbHostAttachedLocked(void) {\n'
+        '    const bool canReadRegs = gGlobals.va != nullptr &&\n'
+        '                             !__atomic_load_n(&gCoreTransitioning, __ATOMIC_ACQUIRE) &&\n'
+        '                             !__atomic_load_n(&gHostRoleActive, __ATOMIC_ACQUIRE) &&\n'
+        '                             __atomic_load_n(&gCoreRole, __ATOMIC_ACQUIRE) == kRoleDevice &&\n'
+        '                             __atomic_load_n(&gUsbHostTracker.device_role, __ATOMIC_ACQUIRE) &&\n'
+        '                             __atomic_load_n(&gUsbHostTracker.powered_on, __ATOMIC_ACQUIRE);\n'
+        '    uint32_t dcfg = 0, dctl = 0, dsts = 0, dalepena = 0;\n'
+        '    if (canReadRegs) {\n'
+        '        dcfg = gGlobals.va[0x700 / 4];\n'
+        '        dctl = gGlobals.va[0x704 / 4];\n'
+        '        dsts = gGlobals.va[0x70c / 4];\n'
+        '        dalepena = gGlobals.va[0x720 / 4];\n'
+        '    }\n'
+        '    return qcom_dwc3_host_tracker_attached(&gUsbHostTracker, &gUcsi, canReadRegs,\n'
+        '                                           dcfg, dctl, dsts, dalepena);\n'
+        '}\n'
+        'extern "C" bool qcom_dwc3_usb_host_attached(void) {\n'
+        '    UcsiLockGuard ucsiGuard;\n'
+        '    return usbHostAttachedLocked();\n'
+        '}\n'
+        '// The USB-C owner on the PMIC channel; the board\'s battery service owns the channel and its work loop, and calls these there.\n'
+        'extern "C" uint32_t qcom_ucsi_start(uint8_t *out) {\n'
+        '    UcsiLockGuard ucsiGuard;\n'
+        '    qcom_dwc3_host_tracker_reset_ucsi(&gUsbHostTracker);\n'
+        '    return ucsi_start(&gUcsi, out);\n'
+        '}\n'
+        'static void ucsiStats() {\n'
+        '    native_usb_stats[40] = (uint32_t)gUcsi.state | gUcsi.version << 16;\n'
+        '    native_usb_stats[41] = gUcsi.status;\n'
+        '    native_usb_stats[42] = gUcsi.cci;\n'
+        '    native_usb_stats[43] = gUcsi.changes | gUcsi.errors << 16;\n'
+        '}\n'
+        'extern "C" uint32_t qcom_ucsi_receive(const uint8_t *data, uint32_t length, uint8_t *out) {\n'
+        '    uint32_t n = 0;\n'
+        '    bool notifyCable = false;\n'
+        '    {\n'
+        '        UcsiLockGuard ucsiGuard;\n'
+        '        n = ucsi_receive(&gUcsi, data, length, out);\n'
+        '        qcom_dwc3_host_tracker_sync_ucsi(&gUsbHostTracker, &gUcsi);\n'
+        '        ucsiStats();\n'
+        '        notifyCable = (gUcsi.state == kUcsiReady && !n);\n'
+        '    }\n'
+        '    if (notifyCable) cableChanged();\n'
+        '    return n;\n'
+        '}\n'
+        'extern "C" uint32_t qcom_ucsi_tick(uint8_t *out) {\n'
+        '    UcsiLockGuard ucsiGuard;\n'
+        '    const uint32_t n = ucsi_tick(&gUcsi, out);\n'
+        '    ucsiStats();\n'
+        '    return n;\n'
+        '}\n'
+        'extern "C" bool qcom_ucsi_polling(void) {\n'
+        '    UcsiLockGuard ucsiGuard;\n'
+        '    return gUcsi.polling != 0;\n'
+        '}\n'
+        'extern "C" uint32_t qcom_ucsi_request_data_host(uint8_t *out) {\n'
+        '    UcsiLockGuard ucsiGuard;\n'
+        '    ucsi_set_usb_host_attached(&gUcsi, usbHostAttachedLocked() ? 1 : 0);\n'
+        '    const uint32_t bytes = ucsi_request_data_host(&gUcsi, out);\n'
+        '    ucsiStats();\n'
+        '    return bytes;\n'
+        '}\n'
+        'extern "C" int qcom_ucsi_data_host(void) {\n'
+        '    UcsiLockGuard ucsiGuard;\n'
+        '    ucsi_set_usb_host_attached(&gUcsi, usbHostAttachedLocked() ? 1 : 0);\n'
+        '    return ucsi_data_host(&gUcsi);\n'
+        '}\n'
+        'extern "C" bool qcom_ucsi_connection(uint32_t *generation, uint32_t *status) {\n'
+        '    UcsiLockGuard ucsiGuard;\n'
+        '    if (!gUcsi.status_valid || !gUcsi.ready || gUcsi.state == kUcsiFailed) return false;\n'
+        '    *generation = gUcsi.connection_generation;\n'
+        '    *status = gUcsi.status;\n'
+        '    return true;\n'
+        '}',
+        'protect all qcom_ucsi_* and host_attached accessors with UcsiLockGuard',
+    )
+    cpp_src = replace_once(
+        cpp_src,
+        '        if (gVbusOn < 0 && !gUcsi.status_valid) gVbusOn = 1;\n'
+        '        cableChanged();',
+        '        {\n'
+        '            UcsiLockGuard ucsiGuard;\n'
+        '            if (gVbusOn < 0 && !gUcsi.status_valid) gVbusOn = 1;\n'
+        '        }\n'
+        '        cableChanged();',
+        'lock gUcsi in qcom_dwc3_publish',
+    )
+    cpp_src = replace_once(
+        cpp_src,
+        '           (unsigned)gUcsi.cam_supported);',
+        '           ([&]() { UcsiLockGuard ucsiGuard; return (unsigned)gUcsi.cam_supported; })());',
+        'lock gUcsi in qcom_dwc3_format_diag',
     )
     (dst_dir / 'QcomDwc3.cpp').write_text(cpp_src)
     return dst_dir / 'QcomDwc3.cpp'

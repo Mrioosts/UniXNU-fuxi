@@ -154,7 +154,7 @@ index e7b5944..e1ff3a1 100644
                  IOLog("[sensors] SNS client service 0x190 is up (stage %d calls %u opens %u missing %u)\n",
                        (int)gCore->status.stage, gCore->status.calls, gCore->status.opens, gCore->status.missing);
 diff --git a/QcomQshAlsHidCore.h b/QcomQshAlsHidCore.h
-index 952c7bc..438bd85 100644
+index 952c7bc..03bf7bf 100644
 --- a/QcomQshAlsHidCore.h
 +++ b/QcomQshAlsHidCore.h
 @@ -84,14 +84,34 @@ static inline uint32_t qcom_qsh_als_mlux_to_lux(uint32_t mlux)
@@ -180,13 +180,13 @@ index 952c7bc..438bd85 100644
 +    return qcom_qsh_als_clamp_report_interval_ex(us, 0);
 +}
 +
-+/* Matches stock AppleSPUALSColorDriver::reportEvent CurrentLux hysteresis:
-+ * only update IORegistry CurrentLux when |newLux - prevLux| >= max(prevLux / 20, 2). */
++/* Matches stock AppleSPUALSColorDriver::reportEvent CurrentLux hysteresis (V57AP):
++ * only update IORegistry CurrentLux when |newLux - prevLux| >= max(prevLux / 10, 2). */
 +static inline int qcom_qsh_als_should_update_lux_prop(uint32_t new_lux, uint32_t prev_lux, uint8_t has_prev)
 +{
 +    if (!has_prev) return 1;
 +    const uint32_t diff = new_lux >= prev_lux ? (new_lux - prev_lux) : (prev_lux - new_lux);
-+    uint32_t thresh = prev_lux / 20u;
++    uint32_t thresh = prev_lux / 10u;
 +    if (thresh < 2u) thresh = 2u;
 +    return diff >= thresh ? 1 : 0;
 +}
@@ -202,7 +202,7 @@ index 952c7bc..438bd85 100644
      lux = qcom_qsh_als_clamp_value(lux);
      const uint64_t min_ms = (uint64_t)f->report_interval_us / 1000ull;
      if (!f->has_dispatched ||
-diff --git a/QcomQshCompassCore.h b/QcomQshCompassCore.h
+diff --git a/tmp/fix4-QcomQshSensors/QcomQshCompassCore.h b/QcomQshCompassCore.h
 new file mode 100644
 index 0000000..958dc45
 --- /dev/null
@@ -404,7 +404,7 @@ index 0000000..958dc45
 +
 +#endif /* QCOM_QSH_COMPASS_CORE_H */
 diff --git a/QcomQshHidService.cpp b/QcomQshHidService.cpp
-index 2cc0cd2..f45f562 100644
+index 2cc0cd2..d2dc677 100644
 --- a/QcomQshHidService.cpp
 +++ b/QcomQshHidService.cpp
 @@ -1,13 +1,15 @@
@@ -446,16 +446,10 @@ index 2cc0cd2..f45f562 100644
  }
  
  extern "C" IOReturn fuxi_spu_client_open(IOService *provider, task_t task, void *security, UInt32 type,
-@@ -58,6 +65,18 @@ void walkAndStampProximityChildren(IORegistryEntry *parent, unsigned depth) {
+@@ -58,6 +65,12 @@ void walkAndStampProximityChildren(IORegistryEntry *parent, unsigned depth) {
      }
      it->release();
  }
-+
-+uint64_t absNowMs() {
-+    uint64_t ns = 0;
-+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-+    return ns / NSEC_PER_MSEC;
-+}
 +
 +uint64_t continuousNowMs() {
 +    uint64_t ns = 0;
@@ -465,7 +459,67 @@ index 2cc0cd2..f45f562 100644
  } // namespace
  
  /* Stamps Built-In=true, Placement=1 (32-bit), and NeedsHostState=false onto a proximity
-@@ -198,23 +217,16 @@ class QcomQshAlsHidService : public IOHIDEventService {
+@@ -74,6 +87,7 @@ class QcomQshSensorDevice : public IOHIDDevice {
+     int kind = -1;
+     IOWorkLoop *loop = nullptr;
+     IOBufferMemoryDescriptor *reportBuf = nullptr;
++    IOLock *reportLock = nullptr;
+     bool proxStamped = false;
+ 
+     static void sinkCallback(void *ctx, const uint8_t *report, uint32_t length) {
+@@ -82,14 +96,24 @@ class QcomQshSensorDevice : public IOHIDDevice {
+     }
+ 
+     void dispatchReport(const uint8_t *report, uint32_t length) {
+-        if (!report || !length || !reportBuf || length > reportBuf->getCapacity()) return;
++        if (!report || !length || !reportBuf || !reportLock) return;
++        bool needStamp = false;
++        IOLockLock(reportLock);
+         if (kind == FUXI_SENSOR_PROXIMITY && !proxStamped) {
+-            qcom_qsh_stamp_proximity_driver(this);
+             proxStamped = true;
++            needStamp = true;
++        }
++        IOLockUnlock(reportLock);
++        if (needStamp) {
++            qcom_qsh_stamp_proximity_driver(this);
+         }
+-        if (reportBuf->writeBytes(0, report, length) != length) return;
+-        reportBuf->setLength(length);
+-        (void)handleReportWithTime(mach_absolute_time(), reportBuf, kIOHIDReportTypeInput, 0);
++        IOLockLock(reportLock);
++        if (reportBuf && length <= reportBuf->getCapacity() &&
++            reportBuf->writeBytes(0, report, length) == length) {
++            reportBuf->setLength(length);
++            (void)handleReportWithTime(mach_continuous_time(), reportBuf, kIOHIDReportTypeInput, 0);
++        }
++        IOLockUnlock(reportLock);
+     }
+ 
+ public:
+@@ -133,10 +157,12 @@ public:
+         if (!spec) return false;
+         loop = IOWorkLoop::workLoop();
+         reportBuf = IOBufferMemoryDescriptor::withCapacity(128, kIODirectionNone);
+-        if (!loop || !reportBuf) return false;
++        reportLock = IOLockAlloc();
++        if (!loop || !reportBuf || !reportLock) return false;
+ 
+         setProperty("Built-In", kOSBooleanTrue);
+         setProperty("HIDDefaultBehavior", kOSBooleanTrue);
++        setProperty("UseMachContinuousTime", kOSBooleanTrue);
+         setProperty("LocationID", static_cast<unsigned long long>(0x51534800u + static_cast<unsigned>(kind)), 32);
+         setProperty("PrimaryUsagePage", static_cast<unsigned long long>(spec->page), 32);
+         setProperty("PrimaryUsage", static_cast<unsigned long long>(spec->usage), 32);
+@@ -172,6 +198,7 @@ public:
+     }
+ 
+     void free() override {
++        if (reportLock) { IOLockFree(reportLock); reportLock = nullptr; }
+         OSSafeReleaseNULL(reportBuf);
+         OSSafeReleaseNULL(loop);
+         IOHIDDevice::free();
+@@ -198,23 +225,17 @@ class QcomQshAlsHidService : public IOHIDEventService {
      uint32_t pendingLux = 0u;
      uint32_t pendingRawAdc = 0u;
      uint32_t lastLux = 0u;
@@ -476,6 +530,7 @@ index 2cc0cd2..f45f562 100644
 +    uint32_t rawReportIntervalUs = QCOM_QSH_ALS_DEFAULT_INTERVAL_US;
      bool pendingValid = false;
      bool pendingForceReplay = false;
++    bool timerScheduled = false;
      bool hasSample = false;
 -
 -    uint32_t eventsDispatched = 0u;
@@ -495,12 +550,20 @@ index 2cc0cd2..f45f562 100644
  
      /* Only publish kUSBContainerID when the display itself exposes a matching IOMFBUUID
       * (macOS NativeLegacyDisplay); omit orphaned container IDs on iOS where Built-In matches. */
-@@ -265,31 +277,34 @@ class QcomQshAlsHidService : public IOHIDEventService {
+@@ -250,6 +271,7 @@ class QcomQshAlsHidService : public IOHIDEventService {
+         bool valid = false;
+         bool forceReplay = false;
+         IOLockLock(stateLock);
++        timerScheduled = false;
+         if (pendingValid) {
+             lux = pendingLux;
+             rawAdc = pendingRawAdc;
+@@ -265,31 +287,37 @@ class QcomQshAlsHidService : public IOHIDEventService {
          rawAdc = qcom_qsh_als_clamp_value(rawAdc);
          QcomQshAlsChannels ch{};
          qcom_qsh_als_derive_channels(lux, rawAdc, &ch);
 -        const uint64_t ms = nowMs();
-+        const uint64_t ms = absNowMs();
++        const uint64_t ms = continuousNowMs();
          bool emit = false;
 +        bool updateProp = false;
          IOLockLock(stateLock);
@@ -528,9 +591,13 @@ index 2cc0cd2..f45f562 100644
 +            setProperty("CurrentLux", static_cast<unsigned long long>(lux), 32);
 +            setProperty("CurrentLuxValue", static_cast<unsigned long long>(lux), 32);
 +        }
++        const AbsoluteTime ts = mach_continuous_time();
          IOHIDEvent *event = IOHIDEvent::ambientLightSensorEvent(
-             mach_absolute_time(), lux, ch.ch0, ch.ch1, ch.ch2, ch.ch3, 0u);
+-            mach_absolute_time(), lux, ch.ch0, ch.ch1, ch.ch2, ch.ch3, 0u);
++            ts, lux, ch.ch0, ch.ch1, ch.ch2, ch.ch3, 0u);
          if (event) {
++            qcom_qsh_iohid_event_set_timestamp(
++                event, ts, QCOM_QSH_HID_TIMESTAMP_TYPE_CONTINUOUS);
              dispatchEvent(event, 0u);
              event->release();
 -            const uint32_t dispatched = __atomic_add_fetch(&eventsDispatched, 1u, __ATOMIC_RELAXED);
@@ -542,7 +609,15 @@ index 2cc0cd2..f45f562 100644
          }
      }
  
-@@ -325,15 +340,11 @@ public:
+@@ -314,6 +342,7 @@ public:
+         qcom_qsh_als_hid_filter_init(&filter, QCOM_QSH_ALS_DEFAULT_INTERVAL_US);
+         setProperty("Built-In", true);
+         setProperty("HIDServiceSupport", true);
++        setProperty("UseMachContinuousTime", kOSBooleanTrue);
+         setProperty("PrimaryUsagePage", static_cast<unsigned long long>(QCOM_QSH_ALS_USAGE_PAGE_APPLE_VENDOR), 32);
+         setProperty("PrimaryUsage", static_cast<unsigned long long>(QCOM_QSH_ALS_USAGE_ALS), 32);
+         setProperty("Orientation", static_cast<unsigned long long>(QCOM_QSH_ALS_ORIENTATION_NORTH), 32);
+@@ -325,15 +354,11 @@ public:
          setProperty("ALSSlowIntegrationTime", static_cast<unsigned long long>(QCOM_QSH_ALS_SLOW_INTEGRATION_US), 32);
          setProperty("ReportInterval", static_cast<unsigned long long>(filter.report_interval_us), 32);
          setProperty("SensorPropertySupported", static_cast<unsigned long long>(QCOM_QSH_ALS_SENSOR_PROP_REPORT_INT), 32);
@@ -559,15 +634,22 @@ index 2cc0cd2..f45f562 100644
          qcom_qsh_als_wake_replay();
          return true;
      }
-@@ -342,6 +353,7 @@ public:
+@@ -342,6 +367,14 @@ public:
          qcom_qsh_als_set_sample_sink(nullptr);
          QcomQshAlsHidService *expected = this;
          (void)__atomic_compare_exchange_n(&gQshAlsService, &expected, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 +        fuxi_sensors_set_demand(FUXI_SENSOR_LIGHT, 0u);
++        if (stateLock) {
++            IOLockLock(stateLock);
++            pendingValid = false;
++            pendingForceReplay = false;
++            timerScheduled = false;
++            IOLockUnlock(stateLock);
++        }
          if (dispatchTimer) {
              dispatchTimer->cancelTimeout();
              if (workLoop) workLoop->removeEventSource(dispatchTimer);
-@@ -379,14 +391,55 @@ public:
+@@ -379,14 +412,55 @@ public:
  
      IOReturn setSystemProperties(OSDictionary *properties) override {
          if (properties && stateLock) {
@@ -630,16 +712,26 @@ index 2cc0cd2..f45f562 100644
              }
          }
          return IOHIDEventService::setSystemProperties(properties);
-@@ -400,8 +453,6 @@ public:
+@@ -400,10 +474,14 @@ public:
          const QcomQshAlsChannels ch = lastCh;
          IOLockUnlock(stateLock);
          if (!ok) return nullptr;
 -        const uint32_t copies = __atomic_add_fetch(&copyEventCount, 1u, __ATOMIC_RELAXED);
 -        setProperty("CopyEventCount", static_cast<unsigned long long>(copies), 32);
-         return IOHIDEvent::ambientLightSensorEvent(
-             mach_absolute_time(), lux, ch.ch0, ch.ch1, ch.ch2, ch.ch3, 0u);
+-        return IOHIDEvent::ambientLightSensorEvent(
+-            mach_absolute_time(), lux, ch.ch0, ch.ch1, ch.ch2, ch.ch3, 0u);
++        const AbsoluteTime ts = mach_continuous_time();
++        IOHIDEvent *event = IOHIDEvent::ambientLightSensorEvent(
++            ts, lux, ch.ch0, ch.ch1, ch.ch2, ch.ch3, 0u);
++        if (event) {
++            qcom_qsh_iohid_event_set_timestamp(
++                event, ts, QCOM_QSH_HID_TIMESTAMP_TYPE_CONTINUOUS);
++        }
++        return event;
      }
-@@ -416,8 +467,6 @@ public:
+ 
+     IOHIDEvent *copyMatchingEvent(OSDictionary *matching) override {
+@@ -416,13 +494,12 @@ public:
              }
          }
          if (!qcom_qsh_als_matching_accepts(hasType, evType)) return nullptr;
@@ -648,7 +740,25 @@ index 2cc0cd2..f45f562 100644
          return copyEvent(kIOHIDEventTypeAmbientLightSensor, nullptr, 0u);
      }
  
-@@ -437,6 +486,305 @@ public:
+     void onAlsSample(const QcomQshAlsSample &sample) {
+         if (!stateLock || !dispatchTimer) return;
++        bool schedule = false;
+         IOLockLock(stateLock);
+         pendingLux = sample.lux;
+         pendingRawAdc = sample.raw_adc;
+@@ -430,13 +507,340 @@ public:
+         if ((sample.flags & QCOM_QSH_ALS_FLAG_FORCE_REPLAY) != 0u) {
+             pendingForceReplay = true;
+         }
++        if (!timerScheduled) {
++            timerScheduled = true;
++            schedule = true;
++        }
+         IOLockUnlock(stateLock);
+-        dispatchTimer->setTimeoutUS(1);
++        if (schedule) dispatchTimer->setTimeoutUS(1);
+     }
+ };
  
  OSDefineMetaClassAndStructors(QcomQshAlsHidService, IOHIDEventService)
  
@@ -678,6 +788,7 @@ index 2cc0cd2..f45f562 100644
 +    uint8_t pendingReport[QCOM_QSH_COMPASS_REPORT88_BYTES]{};
 +    uint8_t lastReport[QCOM_QSH_COMPASS_REPORT88_BYTES]{};
 +    bool pendingValid = false;
++    bool timerScheduled = false;
 +    bool hasReport = false;
 +    uint64_t lastDispatchMs = 0ull;
 +    uint64_t fusionSeq = 0ull;
@@ -731,28 +842,31 @@ index 2cc0cd2..f45f562 100644
 +    void flushPending() {
 +        if (!stateLock) return;
 +        uint8_t report88[QCOM_QSH_COMPASS_REPORT88_BYTES];
-+        bool valid = false;
-+        uint32_t activeUs = 0u;
++        bool shouldEmit = false;
++        const uint64_t nowMs = continuousNowMs();
 +        IOLockLock(stateLock);
++        timerScheduled = false;
 +        if (pendingValid) {
 +            memcpy(report88, pendingReport, sizeof(report88));
 +            memcpy(lastReport, pendingReport, sizeof(lastReport));
 +            hasReport = true;
 +            pendingValid = false;
-+            valid = true;
-+            activeUs = (reportingEnabled && powerEnabled) ? reportIntervalUs : 0u;
++            const uint32_t activeUs = (reportingEnabled && powerEnabled) ? reportIntervalUs : 0u;
++            if (activeUs != 0u) {
++                if (activeUs > 25000u) {
++                    const uint64_t minMs = ((uint64_t)activeUs * 85ull) / 100000ull;
++                    if (lastDispatchMs == 0ull || nowMs < lastDispatchMs || (nowMs - lastDispatchMs) >= minMs) {
++                        lastDispatchMs = nowMs;
++                        shouldEmit = true;
++                    }
++                } else {
++                    lastDispatchMs = nowMs;
++                    shouldEmit = true;
++                }
++            }
 +        }
 +        IOLockUnlock(stateLock);
-+        if (!valid || activeUs == 0u) return;
-+
-+        if (activeUs > 25000u) {
-+            const uint64_t nowMs = continuousNowMs();
-+            const uint64_t minMs = ((uint64_t)activeUs * 85ull) / 100000ull;
-+            if (lastDispatchMs != 0ull && nowMs >= lastDispatchMs && (nowMs - lastDispatchMs) < minMs) {
-+                return;
-+            }
-+            lastDispatchMs = nowMs;
-+        }
++        if (!shouldEmit) return;
 +
 +        if (IOHIDEvent *event = makeVendorEvent(report88)) {
 +            dispatchEvent(event, 0u);
@@ -819,6 +933,13 @@ index 2cc0cd2..f45f562 100644
 +                !__atomic_load_n(&gQshCompassServices[2], __ATOMIC_ACQUIRE)) {
 +                qcom_qsh_compass_set_sink(nullptr);
 +            }
++        }
++        if (stateLock) {
++            IOLockLock(stateLock);
++            pendingValid = false;
++            timerScheduled = false;
++            lastDispatchMs = 0ull;
++            IOLockUnlock(stateLock);
 +        }
 +        if (dispatchTimer) {
 +            dispatchTimer->cancelTimeout();
@@ -900,6 +1021,7 @@ index 2cc0cd2..f45f562 100644
 +            activeUs = (reportingEnabled && powerEnabled) ? reportIntervalUs : 0u;
 +            if (activeUs == 0u) {
 +                lastDispatchMs = 0ull;
++                pendingValid = false;
 +            }
 +            IOLockUnlock(stateLock);
 +
@@ -937,15 +1059,27 @@ index 2cc0cd2..f45f562 100644
 +
 +    void onCompassReport(const uint8_t report[QCOM_QSH_COMPASS_REPORT88_BYTES]) {
 +        if (!stateLock || !dispatchTimer) return;
-+        bool active = false;
++        bool schedule = false;
++        const uint64_t nowMs = continuousNowMs();
 +        IOLockLock(stateLock);
-+        active = (reportingEnabled && powerEnabled && reportIntervalUs != 0u);
-+        if (active) {
++        const uint32_t activeUs = (reportingEnabled && powerEnabled) ? reportIntervalUs : 0u;
++        if (activeUs != 0u) {
 +            memcpy(pendingReport, report, sizeof(pendingReport));
 +            pendingValid = true;
++            if (!timerScheduled) {
++                bool intervalReady = true;
++                if (activeUs > 25000u && lastDispatchMs != 0ull && nowMs >= lastDispatchMs) {
++                    const uint64_t minMs = ((uint64_t)activeUs * 85ull) / 100000ull;
++                    intervalReady = (nowMs - lastDispatchMs) >= minMs;
++                }
++                if (intervalReady) {
++                    timerScheduled = true;
++                    schedule = true;
++                }
++            }
 +        }
 +        IOLockUnlock(stateLock);
-+        if (active) dispatchTimer->setTimeoutUS(1);
++        if (schedule) dispatchTimer->setTimeoutUS(1);
 +    }
 +};
 +
@@ -954,7 +1088,7 @@ index 2cc0cd2..f45f562 100644
  extern "C" IOService *qcom_qsh_sensor_device_allocate(int kind) {
      auto *dev = new QcomQshSensorDevice;
      if (dev) dev->selectKind(kind);
-@@ -446,3 +794,10 @@ extern "C" IOService *qcom_qsh_sensor_device_allocate(int kind) {
+@@ -446,3 +850,10 @@ extern "C" IOService *qcom_qsh_sensor_device_allocate(int kind) {
  extern "C" IOService *qcom_qsh_als_hid_allocate(void) {
      return new QcomQshAlsHidService;
  }
@@ -1273,7 +1407,7 @@ index 096077d..82b5f5a 100644
  int qcom_qsh_proximity_state(void);          /* 1 = near, 0 = far */
  void qcom_qsh_proximity_set_state(int near);
 diff --git a/tests/test_qsh_sensors.c b/tests/test_qsh_sensors.c
-index 3b9a646..5b6ff53 100644
+index 3b9a646..77c9246 100644
 --- a/tests/test_qsh_sensors.c
 +++ b/tests/test_qsh_sensors.c
 @@ -26,17 +26,20 @@
@@ -1354,11 +1488,11 @@ index 3b9a646..5b6ff53 100644
      CHECK(qcom_qsh_als_clamp_report_interval_us(9000000u) == QCOM_QSH_ALS_MAX_INTERVAL_US,
            "ReportInterval clamps above 5000000 us");
  
-+    /* CurrentLux hysteresis: |delta| >= max(prev / 20, 2). */
++    /* CurrentLux hysteresis: |delta| >= max(prev / 10, 2) (stock V57AP AppleSPUALSColorDriver). */
 +    CHECK(qcom_qsh_als_should_update_lux_prop(100u, 0u, 0u) == 1, "first CurrentLux always updates");
 +    CHECK(qcom_qsh_als_should_update_lux_prop(101u, 100u, 1u) == 0, "1 lux jitter at 100 lux suppressed");
-+    CHECK(qcom_qsh_als_should_update_lux_prop(104u, 100u, 1u) == 0, "4 lux (<5%) at 100 lux suppressed");
-+    CHECK(qcom_qsh_als_should_update_lux_prop(105u, 100u, 1u) == 1, "5 lux (5%) at 100 lux updates");
++    CHECK(qcom_qsh_als_should_update_lux_prop(109u, 100u, 1u) == 0, "9 lux (<10%) at 100 lux suppressed");
++    CHECK(qcom_qsh_als_should_update_lux_prop(110u, 100u, 1u) == 1, "10 lux (10%) at 100 lux updates");
 +    CHECK(qcom_qsh_als_should_update_lux_prop(11u, 10u, 1u) == 0, "1 lux (<2 floor) at 10 lux suppressed");
 +    CHECK(qcom_qsh_als_should_update_lux_prop(12u, 10u, 1u) == 1, "2 lux (floor) at 10 lux updates");
 +

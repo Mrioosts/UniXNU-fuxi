@@ -14,7 +14,7 @@ diff --git a/osfmk/device/iokit_rpc.c b/osfmk/device/iokit_rpc.c
  {
 -	if ((msgh_id != 2863 && msgh_id != 2864) || !IP_VALID(port) || ip_type(port) != IKOT_IOKIT_CONNECT) {
 +	const boolean_t map_op = (msgh_id == 2863 || msgh_id == 2864);
-+	const boolean_t vt_op = (map_op || msgh_id == 2815 || msgh_id == 2865 ||
++	const boolean_t vt_op = (map_op || msgh_id == 2816 || msgh_id == 2865 ||
 +	    msgh_id == 2866 || msgh_id == 2867);
 +	if (!vt_op || !IP_VALID(port) || ip_type(port) != IKOT_IOKIT_CONNECT) {
  		return FALSE;
@@ -25,7 +25,7 @@ diff --git a/osfmk/device/iokit_rpc.c b/osfmk/device/iokit_rpc.c
  	}
 -	boolean_t granted = native_adreno_connect_granted(obj);
 +	/* fuxi: VideoToolbox's paravirtualized codec user client (QcomIris VtParavirt.cpp), allowlisted strictly to the
-+	 * MIG routines required by VideoToolboxParavirtualizationSupport: io_service_close (2815),
++	 * MIG routines required by VideoToolboxParavirtualizationSupport: io_service_close (2816),
 +	 * io_connect_map/unmap_memory_into/from_task (2863/2864), io_connect_[async_]method (2865/2866),
 +	 * and io_connect_set_notification_port_64 (2867). */
 +	boolean_t granted = (vt_op && native_vt_connect_granted && native_vt_connect_granted(obj))

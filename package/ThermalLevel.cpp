@@ -48,6 +48,8 @@ volatile uint32_t sheng_system_sleeping __attribute__((weak)) = 0;
 // Weak defaults overridden by ThermalProbe.cpp's pmk8550_xo_therm reading and tier.
 volatile int32_t native_fuxi_xo_mc __attribute__((weak)) = THERMAL_NONE;
 volatile uint32_t native_fuxi_xo_tier __attribute__((weak)) = 0;
+// Monotonic valid-sample sequence incremented by ShengBattery.cpp on every fresh ADC5 XO sample.
+extern volatile uint32_t native_fuxi_xo_seq __attribute__((weak_import));
 void sheng_thermal_sample(void);
 int proc_selfpid(void);
 // This file's classes: the build takes the initializer out of __mod_init_func, the probe runs it.
@@ -77,7 +79,7 @@ uint64_t gIopmClearSinceNs = 0;
 uint32_t gOverTempStreak = 0;
 volatile uint32_t gOverTempSent = 0;
 
-void notifyThermalRootDomain(unsigned level) {
+void notifyThermalRootDomain(unsigned level, bool freshEval) {
     IOPMrootDomain *root = IOService::getPMRootDomain();
     if (!root || !gLock) return;
     const uint32_t rawIopm = thermal_level_iopm_warning(level);
@@ -115,7 +117,9 @@ void notifyThermalRootDomain(unsigned level) {
         notifyVal = effectiveVal;
         gIopmNotifiedVal = static_cast<int32_t>(effectiveVal);
     }
-    overTempDebounced = (fuxi_thermal_overtemp_debounce(&gOverTempStreak, level, FUXI_THERM_XO_CRIT_DEBOUNCE) != 0);
+    // Only advance/reset gOverTempStreak on fresh evaluations (never on 500 ms cached returns).
+    overTempDebounced = (fuxi_thermal_overtemp_debounce_gated(
+        &gOverTempStreak, level, FUXI_THERM_XO_CRIT_DEBOUNCE, freshEval ? 1 : 0) != 0);
     IOLockUnlock(gLock);
 
     if (shouldNotify) {
@@ -137,16 +141,21 @@ void notifyThermalRootDomain(unsigned level) {
                   static_cast<unsigned>(FUXI_THERM_XO_CRIT_DEBOUNCE));
             root->receivePowerNotification(kIOPMOverTemp);
         }
-    } else if (level < THERMAL_LEVEL_SLEEPING) {
+    } else if (freshEval && level < THERMAL_LEVEL_SLEEPING) {
         __atomic_store_n(&gOverTempSent, 0u, __ATOMIC_RELEASE);
     }
 }
 
 // The level now. Called with gLock held; never invokes sheng_thermal_sample() under gLock.
-unsigned currentLevel() {
+// Sets *freshOut = true iff a fresh evaluation ran (false on 500 ms cached return).
+unsigned currentLevel(bool *freshOut = nullptr) {
     const uint64_t now = mach_absolute_time();
-    if (gLevel.rounds && now - gLastAbs < gMinIntervalAbs) return gLevel.level;
+    if (gLevel.rounds && now - gLastAbs < gMinIntervalAbs) {
+        if (freshOut) *freshOut = false;
+        return gLevel.level;
+    }
     gLastAbs = now;
+    if (freshOut) *freshOut = true;
     uint64_t nowNs = 0;
     absolutetime_to_nanoseconds(now, &nowNs);
     int32_t groups[THERMAL_GROUPS];
@@ -165,18 +174,18 @@ unsigned currentLevel() {
     // MiCode parity: BATT_CHG_CTRL_LIM (native_charger_stats[10]) throttles charging current only
     // via ShengChargeThermal.h; do not feed it into OSThermalPressureLevel.
     // Smooth pmk8550_xo_therm progressively (70 C -> 1, 74 C -> 2, 78 C -> 3, 3x >= 80 C -> 4)
-    // so board warming ramps cleanly instead of jumping 0 -> 3 at 78 C or sleeping on a single ADC glitch.
+    // gated by native_fuxi_xo_seq so 500 ms ticks never step against a stale 5-15 s ADC5 reading.
     const uint8_t prevLevel = gLevel.level;
     const uint32_t prevChanges = gLevel.changes;
     const unsigned base = thermal_level_step_multi(&gLevel, &gExt, groups, sampled, samples, &extIn);
+    const int hasXoSeq = (&native_fuxi_xo_seq != nullptr) ? 1 : 0;
+    const uint32_t xoSeq = hasXoSeq ? __atomic_load_n(&native_fuxi_xo_seq, __ATOMIC_ACQUIRE) : 0u;
     const int32_t xoMc = __atomic_load_n(&native_fuxi_xo_mc, __ATOMIC_ACQUIRE);
-    unsigned xoLevel = 0u;
-    if (xoMc != THERMAL_NONE) {
-        xoLevel = fuxi_thermal_xo_level_step(&gXoState, xoMc);
-    } else {
-        (void)fuxi_thermal_xo_level_step(&gXoState, THERMAL_NONE);
+    unsigned xoLevel = fuxi_thermal_xo_level_step_seq(&gXoState, xoMc, hasXoSeq, xoSeq);
+    if (xoMc == THERMAL_NONE) {
         const uint32_t xoTier = __atomic_load_n(&native_fuxi_xo_tier, __ATOMIC_ACQUIRE);
-        xoLevel = thermal_level_apply_xo_tier(0u, xoTier);
+        const unsigned tierLevel = thermal_level_apply_xo_tier(0u, xoTier);
+        if (tierLevel > xoLevel) xoLevel = tierLevel;
     }
     const unsigned level = xoLevel > base ? xoLevel : base;
     gLevel.level = static_cast<uint8_t>(level);
@@ -228,12 +237,13 @@ class AppleSMCSensorDispatcherUserClient : public IOUserClient {
         const bool needSample = (!gLevel.rounds || (now - gLastAbs) >= gMinIntervalAbs);
         IOLockUnlock(gLock);
         if (needSample) sheng_thermal_sample();
+        bool freshEval = false;
         IOLockLock(gLock);
-        const unsigned level = currentLevel();
+        const unsigned level = currentLevel(&freshEval);
         thermal_level_fill_values(values, level);
         thermal_level_use_read(&gUse, static_cast<AppleSMCSensorDispatcherUserClient *>(target)->pid);
         IOLockUnlock(gLock);
-        notifyThermalRootDomain(level);
+        notifyThermalRootDomain(level, freshEval);
         memcpy(args->structureOutput, values, sizeof values);
         return kIOReturnSuccess;
     }
@@ -334,7 +344,7 @@ extern "C" void sheng_thermal_level_probe(void) {
 #endif
     thermal_level_init(&gLevel);
     thermal_level_ext_init(&gExt);
-    gXoState = {0u, 0u};
+    fuxi_thermal_xo_init(&gXoState);
     gIopmNotifiedVal = -1;
     gIopmClearPending = false;
     gIopmClearSinceNs = 0;
@@ -355,10 +365,11 @@ extern "C" void sheng_thermal_level_probe(void) {
     }
     __atomic_store_n(&gLockPub, gLock, __ATOMIC_RELEASE);
     if (mode == 0) {
+        bool freshEval = false;
         IOLockLock(gLock);
-        const unsigned initialLevel = currentLevel();
+        const unsigned initialLevel = currentLevel(&freshEval);
         IOLockUnlock(gLock);
-        notifyThermalRootDomain(initialLevel);
+        notifyThermalRootDomain(initialLevel, freshEval);
         __atomic_store_n(&native_thermal_level_state, 2, __ATOMIC_RELEASE);
         return;
     }
@@ -370,10 +381,11 @@ extern "C" void sheng_thermal_level_probe(void) {
         OSSafeReleaseNULL(symbol);
         if (taken) {
             IOLog("[fuxi-thermal] %s already registered, keeping in-kernel pressure fusion (state=2)\n", name);
+            bool freshEval = false;
             IOLockLock(gLock);
-            const unsigned initialLevel = currentLevel();
+            const unsigned initialLevel = currentLevel(&freshEval);
             IOLockUnlock(gLock);
-            notifyThermalRootDomain(initialLevel);
+            notifyThermalRootDomain(initialLevel, freshEval);
             __atomic_store_n(&native_thermal_level_state, 2, __ATOMIC_RELEASE);
             return;
         }
@@ -383,10 +395,11 @@ extern "C" void sheng_thermal_level_probe(void) {
     sheng_thermal_level_static_init();
     if (OSMetaClass::postModLoad(handle)) {__atomic_store_n(&native_thermal_level_state, -11, __ATOMIC_RELEASE); return;}
     sheng_thermal_sample();
+    bool freshEval = false;
     IOLockLock(gLock);
-    const unsigned initialLevel = currentLevel();
+    const unsigned initialLevel = currentLevel(&freshEval);
     IOLockUnlock(gLock);
-    notifyThermalRootDomain(initialLevel);
+    notifyThermalRootDomain(initialLevel, freshEval);
     AppleSMCSensorDispatcher *service = OSTypeAlloc(AppleSMCSensorDispatcher);
     if (!service || !service->init()) {
         OSSafeReleaseNULL(service);
@@ -412,10 +425,11 @@ extern "C" void sheng_thermal_level_tick(void) {
     const int32_t state = __atomic_load_n(&native_thermal_level_state, __ATOMIC_ACQUIRE);
     if ((state != 1 && state != 2) || !gLock) return;
     if (__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) return;
+    bool freshEval = false;
     IOLockLock(gLock);
-    const unsigned level = currentLevel();
+    const unsigned level = currentLevel(&freshEval);
     IOLockUnlock(gLock);
-    notifyThermalRootDomain(level);
+    notifyThermalRootDomain(level, freshEval);
 }
 
 // The boot log's row (ThermalLevel.h thermal_level_row). Returns its length, 0 while the feature is off.

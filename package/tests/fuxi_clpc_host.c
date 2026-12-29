@@ -16,7 +16,8 @@ static int failures = 0;
 static void test_topology_and_tiers(void)
 {
     CHECK(FUXI_CLPC_INIT_TIER == FUXI_CLPC_TIER_IDLE, "initial CPU tier is IDLE (not NORMAL/BALANCED)");
-    CHECK(FUXI_CLPC_ABI_VERSION == 3u, "CLPC ABI version is 3");
+    CHECK(FUXI_CLPC_PROP_VERSION == 2u, "AppleCLPC #clpc-version property is 2 (V57AP)");
+    CHECK(FUXI_CLPC_ABI_VERSION == 3u, "AppleCLPCUserClient sel 1 ABI version is 3 (V57AP)");
 
     CHECK(fuxi_clpc_cpu_to_domain(0) == 0u, "cpu0 -> d0 (A510)");
     CHECK(fuxi_clpc_cpu_to_domain(2) == 0u, "cpu2 -> d0 (A510)");
@@ -198,10 +199,30 @@ static void test_domain_advice(void)
     CHECK(a1.max_pct == 70u && a1.min_pct == 70u && a1.block_turbo == 1u, "3500 mW budget caps d1 at 70%");
     CHECK(a2.max_pct == 60u && a2.min_pct == 60u && a2.block_turbo == 1u, "3500 mW budget caps d2 at 60%");
 
-    /* Sustained Execution Mode trims P/Prime peaks and blocks turbo. */
+    /* Dynamic Power Scaling (sel 4 Mode 7 / dps_active): power/frequency cap, never a floor lift! */
     h.cpu_budget_mw = 0u;
     h.dom_normal_lat_us[1] = 0u;
     h.game_mode = 0u;
+    h.dps_active = 1u;
+    h.dom_tier[0] = FUXI_CLPC_TIER_NORMAL;
+    h.dom_tier[1] = FUXI_CLPC_TIER_NORMAL;
+    h.dom_tier[2] = FUXI_CLPC_TIER_NORMAL;
+    a0 = fuxi_clpc_domain_advice(0, &h, 0, 0, 0);
+    a1 = fuxi_clpc_domain_advice(1, &h, 0, 0, 0);
+    a2 = fuxi_clpc_domain_advice(2, &h, 0, 0, 0);
+    CHECK(a0.max_pct == 90u && a0.min_pct == 0u && a0.block_turbo == 1u, "DPS caps d0 at 90% with no floor lift");
+    CHECK(a1.max_pct == 80u && a1.min_pct == 0u && a1.block_turbo == 1u, "DPS caps d1 at 80% with no floor lift");
+    CHECK(a2.max_pct == 75u && a2.min_pct == 0u && a2.block_turbo == 1u, "DPS caps d2 at 75% with no floor lift");
+    /* DPS also bounds any render overrun lift floor to max_pct. */
+    h.render_wi_active = 1u;
+    h.wi_overruns = 1u;
+    a2 = fuxi_clpc_domain_advice(2, &h, 0, 0, 0);
+    CHECK(a2.max_pct == 75u && a2.min_pct == 75u && a2.block_turbo == 1u, "DPS bounds render lift floor to 75%");
+    h.render_wi_active = 0u;
+    h.wi_overruns = 0u;
+    h.dps_active = 0u;
+
+    /* Sustained Execution Mode trims P/Prime peaks and blocks turbo. */
     h.sustained_mode = 1u;
     a1 = fuxi_clpc_domain_advice(1, &h, 0, 0, 0);
     a2 = fuxi_clpc_domain_advice(2, &h, 0, 0, 0);
@@ -284,39 +305,59 @@ static void test_user_client_modes_and_game_mode(void)
     CHECK(fuxi_clpc_user_client_release(&st, cB) == 1, "cB close reports state change");
     CHECK(st.game_mode_count == 0u && st.modes[FUXI_CLPC_MODE_GAME_MODE] == 0u, "cB close releases Game Mode");
 
-    /* Mode 2 with scIn[2]=1 masks effective boost (V57AP val & ~scIn[2]). */
+    /* Mode 2 with scIn[2]=1 clears CPU game mode (val & ~scIn[2]) while keeping requested/GPU
+     * game mode (val & 1) active for AGXAccelerator and 1-bit GET/SET output (V57AP 0x097f49a4/0x097f4a28). */
     const uint64_t aux_mask[4] = {1ull, 0ull, 0ull, 0ull};
     CHECK(fuxi_clpc_user_handle_mode_ex(&st, cA, FUXI_CLPC_MODE_GAME_MODE, (1ull << 1), aux_mask, &out) == 0, "Mode 2 masked");
-    CHECK(out == 0ull && st.game_mode_count == 0u && st.game_mode_requested == 1u, "Mode 2 masked keeps count 0");
+    CHECK(out == 1ull && st.game_mode_count == 0u && st.modes[FUXI_CLPC_MODE_GAME_MODE] == 0u && st.game_mode_requested == 1u,
+          "Mode 2 scIn[2]=1 clears CPU count while keeping GPU/requested=1 and 1-bit out=1");
+    CHECK(fuxi_clpc_user_handle_mode_ex(&st, cA, FUXI_CLPC_MODE_GAME_MODE, 1ull, aux0, &out) == 0 && out == 1ull,
+          "Mode 2 GET returns requested/GPU bit (1)");
     CHECK(fuxi_clpc_user_client_release(&st, cA) == 1, "cA close clears requested flag");
-    CHECK(st.game_mode_requested == 0u, "requested cleared on release");
+    CHECK(st.game_mode_requested == 0u && st.game_mode_count == 0u, "requested cleared on release");
+    CHECK(fuxi_clpc_user_handle_mode_ex(&st, -1, FUXI_CLPC_MODE_GAME_MODE, 1ull, aux0, &out) == 0 && out == 0ull,
+          "Mode 2 GET returns 0 after release");
 
-    /* Mode 3 (Sustained Execution Mode): scIn[2]&1 selects dev opt-in (1) vs auto (2). */
+    /* Mode 3 (Sustained Execution Mode): scIn[2]&1 selects dev opt-in (1) vs auto (2),
+     * while sel 4 scalar output is 1-bit masked (state != 0 ? 1 : 0, V57AP 0x097f4ab8 & 0x097e2a80). */
     CHECK(fuxi_clpc_user_handle_mode_ex(&st, -1, FUXI_CLPC_MODE_SUSTAINED, (1ull << 1), aux0, &out) == 0, "Mode 3 dev opt-in");
-    CHECK(out == 1ull && st.modes[FUXI_CLPC_MODE_SUSTAINED] == 1u, "Mode 3 state=1");
+    CHECK(out == 1ull && st.modes[FUXI_CLPC_MODE_SUSTAINED] == 1u, "Mode 3 state=1, out=1");
     const uint64_t aux_auto[4] = {1ull, 0ull, 0ull, 0ull};
     CHECK(fuxi_clpc_user_handle_mode_ex(&st, -1, FUXI_CLPC_MODE_SUSTAINED, (1ull << 1), aux_auto, &out) == 0, "Mode 3 auto");
-    CHECK(out == 2ull && st.modes[FUXI_CLPC_MODE_SUSTAINED] == 2u, "Mode 3 state=2");
-    CHECK(fuxi_clpc_user_handle_mode_ex(&st, -1, FUXI_CLPC_MODE_SUSTAINED, 1ull, aux0, &out) == 0 && out == 2ull, "Mode 3 get=2");
+    CHECK(out == 1ull && st.modes[FUXI_CLPC_MODE_SUSTAINED] == 2u, "Mode 3 state=2, 1-bit out=1");
+    CHECK(fuxi_clpc_user_handle_mode_ex(&st, -1, FUXI_CLPC_MODE_SUSTAINED, 1ull, aux0, &out) == 0 && out == 1ull, "Mode 3 get returns 1-bit 1");
     CHECK(fuxi_clpc_user_handle_mode_ex(&st, -1, FUXI_CLPC_MODE_SUSTAINED, 0ull, aux0, &out) == 0 && out == 0ull, "Mode 3 off");
 
-    /* Mode 7: enabling validates scIn[2] in {0, 1, 2, 3, 4, 8, 16}. */
-    const uint64_t aux_m7_ok[4] = {8ull, 0ull, 0ull, 0ull};
-    const uint64_t aux_m7_bad[4] = {5ull, 0ull, 0ull, 0ull};
-    CHECK(fuxi_clpc_user_handle_mode_ex(&st, -1, FUXI_CLPC_MODE_7, (1ull << 1), aux_m7_bad, &out) == -1, "Mode 7 rejects scIn[2]=5");
-    CHECK(fuxi_clpc_user_handle_mode_ex(&st, -1, FUXI_CLPC_MODE_7, (1ull << 1), aux_m7_ok, &out) == 0 && st.mode7_arg == 8ull, "Mode 7 accepts scIn[2]=8");
-    CHECK(fuxi_clpc_user_handle_mode_ex(&st, -1, FUXI_CLPC_MODE_7, 0ull, aux_m7_bad, &out) == 0 && st.modes[FUXI_CLPC_MODE_7] == 0u, "Mode 7 off");
+    /* Mode 7 (DPS): enabling accepts ONLY {1, 2, 4, 8, 16} (rejects 0, 3, 5, 32 with -1 -> 0xe00002c2). */
+    static const uint64_t kMode7Good[5] = {1ull, 2ull, 4ull, 8ull, 16ull};
+    static const uint64_t kMode7Bad[4] = {0ull, 3ull, 5ull, 32ull};
+    for (unsigned i = 0u; i < 4u; ++i) {
+        const uint64_t aux_bad[4] = {kMode7Bad[i], 0ull, 0ull, 0ull};
+        CHECK(fuxi_clpc_user_handle_mode_ex(&st, -1, FUXI_CLPC_MODE_7, (1ull << 1), aux_bad, &out) == -1,
+              "Mode 7 rejects invalid scIn[2] (0/3/5/32)");
+    }
+    for (unsigned i = 0u; i < 5u; ++i) {
+        const uint64_t aux_ok[4] = {kMode7Good[i], 0ull, 0ull, 0ull};
+        CHECK(fuxi_clpc_user_handle_mode_ex(&st, -1, FUXI_CLPC_MODE_7, (1ull << 1), aux_ok, &out) == 0 &&
+              out == 1ull && st.mode7_arg == kMode7Good[i],
+              "Mode 7 accepts {1,2,4,8,16} with 1-bit out=1");
+    }
+    const uint64_t aux_m7_bad[4] = {3ull, 0ull, 0ull, 0ull};
+    CHECK(fuxi_clpc_user_handle_mode_ex(&st, -1, FUXI_CLPC_MODE_7, 0ull, aux_m7_bad, &out) == 0 &&
+          out == 0ull && st.modes[FUXI_CLPC_MODE_7] == 0u && st.mode7_arg == 0ull, "Mode 7 off");
 
-    /* Mode 10 & Mode 11: MUST read scalarInput[2] directly (NOT flags>>1). */
+    /* Mode 10 & Mode 11: store scIn[2] directly (NOT flags>>1), and return 1-bit output (val != 0 ? 1 : 0). */
     const uint64_t aux_m10[4] = {3ull, 0ull, 0ull, 0ull};
     const uint64_t aux_m11[4] = {0x1234ull, 0ull, 0ull, 0ull};
     CHECK(fuxi_clpc_user_handle_mode_ex(&st, -1, FUXI_CLPC_MODE_LPM_SUBTIER, 0ull, aux_m10, &out) == 0, "Mode 10 set via scIn[2]=3");
-    CHECK(out == 3ull && st.mode10_val == 3ull, "Mode 10 stored scIn[2]=3 even with flags=0");
-    CHECK(fuxi_clpc_user_handle_mode_ex(&st, -1, FUXI_CLPC_MODE_LPM_SUBTIER, 1ull, aux0, &out) == 0 && out == 3ull, "Mode 10 get returns 3");
+    CHECK(out == 1ull && st.mode10_val == 3ull, "Mode 10 stored scIn[2]=3 with 1-bit out=1");
+    CHECK(fuxi_clpc_user_handle_mode_ex(&st, -1, FUXI_CLPC_MODE_LPM_SUBTIER, 1ull, aux0, &out) == 0 && out == 1ull, "Mode 10 get returns 1-bit 1");
+    CHECK(fuxi_clpc_user_handle_mode_ex(&st, -1, FUXI_CLPC_MODE_LPM_SUBTIER, 0ull, aux0, &out) == 0 && out == 0ull && st.mode10_val == 0ull, "Mode 10 clear returns 0");
 
     CHECK(fuxi_clpc_user_handle_mode_ex(&st, -1, FUXI_CLPC_MODE_11, 0ull, aux_m11, &out) == 0, "Mode 11 set via scIn[2]=0x1234");
-    CHECK(out == 0x1234ull && st.mode11_val == 0x1234ull, "Mode 11 stored scIn[2]=0x1234");
-    CHECK(fuxi_clpc_user_handle_mode_ex(&st, -1, FUXI_CLPC_MODE_11, 1ull, aux0, &out) == 0 && out == 0x1234ull, "Mode 11 get returns 0x1234");
+    CHECK(out == 1ull && st.mode11_val == 0x1234ull, "Mode 11 stored scIn[2]=0x1234 with 1-bit out=1");
+    CHECK(fuxi_clpc_user_handle_mode_ex(&st, -1, FUXI_CLPC_MODE_11, 1ull, aux0, &out) == 0 && out == 1ull, "Mode 11 get returns 1-bit 1");
+    CHECK(fuxi_clpc_user_handle_mode_ex(&st, -1, FUXI_CLPC_MODE_11, 0ull, aux0, &out) == 0 && out == 0ull && st.mode11_val == 0ull, "Mode 11 clear returns 0");
 
     /* sel 9 ContextualPowerMode. */
     CHECK(fuxi_clpc_user_handle_contextual(&st, 1ull, (1ull << 1), &out) == 0 && out == 1ull, "contextual on");
@@ -347,19 +388,35 @@ static void test_power_budget_and_set_properties(void)
     const int cPower = fuxi_clpc_user_client_alloc(&st);
     CHECK(cTherm >= 0 && cPower >= 0, "allocated budget clients");
 
-    /* Regression test for P0-1 semantic inversion:
-     * thermalmonitord calling sel 2 (3500 mW, type=5, target=2) MUST cap power, NEVER enable Game Mode! */
-    CHECK(fuxi_clpc_user_handle_power_budget(&st, cTherm, 0, 3500ull, FUXI_CLPC_BUDGET_TYPE_GPU, FUXI_CLPC_BUDGET_TARGET_PKG) == 0,
-          "sel 2 sets 3500 mW package budget");
+    /* Exact V57AP sel 2 routing: type 5 -> CPU budget, type 9 -> GPU budget; applies ONLY when
+     * scIn[2] == 2, and silently returns success (0) without mutating budgets for other scIn[2]. */
+    CHECK(fuxi_clpc_user_handle_power_budget(&st, cTherm, 0, 3500ull, FUXI_CLPC_BUDGET_SEL2_TYPE_CPU, 0ull) == 0,
+          "sel 2 scIn[2]=0 silently succeeds");
+    CHECK(fuxi_clpc_user_handle_power_budget(&st, cTherm, 0, 3500ull, FUXI_CLPC_BUDGET_SEL2_TYPE_GPU, 1ull) == 0,
+          "sel 2 scIn[2]=1 silently succeeds");
+    CHECK(fuxi_clpc_user_handle_power_budget(&st, cTherm, 0, 3500ull, FUXI_CLPC_BUDGET_SEL2_TYPE_GPU, 3ull) == 0,
+          "sel 2 scIn[2]=3 silently succeeds");
+    CHECK(st.active_cpu_budget_mw == 0u && st.active_gpu_budget_mw == 0u && st.active_pkg_budget_mw == 0u,
+          "sel 2 with scIn[2]!=2 does NOT apply budgets");
+
+    /* sel 2 type 5 with scIn[2]==2 routes to CPU budget (never enables Game Mode!). */
+    CHECK(fuxi_clpc_user_handle_power_budget(&st, cTherm, 0, 3500ull, FUXI_CLPC_BUDGET_SEL2_TYPE_CPU, FUXI_CLPC_BUDGET_SEL2_APPLY) == 0,
+          "sel 2 type 5 scIn[2]=2 sets 3500 mW CPU budget");
     CHECK(st.game_mode_count == 0u && st.modes[FUXI_CLPC_MODE_GAME_MODE] == 0u,
           "sel 2 NEVER enables Game Mode");
-    CHECK(st.active_pkg_budget_mw == 3500u && st.active_cpu_budget_mw == 3500u && st.active_gpu_budget_mw == 2100u,
-          "3500 mW package budget propagates to CPU (3500 mW) and GPU share (2100 mW)");
+    CHECK(st.active_cpu_budget_mw == 3500u && st.active_gpu_budget_mw == 0u && st.active_pkg_budget_mw == 0u,
+          "sel 2 type 5 sets CPU budget only (3500 mW)");
     uint8_t block_turbo = 0u;
     CHECK(fuxi_clpc_power_budget_cpu_cap_pct(1, st.active_cpu_budget_mw, &block_turbo) == 70u && block_turbo == 1u,
           "3500 mW caps Gold at 70% and blocks turbo");
+
+    /* sel 2 type 9 with scIn[2]==2 routes to GPU budget (matching sel 8 type 5). */
+    CHECK(fuxi_clpc_user_handle_power_budget(&st, cTherm, 0, 2100ull, FUXI_CLPC_BUDGET_SEL2_TYPE_GPU, FUXI_CLPC_BUDGET_SEL2_APPLY) == 0,
+          "sel 2 type 9 scIn[2]=2 sets 2100 mW GPU budget");
+    CHECK(st.active_cpu_budget_mw == 3500u && st.active_gpu_budget_mw == 2100u,
+          "sel 2 type 9 sets GPU budget (2100 mW) alongside CPU budget (3500 mW)");
     CHECK(fuxi_clpc_power_budget_gpu_max_level(st.active_gpu_budget_mw) == 5u,
-          "2100 mW GPU share caps Adreno 740 to L5 (475 MHz)");
+          "2100 mW GPU budget caps Adreno 740 to L5 (475 MHz)");
 
     /* Second client sets tighter CPU budget via sel 8 type 4 (2000 mW) -> strictest min wins. */
     CHECK(fuxi_clpc_user_handle_power_budget(&st, cPower, 1, 2000ull, FUXI_CLPC_BUDGET_TYPE_CPU, 0ull) == 0,
@@ -373,9 +430,9 @@ static void test_power_budget_and_set_properties(void)
     CHECK(fuxi_clpc_user_handle_power_budget(&st, cPower, 1, 2000ull, FUXI_CLPC_BUDGET_TYPE_UNSUP_12, 0ull) == -2,
           "sel 8 type 12 returns unsupported");
     /* Validation checks: sel 2 rejects type 4; sel 8 rejects type 9; upper-32-bit bits rejected. */
-    CHECK(fuxi_clpc_user_handle_power_budget(&st, cTherm, 0, 3500ull, FUXI_CLPC_BUDGET_TYPE_CPU, 0ull) == -1,
+    CHECK(fuxi_clpc_user_handle_power_budget(&st, cTherm, 0, 3500ull, FUXI_CLPC_BUDGET_TYPE_CPU, FUXI_CLPC_BUDGET_SEL2_APPLY) == -1,
           "sel 2 rejects type 4");
-    CHECK(fuxi_clpc_user_handle_power_budget(&st, cPower, 1, 3500ull, FUXI_CLPC_BUDGET_TYPE_PKG, 0ull) == -1,
+    CHECK(fuxi_clpc_user_handle_power_budget(&st, cPower, 1, 3500ull, FUXI_CLPC_BUDGET_SEL2_TYPE_GPU, 0ull) == -1,
           "sel 8 rejects type 9");
     CHECK(fuxi_clpc_user_handle_power_budget(&st, cPower, 1, (1ull << 33), FUXI_CLPC_BUDGET_TYPE_CPU, 0ull) == -1,
           "upper 32-bit overflow rejected");
@@ -385,17 +442,19 @@ static void test_power_budget_and_set_properties(void)
           "sel 8 clears cPower CPU budget");
     CHECK(st.active_cpu_budget_mw == 3500u, "CPU budget relaxes to cTherm 3500 mW");
 
-    /* sel 8(0, type=5, 0) on cTherm clears its package budget cleanly. */
+    /* sel 8(0, type=4) clears cTherm's CPU budget and sel 8(0, type=5) clears cTherm's GPU budget. */
+    CHECK(fuxi_clpc_user_handle_power_budget(&st, cTherm, 1, 0ull, FUXI_CLPC_BUDGET_TYPE_CPU, 0ull) == 0,
+          "sel 8(0, type=4) clears cTherm CPU budget");
     CHECK(fuxi_clpc_user_handle_power_budget(&st, cTherm, 1, 0ull, FUXI_CLPC_BUDGET_TYPE_GPU, 0ull) == 0,
-          "sel 8(0, type=5) clears cTherm budget");
+          "sel 8(0, type=5) clears cTherm GPU budget");
     CHECK(st.active_cpu_budget_mw == 0u && st.active_gpu_budget_mw == 0u && st.active_pkg_budget_mw == 0u,
           "all budgets cleared");
     CHECK(fuxi_clpc_power_budget_gpu_max_level(0u) == 8u, "uncapped GPU max level is L8");
 
     /* Client close releases active budgets automatically. */
-    CHECK(fuxi_clpc_user_handle_power_budget(&st, cTherm, 0, 2500ull, FUXI_CLPC_BUDGET_TYPE_PKG, FUXI_CLPC_BUDGET_TARGET_PKG) == 0,
-          "sel 2 sets 2500 mW pkg budget");
-    CHECK(st.active_pkg_budget_mw == 2500u, "2500 mW active before close");
+    CHECK(fuxi_clpc_user_handle_power_budget(&st, cTherm, 0, 2500ull, FUXI_CLPC_BUDGET_SEL2_TYPE_GPU, FUXI_CLPC_BUDGET_SEL2_APPLY) == 0,
+          "sel 2 sets 2500 mW GPU budget");
+    CHECK(st.active_gpu_budget_mw == 2500u, "2500 mW GPU active before close");
     CHECK(fuxi_clpc_user_client_release(&st, cTherm) == 1, "cTherm close reports change");
     CHECK(st.active_pkg_budget_mw == 0u && st.active_cpu_budget_mw == 0u && st.active_gpu_budget_mw == 0u,
           "cTherm close clears budget cleanly");

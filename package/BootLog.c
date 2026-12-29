@@ -125,6 +125,13 @@ static int gOpen;
 static int gThreadStarted;
 static int32_t gFlushedBufx = -1;
 static int32_t gFlushedSize = -1;
+static uint64_t gFlushedBytes;
+static uint64_t gFlushedHash;
+static int32_t gObservedBufx = -1;
+static int32_t gObservedSize = -1;
+static uint32_t gObservedWraps;
+static uint64_t gObservedBytes;
+static uint64_t gObservedHash;
 static uint32_t gWraps;
 static int gEarlySaved;
 static uint32_t gEarlyBytes;
@@ -382,6 +389,30 @@ static void boot_log_fill_header(uint8_t *hdr_buf, uint32_t msg_bytes, int32_t m
     }
 }
 
+// Fast O(1) 256-byte FNV-1a ring fingerprint (tail 128 B before msg_bufx + 4 strided 32 B probes)
+// so an exact full-ring wrap (msg_bufx landing back on gObservedBufx / gFlushedBufx) is always detected.
+static uint64_t boot_log_msgbuf_fingerprint(const char *ring, int32_t size, int32_t bufx) {
+    uint64_t h = 14695981039346656037ULL;
+    if (!ring || size <= 0) return h;
+    const uint32_t uSize = (uint32_t)size;
+    const uint32_t uBufx = (bufx >= 0 && bufx < size) ? (uint32_t)bufx : 0u;
+    const uint32_t tail = uSize < 128u ? uSize : 128u;
+    const uint32_t start = (uBufx + uSize - tail) % uSize;
+    for (uint32_t i = 0u; i < tail; ++i) {
+        h ^= (uint8_t)ring[(start + i) % uSize];
+        h *= 1099511628211ULL;
+    }
+    for (uint32_t q = 0u; q < 4u; ++q) {
+        const uint32_t base = (uint32_t)(((uint64_t)uSize * q) / 4ULL);
+        const uint32_t probe = (uSize - base < 32u) ? (uSize - base) : 32u;
+        for (uint32_t i = 0u; i < probe; ++i) {
+            h ^= (uint8_t)ring[base + i];
+            h *= 1099511628211ULL;
+        }
+    }
+    return h;
+}
+
 static void boot_log_flush_round(int force) {
     /* Check boot-arg and symbol availability before allocating IOLock or the 68 KiB buffers. */
     if (!__atomic_load_n(&gOpen, __ATOMIC_ACQUIRE)) {
@@ -408,13 +439,40 @@ static void boot_log_flush_round(int force) {
 
     struct boot_log_msgbuf *m = msgbufp;
     int32_t msg_size = 0, msg_bufx = 0;
+    uint64_t ring_hash = 0ULL;
     if (m && m->msg_bufc && m->msg_size > 0) {
         msg_size = m->msg_size;
         msg_bufx = m->msg_bufx;
         if (msg_bufx < 0 || msg_bufx >= msg_size) msg_bufx = 0;
+        ring_hash = boot_log_msgbuf_fingerprint(m->msg_bufc, msg_size, msg_bufx);
+
+        // Track monotonic observed bytes & wrap generation across polls (including deferred ticks
+        // and exact full-ring wraps where msg_bufx lands back on gObservedBufx).
+        if (gObservedBufx < 0 || msg_size != gObservedSize) {
+            gObservedBytes += (uint64_t)msg_bufx;
+            gObservedBufx = msg_bufx;
+            gObservedSize = msg_size;
+            gObservedHash = ring_hash;
+        } else if (msg_bufx > gObservedBufx) {
+            gObservedBytes += (uint64_t)(msg_bufx - gObservedBufx);
+            gObservedBufx = msg_bufx;
+            gObservedHash = ring_hash;
+        } else if (msg_bufx < gObservedBufx) {
+            gObservedWraps++;
+            gObservedBytes += (uint64_t)((msg_size - gObservedBufx) + msg_bufx);
+            gObservedBufx = msg_bufx;
+            gObservedHash = ring_hash;
+        } else if (ring_hash != gObservedHash) {
+            // Exact full-ring wrap within one poll interval.
+            gObservedWraps++;
+            gObservedBytes += (uint64_t)msg_size;
+            gObservedHash = ring_hash;
+        }
     }
 
-    const int msg_dirty = (msg_size > 0) && (msg_bufx != gFlushedBufx || msg_size != gFlushedSize);
+    const int msg_dirty = (msg_size > 0) &&
+        (gObservedBytes != gFlushedBytes || msg_bufx != gFlushedBufx ||
+         msg_size != gFlushedSize || ring_hash != gFlushedHash);
     const int panic_dirty = (boot_progress_panic_text[0] != '\0' && !gPanicTextFlushed);
     const int dirty = (boot_log_rounds == 0u) || msg_dirty || panic_dirty;
     /* Never wake UFS out of AH8 idle to rewrite LBA 0 when nothing new was logged. */
@@ -425,12 +483,11 @@ static void boot_log_flush_round(int force) {
 
     uint32_t delta_bytes = 0u;
     if (msg_dirty) {
-        if (gFlushedBufx < 0 || msg_size != gFlushedSize) {
-            delta_bytes = (uint32_t)msg_bufx;
-        } else if (msg_bufx >= gFlushedBufx) {
-            delta_bytes = (uint32_t)(msg_bufx - gFlushedBufx);
-        } else {
-            delta_bytes = (uint32_t)((msg_size - gFlushedBufx) + msg_bufx);
+        const uint64_t diff = (gObservedBytes >= gFlushedBytes)
+            ? (gObservedBytes - gFlushedBytes) : (uint64_t)msg_size;
+        delta_bytes = (diff > UINT32_MAX) ? UINT32_MAX : (uint32_t)diff;
+        if (delta_bytes == 0u && ring_hash != gFlushedHash) {
+            delta_bytes = (uint32_t)msg_size;
         }
     }
     const uint64_t now_ticks = fuxi_log_ticks();
@@ -449,12 +506,11 @@ static void boot_log_flush_round(int force) {
     const uint32_t total = (msg_size > 0)
         ? (((uint32_t)msg_size < max_bytes) ? (uint32_t)msg_size : max_bytes)
         : 0u;
-    uint32_t wraps = gWraps;
+    uint32_t wraps = gObservedWraps;
     uint32_t msg_bytes = total;
     int data_ok = 1;
 
     if (msg_dirty) {
-        if (gFlushedBufx >= 0 && msg_bufx < gFlushedBufx) wraps++;
         /* Save immutable early snapshot at rel=256 once when msgbuf reaches >=96 KiB, wraps, or on round 2. */
         if (!gEarlySaved && gWindowBlocks >= (uint64_t)(kLogEarlyFirst + kLogMsgBlocks) &&
             (wraps > 0u || (uint32_t)msg_bufx >= 96u * 1024u || boot_log_rounds >= 1u)) {
@@ -474,6 +530,8 @@ static void boot_log_flush_round(int force) {
             gWraps = wraps;
             gFlushedBufx = msg_bufx;
             gFlushedSize = msg_size;
+            gFlushedBytes = gObservedBytes;
+            gFlushedHash = ring_hash;
         }
         gLastFlushTicks = now_ticks;
         if (boot_progress_panic_text[0] != '\0') gPanicTextFlushed = 1;

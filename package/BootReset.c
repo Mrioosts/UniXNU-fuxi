@@ -210,6 +210,26 @@ static unsigned wdt_stopped;
 static unsigned wdt_pinging;
 static unsigned wdt_armed;
 static unsigned wdt_sleep_off;
+static volatile uint8_t gWdtLock;
+
+// Serialize all BR_WDT_PING / BR_WDT_CONTROL SMCs with interrupts disabled so wdt_thread
+// cannot be preempted mid-SMC and can never race sleep suspend/resume or halt disable.
+static int wdt_smc_lock(boolean_t *irq_state) {
+    *irq_state = ml_set_interrupts_enabled(FALSE);
+    for (unsigned i = 0; i < 2000u; ++i) {
+        if (!__atomic_test_and_set(&gWdtLock, __ATOMIC_ACQUIRE)) {
+            return 1;
+        }
+        IODelay(10);
+    }
+    ml_set_interrupts_enabled(*irq_state);
+    return 0;
+}
+
+static void wdt_smc_unlock(boolean_t irq_state) {
+    __atomic_clear(&gWdtLock, __ATOMIC_RELEASE);
+    ml_set_interrupts_enabled(irq_state);
+}
 
 void boot_reset_watchdog_stop(void) {
     __atomic_store_n(&wdt_stopped, 1u, __ATOMIC_RELEASE);
@@ -245,33 +265,54 @@ static void wdt_thread(void *arg, wait_result_t wr) {
     __atomic_store_n(&wdt_pinging, 1u, __ATOMIC_RELEASE);
     while (!__atomic_load_n(&wdt_stopped, __ATOMIC_ACQUIRE) &&
            (!deadline || (watchdog_ticks() - start) / f < deadline)) {
-        if (!__atomic_load_n(&wdt_sleep_off, __ATOMIC_ACQUIRE)) {
-            (void)smc2(BR_WDT_PING, 0, 0, NULL);
-            __atomic_fetch_add(&boot_reset_wdt_stats[3], 1, __ATOMIC_RELAXED);
+        boolean_t irq = FALSE;
+        if (wdt_smc_lock(&irq)) {
+            if (__atomic_load_n(&wdt_armed, __ATOMIC_ACQUIRE) &&
+                !__atomic_load_n(&wdt_stopped, __ATOMIC_ACQUIRE) &&
+                !__atomic_load_n(&wdt_sleep_off, __ATOMIC_ACQUIRE)) {
+                (void)smc2(BR_WDT_PING, 0, 0, NULL);
+                __atomic_fetch_add(&boot_reset_wdt_stats[3], 1, __ATOMIC_RELAXED);
+            }
+            wdt_smc_unlock(irq);
         }
         IOSleep(10000);
     }
     __atomic_store_n(&wdt_pinging, 0u, __ATOMIC_RELEASE);
-    if (__atomic_exchange_n(&wdt_armed, 0u, __ATOMIC_ACQ_REL) &&
-        !__atomic_load_n(&wdt_sleep_off, __ATOMIC_ACQUIRE)) {
-        (void)smc2(BR_WDT_CONTROL, BR_WDT_DISABLE, 0, NULL);
+    // Dead-man switch: ONLY disable Gunyah WDT on explicit boot_reset_watchdog_stop() (wdt_stopped != 0).
+    // When wdt_deadline expires, leave hardware WDT armed so Gunyah resets a hung boot.
+    if (__atomic_load_n(&wdt_stopped, __ATOMIC_ACQUIRE) != 0u) {
+        boolean_t irq = FALSE;
+        if (wdt_smc_lock(&irq)) {
+            if (__atomic_exchange_n(&wdt_armed, 0u, __ATOMIC_ACQ_REL) &&
+                !__atomic_load_n(&wdt_sleep_off, __ATOMIC_ACQUIRE)) {
+                (void)smc2(BR_WDT_CONTROL, BR_WDT_DISABLE, 0, NULL);
+            }
+            wdt_smc_unlock(irq);
+        }
     }
 }
 
 void boot_reset_watchdog_ping(void) {
-    if (!__atomic_load_n(&wdt_pinging, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&wdt_stopped, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&wdt_sleep_off, __ATOMIC_ACQUIRE)) {
-        return;
+    boolean_t irq = FALSE;
+    if (!wdt_smc_lock(&irq)) return;
+    if (__atomic_load_n(&wdt_pinging, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&wdt_armed, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&wdt_stopped, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&wdt_sleep_off, __ATOMIC_ACQUIRE)) {
+        (void)smc2(BR_WDT_PING, 0, 0, NULL);
+        __atomic_fetch_add(&boot_reset_wdt_stats[3], 1, __ATOMIC_RELAXED);
     }
-    (void)smc2(BR_WDT_PING, 0, 0, NULL);
-    __atomic_fetch_add(&boot_reset_wdt_stats[3], 1, __ATOMIC_RELAXED);
+    wdt_smc_unlock(irq);
 }
 
 int boot_reset_watchdog_sleep_suspend(void) {
+    boolean_t irq = FALSE;
+    if (!wdt_smc_lock(&irq)) return -1;
     if (!__atomic_load_n(&wdt_pinging, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&wdt_stopped, __ATOMIC_ACQUIRE) ||
-        !__atomic_load_n(&wdt_armed, __ATOMIC_ACQUIRE)) {
+        !__atomic_load_n(&wdt_armed, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&wdt_sleep_off, __ATOMIC_ACQUIRE)) {
+        wdt_smc_unlock(irq);
         return 0;
     }
     __atomic_store_n(&wdt_sleep_off, 1u, __ATOMIC_RELEASE);
@@ -279,16 +320,24 @@ int boot_reset_watchdog_sleep_suspend(void) {
     boot_reset_wdt_sleep[2] = rc;
     if (rc != 0) {
         __atomic_store_n(&wdt_sleep_off, 0u, __ATOMIC_RELEASE);
+        wdt_smc_unlock(irq);
         return rc;
     }
     __atomic_fetch_add(&boot_reset_wdt_sleep[0], 1, __ATOMIC_RELAXED);
+    wdt_smc_unlock(irq);
     return 0;
 }
 
 void boot_reset_watchdog_sleep_resume(void) {
-    if (!__atomic_exchange_n(&wdt_sleep_off, 0u, __ATOMIC_ACQ_REL)) return;
+    boolean_t irq = FALSE;
+    if (!wdt_smc_lock(&irq)) return;
+    if (!__atomic_exchange_n(&wdt_sleep_off, 0u, __ATOMIC_ACQ_REL)) {
+        wdt_smc_unlock(irq);
+        return;
+    }
     if (__atomic_load_n(&wdt_stopped, __ATOMIC_ACQUIRE) ||
         !__atomic_load_n(&wdt_armed, __ATOMIC_ACQUIRE)) {
+        wdt_smc_unlock(irq);
         return;
     }
     const int32_t rc = (int32_t)smc2(BR_WDT_CONTROL, BR_WDT_ENABLE, 0, NULL);
@@ -296,10 +345,12 @@ void boot_reset_watchdog_sleep_resume(void) {
     if (rc != 0) {
         __atomic_store_n(&wdt_armed, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&wdt_pinging, 0u, __ATOMIC_RELEASE);
+        wdt_smc_unlock(irq);
         return;
     }
     (void)smc2(BR_WDT_PING, 0, 0, NULL);
     __atomic_fetch_add(&boot_reset_wdt_sleep[1], 1, __ATOMIC_RELAXED);
+    wdt_smc_unlock(irq);
 }
 
 int boot_reset_watchdog(uint32_t deadline, char *text, unsigned cap) {
@@ -370,16 +421,20 @@ static unsigned gPanicRestartDepth;
 
 static int fuxi_halt_restart(unsigned int type) {
     switch (type) {
-    case kPEHaltCPU:
+    case kPEHaltCPU: {
         boot_reset_watchdog_stop();
+        boolean_t irq = FALSE;
+        const int locked = wdt_smc_lock(&irq);
         if (__atomic_exchange_n(&wdt_armed, 0u, __ATOMIC_ACQ_REL)) {
             __atomic_store_n(&wdt_pinging, 0u, __ATOMIC_RELEASE);
             if (!__atomic_load_n(&wdt_sleep_off, __ATOMIC_ACQUIRE)) {
                 (void)smc2(BR_WDT_CONTROL, BR_WDT_DISABLE, 0, NULL);
             }
         }
+        if (locked) wdt_smc_unlock(irq);
         (void)psci(PsciSystemOff, 0);
         return gPrevHaltRestart ? gPrevHaltRestart(type) : -1;
+    }
     case kPERestartCPU:
         if (!__atomic_load_n(&gBootloaderMarked, __ATOMIC_ACQUIRE)) {
             boot_reset_clear_reason_best_effort();

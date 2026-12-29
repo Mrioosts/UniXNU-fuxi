@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Native in-kernel IOHIDEventService subclass for Xiaomi 13 (fuxi) hardware buttons
 // (Power / Volume Up / Volume Down), matching Apple's AppleM68Buttons kernel path:
-// registers an independent Built-In Consumer Control (0x0c/0x01) IOHIDEventService and
-// dispatches hardware button edges directly via dispatchKeyboardEvent(), bypassing
+// registers an independent Built-In Consumer Control (0x0c/0x01) IOHIDEventService,
+// publishes DeviceUsagePairs / ButtonUsagePairs, implements copyEvent / copyMatchingEvent,
+// and dispatches hardware button edges directly via dispatchKeyboardEvent(), bypassing
 // virtual IOHIDDevice report descriptors and the touch digitizer's IOHIDEventDriver.
-#define _IOKIT_IOHIDEVENT_H
 #include <IOKit/hid/IOHIDEventService.h>
+#include <IOKit/hid/IOHIDEvent.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <kern/clock.h>
 
@@ -34,21 +39,56 @@ constexpr uint32_t kMaskPower = 1u << 1;
 constexpr uint32_t kMaskVolumeUp = 1u << 2;
 constexpr uint32_t kMaskVolumeDown = 1u << 3;
 
+constexpr IOHIDEventType kEventTypeKeyboard = 3u;
+constexpr unsigned kButtonSlotPower = 0u;
+constexpr unsigned kButtonSlotVolumeUp = 1u;
+constexpr unsigned kButtonSlotVolumeDown = 2u;
+constexpr unsigned kButtonSlotCount = 3u;
+
 // Stock AppleM68Buttons passes mach_absolute_time() and options = 0u to dispatchKeyboardEvent();
 // passing 0x80 sets kIOHIDEventPhaseCancelled bits in keyboard event data and drops Volume keys.
 constexpr IOOptionBits kHidKeyboardEventOptions = 0u;
 constexpr uint32_t kWakePulseHoldMs = 25u;
 constexpr uint64_t kWakeCooldownNs = 500000000ULL;
+
+OSDictionary *makeUsagePairDict(uint32_t page, uint32_t usage) {
+    OSDictionary *dict = OSDictionary::withCapacity(2);
+    if (!dict) return nullptr;
+    OSNumber *pageNum = OSNumber::withNumber(page, 32);
+    OSNumber *usageNum = OSNumber::withNumber(usage, 32);
+    bool ok = pageNum && usageNum &&
+              dict->setObject("DeviceUsagePage", pageNum) &&
+              dict->setObject("DeviceUsage", usageNum);
+    OSSafeReleaseNULL(pageNum);
+    OSSafeReleaseNULL(usageNum);
+    if (!ok) {
+        dict->release();
+        return nullptr;
+    }
+    return dict;
+}
+
+int usageToButtonSlot(uint32_t usage) {
+    if (usage == kUsagePower) return static_cast<int>(kButtonSlotPower);
+    if (usage == kUsageVolumeUp) return static_cast<int>(kButtonSlotVolumeUp);
+    if (usage == kUsageVolumeDown) return static_cast<int>(kButtonSlotVolumeDown);
+    return -1;
+}
 }  // namespace
 
 class FuxiHidButtons : public IOHIDEventService {
     OSDeclareDefaultStructors(FuxiHidButtons)
     IOWorkLoop *buttonLoop = nullptr;
     IOTimerEventSource *wakeReleaseTimer = nullptr;
+    IOLock *stateLock = nullptr;
     OSString *transportStr = nullptr;
     OSString *manufacturerStr = nullptr;
     OSString *productStr = nullptr;
+    IOHIDEvent *lastButtonEvents[kButtonSlotCount] = {};
+    int activeDispatchSlot = -1;
+    int lastAnySlot = -1;
     uint32_t lastMask = 0;
+    uint32_t publishedMask = 0;
     uint64_t lastWakePulseNs = 0;
     bool wakePulseDown = false;
     bool emittedPowerDown = false;
@@ -59,15 +99,26 @@ class FuxiHidButtons : public IOHIDEventService {
         return ns;
     }
 
+    void emitButtonEdge(AbsoluteTime ts, unsigned slot, uint32_t usage, UInt32 down) {
+        activeDispatchSlot = static_cast<int>(slot);
+        dispatchKeyboardEvent(ts, kUsagePageConsumer, usage, down, kHidKeyboardEventOptions);
+        activeDispatchSlot = -1;
+        fuxi_buttons_hid_events = fuxi_buttons_hid_events + 1;
+    }
+
     // Must be called exclusively on buttonLoop. Keeps physical Power and synthetic wake
     // pulse state strictly separated so edges always alternate 1-to-1 with zero stuck keys.
     void syncPowerEdge(AbsoluteTime ts) {
         const bool wantPowerDown = ((lastMask & kMaskPower) != 0u) || wakePulseDown;
         if (wantPowerDown != emittedPowerDown) {
             emittedPowerDown = wantPowerDown;
-            dispatchKeyboardEvent(ts, kUsagePageConsumer, kUsagePower,
-                                  wantPowerDown ? 1u : 0u, kHidKeyboardEventOptions);
-            fuxi_buttons_hid_events = fuxi_buttons_hid_events + 1;
+            if (stateLock) {
+                IOLockLock(stateLock);
+                if (wantPowerDown) publishedMask |= kMaskPower;
+                else publishedMask &= ~kMaskPower;
+                IOLockUnlock(stateLock);
+            }
+            emitButtonEdge(ts, kButtonSlotPower, kUsagePower, wantPowerDown ? 1u : 0u);
         }
     }
 
@@ -95,16 +146,21 @@ class FuxiHidButtons : public IOHIDEventService {
         static const struct {
             uint32_t bit;
             uint32_t usage;
+            unsigned slot;
         } kVolumeButtons[] = {
-            {kMaskVolumeUp, kUsageVolumeUp},
-            {kMaskVolumeDown, kUsageVolumeDown},
+            {kMaskVolumeUp, kUsageVolumeUp, kButtonSlotVolumeUp},
+            {kMaskVolumeDown, kUsageVolumeDown, kButtonSlotVolumeDown},
         };
         for (const auto &entry : kVolumeButtons) {
             if (changed & entry.bit) {
                 const UInt32 down = (next & entry.bit) ? 1u : 0u;
-                self->dispatchKeyboardEvent(ts, kUsagePageConsumer, entry.usage,
-                                            down, kHidKeyboardEventOptions);
-                fuxi_buttons_hid_events = fuxi_buttons_hid_events + 1;
+                if (self->stateLock) {
+                    IOLockLock(self->stateLock);
+                    if (down) self->publishedMask |= entry.bit;
+                    else self->publishedMask &= ~entry.bit;
+                    IOLockUnlock(self->stateLock);
+                }
+                self->emitButtonEdge(ts, entry.slot, entry.usage, down);
             }
         }
         return kIOReturnSuccess;
@@ -149,8 +205,9 @@ public:
 
     bool handleStart(IOService *provider) override {
         if (!IOHIDEventService::handleStart(provider)) return false;
+        stateLock = IOLockAlloc();
         buttonLoop = IOWorkLoop::workLoop();
-        if (!buttonLoop) return false;
+        if (!stateLock || !buttonLoop) return false;
         wakeReleaseTimer = IOTimerEventSource::timerEventSource(this, &FuxiHidButtons::wakeReleaseTimerFired);
         if (!wakeReleaseTimer || buttonLoop->addEventSource(wakeReleaseTimer) != kIOReturnSuccess) {
             OSSafeReleaseNULL(wakeReleaseTimer);
@@ -160,9 +217,109 @@ public:
         manufacturerStr = OSString::withCString("Xiaomi");
         productStr = OSString::withCString("Fuxi Hardware Buttons");
         if (!transportStr || !manufacturerStr || !productStr) return false;
-        // Built-In must be published before IOHIDEventService::start() checks HIDRM state.
+        // Publish stock V57AP AppleM68Buttons properties before IOHIDEventService::start() checks HIDRM state.
         setProperty("Built-In", kOSBooleanTrue);
+        setProperty("HIDDefaultBehavior", kOSBooleanTrue);
+        setProperty("PrimaryUsagePage", static_cast<unsigned long long>(kUsagePageConsumer), 32);
+        setProperty("PrimaryUsage", static_cast<unsigned long long>(kUsageConsumerControl), 32);
+        if (OSArray *devPairs = OSArray::withCapacity(1)) {
+            if (OSDictionary *pair = makeUsagePairDict(kUsagePageConsumer, kUsageConsumerControl)) {
+                devPairs->setObject(pair);
+                pair->release();
+            }
+            setProperty("DeviceUsagePairs", devPairs);
+            devPairs->release();
+        }
+        if (OSArray *btnPairs = OSArray::withCapacity(kButtonSlotCount)) {
+            static const uint32_t kUsages[kButtonSlotCount] = {
+                kUsagePower, kUsageVolumeUp, kUsageVolumeDown
+            };
+            for (uint32_t usage : kUsages) {
+                if (OSDictionary *pair = makeUsagePairDict(kUsagePageConsumer, usage)) {
+                    btnPairs->setObject(pair);
+                    pair->release();
+                }
+            }
+            setProperty("ButtonUsagePairs", btnPairs);
+            btnPairs->release();
+        }
         return true;
+    }
+
+    void dispatchEvent(IOHIDEvent *event, IOOptionBits options = 0) override {
+        if (event && stateLock && activeDispatchSlot >= 0 &&
+            activeDispatchSlot < static_cast<int>(kButtonSlotCount)) {
+            event->retain();
+            IOLockLock(stateLock);
+            IOHIDEvent *prev = lastButtonEvents[activeDispatchSlot];
+            lastButtonEvents[activeDispatchSlot] = event;
+            lastAnySlot = activeDispatchSlot;
+            IOLockUnlock(stateLock);
+            OSSafeReleaseNULL(prev);
+        }
+        IOHIDEventService::dispatchEvent(event, options);
+    }
+
+    IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching, IOOptionBits options) override {
+        if (type != kEventTypeKeyboard) {
+            return IOHIDEventService::copyEvent(type, matching, options);
+        }
+        if (IOHIDEvent *base = IOHIDEventService::copyEvent(type, matching, options)) {
+            return base;
+        }
+        if (!stateLock) return nullptr;
+        IOHIDEvent *result = nullptr;
+        IOLockLock(stateLock);
+        static const struct {
+            uint32_t bit;
+            unsigned slot;
+        } kPriority[kButtonSlotCount] = {
+            {kMaskPower, kButtonSlotPower},
+            {kMaskVolumeUp, kButtonSlotVolumeUp},
+            {kMaskVolumeDown, kButtonSlotVolumeDown},
+        };
+        for (const auto &entry : kPriority) {
+            if ((publishedMask & entry.bit) && lastButtonEvents[entry.slot]) {
+                result = lastButtonEvents[entry.slot];
+                result->retain();
+                break;
+            }
+        }
+        if (!result && lastAnySlot >= 0 && lastAnySlot < static_cast<int>(kButtonSlotCount) &&
+            lastButtonEvents[lastAnySlot]) {
+            result = lastButtonEvents[lastAnySlot];
+            result->retain();
+        }
+        IOLockUnlock(stateLock);
+        return result;
+    }
+
+    IOHIDEvent *copyMatchingEvent(OSDictionary *matching) override {
+        int requestedSlot = -1;
+        if (matching) {
+            if (OSNumber *evType = OSDynamicCast(OSNumber, matching->getObject("EventType"))) {
+                if (evType->unsigned32BitValue() != kEventTypeKeyboard) return nullptr;
+            }
+            if (OSNumber *page = OSDynamicCast(OSNumber, matching->getObject("UsagePage"))) {
+                if (page->unsigned32BitValue() != kUsagePageConsumer) return nullptr;
+            }
+            if (OSNumber *usage = OSDynamicCast(OSNumber, matching->getObject("Usage"))) {
+                requestedSlot = usageToButtonSlot(usage->unsigned32BitValue());
+                if (requestedSlot < 0) return nullptr;
+            }
+        }
+        if (requestedSlot >= 0) {
+            if (!stateLock) return nullptr;
+            IOHIDEvent *result = nullptr;
+            IOLockLock(stateLock);
+            if (lastButtonEvents[requestedSlot]) {
+                result = lastButtonEvents[requestedSlot];
+                result->retain();
+            }
+            IOLockUnlock(stateLock);
+            return result;
+        }
+        return copyEvent(kEventTypeKeyboard, nullptr, 0u);
     }
 
     void handleStop(IOService *provider) override {
@@ -190,6 +347,13 @@ public:
     UInt32 getPrimaryUsage() override { return kUsageConsumerControl; }
 
     void free() override {
+        for (unsigned i = 0; i < kButtonSlotCount; ++i) {
+            OSSafeReleaseNULL(lastButtonEvents[i]);
+        }
+        if (stateLock) {
+            IOLockFree(stateLock);
+            stateLock = nullptr;
+        }
         OSSafeReleaseNULL(wakeReleaseTimer);
         OSSafeReleaseNULL(productStr);
         OSSafeReleaseNULL(manufacturerStr);

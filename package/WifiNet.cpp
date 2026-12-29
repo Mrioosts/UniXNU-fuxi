@@ -2429,11 +2429,10 @@ extern "C" void sheng_wifi_sleep_radio(int sleeping) {
     wifiDisplayPowerApply(false);
     // Quiesce awdl0 cleanly once (preserving power_before_sleep; never call radio_power(0)).
     if (sheng_wifi_awdl_sleep_quiesce) sheng_wifi_awdl_sleep_quiesce();
-    // Release the WCN7850 PCIe NoC (SN7) 2 GB/s BCM vote while sleeping.
-    if (fuxi_wifi_sn7_sleep) fuxi_wifi_sn7_sleep(1);
+    // Keep WCN7850 PCIe NoC (SN7) voted while wifiThread and PCIe0 link remain live in MHI M0
+    // (dropping active SN7 before MHI M3 suspend exists risks PCIe0 bus hangs/DMA faults).
     return;
   }
-  if (fuxi_wifi_sn7_sleep) fuxi_wifi_sn7_sleep(0);
   __atomic_store_n(&gWifiSystemSleeping, 0u, __ATOMIC_RELEASE);
   thread_wakeup(event_t(&gWifiSystemSleeping));
   // On Dark Wake the display remains OFF; reflect real panel state rather than forcing awake.

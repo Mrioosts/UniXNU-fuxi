@@ -1,4 +1,20 @@
+diff --git a/include/NativeIOA2Audio.h b/include/NativeIOA2Audio.h
+index e6f0aae..e96f441 100644
+--- a/include/NativeIOA2Audio.h
++++ b/include/NativeIOA2Audio.h
+@@ -172,6 +172,10 @@ void native_ioa2_audio_withdraw(void);
+ // Advances fallback zero-timestamps and drains the optional Actuator ring.
+ void native_ioa2_audio_tick(void);
+ 
++// Notifies NativeIOA2Audio whether a cellular/VCPM voice call is active so
++// kIOMessageCanSystemSleep vetoes idle sleep while voice audio is active.
++void native_ioa2_audio_set_voice_active(bool active);
++
+ // Feeds hardware output DMA progress (in 48 kHz frames) for phase-locked ZTS updates.
+ void native_ioa2_on_output_dma(uint32_t route, uint64_t dma_frames, uint64_t now_host);
+ 
 diff --git a/include/OriginalIOAudio2ABI.h b/include/OriginalIOAudio2ABI.h
+index dc7580f..21e162b 100644
 --- a/include/OriginalIOAudio2ABI.h
 +++ b/include/OriginalIOAudio2ABI.h
 @@ -34,8 +34,8 @@ class IOAudio2Device : public IOService {
@@ -13,9 +29,39 @@ diff --git a/include/OriginalIOAudio2ABI.h b/include/OriginalIOAudio2ABI.h
      unsigned char originalFields[0x60];
  
 diff --git a/src/NativeIOA2Audio.cpp b/src/NativeIOA2Audio.cpp
+index cbe73ce..5ee2598 100644
 --- a/src/NativeIOA2Audio.cpp
 +++ b/src/NativeIOA2Audio.cpp
-@@ -604,12 +604,16 @@ public:
+@@ -14,7 +14,10 @@
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOLocks.h>
++#include <IOKit/IOMessage.h>
++#include <IOKit/IONotifier.h>
+ #include <IOKit/IOPlatformExpert.h>
++#include <IOKit/pwr_mgt/RootDomain.h>
+ #include <kern/clock.h>
+ #include <kern/thread_call.h>
+ #include <libkern/OSKextLib.h>
+@@ -317,7 +320,7 @@ OSArray *makeMicControlsArray(uint32_t currentSelector) {
+ 
+ } // namespace
+ 
+-static void armTickCall();
++static void armTickCall(bool restartAudio = false);
+ 
+ class NativeIOA2Device : public IOAudio2Device {
+     OSDeclareDefaultStructors(NativeIOA2Device)
+@@ -511,7 +514,7 @@ class NativeIOA2Device : public IOAudio2Device {
+             }
+         }
+         incServiceCounter(1u);
+-        armTickCall();
++        armTickCall(kind != EndpointKind::Actuator);
+         notifyEndpointActive(true);
+         return kIOReturnSuccess;
+     }
+@@ -604,12 +607,16 @@ public:
      }
  
      IOReturn startIOEngineWithFlags(uint32_t flags, uint64_t *outStatus) override {
@@ -34,3 +80,146 @@ diff --git a/src/NativeIOA2Audio.cpp b/src/NativeIOA2Audio.cpp
          return native_ioa2_super_stopIOEngineWithFlags(this, flags, outStatus);
      }
  
+@@ -751,6 +758,17 @@ public:
+         IOSimpleLockUnlockEnableInterrupt(clockLock, state);
+     }
+ 
++    bool needsFallbackTick(uint64_t nowHost) const {
++        if (!__atomic_load_n(&running, __ATOMIC_ACQUIRE)) return false;
++        if (!clockLock) return true;
++        const uint64_t dmaIdleTicks = native_ioa2_frames_to_ticks(NATIVE_IOA2_RATE / 4u, &gTimebase);
++        const IOInterruptState state = IOSimpleLockLockDisableInterrupt(clockLock);
++        const bool fresh = clockState.dma_active && nowHost >= clockState.last_dma_host &&
++                           (nowHost - clockState.last_dma_host) < dmaIdleTicks;
++        IOSimpleLockUnlockEnableInterrupt(clockLock, state);
++        return !fresh;
++    }
++
+     void tickZeroTimeStamp() {
+         if (!clockLock) return;
+         const IOInterruptState state = IOSimpleLockLockDisableInterrupt(clockLock);
+@@ -804,6 +822,8 @@ volatile uint32_t gWithdrawn = 0;
+ NativeIOA2Device *gEndpoints[4] = {};
+ IOBufferMemoryDescriptor *gRingMems[4] = {};
+ AHSFirmwareReadyNotifier *gAhsNotifier = nullptr;
++IONotifier *gSleepNotifier = nullptr;
++volatile uint32_t gVoiceCallActive = 0;
+ thread_call_t gTickCall = nullptr;
+ volatile uint32_t gTickArmed = 0;
+ 
+@@ -832,6 +852,30 @@ inline bool audioEndpointsActive() {
+     return __atomic_load_n(&gAudioPublished, __ATOMIC_ACQUIRE) != 0u;
+ }
+ 
++IOReturn ioa2SleepInterest(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
++    if (message == kIOMessageCanSystemSleep && audioEndpointsActive()) {
++        NativeIOA2SharedState *st = currentState();
++        const bool active =
++            __atomic_load_n(&st->speaker_running, __ATOMIC_ACQUIRE) != 0u ||
++            __atomic_load_n(&st->receiver_running, __ATOMIC_ACQUIRE) != 0u ||
++            __atomic_load_n(&st->mic_running, __ATOMIC_ACQUIRE) != 0u ||
++            __atomic_load_n(&gVoiceCallActive, __ATOMIC_ACQUIRE) != 0u;
++        if (active) {
++            return kIOReturnBusy;
++        }
++    }
++    return kIOReturnSuccess;
++}
++
++bool anyAudioNeedsFallbackTick(uint64_t nowHost) {
++    for (unsigned i = 0; i < 3u; ++i) {
++        if (NativeIOA2Device *ep = __atomic_load_n(&gEndpoints[i], __ATOMIC_ACQUIRE)) {
++            if (ep->needsFallbackTick(nowHost)) return true;
++        }
++    }
++    return false;
++}
++
+ void ioa2TickCallback(thread_call_param_t, thread_call_param_t) {
+     if (!anyEndpointActive()) {
+         __atomic_store_n(&gTickArmed, 0u, __ATOMIC_RELEASE);
+@@ -841,15 +885,20 @@ void ioa2TickCallback(thread_call_param_t, thread_call_param_t) {
+     NativeIOA2SharedState *st = currentState();
+     const bool actRunning =
+         __atomic_load_n(&st->actuator_running, __ATOMIC_ACQUIRE) != 0;
+-    const bool anyRunning =
+-        actRunning ||
+-        __atomic_load_n(&st->speaker_running, __ATOMIC_ACQUIRE) ||
+-        __atomic_load_n(&st->receiver_running, __ATOMIC_ACQUIRE) ||
+-        __atomic_load_n(&st->mic_running, __ATOMIC_ACQUIRE);
++    const bool audioRunning =
++        __atomic_load_n(&st->speaker_running, __ATOMIC_ACQUIRE) != 0 ||
++        __atomic_load_n(&st->receiver_running, __ATOMIC_ACQUIRE) != 0 ||
++        __atomic_load_n(&st->mic_running, __ATOMIC_ACQUIRE) != 0;
+     thread_call_t call = __atomic_load_n(&gTickCall, __ATOMIC_ACQUIRE);
+-    if (anyRunning && call) {
++    if ((actRunning || audioRunning) && call) {
++        uint32_t delayMs = 2u;
++        if (!actRunning) {
++            // When hardware DMA is actively updating ZTS, back off to a 250 ms DMA-stall
++            // watchdog instead of waking a CPU core at 200 Hz during normal playback/capture.
++            delayMs = anyAudioNeedsFallbackTick(mach_absolute_time()) ? 20u : 250u;
++        }
+         uint64_t next = 0;
+-        clock_interval_to_deadline(actRunning ? 2u : 5u, NSEC_PER_MSEC, &next);
++        clock_interval_to_deadline(delayMs, NSEC_PER_MSEC, &next);
+         thread_call_enter_delayed(call, next);
+     } else {
+         __atomic_store_n(&gTickArmed, 0u, __ATOMIC_RELEASE);
+@@ -1107,15 +1156,24 @@ int publishActuatorResolved(const NativeIOA2Config &resolved) {
+ 
+ } // namespace
+ 
+-static void armTickCall() {
++static void armTickCall(bool restartAudio) {
+     thread_call_t call = __atomic_load_n(&gTickCall, __ATOMIC_ACQUIRE);
+     if (!call) return;
+     NativeIOA2SharedState *st = currentState();
+     const bool actRunning =
+         __atomic_load_n(&st->actuator_running, __ATOMIC_ACQUIRE) != 0;
+-    if (!__atomic_exchange_n(&gTickArmed, 1u, __ATOMIC_ACQ_REL) || actRunning) {
++    const bool audioRunning =
++        __atomic_load_n(&st->speaker_running, __ATOMIC_ACQUIRE) != 0 ||
++        __atomic_load_n(&st->receiver_running, __ATOMIC_ACQUIRE) != 0 ||
++        __atomic_load_n(&st->mic_running, __ATOMIC_ACQUIRE) != 0;
++    if (!actRunning && !audioRunning) return;
++    if (!__atomic_exchange_n(&gTickArmed, 1u, __ATOMIC_ACQ_REL) || actRunning || restartAudio) {
++        uint32_t delayMs = 2u;
++        if (!actRunning) {
++            delayMs = anyAudioNeedsFallbackTick(mach_absolute_time()) ? 20u : 250u;
++        }
+         uint64_t next = 0;
+-        clock_interval_to_deadline(actRunning ? 2u : 5u, NSEC_PER_MSEC, &next);
++        clock_interval_to_deadline(delayMs, NSEC_PER_MSEC, &next);
+         thread_call_enter_delayed(call, next);
+     }
+ }
+@@ -1251,6 +1309,10 @@ extern "C" int native_ioa2_audio_publish_into(const struct NativeIOA2Config *cfg
+     }
+ 
+     native_ioa2_publish_commit_audio(&gPublishState, plan.create_audio_mask, actuatorCreated, ahsCreated);
++    if (!__atomic_load_n(&gSleepNotifier, __ATOMIC_ACQUIRE) && IOService::getPMRootDomain()) {
++        IONotifier *notifier = registerSleepWakeInterest(ioa2SleepInterest, nullptr, nullptr);
++        __atomic_store_n(&gSleepNotifier, notifier, __ATOMIC_RELEASE);
++    }
+     __atomic_store_n(&gWithdrawn, 0u, __ATOMIC_RELEASE);
+     __atomic_store_n(&gAudioPublished, 1u, __ATOMIC_RELEASE);
+     __atomic_store_n(&targetState->published, 1u, __ATOMIC_RELEASE);
+@@ -1280,10 +1342,17 @@ extern "C" int native_ioa2_audio_publish(const struct NativeIOA2Config *cfg) {
+     return native_ioa2_audio_publish_into(cfg, nullptr);
+ }
+ 
++extern "C" void native_ioa2_audio_set_voice_active(bool active) {
++    __atomic_store_n(&gVoiceCallActive, active ? 1u : 0u, __ATOMIC_RELEASE);
++}
++
+ extern "C" void native_ioa2_audio_withdraw(void) {
+     __atomic_store_n(&gWithdrawn, 1u, __ATOMIC_RELEASE);
+     __atomic_store_n(&gAudioPublished, 0u, __ATOMIC_RELEASE);
+     __atomic_store_n(&gActuatorPublished, 0u, __ATOMIC_RELEASE);
++    __atomic_store_n(&gVoiceCallActive, 0u, __ATOMIC_RELEASE);
++    IONotifier *notifier = __atomic_exchange_n(&gSleepNotifier, static_cast<IONotifier *>(nullptr), __ATOMIC_ACQ_REL);
++    if (notifier) notifier->remove();
+     NativeIOA2SharedState *st = currentState();
+     __atomic_store_n(&st->published, 0u, __ATOMIC_RELEASE);
+     __atomic_store_n(&st->speaker_running, 0u, __ATOMIC_RELEASE);

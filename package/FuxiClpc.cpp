@@ -9,13 +9,13 @@
 //      max_runnable_latency NULL (avoiding cross-cluster E->P latency pollution).
 //   2. Drives XNU Selective Forced Idle (sched_perfcontrol_sfi_*) under thermal pressure,
 //      Low Power Mode, and Game Mode.
-//   3. Publishes AppleCLPC (#clpc-version=3, LowPowerMode, ContextualPowerMode, setProperties for
+//   3. Publishes AppleCLPC (#clpc-version=2, LowPowerMode, ContextualPowerMode, setProperties for
 //      package_target_1s/package_target_100ms) + AppleCLPCUserClient matching the V57AP
 //      AppleT8150CLPC 10-selector ABI and privilege table [2, 1, 3, 0, 3, 4, 6, 3, 3, 7]:
 //      - sel 1: unrestricted ABI version (3)
 //      - sel 2 & sel 8: power/thermal budgets in mW (capping CPU/GPU ceilings, released on close)
 //      - sel 4: system modes 1..11 forwarding scalarInput[2..5] (Mode 2 = refcounted Game Mode,
-//               Mode 3 = Sustained dev/auto, Mode 7 allowlist, Mode 10/11 direct scIn[2])
+//               Mode 3 = Sustained dev/auto, Mode 7 {1,2,4,8,16} DPS cap, Mode 10/11 direct scIn[2])
 //      - sel 5: 32-byte config fingerprint
 //      - sel 9: global ContextualPowerMode
 //
@@ -111,7 +111,8 @@ IOService *gClpcService = nullptr;
 IOLock *gUserLock = nullptr;
 IOLock *gPowerApplyLock = nullptr;
 FuxiClpcUserState gUserState;
-volatile uint32_t gGameModeActive = 0;
+volatile uint32_t gGameModeActive = 0;    // CPU game mode (cleared when scIn[2] & 1)
+volatile uint32_t gGameModeRequested = 0; // AGXAccelerator / requested game mode (val & 1)
 volatile uint32_t gDpsActive = 0;
 volatile uint32_t gSustainedActive = 0;
 volatile uint32_t gContextualLpmActive = 0;
@@ -213,6 +214,7 @@ void clpcWorkIntervalNotify(perfcontrol_state_t, perfcontrol_work_interval_t wi)
 
 void syncUserStateAtomicsLocked() {
     __atomic_store_n(&gGameModeActive, gUserState.game_mode_count > 0u ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGameModeRequested, gUserState.game_mode_requested ? 1u : 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gDpsActive, gUserState.modes[FUXI_CLPC_MODE_7] ? 1u : 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gSustainedActive, gUserState.modes[FUXI_CLPC_MODE_SUSTAINED] ? 1u : 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gContextualLpmActive, gUserState.contextual_global ? 1u : 0u, __ATOMIC_RELEASE);
@@ -241,7 +243,7 @@ class AppleCLPC : public IOService {
 public:
     bool publish() {
         setProperty("IOUserClientClass", "AppleCLPCUserClient");
-        setProperty("#clpc-version", static_cast<unsigned long long>(FUXI_CLPC_ABI_VERSION), 32);
+        setProperty("#clpc-version", static_cast<unsigned long long>(FUXI_CLPC_PROP_VERSION), 32);
         setProperty("LowPowerMode", kOSBooleanFalse);
         setProperty("ContextualPowerMode", kOSBooleanFalse);
         registerService();
@@ -299,8 +301,8 @@ public:
                 val100ms = num->unsigned64BitValue();
                 num100ms = num;
             } else {
-                rc = kIOReturnUnsupported;
-                break;
+                // Match V57AP AppleCLPC::setProperties (0x097e156c): skip unknown keys and return success.
+                continue;
             }
         }
         iter->release();
@@ -377,12 +379,13 @@ class AppleCLPCUserClient : public IOUserClient {
         AppleCLPCUserClient *client = static_cast<AppleCLPCUserClient *>(target);
         const int isSel8 = static_cast<int>(reinterpret_cast<uintptr_t>(ref));
         if (!gUserLock || !client || !args) return kIOReturnNotReady;
+        const bool willApply = (isSel8 != 0) || (args->scalarInput[2] == FUXI_CLPC_BUDGET_SEL2_APPLY);
         IOLockLock(gUserLock);
         // Never fall back to global standalone_* slots for UserClient claims: allocate a tracked
-        // per-client slot lazily and return kIOReturnNoResources if all slots are occupied so
-        // clientClose()/stop() always releases every budget claim with zero leaks.
+        // per-client slot lazily only when a claim will actually be stored so clientClose()/stop()
+        // always releases every budget claim with zero leaks and ignored sel 2 calls consume no slots.
         bool allocatedSlot = false;
-        if (client->clientSlot < 0) {
+        if (willApply && client->clientSlot < 0) {
             client->clientSlot = fuxi_clpc_user_client_alloc(&gUserState);
             if (client->clientSlot < 0) {
                 IOLockUnlock(gUserLock);
@@ -394,7 +397,9 @@ class AppleCLPCUserClient : public IOUserClient {
             &gUserState, client->clientSlot, isSel8,
             args->scalarInput[0], args->scalarInput[1], args->scalarInput[2]);
         if (rc == 0) {
-            syncUserStateAtomicsLocked();
+            if (willApply) {
+                syncUserStateAtomicsLocked();
+            }
             __atomic_fetch_add(&native_clpc_stats[5], 1, __ATOMIC_RELAXED);
         } else if (allocatedSlot) {
             (void)fuxi_clpc_user_client_release(&gUserState, client->clientSlot);
@@ -403,8 +408,10 @@ class AppleCLPCUserClient : public IOUserClient {
         IOLockUnlock(gUserLock);
         if (rc == -2) return kIOReturnUnsupported;
         if (rc != 0) return kIOReturnBadArgument;
-        if (&fuxi_cpufreq_wake) fuxi_cpufreq_wake();
-        if (&fuxi_gpu_dcvs_wake) fuxi_gpu_dcvs_wake();
+        if (willApply) {
+            if (&fuxi_cpufreq_wake) fuxi_cpufreq_wake();
+            if (&fuxi_gpu_dcvs_wake) fuxi_gpu_dcvs_wake();
+        }
         return kIOReturnSuccess;
     }
 
@@ -431,10 +438,10 @@ class AppleCLPCUserClient : public IOUserClient {
             const uint8_t wantVal = static_cast<uint8_t>((reqFlags >> 1) & 1ull);
             if (!wantVal) {
                 // Client has never claimed a slot; clearing Mode 2 is a no-op that returns live state.
-                outVal = static_cast<uint64_t>(gUserState.modes[FUXI_CLPC_MODE_GAME_MODE]);
+                outVal = static_cast<uint64_t>(gUserState.game_mode_requested & 1u);
                 __atomic_fetch_add(&native_clpc_stats[5], 1, __ATOMIC_RELAXED);
                 IOLockUnlock(gUserLock);
-                args->scalarOutput[0] = outVal;
+                args->scalarOutput[0] = outVal & 1ull;
                 return kIOReturnSuccess;
             }
             client->clientSlot = fuxi_clpc_user_client_alloc(&gUserState);
@@ -458,10 +465,11 @@ class AppleCLPCUserClient : public IOUserClient {
                         updateLpmProp = true;
                         lpmVal = (gUserState.modes[FUXI_CLPC_MODE_LOW_POWER] != 0u);
                     }
-                } else if (mode == FUXI_CLPC_MODE_GAME_MODE || mode == FUXI_CLPC_MODE_SUSTAINED) {
+                } else if (mode == FUXI_CLPC_MODE_GAME_MODE || mode == FUXI_CLPC_MODE_SUSTAINED ||
+                           mode == FUXI_CLPC_MODE_7) {
                     notifyCpu = true;
                     notifyGpu = true;
-                } else if (mode == FUXI_CLPC_MODE_7 || mode == FUXI_CLPC_MODE_ASSISTANT ||
+                } else if (mode == FUXI_CLPC_MODE_ASSISTANT ||
                            mode == FUXI_CLPC_MODE_LPM_SUBTIER) {
                     notifyCpu = true;
                 }
@@ -470,7 +478,7 @@ class AppleCLPCUserClient : public IOUserClient {
         IOLockUnlock(gUserLock);
         if (rc == -2) return kIOReturnUnsupported;
         if (rc != 0) return kIOReturnBadArgument;
-        args->scalarOutput[0] = outVal;
+        args->scalarOutput[0] = outVal & 1ull;
         if (updateLpmProp) {
             if (IOService *svc = __atomic_load_n(&gClpcService, __ATOMIC_ACQUIRE)) {
                 svc->setProperty("LowPowerMode", lpmVal ? kOSBooleanTrue : kOSBooleanFalse);
@@ -640,9 +648,10 @@ extern "C" void fuxi_clpc_apply_sfi(uint32_t thermal_level, int low_power_mode, 
         (void)sched_perfcontrol_sfi_set_utility_offtime(0ull);
         (void)sched_perfcontrol_sfi_set_window(0ull);
     } else {
-        (void)sched_perfcontrol_sfi_set_window(want.window_us);
+        // Match V57AP 0x09801bd8: program class offtimes BEFORE enabling/updating the SFI window.
         (void)sched_perfcontrol_sfi_set_bg_offtime(want.bg_offtime_us);
         (void)sched_perfcontrol_sfi_set_utility_offtime(want.utility_offtime_us);
+        (void)sched_perfcontrol_sfi_set_window(want.window_us);
     }
     gAppliedSfi = want;
     IOLockUnlock(gSfiLock);
@@ -671,7 +680,9 @@ extern "C" uint32_t fuxi_clpc_game_mode_active(void) {
 extern "C" void fuxi_clpc_gpu_hint(FuxiClpcGpuHint *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
-    out->game_mode = __atomic_load_n(&gGameModeActive, __ATOMIC_ACQUIRE) ? 1u : 0u;
+    // Match V57AP 0x097f49a4: AGXAccelerator receives Mode 2 requested state (val & 1)
+    // even when scIn[2] & 1 clears CPU game mode.
+    out->game_mode = __atomic_load_n(&gGameModeRequested, __ATOMIC_ACQUIRE) ? 1u : 0u;
     out->sustained_mode = __atomic_load_n(&gSustainedActive, __ATOMIC_ACQUIRE) ? 1u : 0u;
     out->contextual_lpm = __atomic_load_n(&gContextualLpmActive, __ATOMIC_ACQUIRE) ? 1u : 0u;
     out->dps_active = __atomic_load_n(&gDpsActive, __ATOMIC_ACQUIRE) ? 1u : 0u;
@@ -783,6 +794,7 @@ extern "C" void fuxi_clpc_probe(void) {
     __atomic_store_n(&gClpcService, svc, __ATOMIC_RELEASE);
     svc->release();
     native_clpc_stats[0] = 2;
-    IOLog("[fuxi-clpc] registered XNU perfcontrol v8 + AppleCLPCv3 (sfi=%u bg_cap=%u wi=%u)\n",
+    IOLog("[fuxi-clpc] registered XNU perfcontrol v8 + AppleCLPC (#clpc-version=%u, abi=%u, sfi=%u bg_cap=%u wi=%u)\n",
+          FUXI_CLPC_PROP_VERSION, FUXI_CLPC_ABI_VERSION,
           gSfiEnabled ? 1u : 0u, gBgCapEnabled ? 1u : 0u, gWiEnabled ? 1u : 0u);
 }

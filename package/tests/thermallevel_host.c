@@ -310,10 +310,12 @@ static void test_charger_lim_decoupled(void) {
 static void test_xo_progressive_and_overtemp_debounce(void) {
   struct thermal_level_state s;
   struct thermal_level_ext_state ext;
-  FuxiXoThermalState xo = {0u, 0u};
+  FuxiXoThermalState xo;
+  fuxi_thermal_xo_init(&xo);
   int32_t groups[THERMAL_GROUPS];
   uint32_t samples = 0;
   uint32_t ot_streak = 0u;
+  uint32_t xo_seq = 0u;
   thermal_level_init(&s);
   thermal_level_ext_init(&ext);
   groups_set(groups, 45000, 48000, 50000, 44000);
@@ -327,33 +329,44 @@ static void test_xo_progressive_and_overtemp_debounce(void) {
   for (unsigned i = 0; i < 4u; ++i) {
     in.now_ns += 500000000ull;
     const unsigned base = thermal_level_step_multi(&s, &ext, groups, 1, ++samples, &in);
-    const unsigned xo_lvl = fuxi_thermal_xo_level_step(&xo, ramp_mc[i]);
+    const unsigned xo_lvl = fuxi_thermal_xo_level_step_seq(&xo, ramp_mc[i], 1, ++xo_seq);
     const unsigned level = xo_lvl > base ? xo_lvl : base;
     assert(level == expect_lvl[i]);
     /* Only level 3+ raises IOPM warning; Moderate/Heavy remain quiet (0). */
     assert(thermal_level_iopm_warning(level) == (level >= THERMAL_LEVEL_TRAPPING ? 100u : 0u));
-    assert(fuxi_thermal_overtemp_debounce(&ot_streak, level, FUXI_THERM_XO_CRIT_DEBOUNCE) == 0);
+    assert(fuxi_thermal_overtemp_debounce_gated(&ot_streak, level, FUXI_THERM_XO_CRIT_DEBOUNCE, 1) == 0);
   }
 
-  /* Transient >= 80 C spikes (1 or 2 samples) stay at Trapping (3) and NEVER trigger kIOPMOverTemp. */
-  assert(fuxi_thermal_xo_level_step(&xo, 80000) == THERMAL_LEVEL_TRAPPING);
-  assert(fuxi_thermal_xo_level_step(&xo, 81000) == THERMAL_LEVEL_TRAPPING);
-  assert(fuxi_thermal_xo_level_step(&xo, 79000) == THERMAL_LEVEL_TRAPPING);
-  assert(xo.crit_streak == 0u);
+  /* Repeated 100 ms / 500 ms polls against ONE stale >= 80 C sample (same xo_seq) stay at Trapping (3). */
+  ++xo_seq;
+  for (unsigned i = 0; i < 20u; ++i) {
+    assert(fuxi_thermal_xo_level_step_seq(&xo, 80000, 1, xo_seq) == THERMAL_LEVEL_TRAPPING);
+    assert(xo.crit_streak == 1u);
+  }
+  /* Second distinct >= 80 C sample still stays at Trapping (3); dip resets crit_streak. */
+  assert(fuxi_thermal_xo_level_step_seq(&xo, 81000, 1, ++xo_seq) == THERMAL_LEVEL_TRAPPING && xo.crit_streak == 2u);
+  assert(fuxi_thermal_xo_level_step_seq(&xo, 79000, 1, ++xo_seq) == THERMAL_LEVEL_TRAPPING && xo.crit_streak == 0u);
 
-  /* Sustained 3 consecutive samples >= 80 C enter Sleeping (4), and kIOPMOverTemp still requires 3 consecutive level 4 ticks. */
-  assert(fuxi_thermal_xo_level_step(&xo, 80000) == THERMAL_LEVEL_TRAPPING);
-  assert(fuxi_thermal_xo_level_step(&xo, 80000) == THERMAL_LEVEL_TRAPPING);
-  assert(fuxi_thermal_xo_level_step(&xo, 80000) == THERMAL_LEVEL_SLEEPING);
+  /* Sustained 3 consecutive fresh samples >= 80 C enter Sleeping (4); cached ticks (fresh_eval=0) NEVER advance ot_streak. */
+  assert(fuxi_thermal_xo_level_step_seq(&xo, 80000, 1, ++xo_seq) == THERMAL_LEVEL_TRAPPING);
+  assert(fuxi_thermal_xo_level_step_seq(&xo, 80000, 1, ++xo_seq) == THERMAL_LEVEL_TRAPPING);
+  assert(fuxi_thermal_xo_level_step_seq(&xo, 80000, 1, ++xo_seq) == THERMAL_LEVEL_SLEEPING);
   assert(thermal_level_iopm_warning(THERMAL_LEVEL_SLEEPING) == 110u);
-  assert(fuxi_thermal_overtemp_debounce(&ot_streak, THERMAL_LEVEL_SLEEPING, FUXI_THERM_XO_CRIT_DEBOUNCE) == 0);
-  assert(fuxi_thermal_overtemp_debounce(&ot_streak, THERMAL_LEVEL_SLEEPING, FUXI_THERM_XO_CRIT_DEBOUNCE) == 0);
-  assert(fuxi_thermal_overtemp_debounce(&ot_streak, THERMAL_LEVEL_SLEEPING, FUXI_THERM_XO_CRIT_DEBOUNCE) == 1);
+  assert(fuxi_thermal_overtemp_debounce_gated(&ot_streak, THERMAL_LEVEL_SLEEPING, FUXI_THERM_XO_CRIT_DEBOUNCE, 1) == 0 && ot_streak == 1u);
+  for (unsigned i = 0; i < 5u; ++i) {
+    assert(fuxi_thermal_overtemp_debounce_gated(&ot_streak, THERMAL_LEVEL_SLEEPING, FUXI_THERM_XO_CRIT_DEBOUNCE, 0) == 0 && ot_streak == 1u);
+  }
+  assert(fuxi_thermal_overtemp_debounce_gated(&ot_streak, THERMAL_LEVEL_SLEEPING, FUXI_THERM_XO_CRIT_DEBOUNCE, 1) == 0 && ot_streak == 2u);
+  assert(fuxi_thermal_overtemp_debounce_gated(&ot_streak, THERMAL_LEVEL_SLEEPING, FUXI_THERM_XO_CRIT_DEBOUNCE, 1) == 1 && ot_streak == 3u);
+
+  /* Transient THERMAL_NONE holds Sleeping (4) instead of failing open 4 -> 0. */
+  assert(fuxi_thermal_xo_level_step_seq(&xo, THERMAL_NONE, 1, xo_seq) == THERMAL_LEVEL_SLEEPING);
+  assert(fuxi_thermal_xo_level_step_seq(&xo, THERMAL_NONE, 1, xo_seq) == THERMAL_LEVEL_SLEEPING);
 
   /* Cooling below 70 C drops smoothly to Moderate (1), resetting overtemp streak; below 66 C returns to Nominal (0). */
-  assert(fuxi_thermal_xo_level_step(&xo, 69500) == THERMAL_LEVEL_MODERATE);
-  assert(fuxi_thermal_overtemp_debounce(&ot_streak, THERMAL_LEVEL_MODERATE, FUXI_THERM_XO_CRIT_DEBOUNCE) == 0 && ot_streak == 0u);
-  assert(fuxi_thermal_xo_level_step(&xo, 65500) == THERMAL_LEVEL_NOMINAL);
+  assert(fuxi_thermal_xo_level_step_seq(&xo, 69500, 1, ++xo_seq) == THERMAL_LEVEL_MODERATE);
+  assert(fuxi_thermal_overtemp_debounce_gated(&ot_streak, THERMAL_LEVEL_MODERATE, FUXI_THERM_XO_CRIT_DEBOUNCE, 1) == 0 && ot_streak == 0u);
+  assert(fuxi_thermal_xo_level_step_seq(&xo, 65500, 1, ++xo_seq) == THERMAL_LEVEL_NOMINAL);
 }
 
 int main(void) {

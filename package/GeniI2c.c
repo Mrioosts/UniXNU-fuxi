@@ -65,7 +65,7 @@ void geni_i2c_recover(GeniI2c *g, void (*delay_us)(unsigned))
         if (!GENI_RX_FIFO_WORDS(rd(g, GENI_RX_FIFO_STATUS))) break;
         (void)rd(g, GENI_RX_FIFO);
     }
-    if (was_hold && !(rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE)) {
+    if (was_hold == 1u && !(rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE)) {
         wr(g, GENI_M_CMD0, (GENI_OP_STOP_ON_BUS << 27));
         for (unsigned i = 0; i < 1000u; ++i) {
             const uint32_t st = rd(g, GENI_M_IRQ_STATUS);
@@ -89,9 +89,24 @@ void geni_i2c_recover(GeniI2c *g, void (*delay_us)(unsigned))
     g->rx_buffer = 0;
 }
 
+/* Settle any asynchronous STOP_ON_BUS or lingering active command in non-IRQ start context. */
+static void settle_bus_before_start(GeniI2c *g)
+{
+    if (g->hold == 2u) {
+        for (unsigned i = 0; i < 200u && (rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE); ++i) {
+            const uint32_t st = rd(g, GENI_M_IRQ_STATUS);
+            if (st) wr(g, GENI_M_IRQ_CLEAR, st);
+            if (st & (GENI_M_CMD_DONE | GENI_M_ERRORS | GENI_M_CMD_CANCEL | GENI_M_CMD_ABORT)) break;
+        }
+        g->hold = 0;
+    }
+    if (rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE) geni_i2c_recover(g, 0);
+}
+
 /* Starts one write command of length bytes (at most 8); the data goes in when the engine asks for it (TX watermark). */
 static void write_command(GeniI2c *g, const uint8_t *bytes, uint32_t length, int hold)
 {
+    settle_bus_before_start(g);
     wr(g, GENI_M_IRQ_CLEAR, 0xffffffffu);
     g->tx[0] = g->tx[1] = 0;
     for (uint32_t i = 0; i < length; ++i) g->tx[i / 4] |= (uint32_t)bytes[i] << (8 * (i % 4));
@@ -144,6 +159,7 @@ int geni_i2c_start_write_buffer(GeniI2c *g, const uint8_t *bytes, uint32_t lengt
     g->tx_buffer = bytes; g->tx_done = 0;
     g->tx_words = 0;
     g->length = length;
+    settle_bus_before_start(g);
     g->hold = 0;
     wr(g, GENI_M_IRQ_CLEAR, 0xffffffffu);
     wr(g, GENI_TX_LEN, length);
@@ -188,52 +204,22 @@ static void drain(GeniI2c *g)
     }
 }
 
-/* Releases a stretched I2C bus (GENI_STOP_STRETCH) on error/timeout so SCL/SDA are never left wedged low. */
+/* Releases a stretched I2C bus (GENI_STOP_STRETCH) on error/timeout without busy-spinning in IRQ context.
+ * When the engine is already idle (normal after GENI_M_ERRORS / CMD_CANCEL / CMD_ABORT), issue a single
+ * non-blocking STOP_ON_BUS and mark hold=2 so its completion IRQ is absorbed cleanly and any next transfer
+ * in thread context settles before starting; if still active, issue a non-blocking ABORT instead of spinning. */
 static void release_hold(GeniI2c *g)
 {
-    if (!g->hold) return;
-    g->hold = 0;
+    if (g->hold != 1u) return;
     if (rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE) {
-        wr(g, GENI_M_CMD_CTRL, GENI_CMD_CTRL_CANCEL);
-        for (unsigned i = 0; i < 2000u; ++i) {
-            const uint32_t st = rd(g, GENI_M_IRQ_STATUS);
-            if (st) wr(g, GENI_M_IRQ_CLEAR, st);
-            if ((st & GENI_M_CMD_CANCEL) || !(rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE)) break;
-        }
-        if (rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE) {
-            wr(g, GENI_M_CMD_CTRL, GENI_CMD_CTRL_ABORT);
-            for (unsigned i = 0; i < 2000u; ++i) {
-                const uint32_t st = rd(g, GENI_M_IRQ_STATUS);
-                if (st) wr(g, GENI_M_IRQ_CLEAR, st);
-                if ((st & GENI_M_CMD_ABORT) || !(rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE)) break;
-            }
-        }
+        g->hold = 0;
+        wr(g, GENI_M_CMD_CTRL, GENI_CMD_CTRL_ABORT);
+        wr(g, GENI_M_IRQ_EN, GENI_M_IRQ_WANTED);
+        return;
     }
-    if (!(rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE)) {
-        wr(g, GENI_M_IRQ_CLEAR, 0xffffffffu);
-        wr(g, GENI_M_CMD0, (GENI_OP_STOP_ON_BUS << 27));
-        for (unsigned i = 0; i < 2000u; ++i) {
-            const uint32_t st = rd(g, GENI_M_IRQ_STATUS);
-            if (st) wr(g, GENI_M_IRQ_CLEAR, st);
-            if (st & (GENI_M_CMD_DONE | GENI_M_ERRORS | GENI_M_CMD_CANCEL | GENI_M_CMD_ABORT)) break;
-        }
-        if (rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE) {
-            wr(g, GENI_M_CMD_CTRL, GENI_CMD_CTRL_CANCEL);
-            for (unsigned i = 0; i < 1000u; ++i) {
-                const uint32_t st = rd(g, GENI_M_IRQ_STATUS);
-                if (st) wr(g, GENI_M_IRQ_CLEAR, st);
-                if ((st & GENI_M_CMD_CANCEL) || !(rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE)) break;
-            }
-            if (rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE) {
-                wr(g, GENI_M_CMD_CTRL, GENI_CMD_CTRL_ABORT);
-                for (unsigned i = 0; i < 1000u && (rd(g, GENI_STATUS) & GENI_M_CMD_ACTIVE); ++i) {
-                    const uint32_t st = rd(g, GENI_M_IRQ_STATUS);
-                    if (st) wr(g, GENI_M_IRQ_CLEAR, st);
-                }
-            }
-        }
-        wr(g, GENI_M_IRQ_CLEAR, 0xffffffffu);
-    }
+    g->hold = 2u;
+    wr(g, GENI_M_IRQ_CLEAR, 0xffffffffu);
+    wr(g, GENI_M_CMD0, (GENI_OP_STOP_ON_BUS << 27));
     wr(g, GENI_M_IRQ_EN, GENI_M_IRQ_WANTED);
 }
 
@@ -241,8 +227,8 @@ static int finish(GeniI2c *g, int error, uint32_t status)
 {
     g->phase = GeniIdle;
     wr(g, GENI_TX_WATERMARK, 0);
-    if (error && g->hold) release_hold(g);
-    g->hold = 0;
+    if (error && g->hold == 1u) release_hold(g);
+    else g->hold = 0;
     if (g->rx_buffer) {
         /* A failed or cancelled read can leave words behind; the next transfer must not take them. */
         if (error) {uint8_t *keep = g->rx_buffer; g->rx_buffer = 0; drain(g); g->rx_buffer = keep;}
@@ -261,6 +247,10 @@ int geni_i2c_event(GeniI2c *g, uint32_t status)
     if (!status) return GeniPending;
     switch (g->phase) {
     case GeniIdle:
+        if (g->hold == 2u && (status & (GENI_M_CMD_DONE | GENI_M_ERRORS | GENI_M_CMD_CANCEL | GENI_M_CMD_ABORT))) {
+            g->hold = 0;
+            return GeniPending;
+        }
         g->stray++;
         return GeniPending;
     case GeniCancelling:

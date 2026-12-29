@@ -61,7 +61,8 @@ static void test_cpu_thermal_caps(void)
     assert(sheng_mem_bcm_effective_max_tier(&bcm_st, 1, 0, 0u, 0, 65000, mem_active, 0u, 2u) == 2u);
 
     /* Progressive pmk8550_xo_therm thresholds (70/74/78 C smoothing 0->3 cliff) + 3-sample >= 80 C debounce. */
-    FuxiXoThermalState xo_st = {0u, 0u};
+    FuxiXoThermalState xo_st;
+    fuxi_thermal_xo_init(&xo_st);
     assert(fuxi_thermal_xo_level_step(&xo_st, 69999) == 0u && xo_st.level == 0u);
     assert(fuxi_thermal_xo_level_step(&xo_st, 70000) == 1u && xo_st.level == 1u);
     assert(fuxi_thermal_xo_level_step(&xo_st, 66000) == 1u && xo_st.level == 1u);
@@ -85,20 +86,45 @@ static void test_cpu_thermal_caps(void)
     assert(fuxi_thermal_xo_level_step(&xo_st, 70000) == 4u && xo_st.level == 4u);
     assert(fuxi_thermal_xo_level_step(&xo_st, 69999) == 1u && xo_st.level == 1u && xo_st.crit_streak == 0u);
     assert(fuxi_thermal_xo_level_step(&xo_st, 65999) == 0u && xo_st.level == 0u);
-    /* THERMAL_NONE clears immediately even from level 4. */
+    /* Transient THERMAL_NONE holds conservatively (NEVER fail-open 4 -> 0 immediately!), then steps down 1/step. */
     assert(fuxi_thermal_xo_level_step(&xo_st, 80000) == 3u);
     assert(fuxi_thermal_xo_level_step(&xo_st, 80000) == 3u);
     assert(fuxi_thermal_xo_level_step(&xo_st, 80000) == 4u);
-    assert(fuxi_thermal_xo_level_step(&xo_st, THERMAL_NONE) == 0u && xo_st.level == 0u && xo_st.crit_streak == 0u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, THERMAL_NONE) == 4u && xo_st.level == 4u && xo_st.crit_streak == 0u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, THERMAL_NONE) == 4u && xo_st.level == 4u);
+    /* Valid reading mid-hold preserves level 4 hysteresis and resets none_streak. */
+    assert(fuxi_thermal_xo_level_step(&xo_st, 75000) == 4u && xo_st.none_streak == 0u);
+    /* Persistent THERMAL_NONE holds for FUXI_THERM_XO_NONE_HOLD then decays 4 -> 3 -> 2 -> 1 -> 0. */
+    assert(fuxi_thermal_xo_level_step(&xo_st, THERMAL_NONE) == 4u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, THERMAL_NONE) == 4u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, THERMAL_NONE) == 3u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, THERMAL_NONE) == 2u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, THERMAL_NONE) == 1u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, THERMAL_NONE) == 0u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, THERMAL_NONE) == 0u);
 
-    /* kIOPMOverTemp debounce helper requires 3 consecutive level >= 4 evaluations. */
+    /* Sequence-gated XO step (native_fuxi_xo_seq): repeated polling against stale seq MUST NOT advance crit_streak. */
+    fuxi_thermal_xo_init(&xo_st);
+    assert(fuxi_thermal_xo_level_step_seq(&xo_st, 80000, 1, 1u) == 3u && xo_st.crit_streak == 1u);
+    for (unsigned i = 0u; i < 50u; ++i) {
+        assert(fuxi_thermal_xo_level_step_seq(&xo_st, 80000, 1, 1u) == 3u && xo_st.crit_streak == 1u);
+    }
+    assert(fuxi_thermal_xo_level_step_seq(&xo_st, 80500, 1, 2u) == 3u && xo_st.crit_streak == 2u);
+    assert(fuxi_thermal_xo_level_step_seq(&xo_st, 80500, 1, 2u) == 3u && xo_st.crit_streak == 2u);
+    assert(fuxi_thermal_xo_level_step_seq(&xo_st, 81000, 1, 3u) == 4u && xo_st.level == 4u);
+
+    /* kIOPMOverTemp debounce helper requires 3 consecutive fresh level >= 4 evaluations (cached ticks ignored). */
     uint32_t ot_streak = 0u;
-    assert(fuxi_thermal_overtemp_debounce(&ot_streak, 4u, FUXI_THERM_XO_CRIT_DEBOUNCE) == 0 && ot_streak == 1u);
-    assert(fuxi_thermal_overtemp_debounce(&ot_streak, 4u, FUXI_THERM_XO_CRIT_DEBOUNCE) == 0 && ot_streak == 2u);
-    assert(fuxi_thermal_overtemp_debounce(&ot_streak, 3u, FUXI_THERM_XO_CRIT_DEBOUNCE) == 0 && ot_streak == 0u);
-    assert(fuxi_thermal_overtemp_debounce(&ot_streak, 4u, FUXI_THERM_XO_CRIT_DEBOUNCE) == 0 && ot_streak == 1u);
-    assert(fuxi_thermal_overtemp_debounce(&ot_streak, 4u, FUXI_THERM_XO_CRIT_DEBOUNCE) == 0 && ot_streak == 2u);
-    assert(fuxi_thermal_overtemp_debounce(&ot_streak, 4u, FUXI_THERM_XO_CRIT_DEBOUNCE) == 1 && ot_streak == 3u);
+    assert(fuxi_thermal_overtemp_debounce_gated(&ot_streak, 4u, FUXI_THERM_XO_CRIT_DEBOUNCE, 1) == 0 && ot_streak == 1u);
+    for (unsigned i = 0u; i < 10u; ++i) {
+        assert(fuxi_thermal_overtemp_debounce_gated(&ot_streak, 4u, FUXI_THERM_XO_CRIT_DEBOUNCE, 0) == 0 && ot_streak == 1u);
+    }
+    assert(fuxi_thermal_overtemp_debounce_gated(&ot_streak, 4u, FUXI_THERM_XO_CRIT_DEBOUNCE, 1) == 0 && ot_streak == 2u);
+    assert(fuxi_thermal_overtemp_debounce_gated(&ot_streak, 3u, FUXI_THERM_XO_CRIT_DEBOUNCE, 0) == 0 && ot_streak == 2u);
+    assert(fuxi_thermal_overtemp_debounce_gated(&ot_streak, 3u, FUXI_THERM_XO_CRIT_DEBOUNCE, 1) == 0 && ot_streak == 0u);
+    assert(fuxi_thermal_overtemp_debounce_gated(&ot_streak, 4u, FUXI_THERM_XO_CRIT_DEBOUNCE, 1) == 0 && ot_streak == 1u);
+    assert(fuxi_thermal_overtemp_debounce_gated(&ot_streak, 4u, FUXI_THERM_XO_CRIT_DEBOUNCE, 1) == 0 && ot_streak == 2u);
+    assert(fuxi_thermal_overtemp_debounce_gated(&ot_streak, 4u, FUXI_THERM_XO_CRIT_DEBOUNCE, 1) == 1 && ot_streak == 3u);
     assert(fuxi_thermal_overtemp_debounce(&ot_streak, 4u, FUXI_THERM_XO_CRIT_DEBOUNCE) == 1 && ot_streak == 3u);
     assert(fuxi_thermal_overtemp_debounce(&ot_streak, 3u, FUXI_THERM_XO_CRIT_DEBOUNCE) == 0 && ot_streak == 0u);
 

@@ -25,7 +25,8 @@ enum {
     FUXI_THERM_XO_WARN_HYST_MC   = 8000,
     FUXI_THERM_XO_CRIT_MC        = 80000,  /* pmk8550_xo_therm critical hotplug/clamp (level 4, hyst 10 C -> clears < 70 C) */
     FUXI_THERM_XO_CRIT_HYST_MC   = 10000,
-    FUXI_THERM_XO_CRIT_DEBOUNCE  = 3u,     /* consecutive samples >= 80 C required before level 4 / kIOPMOverTemp */
+    FUXI_THERM_XO_CRIT_DEBOUNCE  = 3u,     /* consecutive fresh samples >= 80 C required before level 4 / kIOPMOverTemp */
+    FUXI_THERM_XO_NONE_HOLD      = 2u,     /* consecutive THERMAL_NONE readings held before stepping down by 1 level */
     FUXI_THERM_DDR_TRIP_MC       = 90000,  /* kalama-thermal.dtsi ddr0-config trip (hyst 5 C -> clears < 85 C) */
     FUXI_THERM_DDR_CLEAR_MC      = 85000,
     FUXI_THERM_GPU_CRIT_MC       = 95000,  /* kalama-thermal.dtsi gpuss-0..7 (hyst 5 C; enforced by GpuDcvsPolicy.h) */
@@ -68,21 +69,41 @@ static inline void sheng_thermal_mem_update(int *active, int32_t mem_mc)
  *   level 1: moderate (70 C / 4 C hyst -> clears < 66 C; smooths 0 -> 3 cliff before 78 C)
  *   level 2: heavy    (74 C / 4 C hyst -> clears < 70 C; smooths 0 -> 3 cliff before 78 C)
  *   level 3: trapping (78 C / 8 C hyst -> clears < 70 C; MiCode APC1 + msm_gpu clamp)
- *   level 4: sleeping (>= 80 C for FUXI_THERM_XO_CRIT_DEBOUNCE consecutive samples, 10 C hyst -> clears < 70 C)
- * An unreadable sensor (THERMAL_NONE) clears immediately so sleep/fault cannot hold a stale latch. */
+ *   level 4: sleeping (>= 80 C for FUXI_THERM_XO_CRIT_DEBOUNCE consecutive fresh samples, 10 C hyst -> clears < 70 C)
+ * Transient THERMAL_NONE holds the active level for FUXI_THERM_XO_NONE_HOLD steps (resetting crit_streak)
+ * and then decays conservatively by 1 level per step instead of failing open 4 -> 0 immediately. */
 typedef struct {
     uint8_t level;
     uint8_t crit_streak;
+    uint8_t none_streak;
+    uint8_t seq_valid;
+    uint32_t last_seq;
 } FuxiXoThermalState;
+
+static inline void fuxi_thermal_xo_init(FuxiXoThermalState *st)
+{
+    if (!st) return;
+    st->level = 0u;
+    st->crit_streak = 0u;
+    st->none_streak = 0u;
+    st->seq_valid = 0u;
+    st->last_seq = 0u;
+}
 
 static inline uint32_t fuxi_thermal_xo_level_step(FuxiXoThermalState *st, int32_t xo_mc)
 {
     if (!st) return 0u;
     if (xo_mc == THERMAL_NONE) {
-        st->level = 0u;
         st->crit_streak = 0u;
-        return 0u;
+        if (st->none_streak < 255u) {
+            st->none_streak++;
+        }
+        if (st->none_streak > FUXI_THERM_XO_NONE_HOLD && st->level > 0u) {
+            st->level--;
+        }
+        return st->level;
     }
+    st->none_streak = 0u;
     if (st->level >= 4u) {
         if (xo_mc >= (FUXI_THERM_XO_CRIT_MC - FUXI_THERM_XO_CRIT_HYST_MC)) {
             return 4u;
@@ -122,6 +143,29 @@ static inline uint32_t fuxi_thermal_xo_level_step(FuxiXoThermalState *st, int32_
     return st->level;
 }
 
+/* Sequence-gated XO step: when native_fuxi_xo_seq is linked and non-zero, only step
+ * FuxiXoThermalState on fresh ADC5 XO samples (seq != st->last_seq) so 100 ms / 500 ms
+ * thermal polling never advances debounce against a 5-15 s stale reading. */
+static inline uint32_t fuxi_thermal_xo_level_step_seq(
+    FuxiXoThermalState *st,
+    int32_t xo_mc,
+    int has_seq,
+    uint32_t seq)
+{
+    if (!st) return 0u;
+    if (xo_mc == THERMAL_NONE) {
+        return fuxi_thermal_xo_level_step(st, THERMAL_NONE);
+    }
+    if (has_seq && seq != 0u) {
+        if (st->seq_valid && seq == st->last_seq) {
+            return st->level;
+        }
+        st->last_seq = seq;
+        st->seq_valid = 1u;
+    }
+    return fuxi_thermal_xo_level_step(st, xo_mc);
+}
+
 /* Debounce emergency kIOPMOverTemp notifications: requires `required` consecutive level >= 4
  * evaluations before returning 1, resetting immediately on any lower level. */
 static inline int fuxi_thermal_overtemp_debounce(uint32_t *streak, unsigned level, uint32_t required)
@@ -134,6 +178,17 @@ static inline int fuxi_thermal_overtemp_debounce(uint32_t *streak, unsigned leve
     }
     *streak = 0u;
     return 0;
+}
+
+/* Gated overtemp debounce: only advances/resets streak when fresh_eval != 0 (never on cached ticks). */
+static inline int fuxi_thermal_overtemp_debounce_gated(
+    uint32_t *streak,
+    unsigned level,
+    uint32_t required,
+    int fresh_eval)
+{
+    if (!streak || !fresh_eval) return 0;
+    return fuxi_thermal_overtemp_debounce(streak, level, required);
 }
 
 /* Distinguish genuine heavy rendering from light 60/120 Hz compositor/spinner redraws. */

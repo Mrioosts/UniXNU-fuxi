@@ -342,11 +342,12 @@ static inline void sheng_gpu_dcvs_apply_bright_save(
 
 /* Native AppleCLPC -> AGX GPU policy coordination (V57AP AppleT8150CLPC parity):
  *   - Sustained Execution Mode: cap max_level to L6 (550 MHz) in AUTO for steady thermal equilibrium.
- *   - ContextualPowerMode (outside Game Mode / DPS): keep floor at L1 (220 MHz) and cap max_level to L6 (550 MHz).
+ *   - ContextualPowerMode (outside Game Mode / Mode 7): keep floor at L1 (220 MHz) and cap max_level
+ *     to L6 (550 MHz) in AUTO.
  *   - Game Mode (screen on, AUTO/HiP, nominal thermal): keep active_floor >= L3 (348 MHz) so active
  *     game frames stay responsive while preserving thermal/LPM/panel-off hard limits.
- *   - DPS (Dynamic Performance Scaling, gamepolicyd, nominal thermal): lift active_floor to >= L4 (401 MHz)
- *     when paired with Game Mode (or >= L3 standalone) to avoid mid-frame OPP troughs.
+ *   - Mode 7 (dps_active, stock V57AP AppleT8150CLPC power cap): cap max_level to L6 (550 MHz)
+ *     (or L5 = 475 MHz when combined with Sustained Mode) instead of lifting active_floor.
  *   - WorkInterval deadline pressure (native XNU render WI overrun / >= 85% budget, nominal thermal):
  *     raise active_floor to >= L4 (401 MHz) and allow display_wake (unless explicitly OFF) so missed
  *     frame deadlines recover without conflating CLPC mode switches with display-wait hints. */
@@ -361,18 +362,21 @@ static inline void sheng_gpu_dcvs_apply_clpc_hint_ex(
     uint8_t dps_active,
     uint8_t wi_deadline_pressure)
 {
-    (void)contextual_lpm;
     if (!cfg || panel_off || power_mode == SHENG_GPU_PM_LOW_POWER || thermal_level >= 3u) return;
 
     if (sustained_mode && power_mode == SHENG_GPU_PM_AUTO) {
         if (cfg->max_level > 6u) cfg->max_level = 6u;
     }
+    if (contextual_lpm && !game_mode && !dps_active && power_mode == SHENG_GPU_PM_AUTO) {
+        if (cfg->floor > 1u) cfg->floor = 1u;
+        if (cfg->max_level > 6u) cfg->max_level = 6u;
+    }
     if (game_mode && thermal_level == 0u) {
         if (cfg->active_floor < 3u) cfg->active_floor = 3u;
     }
-    if (dps_active && thermal_level == 0u) {
-        const unsigned dps_floor = game_mode ? 4u : 3u;
-        if (cfg->active_floor < dps_floor) cfg->active_floor = dps_floor;
+    if (dps_active) {
+        const unsigned dps_cap = sustained_mode ? 5u : 6u;
+        if (cfg->max_level > dps_cap) cfg->max_level = dps_cap;
     }
     if (wi_deadline_pressure && thermal_level == 0u) {
         if (cfg->active_floor < 4u) cfg->active_floor = 4u;

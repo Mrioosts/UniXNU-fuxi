@@ -298,64 +298,11 @@ struct Rail {const char *name; uint32_t millivolts; uint32_t ppid;};
 constexpr Rail kRails[] = {{"smpg5", 850, 0x6a7}, {"ldob15", 1800, 0}, {"smpg2", 850, 0x69e}, {"smpe4", 950, 0x4a4}, {"smpg4", 1300, 0x6a4}, {"smpg6", 1860, 0x6aa}};
 constexpr uint64_t kRscDrv = 0x17a20000, kRscTcs = 0xd00, kCmdDb = 0x81c60000, kCmdDbSize = 0x20000;
 
-// Cached WCN7850 PCIe NoC (SN7) BCM resource for releasing the 2 GB/s vote across system sleep.
+// Cached WCN7850 PCIe NoC (SN7) BCM resource metadata (retained active while PCIe0 link is live).
 struct Sn7State {
-    Window rsc;
-    QcomRscLayout layout;
     volatile uint32_t addr;
     volatile uint32_t activeCmd;
-    bool sleeping;
 } gSn7;
-
-bool sendSn7Tcs2Locked(uint32_t addr, uint32_t cmd) {
-    if (!addr) return false;
-    if (!gSn7.rsc.va) {
-        if (!mapWindow(gSn7.rsc, kRscDrv, 0x10000)) return false;
-        gSn7.layout = qcom_rsc_layout(gSn7.rsc.va[0]);
-    }
-    volatile uint32_t *r = gSn7.rsc.va;
-    constexpr unsigned kSharedTcs = 2u;
-    const uint32_t tcsBit = 1u << kSharedTcs;
-    const uint32_t irqEn = r[kRscTcs / 4u];
-    if (irqEn & tcsBit) {
-        r[kRscTcs / 4u] = irqEn & ~tcsBit;
-        __asm__ volatile("dsb sy" ::: "memory");
-    }
-    const uint32_t statusOff = (kRscTcs + qcom_rpmh_tcs_status_offset(&gSn7.layout, kSharedTcs)) / 4u;
-    bool idle = false;
-    for (unsigned us = 0; us < 10000u; us += 10u) {
-        if (qcom_rpmh_tcs_idle(r[statusOff])) { idle = true; break; }
-        IODelay(10);
-    }
-    if (!idle && !qcom_rpmh_tcs_idle(r[statusOff])) return false;
-
-    QcomRpmhWrite writes[16];
-    const unsigned n = qcom_rpmh_active_request(&gSn7.layout, kSharedTcs, &addr, &cmd, 1u, writes, 16u);
-    if (!n) return false;
-    for (unsigned i = 0; i < n; ++i) {
-        r[(kRscTcs + writes[i].offset) / 4u] = writes[i].value;
-        __asm__ volatile("dsb sy" ::: "memory");
-    }
-    IODelay(10);
-
-    const uint32_t irqStatOff = (kRscTcs + gSn7.layout.irq_status) / 4u;
-    const uint32_t cmdStatOff = (kRscTcs + qcom_rpmh_cmd_status_offset(&gSn7.layout, kSharedTcs, 0u)) / 4u;
-    bool done = false;
-    for (unsigned ms = 0; ms < 50u; ++ms) {
-        if ((r[irqStatOff] & tcsBit) != 0u ||
-            (qcom_rpmh_tcs_idle(r[statusOff]) && (r[cmdStatOff] & QCOM_RPMH_CMD_STATUS_COMPL) != 0u)) {
-            done = true;
-            break;
-        }
-        IOSleep(1);
-    }
-    const unsigned m = qcom_rpmh_finish(&gSn7.layout, kSharedTcs, writes, 16u);
-    for (unsigned i = 0; i < m; ++i) {
-        r[(kRscTcs + writes[i].offset) / 4u] = writes[i].value;
-        __asm__ volatile("dsb sy" ::: "memory");
-    }
-    return done;
-}
 
 // [20] bit i: rail i found in the command database and voted | 1 << (8 + i) request done; [21] RSC id | TCS << 24 (negative stage on failure)
 int powerRails(bool shared, bool pcie, bool on = true) {
@@ -376,9 +323,13 @@ int powerRails(bool shared, bool pcie, bool on = true) {
     native_wifi_stats[21] = r[0];
     // Enable only TCS 0's completion latch and never touch TCS 2's IRQ bit (shared by CpuFreq/Modem/Touch
     // via status polling; enabling bit 2 causes an unhandled level-IRQ storm on CPU 0).
+    // Serialize the shared DRV_IRQ_ENABLE RMW under FuxiRpmhTcsLock so concurrent TCS 2 writers never race.
     // [26] the DRV's TCS configuration register (TCS count per DRV, commands per TCS), [27] the interrupt enable register afterwards, [28] the DRV id
-    r[kRscTcs / 4] = (r[kRscTcs / 4] & ~0x4u) | 1u;
-    __asm__ volatile("dsb sy" ::: "memory");
+    {
+        FuxiRpmhTcsLock irqGuard;
+        r[kRscTcs / 4] = (r[kRscTcs / 4] & ~0x4u) | 1u;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
     native_wifi_stats[26] = r[0x0c / 4];
     native_wifi_stats[27] = r[kRscTcs / 4];
     native_wifi_stats[28] = r[0];
@@ -491,18 +442,10 @@ extern "C" unsigned sheng_wcn_power_owners(void) {
     IOLockLock(lock); unsigned owners = gWcnOwners; IOLockUnlock(lock); return owners;
 }
 extern "C" void fuxi_wifi_sn7_sleep(int sleeping) {
-    const uint32_t addr = __atomic_load_n(&gSn7.addr, __ATOMIC_ACQUIRE);
-    const uint32_t activeCmd = __atomic_load_n(&gSn7.activeCmd, __ATOMIC_ACQUIRE);
-    if (!addr || !activeCmd) return;
-    FuxiRpmhTcsLock guard;
-    if (!guard.ready()) return;
-    const bool wantSleep = (sleeping != 0);
-    if (gSn7.sleeping == wantSleep) return;
-    // BCM zero vote: commit=1 (bit 30), valid=0 (bit 29 = 0), vote_x=0, vote_y=0 -> 0x40000000u.
-    const uint32_t cmd = wantSleep ? (1u << 30) : activeCmd;
-    if (sendSn7Tcs2Locked(addr, cmd)) {
-        gSn7.sleeping = wantSleep;
-    }
+    // Keep the WCN7850 PCIe NoC (SN7) vote active while wifiThread and the PCIe0 link remain live in MHI M0.
+    // Issuing an active TCS 2 SN7 zero vote before MHI M3 / PCIe0 link suspend exists risks PCIe0 bus hangs
+    // or DMA errors during sleep entry / display fade; re-enable only once MHI M3 suspend is implemented.
+    (void)sleeping;
 }
 
 // The MEM window of pcie@1c00000: CPU and PCI addresses are the same, 0x60300000 for 0x3d00000 bytes (sm8550.dtsi ranges).
@@ -1585,77 +1528,5 @@ extern "C" void sheng_wifi_probe(void) {
     thread_t thread = nullptr;
     if (kernel_thread_start(wifiThread, reinterpret_cast<void *>(uintptr_t(stage)), &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else native_wifi_stats[0] = -7;
-}
-
-// ---- The charger PMIC's own registers, for the boot log (log-power=1) ----
-// Charging belongs to the DSP firmware, which reports only its conclusions (ShengBattmgr.c). When the input is missing, the PMIC tells
-// why: its Type-C block has the CC state and role, its USB input block the input and power-path state. The charger PMIC is the SID
-// that has both the USB input (page 0x29) and the Type-C (page 0x2b) peripheral; the pages read are the boost for VBUS out (0x11),
-// charger (0x26), DC-DC (0x27), battery interface (0x28), USB input (0x29), Type-C (0x2b) and misc (0x2c). Reads only, through the
-// arbiter's observer channel. [0] SID + 1 (0 none found), [1] samples; then per page five words: SID<<24 | page<<16 | type<<8 | subtype,
-// registers 0x06-0x09, 0x0a-0x0d, 0x40-0x43, 0x44-0x47 (first register in the low byte; 0xee = not readable).
-extern "C" {volatile uint32_t native_charger_pmic[2 + 5 * 7];}
-// The PMIC's real-time clock (PMK8550, SID 0, peripheral 0x61, as Linux's qcom,pmk8350-rtc reads it): [0] 1 when read, [1] the control
-// register 0x46 (bit 7 enabled), [2] the seconds counter at 0x48-0x4b. Whether the counter is wall time or only counts since some
-// power-on decides how a real-time clock service can use it.
-extern "C" {volatile uint32_t native_pmic_rtc[3];}
-// The offset that turns the PMK8550 counter into wall time, where Linux keeps it for this board: four bytes, little endian, at 0xbc
-// of the second SDAM (SID 0, peripheral 0x71); wall time is counter + offset. [0] 1 when read, [1] the offset, [2] the execution
-// environment that owns the peripheral (a write needs ownership, this side is 0).
-extern "C" {volatile uint32_t native_pmic_rtc_offset[3];}
-extern "C" void sheng_charger_pmic_sample(void)
-{
-    static const uint8_t pages[7] = {0x11, 0x26, 0x27, 0x28, 0x29, 0x2b, 0x2c};
-    Pmic &p = gPmic;
-    if (!pmicOpen(p)) return;
-    int owner = -1;
-    uint32_t sid = native_charger_pmic[0];
-    if (!sid) {
-        for (uint32_t candidate = 0; candidate < 16 && !sid; ++candidate)
-            if (pmicApid(p, candidate << 8 | 0x29, &owner) >= 0 && pmicApid(p, candidate << 8 | 0x2b, &owner) >= 0) sid = candidate + 1;
-        if (!sid) return;
-        native_charger_pmic[0] = sid;
-    }
-    for (unsigned k = 0; k < sizeof pages; ++k) {
-        volatile uint32_t *out = native_charger_pmic + 2 + 5 * k;
-        const int apid = pmicApid(p, (sid - 1) << 8 | pages[k], &owner);
-        if (apid < 0) {out[0] = 0; continue;}
-        static const uint8_t first[4] = {0x06, 0x0a, 0x40, 0x44};
-        uint8_t type = 0xee, sub = 0xee;
-        br_read8(p.obs.va, &p.arb, apid, 0x04, &type); br_read8(p.obs.va, &p.arb, apid, 0x05, &sub);
-        out[0] = (sid - 1) << 24 | (uint32_t)pages[k] << 16 | (uint32_t)type << 8 | sub;
-        for (unsigned w = 0; w < 4; ++w) {
-            uint32_t word = 0;
-            for (unsigned i = 0; i < 4; ++i) {
-                uint8_t v = 0xee;
-                br_read8(p.obs.va, &p.arb, apid, (uint8_t)(first[w] + i), &v);
-                word |= (uint32_t)v << (8 * i);
-            }
-            out[1 + w] = word;
-        }
-    }
-    native_charger_pmic[1] = native_charger_pmic[1] + 1;
-    const int rtc = pmicApid(p, 0x061, &owner);
-    if (rtc >= 0) {
-        uint8_t control = 0, b[4] = {0, 0, 0, 0};
-        bool ok = !br_read8(p.obs.va, &p.arb, rtc, 0x46, &control);
-        for (unsigned i = 0; i < 4 && ok; ++i) ok = !br_read8(p.obs.va, &p.arb, rtc, (uint8_t)(0x48 + i), &b[i]);
-        if (ok) {
-            native_pmic_rtc[1] = control;
-            native_pmic_rtc[2] = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
-            native_pmic_rtc[0] = 1;
-        }
-    }
-    const int sdam = pmicApid(p, 0x071, &owner);
-    if (sdam >= 0) {
-        uint8_t o[4] = {0, 0, 0, 0};
-        bool ok = true;
-        for (unsigned i = 0; i < 4 && ok; ++i) ok = !br_read8(p.obs.va, &p.arb, sdam, (uint8_t)(0xbc + i), &o[i]);
-        if (ok) {
-            native_pmic_rtc_offset[1] = (uint32_t)o[0] | (uint32_t)o[1] << 8 | (uint32_t)o[2] << 16 | (uint32_t)o[3] << 24;
-            native_pmic_rtc_offset[2] = (uint32_t)owner;
-            native_pmic_rtc_offset[0] = 1;
-        }
-    }
 }
 

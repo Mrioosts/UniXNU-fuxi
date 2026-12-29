@@ -1,5 +1,5 @@
 diff --git a/ArmCpu.cpp b/ArmCpu.cpp
-index 943bcbf..1264944 100644
+index 943bcbf..c2fa198 100644
 --- a/ArmCpu.cpp
 +++ b/ArmCpu.cpp
 @@ -76,6 +76,8 @@ extern "C" void (*arm64_platform_idle_resume_hook) (cpu_id_t cpu_id) __attribute
@@ -11,7 +11,7 @@ index 943bcbf..1264944 100644
  extern "C" bool sheng_sched_has_active_gpu_render (void) __attribute__((weak_import));
  extern "C" void ml_arm_sleep (void) __attribute__ ((noreturn));
  extern "C" boolean_t ml_is_quiescing (void);
-@@ -1196,11 +1198,18 @@ boolean_t ArmCpu::psciIdleEnter (cpu_id_t cpu, boolean_t noLocalTimer, boolean_t
+@@ -1196,20 +1198,27 @@ boolean_t ArmCpu::psciIdleEnter (cpu_id_t cpu, boolean_t noLocalTimer, boolean_t
    const bool panelOff = (&native_legacy_panel_off != nullptr &&
                           __atomic_load_n (&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) && !extDisplayOn;
    const bool activeGpu = (&sheng_sched_has_active_gpu_render != nullptr && sheng_sched_has_active_gpu_render ());
@@ -32,11 +32,15 @@ index 943bcbf..1264944 100644
      if (debugSync) {
        if (mode != ARMCPU_PSCI_MODE_OFF && self->secondary) { pc.dbg_skips = pc.dbg_skips + 1; }
        return FALSE;
-@@ -1209,7 +1218,7 @@ boolean_t ArmCpu::psciIdleEnter (cpu_id_t cpu, boolean_t noLocalTimer, boolean_t
+     }
+-    const bool eligibleCore = self->secondary &&
++    const bool eligibleCore = self->secondary && !pc.disarmed &&
          (mode != ARMCPU_PSCI_MODE_CANARY || id == ARMCPU_PSCI_CANARY_CPU) &&
-         (mode != ARMCPU_PSCI_MODE_PARKED || (parkedMask & (1U << id)) != 0);
-     if (mode != 0 && eligibleCore && ready && !sleeping &&
+-        (mode != ARMCPU_PSCI_MODE_PARKED || (parkedMask & (1U << id)) != 0);
+-    if (mode != 0 && eligibleCore && ready && !sleeping &&
 -        (panelOff || (mode == ARMCPU_PSCI_MODE_ADAPTIVE && !activeGpu))) {
++        (mode != ARMCPU_PSCI_MODE_PARKED || (id < ARMCPU_PSCI_MAX_SLOTS && (parkedMask & (1U << id)) != 0));
++    if (mode != ARMCPU_PSCI_MODE_OFF && eligibleCore && ready && !sleeping &&
 +        (panelOff || (mode == ARMCPU_PSCI_MODE_ADAPTIVE && !activeGpu && !uiActive))) {
        pc.skip_short = pc.skip_short + 1;
      }
@@ -51,6 +55,43 @@ index 943bcbf..1264944 100644
        cleanToMemory (const_cast<const uint32_t *> (&gSleepDeepPending), sizeof (gSleepDeepPending));
        cleanToMemory (const_cast<const uint32_t *> (armcpu_sleep_deep), sizeof (armcpu_sleep_deep));
        const int64_t rc = psciCall (gSleepHvc, ARMCPU_PSCI_FN_CPU_SUSPEND, deepState, gSleepResetEntry, 0);
+@@ -1725,8 +1737,14 @@ static void sleepBootWait (void)
+     if (intid == kVirtualTimerPpi) {
+       uint32_t pending[ARMCPU_SLEEP_SPI_WORDS] = {};
+       for (unsigned w = 1; w < words; w++) { pending[w] = read32 (gDist, 0x200 + 4 * w); }   // ISPENDR
+-      const uint32_t source = armcpu_sleep_pending_source (pending, keep);
+-      if (source != ARMCPU_SLEEP_SPURIOUS && board != nullptr && board->should_wake != nullptr && board->should_wake (source)) {
++      int accepted = 0;
++      const uint32_t source = armcpu_sleep_eval_pending_sources (
++          pending, keep,
++          board != nullptr ? board->wake_spis : nullptr,
++          board != nullptr ? board->wake_spi_count : 0u,
++          board != nullptr ? board->should_wake : nullptr,
++          &accepted);
++      if (accepted) {
+         intid = source;
+         reason = ArmcpuWakeSource;
+         break;
+@@ -1793,10 +1811,16 @@ void ArmCpu::sleepDeepFinish (void)
+   const unsigned words = gSleepDeep->words < ARMCPU_SLEEP_SPI_WORDS ? gSleepDeep->words : ARMCPU_SLEEP_SPI_WORDS;
+   uint32_t pending[ARMCPU_SLEEP_SPI_WORDS] = {};
+   for (unsigned w = 1; w < words; w++) { pending[w] = read32 (gDist, 0x200 + 4 * w); }   // ISPENDR
+-  const uint32_t source = armcpu_sleep_pending_source (pending, gSleepDeep->keep);
++  // Evaluate all pending wake sources in board priority order (e.g. dedicated Power Button 513
++  // before shared TLMM 240) until one accepts so a spurious TLMM GPIO never swallows a real wake.
++  int accepted = 0;
++  const uint32_t source = armcpu_sleep_eval_pending_sources (
++      pending, gSleepDeep->keep,
++      board != nullptr ? board->wake_spis : nullptr,
++      board != nullptr ? board->wake_spi_count : 0u,
++      board != nullptr ? board->should_wake : nullptr,
++      &accepted);
+   armcpu_sleep_deep[ArmcpuDeepLastSource] = source;
+-  // The board records its wake source (and clears a lid edge it turns down); the system is awake either way.
+-  if (source != ARMCPU_SLEEP_SPURIOUS && board != nullptr && board->should_wake != nullptr) { (void)board->should_wake (source); }
+   if (board != nullptr && board->restore != nullptr) { board->restore (); }
+   for (unsigned w = 1; w < words; w++) { write32 (gDist, 0x180 + 4 * w, 0xffffffff); }
+   (void)waitClear (gDist, 0, 1U << 31);
 diff --git a/ArmCpuPsciIdle.h b/ArmCpuPsciIdle.h
 index 9690a37..4cdb5ac 100644
 --- a/ArmCpuPsciIdle.h
@@ -137,6 +178,65 @@ index 9690a37..4cdb5ac 100644
  static inline int armcpu_psci_should_enter(
      const struct armcpu_psci_core *c,
      uint32_t mode,
+diff --git a/ArmCpuSleep.h b/ArmCpuSleep.h
+index 03b3906..f6289e8 100644
+--- a/ArmCpuSleep.h
++++ b/ArmCpuSleep.h
+@@ -108,6 +108,54 @@ static inline uint32_t armcpu_sleep_pending_source(const uint32_t pending[ARMCPU
+     return ARMCPU_SLEEP_SPURIOUS;
+ }
+ 
++// Evaluate all pending kept wake sources (in board wake_spis priority order first, so dedicated
++// sources like Power Button INTID 513 are checked before shared TLMM INTID 240, then any remaining
++// pending kept bits) until should_wake() accepts one. Prevents a rejected shared GPIO from swallowing
++// a simultaneous real wake into Dark Wake. Sets *accepted_out = 1 iff a source was accepted; returns
++// the accepted INTID, or the first pending INTID if none accepted, or ARMCPU_SLEEP_SPURIOUS if none pending.
++static inline uint32_t armcpu_sleep_eval_pending_sources(
++    const uint32_t pending[ARMCPU_SLEEP_SPI_WORDS],
++    const uint32_t keep[ARMCPU_SLEEP_SPI_WORDS],
++    const uint32_t *wake_spis,
++    uint32_t wake_spi_count,
++    int (*should_wake)(uint32_t intid),
++    int *accepted_out)
++{
++    uint32_t rem[ARMCPU_SLEEP_SPI_WORDS];
++    rem[0] = 0u;
++    for (uint32_t w = 1u; w < ARMCPU_SLEEP_SPI_WORDS; ++w) {
++        rem[w] = pending[w] & keep[w];
++    }
++    uint32_t first = ARMCPU_SLEEP_SPURIOUS;
++    if (accepted_out) *accepted_out = 0;
++
++    for (uint32_t i = 0u; wake_spis && i < wake_spi_count; ++i) {
++        const uint32_t intid = wake_spis[i];
++        if (intid < 32u || intid > 1019u) continue;
++        const uint32_t bit = 1u << (intid % 32u);
++        if ((rem[intid / 32u] & bit) == 0u) continue;
++        rem[intid / 32u] &= ~bit;
++        if (first == ARMCPU_SLEEP_SPURIOUS) first = intid;
++        if (should_wake && should_wake(intid)) {
++            if (accepted_out) *accepted_out = 1;
++            return intid;
++        }
++    }
++    for (uint32_t w = 1u; w < ARMCPU_SLEEP_SPI_WORDS; ++w) {
++        uint32_t bits = rem[w];
++        while (bits != 0u) {
++            const uint32_t intid = w * 32u + (uint32_t)__builtin_ctz(bits);
++            bits &= bits - 1u;
++            if (first == ARMCPU_SLEEP_SPURIOUS) first = intid;
++            if (should_wake && should_wake(intid)) {
++                if (accepted_out) *accepted_out = 1;
++                return intid;
++            }
++        }
++    }
++    return first;
++}
++
+ // A turned-down line counted towards a storm: the same INTID as the last one, within window ticks of it. Returns 1 at the limit, and
+ // counts afresh after it.
+ struct armcpu_sleep_storm {uint32_t intid, count; uint64_t last;};
 diff --git a/tests/armcpu_psci_idle_host.c b/tests/armcpu_psci_idle_host.c
 index 59032bc..ccc1c1c 100644
 --- a/tests/armcpu_psci_idle_host.c
@@ -195,5 +295,85 @@ index 59032bc..ccc1c1c 100644
      test_16cpu_slots();
 +    test_bright_pcore_and_ui_guard();
      printf("armcpu_psci_idle_host: %u checks PASS\n", g_checks);
+     return 0;
+ }
+diff --git a/tests/armcpu_sleep_host.c b/tests/armcpu_sleep_host.c
+index 1d3be7c..96a73e9 100644
+--- a/tests/armcpu_sleep_host.c
++++ b/tests/armcpu_sleep_host.c
+@@ -188,6 +188,67 @@ static void deep_wake_source(void)
+     CHECK(ArmcpuWakePowerdown == 4);
+ }
+ 
++static uint32_t eval_calls[8];
++static unsigned eval_call_count;
++static uint32_t eval_accept_intid;
++
++static int mock_should_wake(uint32_t intid)
++{
++    if (eval_call_count < 8u) eval_calls[eval_call_count++] = intid;
++    return intid == eval_accept_intid ? 1 : 0;
++}
++
++static void deep_multi_wake_attribution(void)
++{
++    uint32_t pending[ARMCPU_SLEEP_SPI_WORDS] = {0}, keep[ARMCPU_SLEEP_SPI_WORDS] = {0};
++    set(keep, 240); set(keep, 513); set(keep, 569);
++    set(pending, 240); set(pending, 513);
++    int accepted = 0;
++
++    // Dedicated Power Button (513) listed first in board wake_spis wins immediately over pending TLMM (240).
++    const uint32_t prio_order[] = {513u, 240u, 569u};
++    eval_call_count = 0u;
++    eval_accept_intid = 513u;
++    CHECK(armcpu_sleep_eval_pending_sources(pending, keep, prio_order, 3u, mock_should_wake, &accepted) == 513u);
++    CHECK(accepted == 1 && eval_call_count == 1u && eval_calls[0] == 513u);
++
++    // Even when shared TLMM (240) is listed first and rejected, iteration continues and attributes Power Button (513).
++    const uint32_t rev_order[] = {240u, 513u, 569u};
++    eval_call_count = 0u;
++    eval_accept_intid = 513u;
++    CHECK(armcpu_sleep_eval_pending_sources(pending, keep, rev_order, 3u, mock_should_wake, &accepted) == 513u);
++    CHECK(accepted == 1 && eval_call_count == 2u && eval_calls[0] == 240u && eval_calls[1] == 513u);
++
++    // Pending rejected TLMM (240) + accepted Touch PDC (569) attributes 569.
++    memset(pending, 0, sizeof pending);
++    set(pending, 240); set(pending, 569);
++    eval_call_count = 0u;
++    eval_accept_intid = 569u;
++    CHECK(armcpu_sleep_eval_pending_sources(pending, keep, prio_order, 3u, mock_should_wake, &accepted) == 569u);
++    CHECK(accepted == 1 && eval_call_count == 2u && eval_calls[0] == 240u && eval_calls[1] == 569u);
++
++    // Only rejected TLMM (240) pending -> Dark Wake (accepted == 0, reports 240 as last source).
++    memset(pending, 0, sizeof pending);
++    set(pending, 240);
++    eval_call_count = 0u;
++    eval_accept_intid = 513u;
++    CHECK(armcpu_sleep_eval_pending_sources(pending, keep, prio_order, 3u, mock_should_wake, &accepted) == 240u);
++    CHECK(accepted == 0 && eval_call_count == 1u && eval_calls[0] == 240u);
++
++    // NULL wake_spis fallback still iterates all pending kept bits and accepts 513 past rejected 240.
++    set(pending, 513);
++    eval_call_count = 0u;
++    eval_accept_intid = 513u;
++    CHECK(armcpu_sleep_eval_pending_sources(pending, keep, NULL, 0u, mock_should_wake, &accepted) == 513u);
++    CHECK(accepted == 1 && eval_call_count == 2u && eval_calls[0] == 240u && eval_calls[1] == 513u);
++
++    // No kept wake source pending -> ARMCPU_SLEEP_SPURIOUS (1023), accepted == 0.
++    memset(pending, 0, sizeof pending);
++    eval_call_count = 0u;
++    CHECK(armcpu_sleep_eval_pending_sources(pending, keep, prio_order, 3u, mock_should_wake, &accepted) == ARMCPU_SLEEP_SPURIOUS);
++    CHECK(accepted == 0 && eval_call_count == 0u);
++}
++
+ int main(void)
+ {
+     keep_only_enabled_wake_spis();
+@@ -212,6 +273,7 @@ int main(void)
+     deep_state_gates();
+     deep_after_inline();
+     deep_wake_source();
++    deep_multi_wake_attribution();
+     printf("checks %u\n", checks);
      return 0;
  }

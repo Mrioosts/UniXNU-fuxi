@@ -159,7 +159,7 @@ index 21d9ad1..6f5e85f 100644
  void fuxi_apple_h16_get_stats(int32_t out_stats[16]);
  
 diff --git a/kernel/QcomCameraDarwin.cpp b/kernel/QcomCameraDarwin.cpp
-index 6adf547..0dc812c 100644
+index 6adf547..55a7fca 100644
 --- a/kernel/QcomCameraDarwin.cpp
 +++ b/kernel/QcomCameraDarwin.cpp
 @@ -27,6 +27,8 @@
@@ -206,7 +206,18 @@ index 6adf547..0dc812c 100644
  void opsCciLock(void *ctx, uint32_t cci_idx)
  {
      auto *b = static_cast<CameraBridge *>(ctx);
-@@ -1345,7 +1375,7 @@ extern "C" int qcom_camera_probe(void)
+@@ -1096,9 +1126,8 @@ void ensureActiveBoardResourcesLocked()
+ {
+     if (!gCam.mmRailHeld) {
+         if (&fuxi_mm_rail_get != nullptr) {
+-            (void)fuxi_mm_rail_get(kMmRailClientCamBit);
++            gCam.mmRailHeld = (fuxi_mm_rail_get(kMmRailClientCamBit) == 0);
+         }
+-        gCam.mmRailHeld = true;
+     }
+     qcom_cam_pipeline_wake(&gCam.pipe);
+     __atomic_store_n(&gCam.hwPowered, 1, __ATOMIC_RELEASE);
+@@ -1345,7 +1374,7 @@ extern "C" int qcom_camera_probe(void)
          opsUdelay,
          opsMsleep,
          nullptr,

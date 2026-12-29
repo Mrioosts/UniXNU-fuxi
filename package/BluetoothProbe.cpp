@@ -68,7 +68,7 @@ struct Bluetooth {
     unsigned log,baud;
     uint8_t address[6];
     bool resources,powered,gated,clocked,serial_irq,wake_irq,service,initializing,loopback,coex_enabled;
-    bool sleep_quiesced,sleep_gated_by_us;
+    bool sleep_quiesced,sleep_gated_by_us,sleep_sent_sleep_ind;
     uint8_t loop_rx[16];unsigned loop_length;
 } bt;
 constexpr unsigned kRx=79,kBtEnable=81,kSwCtrl=82;
@@ -125,6 +125,8 @@ void pin(unsigned gpio,uint32_t cfg,int output=-1) {
 void rxIrq(void *) {
     volatile uint32_t *r=bt.tlmm.va+kRx*4096/4;
     if(!(r[3]&1))return;
+    /* While entering or inside platform sleep, keep GPIO 79 disarmed so WCN7850 cannot storm INTID 240. */
+    if(__atomic_load_n(&bt.sleep_requested,__ATOMIC_ACQUIRE)){r[2]&=~1u;r[3]=0;barrier();return;}
     /* Raw status stays on after the wake is disarmed, so every UART start bit latches it again, and each pin of the
      * shared TLMM summary line calls this handler. Only the armed interrupt is a wake. */
     if(!(r[2]&1)){native_bluetooth_ibs[5]=native_bluetooth_ibs[5]+1;return;}
@@ -203,25 +205,47 @@ int quiesce() {
         uint64_t next=qbt_geni_deadline(&bt.geni);if(next>end)next=end;waitUntil(nullptr,next);
     }
 }
+int recoverEngine(uint32_t baud);
 int clockVote(void *,bool enabled) {
     if(enabled) {
         if(!bt.gated)return 0;
         if(!serialClock(true))return -EIO;
         disarmRxWake();IODelay(10);bt.gated=false;
-        return qbt_geni_resume(&bt.geni);
+        int e=qbt_geni_resume(&bt.geni);
+        if(e==-EINVAL)e=recoverEngine(bt.baud?bt.baud:3200000u);
+        if(e) {
+            irqMask(nullptr,true);
+            if(serialClock(false))bt.gated=true;
+        }
+        return e;
     }
     if(bt.gated)return 0;
+    if(__atomic_load_n(&bt.sleep_requested,__ATOMIC_ACQUIRE))return -EBUSY;
     uint64_t sequence=bt.rx_sequence;
     int e=quiesce();if(e)return e;
-    if(sequence!=bt.rx_sequence || qbt_transport_tx_pending()) {qbt_geni_resume(&bt.geni);return -EBUSY;}
+    if(sequence!=bt.rx_sequence || qbt_transport_tx_pending()) {
+        int re=qbt_geni_resume(&bt.geni);
+        if(re==-EINVAL)re=recoverEngine(bt.baud?bt.baud:3200000u);
+        return re?re:-EBUSY;
+    }
     volatile uint32_t *r=bt.tlmm.va+kRx*4096/4;
     r[2]=0;r[3]=0;pin(kRx,3u);
     r[2]=(3u<<5)|(2u<<2)|(1u<<4)|1u;barrier();
-    if(!(r[1]&1) || (r[3]&1)) {disarmRxWake();qbt_geni_resume(&bt.geni);return -EBUSY;}
+    if(!(r[1]&1) || (r[3]&1)) {
+        disarmRxWake();
+        int re=qbt_geni_resume(&bt.geni);
+        if(re==-EINVAL)re=recoverEngine(bt.baud?bt.baud:3200000u);
+        return re?re:-EBUSY;
+    }
     /* Leave RTS ready so the controller can send its IBS wake indication. */
     uwr(nullptr,0x2ac,0x80000001u);
     bt.gated=true;
-    if(!serialClock(false)){bt.gated=false;disarmRxWake();qbt_geni_resume(&bt.geni);return -EIO;}
+    if(!serialClock(false)) {
+        bt.gated=false;disarmRxWake();
+        int re=qbt_geni_resume(&bt.geni);
+        if(re==-EINVAL)(void)recoverEngine(bt.baud?bt.baud:3200000u);
+        return -EIO;
+    }
     return 0;
 }
 int setRate(void *,uint32_t baud) {
@@ -318,6 +342,7 @@ int stopEngine() {
     uwr(nullptr,0x618,UINT32_MAX);uwr(nullptr,0x648,UINT32_MAX);
     uwr(nullptr,0xc44,UINT32_MAX);uwr(nullptr,0xd44,UINT32_MAX);
     bt.geni.state=QBT_GENI_OFF;bt.geni.rx_busy=bt.geni.tx_busy=false;
+    bt.geni.rx_head=bt.geni.rx_ready=bt.geni.rx_offset=0;
     return 0;
 }
 uint32_t linePins() {
@@ -337,6 +362,18 @@ int prepareEngine() {
     e=sm8550_geni_uart14_source(&clocks,115200,&hz);if(e)return e;
     e=qbt_geni_set_rate(&bt.geni,115200,hz,16);if(e)return e;
     bt.baud=115200;return 0;
+}
+int recoverEngine(uint32_t baud) {
+    int e=stopEngine();if(e)return e;
+    e=prepareEngine();if(e)return e;
+    if(baud && baud!=bt.baud) {
+        uint32_t hz=0;struct sm8550_geni_clock_io io={nullptr,grd,gwr,delay};
+        e=sm8550_geni_uart14_source(&io,baud,&hz);
+        if(!e)e=qbt_geni_set_rate(&bt.geni,baud,hz,16);
+        if(!e)bt.baud=baud;
+    }
+    if(!e)e=qbt_geni_start(&bt.geni);
+    return e;
 }
 /* log-bluetooth=2, controller still in reset: GENI's internal loopback checks DMA,
  * cache maintenance and packing without the controller. Stats[30] holds received
@@ -366,6 +403,7 @@ int powerOn() {
     native_bluetooth_stats[14]=2;
     e=sheng_wcn_power_get(SHENG_WCN_BLUETOOTH);if(e)return -e;
     bt.powered=true;bt.gated=true;
+    bt.sleep_quiesced=false;bt.sleep_gated_by_us=false;bt.sleep_sent_sleep_ind=false;
     native_bluetooth_stats[14]=3;
     /* The controller leaves reset with RTS low: UART function only after it has settled. */
     for(unsigned gpio=76;gpio<=79;gpio++)pin(gpio,gpio>=78?3u:1u);
@@ -418,7 +456,8 @@ int powerOff() {
     irqMask(nullptr,true);disarmRxWake();pin(kBtEnable,kBtEnableCfg,0);IOSleep(100);
     int retired=bt.clocked?stopEngine():0;if(!e)e=retired;
     if(!retired)bt.gated=serialClock(false);
-    bt.powered=false;__atomic_store_n(&bt.rx_wake,0u,__ATOMIC_RELEASE);
+    bt.powered=false;bt.sleep_gated_by_us=false;bt.sleep_sent_sleep_ind=false;
+    __atomic_store_n(&bt.rx_wake,0u,__ATOMIC_RELEASE);
     int released=sheng_wcn_power_put(SHENG_WCN_BLUETOOTH);if(!e)e=-released;
     return e;
 }
@@ -441,22 +480,56 @@ void powerResult(bool enabled,int error) {
 }
 void sleepQuiesceOnWorker() {
     if (!bt.sleep_quiesced) {
+        bt.sleep_sent_sleep_ind = false;
         if (bt.powered) {
-            if (!bt.gated) {
-                int ce = clockVote(nullptr, false);
-                if (ce == 0) {
-                    bt.sleep_gated_by_us = true;
-                } else {
-                    // Fallback if IBS clockVote raced with active traffic: force UART14 DMA quiesce before platform sleep.
-                    if (bt.geni.state == QBT_GENI_RUN) (void)quiesce();
-                    irqMask(nullptr, true);
-                    uwr(nullptr, 0x2ac, 0x80000001u);
-                    if (bt.clocked && serialClock(false)) bt.gated = true;
-                    bt.sleep_gated_by_us = true;
-                }
-            } else {
+            if (bt.gated) {
+                // IBS already put BT to sleep (bt.core->clock_on == false): disarm GPIO 79 summary IRQ
+                // so WCN7850 cannot trigger a level-triggered INTID 240 wake storm during PSCI sleep.
+                disarmRxWake();
                 bt.sleep_gated_by_us = false;
+            } else {
+                // Active (bt.core->clock_on == true): drain active TX/RX, send IBS SLEEP_IND (0xfe) so
+                // WCN7850 enters sleep cleanly, stop GENI cleanly, disarm GPIO 79, and gate UART14.
+                // worker() stays parked while sleep_requested == 1, and sleepResumeOnWorker() restores
+                // UART14 to clocked + QBT_GENI_RUN before qbt_step() runs again so bt.core->clock_on
+                // and bt.gated remain strictly synchronized.
+                const uint64_t drainEnd = nowNs(nullptr) + 15000000ULL;
+                while (bt.geni.state == QBT_GENI_RUN &&
+                       (!qbt_geni_drained(&bt.geni) || bt.geni.rx_ready) &&
+                       nowNs(nullptr) < drainEnd) {
+                    pump(nullptr);
+                    if (!qbt_geni_drained(&bt.geni) || bt.geni.rx_ready) IOSleep(1);
+                }
+                if (bt.geni.state == QBT_GENI_RUN && qbt_geni_drained(&bt.geni)) {
+                    const uint8_t sleepInd = 0xfe;
+                    if (qbt_geni_write(&bt.geni, &sleepInd, 1) == 1) {
+                        bt.sleep_sent_sleep_ind = true;
+                        const uint64_t indEnd = nowNs(nullptr) + 5000000ULL;
+                        while (!qbt_geni_drained(&bt.geni) && nowNs(nullptr) < indEnd) {
+                            (void)qbt_geni_service(&bt.geni);
+                            if (!qbt_geni_drained(&bt.geni)) IODelay(200);
+                        }
+                    }
+                }
+                const uint64_t rxEnd = nowNs(nullptr) + 10000000ULL;
+                while (bt.geni.rx_ready && nowNs(nullptr) < rxEnd) {
+                    pump(nullptr);
+                    if (bt.geni.rx_ready) IODelay(200);
+                }
+                int qe = (bt.geni.state == QBT_GENI_RUN) ? quiesce()
+                         : (bt.geni.state == QBT_GENI_STOPPED ? 0 : -EINVAL);
+                if (qe != 0 || bt.geni.state != QBT_GENI_STOPPED || bt.geni.rx_ready != 0) {
+                    (void)stopEngine();
+                }
+                irqMask(nullptr, true);
+                disarmRxWake();
+                // Hold RTS deasserted (G_RFR_OFF) during platform sleep so WCN7850 buffers traffic.
+                uwr(nullptr, 0x2ac, 0x80000002u);
+                if (bt.clocked && serialClock(false)) bt.gated = true;
+                bt.sleep_gated_by_us = true;
             }
+        } else {
+            bt.sleep_gated_by_us = false;
         }
         bt.sleep_quiesced = true;
     }
@@ -465,12 +538,65 @@ void sleepQuiesceOnWorker() {
 void sleepResumeOnWorker() {
     if (!bt.sleep_quiesced) return;
     bt.sleep_quiesced = false;
-    if (!bt.powered) {bt.sleep_gated_by_us = false; return;}
+    if (!bt.powered) {
+        bt.sleep_gated_by_us = false;
+        bt.sleep_sent_sleep_ind = false;
+        return;
+    }
     if (bt.sleep_gated_by_us) {
         bt.sleep_gated_by_us = false;
-        if (bt.gated) (void)clockVote(nullptr, true);
-        else if (bt.geni.state == QBT_GENI_STOPPED) (void)qbt_geni_resume(&bt.geni);
-        irqMask(nullptr, false);
+        const bool sentSleepInd = bt.sleep_sent_sleep_ind;
+        bt.sleep_sent_sleep_ind = false;
+        const uint32_t savedBaud = bt.baud ? bt.baud : 3200000u;
+        int re = 0;
+        if (bt.gated) {
+            if (!serialClock(true)) {
+                re = -EIO;
+            } else {
+                disarmRxWake();
+                IODelay(10);
+                bt.gated = false;
+            }
+        }
+        if (!re) {
+            if (bt.geni.state == QBT_GENI_STOPPED && !bt.geni.rx_ready && bt.geni.baud) {
+                re = qbt_geni_resume(&bt.geni);
+            } else if (bt.geni.state != QBT_GENI_RUN) {
+                re = -EINVAL;
+            }
+            if (re == -EINVAL) {
+                re = recoverEngine(savedBaud);
+            }
+        }
+        if (re) {
+            printf("[bluetooth] sleep resume failed (%d), state=%d rx_ready=%u\n",
+                   re, (int)bt.geni.state, bt.geni.rx_ready);
+            irqMask(nullptr, true);
+            if (!bt.gated && bt.clocked && serialClock(false)) bt.gated = true;
+            qbt_fail(bt.core, re);
+            return;
+        }
+        if (sentSleepInd && bt.geni.state == QBT_GENI_RUN && qbt_geni_drained(&bt.geni)) {
+            const uint8_t wakeInd = 0xfd;
+            if (qbt_geni_write(&bt.geni, &wakeInd, 1) == 1) {
+                const uint64_t end = nowNs(nullptr) + 10000000ULL;
+                while (!qbt_geni_drained(&bt.geni) && nowNs(nullptr) < end) {
+                    (void)qbt_geni_service(&bt.geni);
+                    if (!qbt_geni_drained(&bt.geni)) IODelay(200);
+                }
+            }
+        }
+    } else if (bt.gated) {
+        // IBS was already asleep (bt.core->clock_on == false): re-arm GPIO 79 wake.
+        // If WCN7850 already pulled RX low, wake through qbt_rx_wake() so bt.core->clock_on
+        // and bt.gated both transition cleanly to awake together.
+        volatile uint32_t *r = bt.tlmm.va + kRx * 4096 / 4;
+        r[2] = 0; r[3] = 0; pin(kRx, 3u);
+        r[2] = (3u << 5) | (2u << 2) | (1u << 4) | 1u; barrier();
+        if (!(r[1] & 1) || (r[3] & 1)) {
+            disarmRxWake();
+            qbt_rx_wake(bt.core);
+        }
     }
 }
 void worker(void *,wait_result_t) {

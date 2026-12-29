@@ -433,10 +433,12 @@ scan_proc(proc_t p, void *arg)
 	if (wr && wr->has_main && wr->main_trap == -47 && wr->main_dest_port && space) {
 		ipc_port_t port = IP_NULL;
 		if (ipc_port_translate_send(space, wr->main_dest_port, &port) == KERN_SUCCESS) {
-			if (ip_in_space(port, ipc_space_kernel)) {
-				wr->main_peer_pid = 0;
-			} else {
-				wr->main_peer_pid = ipc_port_get_receiver_task_locked(port, NULL);
+			if (ip_active(port) && ip_in_a_space(port)) {
+				if (ip_in_space(port, ipc_space_kernel)) {
+					wr->main_peer_pid = 0;
+				} else {
+					wr->main_peer_pid = ipc_port_get_receiver_task_locked(port, NULL);
+				}
 			}
 			ip_mq_unlock(port);
 		}

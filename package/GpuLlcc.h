@@ -51,7 +51,7 @@ enum {
 
     SHENG_A740_GBIF_SCACHE_CNTL0 = 0x00003c01u, /* dword offset in GPU register window */
     SHENG_A740_GBIF_SCACHE_CNTL1 = 0x00003c02u,
-    SHENG_LLCC_ACT_POLL_US       = 100u,
+    SHENG_LLCC_ACT_POLL_US       = 1000u,
 
     SHENG_LLCC_FAIL_SRC_BROADCAST = 4u,
     SHENG_LLCC_FAIL_SRC_GBIF      = 5u,

@@ -44,10 +44,10 @@ for patch_path in sorted((DEVICE / 'patches/adreno740').glob('*.patch')):
     subprocess.run(['patch', '-f', '-F', '0', '-p1', '-i', patch_path],
                    cwd=staged, check=True)
 trace_hash = hashlib.sha256()
-for path in sorted(driver.glob('Native*')):
+for path in sorted(staged.glob('Native*')):
     if path.is_file():
         trace_hash.update(path.name.encode())
-        trace_hash.update((staged / path.name).read_bytes())
+        trace_hash.update(path.read_bytes())
 trace_id = trace_hash.hexdigest()[:16]
 (out / 'gpu-trace-build.json').write_text(json.dumps({
     'source_sha256': trace_hash.hexdigest(),
@@ -55,7 +55,7 @@ trace_id = trace_hash.hexdigest()[:16]
     'target': TRIPLE,
 }, indent=2) + '\n')
 
-sources += [staged / path.name for path in sorted(driver.glob('NativeAdreno*.cpp'))
+sources += [path for path in sorted(staged.glob('NativeAdreno*.cpp'))
             if path.name not in ('NativeAdrenoClient.cpp', 'NativeAdrenoService.cpp', 'NativeAdrenoAccelerator.cpp')]
 
 for source in sources:

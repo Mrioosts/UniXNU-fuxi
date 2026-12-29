@@ -7,6 +7,20 @@
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
+#if __has_include(<sys/msgbuf.h>)
+#include <sys/msgbuf.h>
+#define BDE_MSGBUF_TYPE struct msgbuf
+#else
+struct bde_msgbuf {
+    int32_t msg_magic;
+    int32_t msg_size;
+    int32_t msg_bufx;
+    int32_t msg_bufr;
+    char *msg_bufc;
+};
+extern struct bde_msgbuf *msgbufp;
+#define BDE_MSGBUF_TYPE struct bde_msgbuf
+#endif
 
 #define BDE_DC __attribute__((section("__DATA_CONST,__const")))
 
@@ -78,6 +92,78 @@ static const char d_console_log[] BDE_DC =
 SYSCTL_PROC(_hw, OID_AUTO, unixnu_console_log,
             CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_LOCKED, NULL, 0,
             unixnu_console_log, "A", d_console_log);
+
+static int unixnu_dmesg SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    BDE_MSGBUF_TYPE *m = msgbufp;
+    if (!m || !m->msg_bufc || m->msg_size <= 0) {
+        const char empty = '\0';
+        return SYSCTL_OUT(req, &empty, 1);
+    }
+    const char *ring = m->msg_bufc;
+    uint32_t msg_size = (uint32_t)m->msg_size;
+    if (msg_size > 1048576u) msg_size = 1048576u;
+    int32_t raw_bufx = m->msg_bufx;
+    const uint32_t start = (raw_bufx >= 0 && (uint32_t)raw_bufx < msg_size)
+        ? (uint32_t)raw_bufx : 0u;
+
+    /* Count non-NUL bytes in linearized ring order [start, msg_size) then [0, start). */
+    size_t non_nul = 0;
+    for (uint32_t i = start; i < msg_size; ++i) {
+        if (ring[i] != '\0') ++non_nul;
+    }
+    for (uint32_t i = 0; i < start; ++i) {
+        if (ring[i] != '\0') ++non_nul;
+    }
+
+    if (req->oldptr == USER_ADDR_NULL) {
+        size_t hint = non_nul + 1u;
+        if (non_nul > 0u) {
+            hint += 4096u;
+            if (hint > (size_t)msg_size + 1u) hint = (size_t)msg_size + 1u;
+        }
+        return SYSCTL_OUT(req, NULL, hint);
+    }
+    if (req->oldlen == 0) return ENOMEM;
+
+    const size_t max_chars = req->oldlen - 1u;
+    size_t skip = (non_nul > max_chars) ? (non_nul - max_chars) : 0u;
+    size_t emitted = 0;
+    char chunk[1024];
+    size_t cpos = 0;
+
+    for (unsigned pass = 0u; pass < 2u && emitted < max_chars; ++pass) {
+        const uint32_t lo = (pass == 0u) ? start : 0u;
+        const uint32_t hi = (pass == 0u) ? msg_size : start;
+        for (uint32_t i = lo; i < hi && emitted < max_chars; ++i) {
+            const char ch = ring[i];
+            if (ch == '\0') continue;
+            if (skip > 0u) {
+                --skip;
+                continue;
+            }
+            chunk[cpos++] = ch;
+            ++emitted;
+            if (cpos == sizeof(chunk)) {
+                const int err = SYSCTL_OUT(req, chunk, cpos);
+                if (err) return err;
+                cpos = 0;
+            }
+        }
+    }
+    if (cpos > 0u) {
+        const int err = SYSCTL_OUT(req, chunk, cpos);
+        if (err) return err;
+    }
+    const char nul = '\0';
+    return SYSCTL_OUT(req, &nul, 1);
+}
+
+static const char d_dmesg[] BDE_DC =
+    "Read-only linearized kernel msgbuf (dmesg)";
+SYSCTL_PROC(_hw, OID_AUTO, unixnu_dmesg,
+            CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_dmesg, "A", d_dmesg);
 
 static int unixnu_gpu_smmu_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)

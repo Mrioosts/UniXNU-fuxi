@@ -210,12 +210,15 @@ text_fixups = [
   "HeadphoneProxService,f8198,a0250094,abffff17",
   "HeadphoneProxService,10eff0,b40700b4,1aa4ff17",
 ]
-# Static switches (owner-staged-apps, owner-dataprotect, uefi-watchdog, timebase-user, cs-lazy,
-# armcpu-edge, armcpu-psci-idle, wifi-aspm, native-ufs-ah8, vsync-fixed, boot-payload-release,
-# thermal, thermal-ms, thermal-level, cpufreq-boost, board-clock, gpu-pool, platform-sleep,
-# gop-timed-present, kernel_stack_pages, gpu-owned-coherent, disable-watchdogd,
-# offline-legacy-cpu-present, sheng-video, lite, vmm-hide, disable-jobs) are built-in arguments of
-# package/BootWatchdogPolicy.c so this command line stays cleanly under 1000 bytes.
+# Static switches (owner-staged-apps, owner-dataprotect, uefi-watchdog, log, timebase-user,
+# boot-payload-release, thermal, thermal-ms, board-clock, cpufreq-boost, cpufreq-boost-max-c,
+# gpu-pool, gpu-ifpc, gpu-dcvs-boost-ms, gpu-dcvs-hid-boost, cpufreq-panel-off-park,
+# platform-sleep, vsync-fixed, kernel_stack_pages, acm_fastsim, wifi-aspm, native-ufs-ah8,
+# armcpu-psci-idle, armcpu-edge, ci-mps, gpu-owned-coherent, disable-watchdogd,
+# offline-legacy-cpu-present, sheng-video, lite, no-lc, jetsam-min-mb, ios-auth-compat,
+# ios-store-compat, unixnu-fp-pager, thid_should_crash) are built-in arguments of
+# package/BootWatchdogPolicy.c (with vmm-hide defaulted in fuxi-vmm-present-proc-filter.patch)
+# so this command line stays cleanly under 1000 bytes.
 kernel_args = [
   "-v",
   "debug=0x14e",
@@ -307,7 +310,7 @@ unique_chip_id = "required"
 owned_memory_size = "0x200000000"
 owned_memory_excluded_ranges = 64
 owned_memory_outside_ranges = 64
-owned_memory_outside_reserved = ["0xd0000000:0x70000"]
+owned_memory_outside_reserved = ["0xd0000000:0x70000", "0xd0800000:0x800000", "0x81480000:0x5000"]
 loader_inputs = true
 packed_data_ramdisk = true
 persistent_data = true

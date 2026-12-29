@@ -1,9 +1,12 @@
 diff --git a/NativeHidInput.cpp b/NativeHidInput.cpp
-index 3fd7633..438c826 100644
+index 3fd7633..ddaf501 100644
 --- a/NativeHidInput.cpp
 +++ b/NativeHidInput.cpp
-@@ -12,6 +12,8 @@
+@@ -10,8 +10,11 @@
+ #include "OriginalHidDeviceABI.h"
+ #endif
  #include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOLocks.h>
  #include <IOKit/IOWorkLoop.h>
  #include <IOKit/IOTimerEventSource.h>
 +#include <IOKit/IOInterruptEventSource.h>
@@ -11,7 +14,7 @@ index 3fd7633..438c826 100644
  #include <libkern/c++/OSString.h>
  #include <libkern/c++/OSIterator.h>
  #include <libkern/c++/OSDictionary.h>
-@@ -34,6 +36,8 @@ extern "C" void native_buttons_set_sink(void (*)(void *, uint32_t), void *) __at
+@@ -34,6 +37,8 @@ extern "C" void native_buttons_set_sink(void (*)(void *, uint32_t), void *) __at
  // Optional touch digitizer fed by the board touch probe (kits/sheng/TouchProbe.cpp): finger set published with a seqlock.
  extern "C" {
  extern volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
@@ -20,7 +23,7 @@ index 3fd7633..438c826 100644
  extern volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
  }
  // Keyboard Application collection ensures the original generic keyboard
-@@ -257,8 +261,23 @@ static void install(IORegistryEntry *driver) {
+@@ -257,8 +262,24 @@ static void install(IORegistryEntry *driver) {
  }  // namespace edge
  class NativeHidInput : public IOHIDDevice {
      OSDeclareDefaultStructors(NativeHidInput)
@@ -36,7 +39,8 @@ index 3fd7633..438c826 100644
 +    };
      IOWorkLoop *inputLoop=nullptr;
      IOTimerEventSource *timer=nullptr;
-+    IOInterruptEventSource *volatile touchInbox=nullptr;
++    IOLock *touchInboxLock=nullptr;
++    IOInterruptEventSource *touchInbox=nullptr;
 +    IOBufferMemoryDescriptor *touchReportBuf=nullptr;
 +    TouchFrame *touchRing=nullptr;
 +    volatile uint32_t touchRingHead=0;
@@ -44,7 +48,7 @@ index 3fd7633..438c826 100644
      bool down=false;
      uint8_t buttons=0;   // report 2 bits held by the hardware buttons
      bool touchEnabled=false;
-@@ -280,10 +299,12 @@ class NativeHidInput : public IOHIDDevice {
+@@ -280,10 +301,12 @@ class NativeHidInput : public IOHIDDevice {
      }
      bool powerKeyOnly=false;
      bool eventDriverFound=false;
@@ -58,7 +62,7 @@ index 3fd7633..438c826 100644
          return handleReport(report,0,0);
  #endif
      }
-@@ -296,36 +317,64 @@ class NativeHidInput : public IOHIDDevice {
+@@ -296,36 +319,72 @@ class NativeHidInput : public IOHIDDevice {
      bool touchRetry=false;
      static unsigned transformCoordinate(int value,int maximum) {
          if(value<0)value=0;if(value>=maximum)value=maximum-1;
@@ -99,14 +103,21 @@ index 3fd7633..438c826 100644
 -        if(__atomic_load_n(&native_touch_count,__ATOMIC_ACQUIRE)==0 &&
 -           !__atomic_load_n(&self->hasActiveSlots,__ATOMIC_ACQUIRE))return;
 -        self->inputLoop->runAction(&NativeHidInput::touchAction,self);
-+        if(!self)return;
-+        IOInterruptEventSource *inbox=__atomic_load_n(&self->touchInbox,__ATOMIC_ACQUIRE);
-+        if(!inbox || !self->touchRing)return;
++        if(!self || !self->touchInboxLock)return;
 +        TouchFrame frame{};
 +        if(!snapshotTouchFrame(frame))return;
++        IOLockLock(self->touchInboxLock);
++        IOInterruptEventSource *inbox=self->touchInbox;
++        if(!inbox || !self->touchRing) {
++            IOLockUnlock(self->touchInboxLock);
++            return;
++        }
 +        const uint32_t head=__atomic_load_n(&self->touchRingHead,__ATOMIC_RELAXED);
 +        const uint32_t tail=__atomic_load_n(&self->touchRingTail,__ATOMIC_ACQUIRE);
-+        if(frame.count==0u && head==tail && !__atomic_load_n(&self->hasActiveSlots,__ATOMIC_ACQUIRE))return;
++        if(frame.count==0u && head==tail && !__atomic_load_n(&self->hasActiveSlots,__ATOMIC_ACQUIRE)) {
++            IOLockUnlock(self->touchInboxLock);
++            return;
++        }
 +        const uint32_t used=head-tail;
 +        const uint32_t limit=(frame.count==0u)?kTouchRingSize:(kTouchRingSize-1u);
 +        if(used<limit) {
@@ -114,6 +125,7 @@ index 3fd7633..438c826 100644
 +            __atomic_store_n(&self->touchRingHead,head+1u,__ATOMIC_RELEASE);
 +        }
 +        inbox->interruptOccurred(nullptr,nullptr,0);
++        IOLockUnlock(self->touchInboxLock);
      }
 -    static IOReturn touchAction(OSObject *owner,void *,void *,void *,void *) {
 -        NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return kIOReturnSuccess;
@@ -144,7 +156,7 @@ index 3fd7633..438c826 100644
          unsigned slot=0;
          int nextIds[TOUCH_FINGERS],nextX[TOUCH_FINGERS],nextY[TOUCH_FINGERS];
          // Identifiers that were down and are gone: tip up at the last known position. They are matched by identifier, not by slot:
-@@ -335,7 +384,7 @@ class NativeHidInput : public IOHIDDevice {
+@@ -335,7 +394,7 @@ class NativeHidInput : public IOHIDDevice {
              const int id=self->prevIds[j];
              if(id<0)continue;
              bool kept=false;
@@ -153,7 +165,7 @@ index 3fd7633..438c826 100644
              if(kept || slot>=TOUCH_FINGERS)continue;
              unsigned char *f=report+1+slot*6;
              f[0]=2;f[1]=(unsigned char)(id&0xff);   // tip up, valid
-@@ -345,32 +394,34 @@ class NativeHidInput : public IOHIDDevice {
+@@ -345,32 +404,34 @@ class NativeHidInput : public IOHIDDevice {
          }
          unsigned downCount=0;
          for(unsigned pass=0;pass<2;++pass) {
@@ -200,7 +212,7 @@ index 3fd7633..438c826 100644
              self->touchRetry=false;
              for(unsigned j=0;j<TOUCH_FINGERS;++j) {
                  self->prevIds[j]=j<downCount?nextIds[j]:-1;
-@@ -381,6 +432,28 @@ class NativeHidInput : public IOHIDDevice {
+@@ -381,6 +442,28 @@ class NativeHidInput : public IOHIDDevice {
          }
          native_hid_input_observed(6,result);
          native_touch_hid_reports=native_touch_hid_reports+1;
@@ -229,22 +241,25 @@ index 3fd7633..438c826 100644
      }
      // The button driver's thread calls buttonsNotify on every change of the pressed set.
      static void buttonsNotify(void *context,uint32_t mask) {
-@@ -549,13 +622,21 @@ public:
+@@ -549,13 +632,24 @@ public:
          if(!timer || inputLoop->addEventSource(timer)!=kIOReturnSuccess) {
              OSSafeReleaseNULL(timer);IOHIDDevice::stop(provider);return false;
          }
 -        if(touchOnly) {
 +        if(touchOnly||touchEnabled) {
++            touchInboxLock=IOLockAlloc();
 +            touchReportBuf=IOBufferMemoryDescriptor::withCapacity(kTouchReportBytes,kIODirectionNone);
 +            touchRing=static_cast<TouchFrame *>(IOMalloc(sizeof(TouchFrame)*kTouchRingSize));
 +            if(touchRing)memset(touchRing,0,sizeof(TouchFrame)*kTouchRingSize);
 +            IOInterruptEventSource *inbox=IOInterruptEventSource::interruptEventSource(this,&NativeHidInput::touchInboxAction);
-+            if(!touchReportBuf || !touchRing || !inbox || inputLoop->addEventSource(inbox)!=kIOReturnSuccess) {
++            if(!touchInboxLock || !touchReportBuf || !touchRing || !inbox || inputLoop->addEventSource(inbox)!=kIOReturnSuccess) {
 +                OSSafeReleaseNULL(inbox);
 +                if(timer){timer->cancelTimeout();inputLoop->removeEventSource(timer);OSSafeReleaseNULL(timer);}
 +                IOHIDDevice::stop(provider);return false;
 +            }
-+            __atomic_store_n(&touchInbox,inbox,__ATOMIC_RELEASE);
++            IOLockLock(touchInboxLock);
++            touchInbox=inbox;
++            IOLockUnlock(touchInboxLock);
              OSDictionary *matching=IOService::serviceMatching("IOHIDEventDriver");
              if(matching)touchMatching=IOService::addMatchingNotification(
                  gIOFirstPublishNotification,matching,touchPublished,this);
@@ -254,18 +269,32 @@ index 3fd7633..438c826 100644
              if(&native_touch_set_sink)native_touch_set_sink(&NativeHidInput::touchNotify,this);
          }
          if(!touchOnly && &native_buttons_set_sink)native_buttons_set_sink(&NativeHidInput::buttonsNotify,this);
-@@ -573,10 +654,19 @@ public:
+@@ -573,10 +667,33 @@ public:
          if(touchMatching){touchMatching->remove();touchMatching=nullptr;}
          if((touchOnly||touchEnabled) && &native_touch_set_sink)native_touch_set_sink(nullptr,nullptr);
          if(!touchOnly && &native_buttons_set_sink)native_buttons_set_sink(nullptr,nullptr);
-+        IOInterruptEventSource *inbox=__atomic_exchange_n(&touchInbox,nullptr,__ATOMIC_ACQ_REL);
-+        if(inbox){inbox->disable();inputLoop->removeEventSource(inbox);inbox->release();}
++        IOInterruptEventSource *inbox=nullptr;
++        if(touchInboxLock) {
++            IOLockLock(touchInboxLock);
++            inbox=touchInbox;
++            touchInbox=nullptr;
++            IOLockUnlock(touchInboxLock);
++        }
++        if(inbox){inbox->disable();if(inputLoop)inputLoop->removeEventSource(inbox);inbox->release();}
          if(timer){timer->cancelTimeout();inputLoop->removeEventSource(timer);OSSafeReleaseNULL(timer);}
          IOHIDDevice::stop(provider);
      }
 -    void free() override {OSSafeReleaseNULL(inputLoop);IOHIDDevice::free();}
 +    void free() override {
-+        IOInterruptEventSource *inbox=__atomic_exchange_n(&touchInbox,nullptr,__ATOMIC_ACQ_REL);
++        IOInterruptEventSource *inbox=nullptr;
++        if(touchInboxLock) {
++            IOLockLock(touchInboxLock);
++            inbox=touchInbox;
++            touchInbox=nullptr;
++            IOLockUnlock(touchInboxLock);
++            IOLockFree(touchInboxLock);
++            touchInboxLock=nullptr;
++        }
 +        if(inbox)inbox->release();
 +        OSSafeReleaseNULL(touchReportBuf);
 +        if(touchRing){IOFree(touchRing,sizeof(TouchFrame)*kTouchRingSize);touchRing=nullptr;}

@@ -666,7 +666,7 @@ extern "C" void sheng_display_standby_wait_awake(void) {{
     if (&qcom_dsi_backlight_wait_awake) (void)qcom_dsi_backlight_wait_awake(2000u);
 }}
 extern "C" void sheng_display_standby_wait_fade(void) {{
-    if (&qcom_dsi_backlight_wait_fade_out) (void)qcom_dsi_backlight_wait_fade_out(300u);
+    if (&qcom_dsi_backlight_wait_fade_out) (void)qcom_dsi_backlight_wait_fade_out(400u);
 }}
 extern "C" int boot_progress_prepare_scanout(void) {{return 1;}}
 extern "C" void boot_progress_cancel_scanout(void) {{}}

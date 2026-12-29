@@ -1164,7 +1164,8 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_refresh_country(struct sheng_a
   if (!st->country_explicit && ops && ops->country_get) {
     char live[3] = { 'X', 'X', '\0' };
     ops->country_get(ops->ctx, live);
-    if (sheng_awdl_cc_is_alpha2(live) && (live[0] != cc[0] || live[1] != cc[1])) {
+    if (sheng_awdl_cc_is_alpha2(live) && !(live[0] == 'X' && live[1] == 'X') &&
+        (live[0] != cc[0] || live[1] != cc[1])) {
       st->country_code[0] = live[0];
       st->country_code[1] = live[1];
       st->country_code[2] = '\0';

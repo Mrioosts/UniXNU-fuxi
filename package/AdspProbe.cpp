@@ -38,6 +38,7 @@ void sheng_qrtr_start(void);
 int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void sheng_fw_close(void *handle);
 }
+#include "FuxiMmRails.h"
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, integer_t priority, thread_t *new_thread);
@@ -48,6 +49,10 @@ extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t continua
 // [15] votes: lcx index | lmx index << 8 | RSC done interrupts << 16
 extern "C" {volatile int32_t native_adsp_stats[16]; char native_adsp_text[96];}
 extern "C" void fuxi_modem_ipcc_id(uint32_t) __attribute__((weak_import));
+extern "C" __attribute__((weak, noinline)) void fuxi_audio_glink_tx_dropped(uint32_t length, int rc) {
+    (void)length;
+    (void)rc;
+}
 
 namespace {
 enum Stage {
@@ -97,6 +102,7 @@ volatile uint32_t gQmpAopSeq;
 volatile bool gIrq;
 QcomGlink gGlink;
 bool gGlinkStarted;
+volatile uint32_t gLinkOffline;
 QcomRscLayout gLayout;
 uint32_t gRscIrqBits;
 volatile uint32_t gPending, gRscDone;
@@ -344,6 +350,8 @@ int gTcs = -1;
 // interrupt is not seen still counts (bit 15 of [15]): the WiFi rails show such requests take effect.
 int vote(uint32_t lcx, uint32_t lmx) {
     if (gTcs < 0) {
+        FuxiRpmhTcsLock tcsOwner;
+        if (!tcsOwner.ready()) return -16;
         gTcs = 1;
         gRscIrqBits = 1u << gTcs;
         wr(gRsc, kRscTcs + 0, rd(gRsc, kRscTcs + 0) | gRscIrqBits);  // IRQ_ENABLE for our TCS
@@ -503,6 +511,33 @@ int loadSegments(Image &image, uint64_t base, uint64_t size) {
 // ---- events ----
 uint32_t gSlave;
 bool gHandedOver;
+void notifyClientsOffline() {
+    gGlink.broken = 1;
+    __atomic_store_n(&gLinkOffline, 1u, __ATOMIC_RELEASE);
+    struct PendingOff {
+        void (*state)(void *, int);
+        void *context;
+    } offs[kClients];
+    unsigned offCount = 0;
+    IOLockLock(gClientLock);
+    for (unsigned i = 0; i < gClientCount && i < kClients; ++i) {
+        ShengAdspChannel &c = gClients[i];
+        const bool wasUp = (c.glink != nullptr && c.glink->up != 0);
+        if (c.glink) c.glink->up = 0;
+        c.head = 0;
+        c.count = 0;
+        c.head_retries = 0;
+        c.head_again_since = 0;
+        if (wasUp && c.client.state) {
+            offs[offCount++] = {c.client.state, c.context};
+        }
+    }
+    IOLockUnlock(gClientLock);
+    native_adsp_stats[11] = (int32_t)((uint32_t)gGlink.version_agreed << 14 | (uint32_t)gGlink.broken << 15);
+    for (unsigned i = 0; i < offCount; ++i) {
+        offs[i].state(offs[i].context, 0);
+    }
+}
 void serviceSmp2p() {
     if (!gP2p.in) {
         if (volatile uint8_t *in = item(kItemIn, nullptr)) gP2p.in = reinterpret_cast<volatile uint32_t *>(in);
@@ -512,7 +547,10 @@ void serviceSmp2p() {
     if (qcom_smp2p_service(&gP2p, "slave-kernel", &value, &changed)) kickSmp2p();
     gSlave = value;
     native_adsp_stats[3] = (int32_t)value;
-    if ((changed & value & kFatal)) readCrashReason();
+    if ((changed & value & kFatal)) {
+        readCrashReason();
+        if (gGlinkStarted) notifyClientsOffline();
+    }
     if ((value & kHandover) && !gHandedOver) {
         gHandedOver = true;
         vote(0, 0);  // the DSP holds its own votes now
@@ -527,7 +565,12 @@ void serviceGlink() {
         uint32_t size = 0;
         if (volatile uint8_t *rx = item(kItemGlinkRx, &size)) qcom_glink_set_rx(&gGlink, rx, size);
     }
+    const bool wasBroken = gGlink.broken != 0;
     qcom_glink_poll(&gGlink);
+    if (!wasBroken && gGlink.broken) {
+        notifyClientsOffline();
+        return;
+    }
     pumpSends();
     uint32_t up = 0;
     for (unsigned i = 0; i < gClientCount; ++i) if (gClients[i].glink && gClients[i].glink->up) up |= 1u << i;
@@ -631,9 +674,10 @@ void pumpSends() {
                 }
                 if (!dropHead) break;
                 c.dropped++;
+                const uint32_t droppedLen = m->length;
                 if (c.dropped <= 8u || (c.dropped & 63u) == 0u) {
                     printf("[fuxi-adsp] dropping stuck tx ch=%s len=%u rc=%d retries=%u dropped=%u\n",
-                           c.name, m->length, rc, c.head_retries, c.dropped);
+                           c.name, droppedLen, rc, c.head_retries, c.dropped);
                 }
                 c.head_retries = 0;
                 c.head_again_since = 0;
@@ -641,6 +685,7 @@ void pumpSends() {
                 c.head = (c.head + 1) % kQueue;
                 c.count--;
                 IOLockUnlock(gClientLock);
+                if (isAudio) fuxi_audio_glink_tx_dropped(droppedLen, rc);
             }
         }
     }
@@ -842,6 +887,7 @@ bool startGlink() {
     // Descriptor words: our FIFO's tail and head, then the DSP's FIFO's tail and head.
     const QcomGlinkFifo tx = {&d[1], &d[0], txf, size}, rx = {&d[3], &d[2], nullptr, 0};
     qcom_glink_init(&gGlink, tx, rx, kickGlink, nullptr);
+    __atomic_store_n(&gLinkOffline, 0u, __ATOMIC_RELEASE);
     gGlinkStarted = true;
     applyClients();
     serviceGlink();
@@ -932,6 +978,7 @@ extern "C" ShengAdspChannel *sheng_adsp_channel(const char *name, uint32_t inten
 extern "C" int sheng_adsp_send(ShengAdspChannel *c, const void *data, uint32_t length) {
     if (!c || !data || !length) return -2;
     if (length > SHENG_ADSP_MAX_MESSAGE) return -1;
+    if (__atomic_load_n(&gLinkOffline, __ATOMIC_ACQUIRE)) return -1;
     IOLockLock(gClientLock);
     if (c->count == kQueue) {IOLockUnlock(gClientLock); return -1;}
     Message &m = c->queue[(c->head + c->count) % kQueue];

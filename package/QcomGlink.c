@@ -8,6 +8,8 @@
 #define LOCAL_IDLE 0u
 #define LOCAL_IN_CALLBACK 1u
 #define LOCAL_RX_DONE_PENDING 2u
+/* Bounded retries before re-issuing RX_INTENT_REQ when remote ACKs (granted=1) without sending INTENT. */
+#define INTENT_ASK_RETRY_POLLS 4u
 
 static void barrier(void)
 {
@@ -631,7 +633,12 @@ int qcom_glink_send(QcomGlink *g, QcomGlinkChannel *c, const void *data, uint32_
             (best == QCOM_GLINK_MAX_REMOTE_INTENTS || c->remote[k].size < c->remote[best].size))
             best = k;
     if (best == QCOM_GLINK_MAX_REMOTE_INTENTS) {
-        if (!c->intent_asked && command(g, QCOM_GLINK_RX_INTENT_REQ, c->lcid, length) == QcomGlinkOk) c->intent_asked = 1;
+        if (c->intent_asked >= INTENT_ASK_RETRY_POLLS) c->intent_asked = 0;
+        if (!c->intent_asked) {
+            if (command(g, QCOM_GLINK_RX_INTENT_REQ, c->lcid, length) == QcomGlinkOk) c->intent_asked = 1;
+        } else {
+            c->intent_asked++;
+        }
         if (g->kick_pending && g->kick) {g->kick_pending = 0; g->kick(g->kick_context);}
         return QcomGlinkAgain;
     }

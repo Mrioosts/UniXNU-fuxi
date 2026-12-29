@@ -15,17 +15,18 @@
 // A cluster whose cores are all off reads enable 0 and state 0 (int-143 read at 7 s, before the secondary cores ran), so the
 // probe maps the windows once and sheng_cpufreq_poll(), called every log round, votes each domain the first time it reads
 // enabled and refreshes the row. Nothing here is validated on the device until a boot has shown it.
-// Mode 4's governor runs every 16 ms: a CPU's busy share is 1 - its idle time over the window (sheng_cpu_idle_mach, a kernel helper
-// over recount), a domain's the share of its busiest CPU. The domain gets the lowest LUT level at or above 1.25 x busy x its current
-// frequency (schedutil's margin), the highest allowed level once a CPU is 90 % busy (a hispeed jump); it goes up at once and down only
-// after 4 windows in a row that asked for less. Levels stay between `cpufreq-min=<MHz>` (default 0) and mode 3's highest
-// non-turbo level (or the cap). The XNU CPU numbers follow the DTS cpu order: cpus 0-2 are the A510 cores (domain 0, the E cluster),
-// cpus 3-6 the A715/A710 cores (domain 1), cpu 7 the X3 (domain 2).
-// Touch boost: when the touch report count moves, the P domains (1, 2) hold their highest allowed level until
-// `cpufreq-boost-ms=<ms>` (default 180, 0 = off) after the last report, so an app launch or a scroll starts at full speed
-// instead of ramping by 1.25x per window, then hands sustained frame pacing off to native CLPC WorkIntervals.
+// Mode 4's governor runs every 8 ms while active and 16 ms while idle: a CPU's busy share is 1 - its idle time over the window
+// (sheng_cpu_idle_mach, a kernel helper over recount), a domain's the share of its busiest CPU. The domain gets the lowest LUT
+// level at or above 2.0 x busy x its current frequency on bright-screen Auto/HiP (1.5 x in LPM or panel-off), jumping to the
+// highest allowed level once a CPU is 70 % busy; it goes up at once and down only after 64 ms (160 ms on Prime during heavy
+// framing), clamping immediately on urgent thermal/CLPC power-budget/DPS caps. Levels stay between `cpufreq-min=<MHz>` (default 0)
+// and mode 3's highest non-turbo level (or the cap). The XNU CPU numbers follow the DTS cpu order: cpus 0-2 are the A510 cores
+// (domain 0, the E cluster), cpus 3-6 the A715/A710 cores (domain 1), cpu 7 the X3 (domain 2).
+// Touch boost: when the touch/HID report count moves, the P domains (1, 2) hold their highest allowed level until
+// `cpufreq-boost-ms=<ms>` (default 300, 0 = off) after the last report, so an app launch or a scroll starts at full speed
+// instead of ramping per window, then hands sustained frame pacing off to native CLPC WorkIntervals.
 // Outside a boost the P domains stop at the lowest level at or above half their highest one, and go lower only after
-// 12 windows in a row under 10 % busy.
+// sustained quiet (< 10 % busy).
 // Frame floor: GPU submits (NativeAdreno's submit count) in 2 of the last 4 windows keep every domain at or above
 // `cpufreq-frame-pct=<n>` (default 60) % of its highest level for `cpufreq-frame-ms=<ms>` (default 300, 0 = off), the E
 // domain included: the render server also runs on the A510 cores (i566 profile: 23 % of backboardd's samples on cpus 0-2) and they
@@ -250,11 +251,11 @@ uint32_t readPowerMode() {
     return sheng_power_read_mode();
 }
 volatile bool gDisplayPowered = true;
+volatile uint32_t gGovRunning = 0;
 volatile uint32_t gGovWakeSeq = 0;
 volatile uint32_t gGovSleeping = 0;
 volatile uint32_t gGovActive = 0;
 volatile uint32_t gGovBoostActive = 0;
-volatile uint32_t gGovLastHidWake = 0;
 volatile uint64_t gGovLastWakeAbs = 0;
 uint64_t gGovMinActiveWakeAbs = 0;
 volatile uint32_t gBrightQuietActive = 0;
@@ -953,6 +954,7 @@ void quiesceForSleep() {
 }
 
 void governorThread(void *, wait_result_t) {
+    __atomic_store_n(&gGovRunning, 1u, __ATOMIC_RELEASE);
     uint64_t lastIdle[kCpus] = {}, lastT = mach_absolute_time();
     for (unsigned c = 0; c < kCpus; ++c) lastIdle[c] = sheng_cpu_idle_mach((int)c);
     unsigned cur[3] = {};
@@ -968,7 +970,6 @@ void governorThread(void *, wait_result_t) {
     nanoseconds_to_absolutetime((uint64_t)gentleMs * 1000000, &gentleBoostAbs);
     nanoseconds_to_absolutetime(1000000ull, &gGovMinActiveWakeAbs);
     uint32_t hidCount = readHidActivity();
-    __atomic_store_n(&gGovLastHidWake, hidCount, __ATOMIC_RELEASE);
     uint32_t seenWake = __atomic_load_n(&gGovWakeSeq, __ATOMIC_ACQUIRE);
     uint64_t frameAbs = 0, frameEnd = 0;
     nanoseconds_to_absolutetime((uint64_t)gFrameMs * 1000000, &frameAbs);
@@ -1057,7 +1058,6 @@ void governorThread(void *, wait_result_t) {
             haveSubmit = false;
             submits = gpuSubmitCount();
             hidCount = readHidActivity();
-            __atomic_store_n(&gGovLastHidWake, hidCount, __ATOMIC_RELEASE);
             seenWake = __atomic_load_n(&gGovWakeSeq, __ATOMIC_ACQUIRE);
             lastT = mach_absolute_time();
             for (unsigned c = 0; c < kCpus; ++c) lastIdle[c] = sheng_cpu_idle_mach((int)c);
@@ -1106,7 +1106,6 @@ void governorThread(void *, wait_result_t) {
         const uint32_t nowHid = readHidActivity();
         if (nowHid != hidCount) {
             hidCount = nowHid;
-            __atomic_store_n(&gGovLastHidWake, nowHid, __ATOMIC_RELEASE);
             const uint64_t hidSpan = effHidBoostMode == SHENG_CPUFREQ_HID_FULL ? boostAbs : gentleBoostAbs;
             if (effHidBoostMode != SHENG_CPUFREQ_HID_NONE && hidSpan) {
                 if (t >= boostEnd) native_cpufreq_boosts = native_cpufreq_boosts + 1;
@@ -1269,8 +1268,8 @@ void governorThread(void *, wait_result_t) {
         __atomic_store_n(&gBrightQuietActive, brightQuiet ? 1u : 0u, __ATOMIC_RELEASE);
         const uint32_t effEFloorKHz = sheng_cpufreq_effective_e_floor_khz_ex(
             gEFloorKHz, panelOff, gPanelOffSave ? 1u : 0u, brightSave, brightQuiet ? 1 : 0);
-        const bool clpcDps = (clpcHint.dps_active != 0u && !panelOff && effPressure == 0u &&
-                              powerMode != SHENG_PM_LOW_POWER);
+        // Mode 7 (DPS) is a power/frequency cap (matching V57AP AppleT8150CLPC), never a floor lift.
+        const bool clpcDps = (clpcHint.dps_active != 0u);
         bool anyClpcUrgentLift = false;
         for (unsigned d = 0; d < 3; ++d) {
             Window &w = gDomain[d];
@@ -1288,7 +1287,14 @@ void governorThread(void *, wait_result_t) {
                 ready[d] = true;
             }
             const unsigned nonTurboMax = l.count - 1;
-            const unsigned effMax = sheng_cpufreq_effective_max_index(l.khz, l.count, d, policy.max_khz[d], effPolicyThermPct, effEFloorKHz);
+            unsigned effMax = sheng_cpufreq_effective_max_index(l.khz, l.count, d, policy.max_khz[d], effPolicyThermPct, effEFloorKHz);
+            if (clpcDps) {
+                const uint64_t dpsCapKHz = ((uint64_t)l.khz[nonTurboMax] * fuxi_clpc_dps_cpu_cap_pct(d)) / 100ull;
+                const unsigned minSafe = sheng_cpufreq_min_safe_index(l.khz, l.count, d, effEFloorKHz);
+                unsigned dpsCapIdx = effMax;
+                while (dpsCapIdx > minSafe && l.khz[dpsCapIdx] > dpsCapKHz) --dpsCapIdx;
+                effMax = dpsCapIdx;
+            }
             const uint32_t curKHz = levelKHz(l, cur[d]);
             const uint32_t stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
             unsigned want = effMax;
@@ -1356,9 +1362,10 @@ void governorThread(void *, wait_result_t) {
                 if (budgetPct < clpcAdv.max_pct) clpcAdv.max_pct = budgetPct;
                 if (budgetNoTurbo) clpcAdv.block_turbo = 1u;
             }
-            if (clpcDps && d > 0u && clpcHint.dom_tier[d] >= FUXI_CLPC_TIER_NORMAL) {
-                const uint8_t dpsMinPct = clpcHint.game_mode ? 65u : 55u;
-                if (clpcAdv.min_pct < dpsMinPct) clpcAdv.min_pct = dpsMinPct;
+            if (clpcDps) {
+                const uint8_t dpsPct = fuxi_clpc_dps_cpu_cap_pct(d);
+                if (dpsPct < clpcAdv.max_pct) clpcAdv.max_pct = dpsPct;
+                clpcAdv.block_turbo = 1u;
                 if (clpcAdv.min_pct > clpcAdv.max_pct) clpcAdv.min_pct = clpcAdv.max_pct;
             }
             if (clpcAdv.urgent_lift != 0u) {
@@ -1375,7 +1382,7 @@ void governorThread(void *, wait_result_t) {
                 unsigned clpcCapIdx = nonTurboMax;
                 while (clpcCapIdx > minSafe && l.khz[clpcCapIdx] > clpcCapKHz) --clpcCapIdx;
                 if (want > clpcCapIdx) want = clpcCapIdx;
-                if ((cpuBudgetMw > 0u || clpcSustained) && clpcCapIdx < urgentCapIdx) {
+                if ((cpuBudgetMw > 0u || clpcSustained || clpcDps) && clpcCapIdx < urgentCapIdx) {
                     urgentCapIdx = clpcCapIdx;
                 }
             }
@@ -1632,7 +1639,7 @@ void governorThread(void *, wait_result_t) {
                           policy.mem_bcm_max_tier);
                 if (cpuBudgetMw > 0u && cpuBudgetMw < 3000u) {
                     maxMemTier = 0u;
-                } else if ((cpuBudgetMw > 0u && cpuBudgetMw < 6000u) || clpcSustained) {
+                } else if ((cpuBudgetMw > 0u && cpuBudgetMw < 6000u) || clpcSustained || clpcDps) {
                     if (maxMemTier > 1u) maxMemTier = 1u;
                 }
                 // MiCode kalama-thermal.dtsi ddr0-config (90 C / 5 C hyst -> &ddr_cdev): cap DDR tier unconditionally.
@@ -1818,18 +1825,29 @@ extern "C" void fuxi_cpufreq_display_power(bool on) {
     }
 }
 
+// Urgent/unconditional governor wake for CLPC WorkInterval overruns, power budgets, and mode switches.
+// Never throttled by preceding HID events; only arms sheng_cpufreq_ui_active when governorThread is running.
 extern "C" void fuxi_cpufreq_wake(void) {
+    if (__atomic_load_n(&gGovRunning, __ATOMIC_ACQUIRE) == 0u) return;
+    if (!readPanelOff()) {
+        __atomic_store_n(&sheng_cpufreq_ui_active, 1u, __ATOMIC_RELEASE);
+    }
+    __atomic_fetch_add(&gGovWakeSeq, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gGovSleeping, __ATOMIC_ACQUIRE)) {
+        thread_wakeup((event_t)&gGovWakeSeq);
+    }
+}
+
+// Throttled HID touch/keyboard wake (called by HidInputProbe.cpp): coalesces repeat 120-240 Hz
+// HID bursts while already active+boosted or within 1 ms of a prior HID wake without dropping CLPC wakes.
+extern "C" void fuxi_cpufreq_wake_hid(void) {
+    if (__atomic_load_n(&gGovRunning, __ATOMIC_ACQUIRE) == 0u) return;
     if (!readPanelOff()) {
         __atomic_store_n(&sheng_cpufreq_ui_active, 1u, __ATOMIC_RELEASE);
     }
     const bool isActive = __atomic_load_n(&gGovActive, __ATOMIC_ACQUIRE) != 0u;
     const bool isBoosted = __atomic_load_n(&gGovBoostActive, __ATOMIC_ACQUIRE) != 0u;
-    const uint32_t nowHid = readHidActivity();
-    const uint32_t prevHid = __atomic_exchange_n(&gGovLastHidWake, nowHid, __ATOMIC_ACQ_REL);
-    const bool hidMoved = (nowHid != prevHid);
-    // Coalesce repeat 120-240 Hz HID touch bursts while already active+boosted; always honor
-    // non-HID wakes (CLPC render/audio WorkInterval deadline misses, power budgets, mode switches).
-    if (hidMoved && isActive && isBoosted) return;
+    if (isActive && isBoosted) return;
     if (isActive && gGovMinActiveWakeAbs) {
         const uint64_t now = mach_absolute_time();
         const uint64_t last = __atomic_load_n(&gGovLastWakeAbs, __ATOMIC_RELAXED);

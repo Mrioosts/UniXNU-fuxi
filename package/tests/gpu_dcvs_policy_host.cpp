@@ -282,10 +282,15 @@ void test_clpc_gpu_hint_coordination() {
     sheng_gpu_dcvs_apply_clpc_hint(&sustained, SHENG_GPU_PM_AUTO, false, 0u, 0u, 1u, 0u);
     assert(sustained.max_level == 6u);
 
-    // ContextualPowerMode (sel 9, asserted routinely during normal foreground use) does NOT cap GPU.
+    // ContextualPowerMode (outside Game Mode / Mode 7) keeps floor at L1 and caps AUTO max_level to L6 (550 MHz).
     ShengGpuDcvsConfig contextual = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0u, false);
     sheng_gpu_dcvs_apply_clpc_hint(&contextual, SHENG_GPU_PM_AUTO, false, 0u, 0u, 0u, 1u);
-    assert(contextual.floor == 1u && contextual.max_level == SHENG_GPU_TOP);
+    assert(contextual.floor == 1u && contextual.max_level == 6u);
+
+    // ContextualPowerMode does NOT cap High Power mode.
+    ShengGpuDcvsConfig contextualHip = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_HIGH_POWER, false, 0u, false);
+    sheng_gpu_dcvs_apply_clpc_hint(&contextualHip, SHENG_GPU_PM_HIGH_POWER, false, 0u, 0u, 0u, 1u);
+    assert(contextualHip.max_level == SHENG_GPU_TOP);
 
     // Game Mode lifts active_floor to >= L3 (348 MHz) and overrides ContextualPowerMode cap.
     ShengGpuDcvsConfig game = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0u, true);
@@ -303,15 +308,21 @@ void test_clpc_gpu_hint_coordination() {
     sheng_gpu_dcvs_apply_clpc_hint(&trap, SHENG_GPU_PM_AUTO, false, 3u, 1u, 0u, 0u);
     assert(trap.max_level == 2u && trap.active_floor == 1u);
 
-    // DPS standalone lifts active_floor to >= L3 and overrides ContextualPowerMode cap.
+    // Mode 7 (dps_active, stock V57AP AppleT8150CLPC power cap): caps max_level to L6 (550 MHz)
+    // and MUST NOT lift active_floor.
     ShengGpuDcvsConfig dpsOnly = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0u, true);
     sheng_gpu_dcvs_apply_clpc_hint_ex(&dpsOnly, SHENG_GPU_PM_AUTO, false, 0u, 0u, 0u, 1u, 1u, 0u);
-    assert(dpsOnly.active_floor == 3u && dpsOnly.max_level == SHENG_GPU_TOP);
+    assert(dpsOnly.active_floor == 1u && dpsOnly.max_level == 6u);
 
-    // Game Mode + DPS lifts active_floor to >= L4 (401 MHz).
+    // Mode 7 + Sustained Execution Mode tightens power cap to L5 (475 MHz) without lifting floor.
+    ShengGpuDcvsConfig dpsSust = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0u, true);
+    sheng_gpu_dcvs_apply_clpc_hint_ex(&dpsSust, SHENG_GPU_PM_AUTO, false, 0u, 0u, 1u, 0u, 1u, 0u);
+    assert(dpsSust.active_floor == 1u && dpsSust.max_level == 5u);
+
+    // Game Mode + Mode 7 keeps Game Mode's L3 active_floor while capping max_level to L6 (550 MHz).
     ShengGpuDcvsConfig gameDps = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0u, true);
     sheng_gpu_dcvs_apply_clpc_hint_ex(&gameDps, SHENG_GPU_PM_AUTO, false, 0u, 1u, 0u, 0u, 1u, 0u);
-    assert(gameDps.active_floor == 4u && gameDps.max_level == SHENG_GPU_TOP);
+    assert(gameDps.active_floor == 3u && gameDps.max_level == 6u);
 
     // WorkInterval deadline pressure lifts active_floor to >= L4 and re-enables display_wake in DESKTOP mode.
     const ShengGpuDcvsConfig macBase = makeFuxiIosBase(SHENG_GPU_DISPLAY_WAKE_DESKTOP);
@@ -326,14 +337,14 @@ void test_clpc_gpu_hint_coordination() {
     sheng_gpu_dcvs_apply_clpc_hint_ex(&wiOff, SHENG_GPU_PM_AUTO, false, 0u, 0u, 0u, 0u, 0u, 1u);
     assert(wiOff.active_floor == 4u && wiOff.display_wake == false);
 
-    // LPM, PanelOff, and Thermal >= 1/3 still override DPS and WI deadline pressure.
+    // LPM, PanelOff, and Thermal >= 1/3 still override Mode 7 / Game Mode / WI deadline pressure.
     ShengGpuDcvsConfig lpmEx = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_LOW_POWER, false, 0u, true);
     sheng_gpu_dcvs_apply_clpc_hint_ex(&lpmEx, SHENG_GPU_PM_LOW_POWER, false, 0u, 1u, 0u, 0u, 1u, 1u);
     assert(lpmEx.active_floor == 1u && lpmEx.max_level == 5u && lpmEx.display_wake == false);
 
     ShengGpuDcvsConfig therm1 = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 1u, true);
     sheng_gpu_dcvs_apply_clpc_hint_ex(&therm1, SHENG_GPU_PM_AUTO, false, 1u, 1u, 0u, 0u, 1u, 1u);
-    assert(therm1.active_floor == 1u && therm1.display_wake == false);
+    assert(therm1.active_floor == 1u && therm1.max_level == 6u && therm1.display_wake == false);
 }
 
 void test_gx_collapsed_polarity_and_non_display_wake() {

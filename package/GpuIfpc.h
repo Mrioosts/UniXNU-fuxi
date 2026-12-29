@@ -310,12 +310,14 @@ static inline int sheng_gpu_ifpc_oob_acquire_locked(
     if (!st || !set_oob) return -1;
     uint32_t cur = __atomic_load_n(&st->oob_state, __ATOMIC_ACQUIRE);
     const uint32_t cur_ref = cur & SHENG_GPU_IFPC_OOB_REF_MASK;
-    if (__atomic_load_n(&st->active, __ATOMIC_ACQUIRE) == 0u && cur_ref == 0u) {
+    const uint32_t active = __atomic_load_n(&st->active, __ATOMIC_ACQUIRE);
+    const uint32_t hw_held = cur & SHENG_GPU_IFPC_OOB_HW_BIT;
+    if (active == 0u && hw_held == 0u) {
         return 0;
     }
     if (cur_ref >= SHENG_GPU_IFPC_OOB_REF_MASK) return -1;
     uint32_t set_hw_bit = 0u;
-    if ((cur & SHENG_GPU_IFPC_OOB_HW_BIT) == 0u) {
+    if (active != 0u && hw_held == 0u) {
         if (set_oob(cookie) != 0) {
             if (clear_oob) clear_oob(cookie);
             return -2;

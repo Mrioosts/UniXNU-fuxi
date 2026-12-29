@@ -13,7 +13,7 @@ accurate capability plists overlay cleanly on top.
  				printf("[apple-auth-store] bin mount stage=%d status=%d\n", auth_bin_stage, auth_bin_status);
  			}
  		}
-+		uint32_t cam_enabled = 0;
++		int cam_enabled = 1;
 +		PE_parse_boot_argn("cam", &cam_enabled, sizeof(cam_enabled));
 +		if (cam_enabled >= 1) {
 +			static const char cam_v57_source[] = "/private/var/ngpu/cmcapture-v57";

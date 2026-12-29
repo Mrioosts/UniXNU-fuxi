@@ -333,7 +333,7 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
 #endif
     proc_t p = process;
     char jobs[256], enable_jobs[256];
-    int enabled = 0, error = 0, fd = -1, skipped_write = 0;
+    int enabled = 0, error = 0, fd = -1, skipped_write = 0, tmp_created = 0;
     unsigned preserved = 0;
     int32_t result = 0;
     PE_parse_boot_argn("disable-watchdogd", &enabled, sizeof(enabled));
@@ -392,6 +392,7 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
 
     const char *directory = "/private/var/db/com.apple.xpc.launchd";
     const char *path = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
+    const char *tmp_path = "/private/var/db/com.apple.xpc.launchd/disabled.plist.tmp";
     existing = read_existing_policy(path, &existing_len, &existing_alloc, &existing_meta_ok);
 
     if ((error = policy_append_str(policy, &policy_len, kPolicyBufCap, policy_head))) goto done;
@@ -459,10 +460,13 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
         goto done;
     }
 
-    if ((error = copyout(path, scratch, strlen(path) + 1))) goto done;
+    // Write atomically via disabled.plist.tmp + fsync + rename instead of O_TRUNC in-place
+    // so a power cut or write failure never leaves disabled.plist empty or truncated.
+    if ((error = copyout(tmp_path, scratch, strlen(tmp_path) + 1))) goto done;
     struct open_args op = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
     if ((error = POLICY_CALL("launch policy open", open(p, &op, &result)))) goto done;
     fd = result;
+    tmp_created = 1;
     for (size_t sent = 0; sent < policy_len;) {
         size_t piece = policy_len - sent < 0x1f0 ? policy_len - sent : 0x1f0;
         if ((error = copyout(policy + sent, scratch + 0x200, piece))) goto done;
@@ -484,13 +488,33 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
         (error = copyin(sa.ub, &st, sizeof(st))))
         goto done;
     if (st.st_uid != 0 || st.st_gid != 0 || !S_ISREG(st.st_mode) ||
-        (st.st_mode & 0777) != 0644 || st.st_size != (off_t)policy_len)
+        (st.st_mode & 0777) != 0644 || st.st_size != (off_t)policy_len) {
         error = EINVAL;
+        goto done;
+    }
+    {
+        struct close_args cl = {.fd = fd};
+        fd = -1;
+        if ((error = POLICY_CALL("launch policy close", sys_close(p, &cl, &result)))) goto done;
+    }
+    if ((error = copyout(tmp_path, scratch, strlen(tmp_path) + 1)) ||
+        (error = copyout(path, scratch + 0x100, strlen(path) + 1))) {
+        goto done;
+    }
+    struct rename_args rn = {.from = scratch, .to = scratch + 0x100};
+    if ((error = POLICY_CALL("launch policy rename", rename(p, &rn, &result)))) goto done;
+    tmp_created = 0;
 done:
     if (fd >= 0) {
         struct close_args cl = {.fd = fd};
         int e = POLICY_CALL("launch policy close", sys_close(p, &cl, &result));
         if (!error) error = e;
+    }
+    if (error && tmp_created) {
+        if (copyout(tmp_path, scratch, strlen(tmp_path) + 1) == 0) {
+            struct unlink_args rm = {.path = scratch};
+            (void)unlink(p, &rm, &result);
+        }
     }
     if (existing) kfree_data(existing, existing_alloc);
     kfree_data(policy, kPolicyBufCap);

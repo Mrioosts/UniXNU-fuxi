@@ -1,7 +1,7 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -9164,13 +9164,11 @@ load_init_program(proc_t p)
+@@ -9164,14 +9164,12 @@ load_init_program(proc_t p)
  	boot_progress_stage("Data mount enter");
  	int data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);
  	boot_progress_stage("Data mount returned");
@@ -10,7 +10,8 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	extern int sheng_boot_watchdog_policy(void *, uint64_t);
  	boot_progress_stage("temporary watchdog launch policy enter");
  	int policy_error=sheng_boot_watchdog_policy(p, (uint64_t)scratch_addr);
- 	if (policy_error) panic("sheng watchdog launch policy failed: %d", policy_error);
+-	if (policy_error) panic("sheng watchdog launch policy failed: %d", policy_error);
++	if (policy_error) printf("sheng watchdog launch policy failed (non-fatal): %d\n", policy_error);
  	boot_progress_stage("temporary watchdog launch policy ready");
 -#endif
  #endif

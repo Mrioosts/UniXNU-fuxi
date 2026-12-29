@@ -446,9 +446,14 @@ void ifpcDelayUs(void *, uint32_t us) {IODelay(us);}
 const sheng_gpu_ifpc_ops kIfpcOps = {rawRingRead, rawRingWrite, gmuRdAt, ifpcBarrier, ifpcDelayUs};
 void gmuClearOobGpuSet() {
     gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, kH2gSet, SHENG_GMU_OOB_GPU_SET_CLR);
+    gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, kG2hClr, SHENG_GMU_OOB_GPU_SET_ACK);
     ifpcBarrier(nullptr);
 }
 bool gmuSetOobGpuSet() {
+    // Clear any stale OOB_GPU_SET_ACK before pulsing REQ so a late ACK from a prior
+    // transaction cannot prematurely satisfy the poll below before GX is actually awake.
+    gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, kG2hClr, SHENG_GMU_OOB_GPU_SET_ACK);
+    ifpcBarrier(nullptr);
     gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, kH2gSet, SHENG_GMU_OOB_GPU_SET_REQ);
     ifpcBarrier(nullptr);
     bool acked = false;
@@ -462,32 +467,58 @@ bool gmuSetOobGpuSet() {
         }
         IODelay(10);
     }
-    // Sleepable slow fallback up to 10 ms (caller always drops gIfpc.lock before invoking this).
-    for (unsigned i = 0; !acked && i < 10u; ++i) {
+    // Sleepable slow fallback up to ~100 ms (matching Linux a6xx_gmu_set_oob 100 ms budget;
+    // caller always drops gIfpc.lock before invoking this). Never blindly re-pulse W1S REQ
+    // mid-wait (a second pulse can double-latch REQ and leave a stale ACK for the next acquire).
+    uint32_t lastInfo = 0u;
+    for (unsigned i = 0; !acked && i < 99u; ++i) {
         IOSleep(1);
         uint32_t info = 0;
-        if (!gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kG2hInfo, &info) &&
-            (info & SHENG_GMU_OOB_GPU_SET_ACK)) {
-            acked = true;
-            break;
+        if (!gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kG2hInfo, &info)) {
+            lastInfo = info;
+            if (info & SHENG_GMU_OOB_GPU_SET_ACK) {
+                acked = true;
+                break;
+            }
         }
     }
     gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, kG2hClr, SHENG_GMU_OOB_GPU_SET_ACK);
     ifpcBarrier(nullptr);
     if (!acked) {
+        uint32_t gx = 0xdeadbeefu, fc = 0xdeadbeefu, ao = 0xdeadbeefu;
+        (void)gmuRdAt(nullptr, SHENG_GMU_REG_GX_STATUS, &gx);
+        (void)gmuRdAt(nullptr, SHENG_GMU_REG_AO_AHB_FENCE_CTRL, &fc);
+        (void)gmuRdAt(nullptr, 0x23b05u, &ao);
+        uint8_t cur = __atomic_load_n(&gIfpc.fail_logs, __ATOMIC_RELAXED);
+        if (cur < 8u && __atomic_compare_exchange_n(&gIfpc.fail_logs, &cur, uint8_t(cur + 1u), false,
+                                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            IOLog("[adreno ifpc] oob_set ack timeout info=%x gx=%x fc=%x ao=%x\n", lastInfo, gx, fc, ao);
+        }
         gmuClearOobGpuSet();
         return false;
     }
-    // Wait up to 10 ms after OOB ACK for GMU to open AHB fence and complete GX power-up:
+    // Wait up to 50 ms after OOB ACK for GMU to open AHB fence and complete GX power-up:
     // one 500 us fine poll covers normal ~200-400 us wake, followed by sleepable 1 ms steps.
     if (sheng_gpu_ifpc_gx_live_ready(&kIfpcOps, nullptr) == 0) return true;
-    for (unsigned i = 0; i < 10u; ++i) {
+    uint32_t lastCtrl = 1u, lastGx = SHENG_GMU_GX_OFF_MASK;
+    for (unsigned i = 0; i < 50u; ++i) {
         IOSleep(1);
         uint32_t ctrl = 1u, gx = SHENG_GMU_GX_OFF_MASK;
-        if (!gmuRdAt(nullptr, SHENG_GMU_REG_AO_AHB_FENCE_CTRL, &ctrl) && ctrl == 0u &&
-            !gmuRdAt(nullptr, SHENG_GMU_REG_GX_STATUS, &gx) &&
-            sheng_gpu_ifpc_gx_is_collapsed(gx) == 0) {
+        const bool okCtrl = !gmuRdAt(nullptr, SHENG_GMU_REG_AO_AHB_FENCE_CTRL, &ctrl);
+        const bool okGx = !gmuRdAt(nullptr, SHENG_GMU_REG_GX_STATUS, &gx);
+        if (okCtrl) lastCtrl = ctrl;
+        if (okGx) lastGx = gx;
+        if (okCtrl && ctrl == 0u && okGx && sheng_gpu_ifpc_gx_is_collapsed(gx) == 0) {
             return true;
+        }
+    }
+    {
+        uint32_t ao = 0xdeadbeefu;
+        (void)gmuRdAt(nullptr, 0x23b05u, &ao);
+        uint8_t cur = __atomic_load_n(&gIfpc.fail_logs, __ATOMIC_RELAXED);
+        if (cur < 8u && __atomic_compare_exchange_n(&gIfpc.fail_logs, &cur, uint8_t(cur + 1u), false,
+                                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            IOLog("[adreno ifpc] oob_set gx_ready timeout gx=%x fc=%x ao=%x\n", lastGx, lastCtrl, ao);
         }
     }
     gmuClearOobGpuSet();
@@ -517,12 +548,12 @@ static int ifpcOobAcquireLockedWait(bool paired, int *didTakeRef) {
         const bool active = __atomic_load_n(&gIfpc.state.active, __ATOMIC_ACQUIRE) != 0u;
         uint32_t cur = __atomic_load_n(&gIfpc.state.oob_state, __ATOMIC_ACQUIRE);
         const uint32_t curRef = cur & SHENG_GPU_IFPC_OOB_REF_MASK;
-        if (!paired && !active && curRef == 0u) {
+        const bool hwHeld = (cur & SHENG_GPU_IFPC_OOB_HW_BIT) != 0u;
+        if (!paired && !active && !hwHeld) {
             return 0;
         }
         if (curRef >= SHENG_GPU_IFPC_OOB_REF_MASK) return -1;
-        const bool hwHeld = (cur & SHENG_GPU_IFPC_OOB_HW_BIT) != 0u;
-        const bool needHw = paired ? (active && !hwHeld) : !hwHeld;
+        const bool needHw = active && !hwHeld;
         if (!needHw) {
             for (;;) {
                 const uint32_t refNow = cur & SHENG_GPU_IFPC_OOB_REF_MASK;
@@ -572,7 +603,7 @@ static inline void ifpcOobReleaseLocked() {
 int ifpcOobAcquire(void *, int *didSetOob) {
     if (didSetOob) *didSetOob = 0;
     if (__atomic_load_n(&gIfpc.state.active, __ATOMIC_ACQUIRE) == 0u &&
-        sheng_gpu_ifpc_oob_refcount(&gIfpc.state) == 0u) {
+        !sheng_gpu_ifpc_oob_hw_held(&gIfpc.state)) {
         return 0;
     }
     if (!ifpcCanSleep() || !gIfpc.lock) return -1;
@@ -1182,10 +1213,12 @@ IOReturn armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak));
 extern volatile uint64_t armcpu_spi_unhandled __attribute__((weak));
 }
 volatile uint32_t gIrqLast, gIrqSeen, gIrqEmpty;
+static volatile uint32_t gIrqMaskedByEmpty;
 static thread_call_t gPreemptCall;
 static thread_call_t gFaultLogCall;
 static thread_call_t gGpuIrqCall;
 static volatile uint32_t gGpuIrqPending;
+static volatile uint32_t gGpuIrqWorkerActive;
 bool gFaultIrqEnabled = true;
 // Fault/error bits in A7XX_INT_MASK (0x33d283c2): AHB(1), ATB_ASYNC(6), GPC(7), CP_HW(9),
 // ATB_BUS(22), HANG(23), UCHE_OOB(24), UCHE_TRAP(25), TSB_WRITE(28), FUSE(29).
@@ -1243,12 +1276,21 @@ static void logFaultIrq(thread_call_param_t, thread_call_param_t) {
 static uint32_t gBlockedIrqStreak;
 static inline void unmaskGpuIrqPaired() {
     if (__atomic_load_n(&gGpuIrqMasked, __ATOMIC_ACQUIRE) == 0u) return;
+    if (__atomic_load_n(&gGpuIrqWorkerActive, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&gIrqMaskedByEmpty, __ATOMIC_ACQUIRE) != 0u) {
+        return;
+    }
     if (__atomic_load_n(&gIfpc.state.active, __ATOMIC_ACQUIRE) != 0u &&
         __atomic_load_n(&gGpuIrqPending, __ATOMIC_ACQUIRE) != 0u) {
         return;
     }
     if (sheng_gpu_ifpc_gx_live_ready(&kIfpcOps, nullptr) != 0) return;
     const boolean_t irqPrev = gpuIrqMaskLockAcquire();
+    if (__atomic_load_n(&gGpuIrqWorkerActive, __ATOMIC_RELAXED) != 0u ||
+        __atomic_load_n(&gIrqMaskedByEmpty, __ATOMIC_RELAXED) != 0u) {
+        gpuIrqMaskLockRelease(irqPrev);
+        return;
+    }
     if (__atomic_load_n(&gIfpc.state.active, __ATOMIC_ACQUIRE) != 0u &&
         __atomic_load_n(&gGpuIrqPending, __ATOMIC_RELAXED) != 0u) {
         gpuIrqMaskLockRelease(irqPrev);
@@ -1263,10 +1305,28 @@ static inline void unmaskGpuIrqPaired() {
 }
 static inline void unmaskGpuIrqIfAllowedLocked() {
     if (gBlockedIrqStreak < 16u &&
+        __atomic_load_n(&gIrqMaskedByEmpty, __ATOMIC_RELAXED) == 0u &&
         __atomic_load_n(&gGpuIrqMasked, __ATOMIC_RELAXED) != 0u) {
         __atomic_store_n(&gGpuIrqMasked, 0u, __ATOMIC_RELEASE);
         if (gIrqAttached && armcpu_spi_mask) (void)armcpu_spi_mask(332u, false);
     }
+}
+static void restoreGpuIrqMaskIfEmptyMasked() {
+    __atomic_store_n(&gIrqEmpty, 0u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gIrqMaskedByEmpty, __ATOMIC_ACQUIRE) == 0u) return;
+    const bool ifpc = __atomic_load_n(&gIfpc.state.active, __ATOMIC_ACQUIRE) != 0u;
+    int oobRef = 0;
+    if (ifpc && ifpcOobAcquire(nullptr, &oobRef) != 0) return;
+    if (sheng_gpu_ifpc_gx_live_ready(&kIfpcOps, nullptr) == 0) {
+        const uint32_t mask = (native_gpu_fault_irq[2] & kGpuFaultIrqMask)
+            ? (0x33d283c2u & ~kGpuFaultIrqMask)
+            : 0x33d283c2u;
+        gpuWr(A740_RBBM_INT_0_MASK, mask);
+        ifpcBarrier(nullptr);
+        __atomic_store_n(&gIrqMaskedByEmpty, 0u, __ATOMIC_RELEASE);
+        unmaskGpuIrqPaired();
+    }
+    if (oobRef) ifpcOobRelease(nullptr, oobRef);
 }
 static void recordFaultIrqBlocked(uint32_t sentinel) {
     const uint32_t drops = native_gpu_ifpc[8] + 1u;
@@ -1328,6 +1388,7 @@ static bool gpuIrqServiceGxLocked(int oobRef, uint32_t *statusOut, bool inlineTh
         if (empty >= 64u) {
             gpuWr(A740_RBBM_INT_0_MASK, 0u);
             ifpcBarrier(nullptr);
+            __atomic_store_n(&gIrqMaskedByEmpty, 1u, __ATOMIC_RELEASE);
             if (oobRef) ifpcOobRelease(nullptr, oobRef);
             recordFaultIrqBlocked(0xdead0005u);
             return false;
@@ -1379,41 +1440,67 @@ static void gpuIrqWorker(thread_call_param_t, thread_call_param_t) {
     for (;;) {
         {
             const boolean_t irqPrev = gpuIrqMaskLockAcquire();
+            if (__atomic_load_n(&gGpuIrqWorkerActive, __ATOMIC_RELAXED) != 0u) {
+                gpuIrqMaskLockRelease(irqPrev);
+                return;
+            }
             if (__atomic_load_n(&gGpuIrqPending, __ATOMIC_RELAXED) == 0u) {
                 unmaskGpuIrqIfAllowedLocked();
                 gpuIrqMaskLockRelease(irqPrev);
                 return;
             }
-            __atomic_store_n(&gGpuIrqPending, 0u, __ATOMIC_RELEASE);
+            // Keep gGpuIrqPending == 1 and gGpuIrqWorkerActive == 1 until RBBM_INT_CLEAR_CMD
+            // has executed so concurrent ringWrite(WPTR) never unmasks level-triggered SPI 332 early.
+            __atomic_store_n(&gGpuIrqWorkerActive, 1u, __ATOMIC_RELEASE);
             gpuIrqMaskLockRelease(irqPrev);
         }
         const bool ifpc = __atomic_load_n(&gIfpc.state.active, __ATOMIC_ACQUIRE) != 0u;
         int oobRef = 0;
         if (ifpc && ifpcOobAcquire(nullptr, &oobRef) != 0) {
             recordFaultIrqBlocked(0xdead0001u);
+            {
+                const boolean_t irqPrev = gpuIrqMaskLockAcquire();
+                __atomic_store_n(&gGpuIrqPending, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gGpuIrqWorkerActive, 0u, __ATOMIC_RELEASE);
+                unmaskGpuIrqIfAllowedLocked();
+                gpuIrqMaskLockRelease(irqPrev);
+            }
             dispatchGpuIrqFromThread(1u << 20);
-            const boolean_t irqPrev = gpuIrqMaskLockAcquire();
-            unmaskGpuIrqIfAllowedLocked();
-            gpuIrqMaskLockRelease(irqPrev);
             return;
         }
         if (sheng_gpu_ifpc_gx_live_ready(&kIfpcOps, nullptr) != 0) {
             if (oobRef) ifpcOobRelease(nullptr, oobRef);
             recordFaultIrqBlocked(0xdead0002u);
+            {
+                const boolean_t irqPrev = gpuIrqMaskLockAcquire();
+                __atomic_store_n(&gGpuIrqPending, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gGpuIrqWorkerActive, 0u, __ATOMIC_RELEASE);
+                unmaskGpuIrqIfAllowedLocked();
+                gpuIrqMaskLockRelease(irqPrev);
+            }
             dispatchGpuIrqFromThread(1u << 20);
-            const boolean_t irqPrev = gpuIrqMaskLockAcquire();
-            unmaskGpuIrqIfAllowedLocked();
-            gpuIrqMaskLockRelease(irqPrev);
             return;
         }
         uint32_t status = 0u;
         if (!gpuIrqServiceGxLocked(oobRef, &status, hasInlineDispatch)) {
+            const boolean_t irqPrev = gpuIrqMaskLockAcquire();
+            __atomic_store_n(&gGpuIrqPending, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gGpuIrqWorkerActive, 0u, __ATOMIC_RELEASE);
             if (__atomic_load_n(&gIrqEmpty, __ATOMIC_ACQUIRE) < 64u) {
-                const boolean_t irqPrev = gpuIrqMaskLockAcquire();
                 unmaskGpuIrqIfAllowedLocked();
-                gpuIrqMaskLockRelease(irqPrev);
             }
+            gpuIrqMaskLockRelease(irqPrev);
             return;
+        }
+        // RBBM_INT_CLEAR_CMD has completed and OOB is released: clear pending/active and unmask
+        // SPI 332 BEFORE dispatching fence retirement so SPI 332 is never left masked across
+        // downstream retirement work or wakeup paths.
+        {
+            const boolean_t irqPrev = gpuIrqMaskLockAcquire();
+            __atomic_store_n(&gGpuIrqPending, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gGpuIrqWorkerActive, 0u, __ATOMIC_RELEASE);
+            unmaskGpuIrqIfAllowedLocked();
+            gpuIrqMaskLockRelease(irqPrev);
         }
         // Dispatch fence retirement and waiter wakeups directly in this worker thread (collapsing the
         // two-stage gpuIrqWorker -> g.fence_call thread_call handoff into a single wakeup).
@@ -1499,6 +1586,7 @@ void irqAndTimer() {
         gFaultIrqEnabled = (faultIrq != 0);
     }
     __atomic_store_n(&gIrqEmpty, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gIrqMaskedByEmpty, 0u, __ATOMIC_RELEASE);
     q[0] = armcpu_spi_attach ? uint32_t(armcpu_spi_attach(332, false, gpuIrq, nullptr, &readback, &router)) : 0xdead;
     gIrqAttached = q[0] == 0;
     q[1] = readback;
@@ -2256,6 +2344,7 @@ IOService *gAgxAccelerator = nullptr;
 volatile uint32_t gGpuFilteredPowerMw = 0;
 volatile uint32_t gGpuUtilizationPct = 0;
 volatile uint32_t gGpuGxCollapsed = 0;
+volatile uint64_t gGpuAccumulatedEnergyUj = 0;
 volatile uint64_t gGpuLastRecoveryUs = 0;
 extern "C" {
 extern volatile uint32_t native_adreno_bo_memory[8] __attribute__((weak_import));
@@ -2306,6 +2395,14 @@ static void agxDictSetStr(OSDictionary *dict, const char *key, const char *value
 static void agxSetU32PropertyPair(IOService *agx, const char *key, const char *getKey, uint32_t value) {
     if (!agx || !key) return;
     OSNumber *num = OSNumber::withNumber(static_cast<unsigned long long>(value), 32);
+    if (!num) return;
+    agx->setProperty(key, num);
+    if (getKey) agx->setProperty(getKey, num);
+    num->release();
+}
+static void agxSetU64PropertyPair(IOService *agx, const char *key, const char *getKey, uint64_t value) {
+    if (!agx || !key) return;
+    OSNumber *num = OSNumber::withNumber(static_cast<unsigned long long>(value), 64);
     if (!num) return;
     agx->setProperty(key, num);
     if (getKey) agx->setProperty(getKey, num);
@@ -2467,13 +2564,16 @@ void publishMetal() {
         accelerator->setProperty("GetCoreConfig", cfgDict);
         cfgDict->release();
     }
-    // Stock V57AP GPUMaxPower / FilteredGPUPower / GPUUtilization are 32-bit OSNumbers (mW / %).
+    // Stock V57AP GPUMaxPower / MaxGPUAbsolutePower / FilteredGPUPower / GPUUtilization are
+    // 32-bit OSNumbers (mW / %), and GPUAccumulatedEnergy is a 64-bit OSNumber (uJ).
     // Also expose Get* aliases so callers invoking copyProperty("GetGPUMaxPower") work without
     // modifying the external drivers/Adreno740 submodule.
     agxSetU32PropertyPair(accelerator, "GPUMaxPower", "GetGPUMaxPower", FUXI_GPU_MAX_POWER_MW);
+    agxSetU32PropertyPair(accelerator, "MaxGPUAbsolutePower", "GetMaxGPUAbsolutePower", FUXI_GPU_MAX_POWER_MW);
     agxSetU32PropertyPair(accelerator, "FilteredGPUPower", "GetFilteredGPUPower", 0u);
     agxSetU32PropertyPair(accelerator, "GPUUtilization", "GetGPUUtilization", 0u);
     agxSetU32PropertyPair(accelerator, "MaxGPUUtilization", "GetMaxGPUUtilization", 100u);
+    agxSetU64PropertyPair(accelerator, "GPUAccumulatedEnergy", "GetGPUAccumulatedEnergy", 0ull);
     if (OSSerializer *perfSer = OSSerializer::forTarget(accelerator, serializeAgxPerformanceStatistics, nullptr)) {
         accelerator->setProperty("PerformanceStatistics", perfSer);
         perfSer->release();
@@ -2796,6 +2896,7 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
             gmuWr(SHENG_GMU_REG_AHB_FENCE_STATUS_CLR, 0x7u);
             ifpcBarrier(nullptr);
             __atomic_store_n(&gIrqEmpty, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gIrqMaskedByEmpty, 0u, __ATOMIC_RELEASE);
             (void)ringWrite(nullptr, A740_RBBM_INT_0_MASK, 0x33d283c2u & ~kGpuFaultIrqMask);
             (void)ringWrite(nullptr, A740_RBBM_INT_CLEAR_CMD, ~0u);
             unmaskGpuIrqPaired();
@@ -2818,6 +2919,7 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
         if (gIfpc.lock) IOLockUnlock(gIfpc.lock);
         if (sheng_gpu_ifpc_gx_live_ready(&kIfpcOps, nullptr) == 0) {
             __atomic_store_n(&gIrqEmpty, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gIrqMaskedByEmpty, 0u, __ATOMIC_RELEASE);
             (void)ringWrite(nullptr, A740_RBBM_INT_0_MASK, 0x33d283c2u & ~kGpuFaultIrqMask);
             (void)ringWrite(nullptr, A740_RBBM_INT_CLEAR_CMD, ~0u);
             unmaskGpuIrqPaired();
@@ -2866,6 +2968,7 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
         const boolean_t irqPrev = gpuIrqMaskLockAcquire();
         gBlockedIrqStreak = 0u;
         __atomic_store_n(&gIrqEmpty, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gIrqMaskedByEmpty, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gGpuIrqMasked, 0u, __ATOMIC_RELEASE);
         if (gIrqAttached && armcpu_spi_mask) (void)armcpu_spi_mask(332u, false);
         gpuIrqMaskLockRelease(irqPrev);
@@ -3187,6 +3290,15 @@ bool gpuVote(unsigned level) {
 }
 extern "C" void sheng_gpu_sleep_quiesce(void) {
     __atomic_store_n(&sheng_gpu_busy_pm, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gGpuFilteredPowerMw, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGpuUtilizationPct, 0u, __ATOMIC_RELEASE);
+    if (ifpcCanSleep()) {
+        if (IOService *agx = copyAgxAccelerator()) {
+            agxSetU32PropertyPair(agx, "FilteredGPUPower", "GetFilteredGPUPower", 0u);
+            agxSetU32PropertyPair(agx, "GPUUtilization", "GetGPUUtilization", 0u);
+            agx->release();
+        }
+    }
     if (!__atomic_load_n(&gGpuHfiReady, __ATOMIC_ACQUIRE)) {
         if (ifpcFlag(kIfpcFlagPaused)) ifpcResumeFromLoad();
         return;
@@ -3204,7 +3316,6 @@ extern "C" void sheng_gpu_sleep_quiesce(void) {
     if (gxCollapsed) {
         if (ifpcFlag(kIfpcFlagPaused)) ifpcResumeFromLoad();
         __atomic_store_n(&gGpuGxCollapsed, 1u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gGpuUtilizationPct, 0u, __ATOMIC_RELEASE);
         if (__atomic_load_n(&gDcvsArmed, __ATOMIC_SEQ_CST))
             thread_wakeup(event_t(&gDcvsArmed));
         return;
@@ -3344,7 +3455,7 @@ void gpuDcvsThread(void *, wait_result_t) {
         return native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0] + native_adreno_method_stats[21][0];
     };
     uint32_t lastSubmits = gpuSubmits();
-    bool idle = false, eligible = false, wasSleeping = false, wasPanelOff = false, prevDpsActive = false;
+    bool idle = false, eligible = false, wasSleeping = false, wasPanelOff = false;
     static const char kArgDcvsMmioRptr[] GP_RO_CONST = "gpu-dcvs-mmio-rptr";
     const bool dcvsMmioRptr = bootArg(kArgDcvsMmioRptr, 0) != 0;
     const bool tracePerf=bootArg("gpu-perf",0)==1;unsigned perfTick=0;
@@ -3353,6 +3464,8 @@ void gpuDcvsThread(void *, wait_result_t) {
     uint32_t filteredPowerMw = 0;
     uint32_t lastPublishedPowerMw = UINT32_MAX;
     uint32_t lastPublishedUtilPct = UINT32_MAX;
+    uint64_t lastPublishedEnergyUj = UINT64_MAX;
+    uint64_t energyRemNwNs = 0;
     uint64_t powerPubNs = 0;
     unsigned sleepMs = 16;
     auto syncCurFromHw = [&](bool resetSpan) {
@@ -3395,7 +3508,10 @@ void gpuDcvsThread(void *, wait_result_t) {
         }
         if (wasSleeping) {
             wasSleeping = false;
-            __atomic_store_n(&gIrqEmpty, 0u, __ATOMIC_RELEASE);
+            restoreGpuIrqMaskIfEmptyMasked();
+            filteredPowerMw = 0u;
+            lastPublishedPowerMw = UINT32_MAX;
+            lastPublishedUtilPct = UINT32_MAX;
             const unsigned hwLevel = __atomic_load_n(&native_gpu_perf_vote[0], __ATOMIC_ACQUIRE);
             cur = (hwLevel >= 1u && hwLevel <= kGpuTop) ? hwLevel : 1u;
             native_gpu_dcvs[1] = cur;
@@ -3439,7 +3555,7 @@ void gpuDcvsThread(void *, wait_result_t) {
         const bool panelOff = (&native_legacy_panel_off &&
             __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) && !extActive;
         if (wasPanelOff && !panelOff) {
-            __atomic_store_n(&gIrqEmpty, 0u, __ATOMIC_RELEASE);
+            restoreGpuIrqMaskIfEmptyMasked();
             syncCurFromHw(true);
             sheng_gpu_dcvs_span_reset(&dcvsSpan);
             dcvsState.down = 0;
@@ -3501,9 +3617,8 @@ void gpuDcvsThread(void *, wait_result_t) {
         } else if (&fuxi_clpc_game_mode_active != nullptr && fuxi_clpc_game_mode_active() != 0u) {
             clpcGpu.game_mode = 1u;
         }
-        const bool dpsNow = (clpcGpu.dps_active != 0u);
         const bool activeGpuRender = ((&sheng_sched_has_active_gpu_render != nullptr) &&
-            sheng_sched_has_active_gpu_render()) || (clpcGpu.game_mode != 0u) || dpsNow;
+            sheng_sched_has_active_gpu_render()) || (clpcGpu.game_mode != 0u);
         cfg = sheng_gpu_dcvs_effective_config_ex(&baseCfg, powerMode, panelOff, thermLevel, activeGpuRender);
         const bool brightSaveOn = (&sheng_bright_save != nullptr &&
             __atomic_load_n(&sheng_bright_save, __ATOMIC_ACQUIRE) != 0u);
@@ -3520,14 +3635,6 @@ void gpuDcvsThread(void *, wait_result_t) {
             if (cfg.thermal_floor > cfg.floor) cfg.thermal_floor = cfg.floor;
         }
         gDcvsDisplayWake = cfg.display_wake;
-        // Honor Mode 7 DPS activation wake so gamepolicyd transitions lift GPU promptly.
-        if (dpsNow && !prevDpsActive && !panelOff && cfg.allow_boost) {
-            idle = false;
-            wakeEnd = t + wakeAbs;
-            floorIdleSince = t;
-            native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
-        }
-        prevDpsActive = dpsNow;
         if (active) {
             idleSince = t;
             if (idle) {
@@ -3631,10 +3738,18 @@ void gpuDcvsThread(void *, wait_result_t) {
             const uint32_t rawUtilPct = gxCollapsed ? 0u : ((spanSample.busy_pm + 5u) / 10u);
             const uint32_t liveUtilPct = rawUtilPct > 100u ? 100u : rawUtilPct;
             __atomic_store_n(&gGpuUtilizationPct, liveUtilPct, __ATOMIC_RELEASE);
+            const uint64_t dtNs = ns < 10000000000ull ? ns : 10000000000ull;
+            const uint64_t energyProd = static_cast<uint64_t>(filteredPowerMw) * dtNs + energyRemNwNs;
+            const uint64_t deltaUj = energyProd / 1000000ull;
+            energyRemNwNs = energyProd % 1000000ull;
+            const uint64_t totalEnergyUj = deltaUj
+                ? __atomic_add_fetch(&gGpuAccumulatedEnergyUj, deltaUj, __ATOMIC_RELEASE)
+                : __atomic_load_n(&gGpuAccumulatedEnergyUj, __ATOMIC_ACQUIRE);
             powerPubNs += ns;
             if (powerPubNs >= 1000000000ull) {
                 powerPubNs = 0;
-                if (filteredPowerMw != lastPublishedPowerMw || liveUtilPct != lastPublishedUtilPct) {
+                if (filteredPowerMw != lastPublishedPowerMw || liveUtilPct != lastPublishedUtilPct ||
+                    totalEnergyUj != lastPublishedEnergyUj) {
                     if (IOService *agx = copyAgxAccelerator()) {
                         if (filteredPowerMw != lastPublishedPowerMw) {
                             agxSetU32PropertyPair(agx, "FilteredGPUPower", "GetFilteredGPUPower", filteredPowerMw);
@@ -3644,13 +3759,17 @@ void gpuDcvsThread(void *, wait_result_t) {
                             agxSetU32PropertyPair(agx, "GPUUtilization", "GetGPUUtilization", liveUtilPct);
                             lastPublishedUtilPct = liveUtilPct;
                         }
+                        if (totalEnergyUj != lastPublishedEnergyUj) {
+                            agxSetU64PropertyPair(agx, "GPUAccumulatedEnergy", "GetGPUAccumulatedEnergy", totalEnergyUj);
+                            lastPublishedEnergyUj = totalEnergyUj;
+                        }
                         agx->release();
                     }
                 }
             }
         }
         eligible = sheng_gpu_dcvs_eligible(&cfg, dcvsState.cooling, gpuMc, cur);
-        if (tracePerf || cur != cfg.floor || active || ringPending || (dpsNow && !panelOff) ||
+        if (tracePerf || cur != cfg.floor || active || ringPending ||
             (cfg.allow_boost && (t < touchEnd || t < wakeEnd)) ||
             (sleepMs > 16 && busyNs >= 160000ull)) {
             floorIdleSince = t;
@@ -4146,11 +4265,13 @@ int formatGpuSmmuDiag(char *out, size_t cap) {
         recf[0] = native_adreno_recovery_fault[0];
         recf[1] = native_adreno_recovery_fault[1];
     }
+    uint32_t pre[26] = {};
+    if (&native_adreno_preempt_stats) (void)native_adreno_preempt_stats(pre);
     static const char kFmtDiag[] GP_RO_CONST =
         "sctlr=%x actlr=%x tcr=%x tcr2=%x ttbr0=%llx ttbr1=%llx safe_ttbr1=%llx(%d) "
         "fsr=%x far=%llx fsynr=%x sgfsr=%x ap=%x/%x/%x/%u "
         "sw=%u/%u/%u/%u/%u/%u/%x/%x obs=%u/%u/%u vmf=%u/%x/%u/%u gf=%u/%x/%u/%x "
-        "rec=%u/%u/%u recf=%u/%x fiq=%u/%x/%x";
+        "rec=%u/%u/%u recf=%u/%x fiq=%u/%x/%x ifpc=%u/%u/%u/%x/%d rst=%u/%u pre=%u/%u/%u/%u";
     snprintf(out, cap, kFmtDiag,
              sctlr, actlr, tcr, tcr2,
              static_cast<unsigned long long>(ttbr0),
@@ -4165,7 +4286,11 @@ int formatGpuSmmuDiag(char *out, size_t cap) {
              gf[0], gf[1], gf[2], gf[3],
              rec[0], rec[1], rec[2],
              recf[0], recf[1],
-             native_gpu_fault_irq[0], native_gpu_fault_irq[1], native_gpu_fault_irq[2]);
+             native_gpu_fault_irq[0], native_gpu_fault_irq[1], native_gpu_fault_irq[2],
+             native_gpu_ifpc[1], native_gpu_ifpc[7], native_gpu_ifpc[8],
+             native_gpu_ifpc_last_fail[0], static_cast<int>(native_gpu_ifpc_last_fail[1]),
+             native_gpu_restart[0], native_gpu_restart[1],
+             pre[0], pre[1], pre[2], pre[8]);
     return 0;
 }
 }

@@ -15,12 +15,14 @@
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
+#include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 
 extern "C" {
 #include "ArmCpuSleep.h"
 #include "FuxiTouchBoard.h"
+#include "FuxiTapToWakeCore.h"
 }
 #include "ShengPowerPolicy.h"
 
@@ -34,12 +36,16 @@ extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint3
 extern "C" volatile struct armcpu_sleep_stats armcpu_sleep_stats __attribute__((weak_import));
 
 extern "C" int fuxi_buttons_sleep_should_wake(void) __attribute__((weak_import));
+extern "C" void fuxi_buttons_sleep_prepare(void) __attribute__((weak_import));
+extern "C" void fuxi_buttons_sleep_restore(void) __attribute__((weak_import));
 extern "C" int fuxi_touch_sleep_should_wake(void) __attribute__((weak_import));
 extern "C" int fuxi_sensors_sleep_should_wake(void) __attribute__((weak_import));
 extern "C" void fuxi_hid_send_wake_pulse(void) __attribute__((weak_import));
 extern "C" volatile uint32_t fuxi_buttons_wake_pulses __attribute__((weak_import));
 extern "C" volatile uint32_t native_touch_frames __attribute__((weak_import));
 extern "C" volatile uint32_t native_touch_contacts __attribute__((weak_import));
+extern "C" volatile int native_touch_last_x __attribute__((weak_import));
+extern "C" volatile int native_touch_last_y __attribute__((weak_import));
 
 extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern "C" volatile int32_t native_backlight_stats[16] __attribute__((weak_import));
@@ -65,6 +71,10 @@ extern "C" __attribute__((weak, noinline)) void fuxi_apple_h16_sleep_quiesce(int
 }
 extern "C" __attribute__((weak, noinline)) void fuxi_sensors_sleep_quiesce(int sleeping) {
     (void)sleeping;
+}
+extern "C" __attribute__((weak, noinline)) void fuxi_haptics_sleep_quiesce(void) {}
+extern "C" __attribute__((weak, noinline)) int qcom_qsh_proximity_state(void) {
+    return 0;
 }
 
 // [0] state (0 unused, 1 probing, 2 registered, negative error), [1] prepares, [2] restores,
@@ -93,6 +103,9 @@ constexpr uint32_t kPdcCfg         = 0x110u;
 constexpr uint32_t kPdcEnableBank  = 0x10u;
 constexpr uint32_t kPdcEdgeFalling = 2u;  // PDC_EDGE_FALLING (0b010) -> GIC rising-edge SPI
 constexpr uint32_t kTouchPdcPin    = FTB_GPIO_IRQ_PDC_PIN;
+constexpr unsigned kBtRxGpio       = 79u; // WCN7850 UART14 RX wake on shared TLMM summary SPI 208 (INTID 240)
+constexpr uint64_t kMmioPageSize   = (PAGE_SIZE > 0x4000ULL) ? static_cast<uint64_t>(PAGE_SIZE) : 0x4000ULL;
+constexpr uint64_t kMmioPageMask   = kMmioPageSize - 1ULL;
 
 enum FuxiWakeSource {
     FuxiWakeNone = 0,
@@ -104,13 +117,74 @@ enum FuxiWakeSource {
 volatile int gWakeSource = FuxiWakeNone;
 volatile uint32_t gWakePulsesAtSleep = 0;
 volatile uint32_t gTouchFramesAtSleep = 0;
+volatile uint32_t gTouchContactsAtSleep = 0;
+volatile int gTouchLastXAtSleep = -1;
+volatile int gTouchLastYAtSleep = -1;
 volatile uint32_t gPanelWasOnBeforeSleep = 0;
 volatile uint32_t gTapToWakeEnabled = 1;
 IOMemoryMap *gPdcMap = nullptr;
 volatile uint32_t *gPdcVa = nullptr;
+IOMemoryMap *gBtRxTlmmMap = nullptr;
+volatile uint32_t *gBtRxTlmmVa = nullptr;
+IOMemoryMap *gTouchTlmmMap = nullptr;
+volatile uint32_t *gTouchTlmmVa = nullptr;
+uint32_t gSavedBtRxIntrCfg = 0;
+bool gSavedBtRxMasked = false;
+uint32_t gSavedTouchIntrCfg = 0;
+bool gSavedTouchMasked = false;
 uint32_t gPdcVersion = 0;
 bool gTouchPdcReady = false;
 volatile uint32_t gTouchPdcIrqs = 0;
+
+void cleanCacheRange(const void *addr, size_t len) {
+    uint64_t ctr = 0;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    const uintptr_t line = static_cast<uintptr_t>(4u) << ((ctr >> 16) & 15u);
+    const uintptr_t start = reinterpret_cast<uintptr_t>(addr) & ~(line - 1u);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(addr) + len;
+    for (uintptr_t p = start; p < end; p += line) {
+        __asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+volatile uint32_t *mapGpioPage(unsigned gpio, IOMemoryMap **outMap) {
+    const uint64_t phys = ftb_tlmm_ctl(gpio);
+    const uint64_t alignedPhys = phys & ~kMmioPageMask;
+    const uint64_t pageOff = phys & kMmioPageMask;
+    const uint64_t alignedLen = (pageOff + FTB_GPIO_STRIDE + kMmioPageMask) & ~kMmioPageMask;
+    IODeviceMemory *memory = IODeviceMemory::withRange(alignedPhys, alignedLen);
+    IOMemoryMap *m = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (memory) memory->release();
+    if (!m) return nullptr;
+    *outMap = m;
+    return reinterpret_cast<volatile uint32_t *>(m->getVirtualAddress() + pageOff);
+}
+
+void maskAndClearTlmmPin(volatile uint32_t *pinVa, uint32_t &savedCfg, bool &savedFlag) {
+    if (!pinVa) return;
+    const uint32_t cfg = pinVa[0x8u / 4u];
+    const uint32_t st = pinVa[0xcu / 4u];
+    if (cfg & 1u) {
+        if (!savedFlag) {
+            savedCfg = cfg;
+            savedFlag = true;
+        }
+        pinVa[0x8u / 4u] = cfg & ~1u;
+    }
+    if (st & 1u) {
+        pinVa[0xcu / 4u] = 0u;
+    }
+}
+
+void restoreTlmmPin(volatile uint32_t *pinVa, uint32_t &savedCfg, bool &savedFlag) {
+    if (!savedFlag) return;
+    if (pinVa) {
+        pinVa[0x8u / 4u] = savedCfg;
+    }
+    savedFlag = false;
+    savedCfg = 0u;
+}
 
 // Deliberately exclude kSensorsWakeIntid (SM8550 IPCC SPI 229, INTID 261) from kFuxiWakeSpis:
 // SPI 229 is the shared level-triggered ADSP IPCC interrupt (battery GLINK, audio, sensors).
@@ -180,7 +254,32 @@ void fuxiSleepPrepare(void) {
     const uint32_t frames = (&native_touch_frames)
         ? __atomic_load_n(&native_touch_frames, __ATOMIC_ACQUIRE) : 0u;
     __atomic_store_n(&gTouchFramesAtSleep, frames, __ATOMIC_RELEASE);
-    if (gTouchPdcReady && __atomic_load_n(&gTapToWakeEnabled, __ATOMIC_ACQUIRE)) setTouchPdcEnabled(true);
+    const uint32_t contacts = (&native_touch_contacts)
+        ? __atomic_load_n(&native_touch_contacts, __ATOMIC_ACQUIRE) : 0u;
+    __atomic_store_n(&gTouchContactsAtSleep, contacts, __ATOMIC_RELEASE);
+    const int lastX = (&native_touch_last_x)
+        ? __atomic_load_n(&native_touch_last_x, __ATOMIC_ACQUIRE) : -1;
+    const int lastY = (&native_touch_last_y)
+        ? __atomic_load_n(&native_touch_last_y, __ATOMIC_ACQUIRE) : -1;
+    __atomic_store_n(&gTouchLastXAtSleep, lastX, __ATOMIC_RELEASE);
+    __atomic_store_n(&gTouchLastYAtSleep, lastY, __ATOMIC_RELEASE);
+    // Mask non-touch shared TLMM summary GPIO 79 (BT RX) if still armed, and mask touch GPIO 25
+    // when Tap-to-Wake is disabled, so INTID 240 cannot storm during PSCI sleep.
+    gSavedBtRxMasked = false;
+    gSavedTouchMasked = false;
+    maskAndClearTlmmPin(gBtRxTlmmVa, gSavedBtRxIntrCfg, gSavedBtRxMasked);
+    const bool ttwOn = (__atomic_load_n(&gTapToWakeEnabled, __ATOMIC_ACQUIRE) != 0u);
+    if (!ttwOn) {
+        maskAndClearTlmmPin(gTouchTlmmVa, gSavedTouchIntrCfg, gSavedTouchMasked);
+    }
+    cleanCacheRange(&gSavedBtRxIntrCfg, sizeof(gSavedBtRxIntrCfg));
+    cleanCacheRange(&gSavedBtRxMasked, sizeof(gSavedBtRxMasked));
+    cleanCacheRange(&gSavedTouchIntrCfg, sizeof(gSavedTouchIntrCfg));
+    cleanCacheRange(&gSavedTouchMasked, sizeof(gSavedTouchMasked));
+    __asm__ volatile("dsb sy" ::: "memory");
+    // Mask non-button SPMI EE 0 APIDs (charger/ADC/RTC/haptics) so INTID 513 cannot storm.
+    if (&fuxi_buttons_sleep_prepare) fuxi_buttons_sleep_prepare();
+    if (gTouchPdcReady && ttwOn) setTouchPdcEnabled(true);
     native_sleep_board_stats[1] = native_sleep_board_stats[1] + 1;
     sheng_sleep_stats[1] = sheng_sleep_stats[1] + 1;
 }
@@ -198,13 +297,29 @@ int fuxiSleepShouldWake(uint32_t intid) {
         return 0;
     }
     if (intid == kTouchWakeIntid || intid == kTouchPdcWakeIntid) {
-        if (__atomic_load_n(&gTapToWakeEnabled, __ATOMIC_ACQUIRE) != 0u &&
-            &fuxi_touch_sleep_should_wake && fuxi_touch_sleep_should_wake()) {
+        const bool ttwOn = (__atomic_load_n(&gTapToWakeEnabled, __ATOMIC_ACQUIRE) != 0u);
+        if (ttwOn && &fuxi_touch_sleep_should_wake && fuxi_touch_sleep_should_wake()) {
             __atomic_store_n(&gWakeSource, FuxiWakeTouch, __ATOMIC_RELEASE);
             native_sleep_board_stats[4] = native_sleep_board_stats[4] + 1;
             native_sleep_board_stats[6] = static_cast<int32_t>(intid);
             sheng_sleep_stats[2] = sheng_sleep_stats[2] + 1;
             return 1;
+        }
+        // Before returning 0 on shared level-triggered TLMM summary INTID 240, mask/clear any
+        // non-touch active TLMM summary source (such as BT RX GPIO 79) — and touch GPIO 25 if
+        // TTW is off or latched spuriously — so INTID 240 deasserts and never trips ArmCpu storm kill.
+        if (intid == kTouchWakeIntid) {
+            maskAndClearTlmmPin(gBtRxTlmmVa, gSavedBtRxIntrCfg, gSavedBtRxMasked);
+            if (!ttwOn) {
+                maskAndClearTlmmPin(gTouchTlmmVa, gSavedTouchIntrCfg, gSavedTouchMasked);
+            } else if (gTouchTlmmVa && (gTouchTlmmVa[0xcu / 4u] & 1u)) {
+                gTouchTlmmVa[0xcu / 4u] = 0u;
+            }
+            cleanCacheRange(&gSavedBtRxIntrCfg, sizeof(gSavedBtRxIntrCfg));
+            cleanCacheRange(&gSavedBtRxMasked, sizeof(gSavedBtRxMasked));
+            cleanCacheRange(&gSavedTouchIntrCfg, sizeof(gSavedTouchIntrCfg));
+            cleanCacheRange(&gSavedTouchMasked, sizeof(gSavedTouchMasked));
+            __asm__ volatile("dsb sy" ::: "memory");
         }
         native_sleep_board_stats[5] = native_sleep_board_stats[5] + 1;
         return 0;
@@ -224,6 +339,10 @@ int fuxiSleepShouldWake(uint32_t intid) {
 
 void fuxiSleepRestore(void) {
     if (gTouchPdcReady) setTouchPdcEnabled(false);
+    restoreTlmmPin(gBtRxTlmmVa, gSavedBtRxIntrCfg, gSavedBtRxMasked);
+    restoreTlmmPin(gTouchTlmmVa, gSavedTouchIntrCfg, gSavedTouchMasked);
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (&fuxi_buttons_sleep_restore) fuxi_buttons_sleep_restore();
     native_sleep_board_stats[2] = native_sleep_board_stats[2] + 1;
 }
 
@@ -298,6 +417,7 @@ IOReturn fuxiSleepWake(void *, void *, natural_t message, IOService *, void *, v
         // Kick off panel sleep-in early so its 220 ms fade + DCS 0x28/0x10 overlaps with other quiesces.
         if (&qcom_dsi_backlight_display_power) qcom_dsi_backlight_display_power(false);
         if (&sheng_audio_sleep_quiesce) sheng_audio_sleep_quiesce();
+        fuxi_haptics_sleep_quiesce();
         if (&sheng_bt_sleep_quiesce) sheng_bt_sleep_quiesce();
         if (&sheng_gpu_sleep_quiesce) sheng_gpu_sleep_quiesce();
         if (&sheng_cpufreq_sleep_quiesce) sheng_cpufreq_sleep_quiesce();
@@ -339,6 +459,9 @@ IOReturn fuxiSleepWake(void *, void *, natural_t message, IOService *, void *, v
         const int wakeSource = __atomic_exchange_n(&gWakeSource, FuxiWakeNone, __ATOMIC_ACQ_REL);
         const uint32_t pulsesAtSleep = __atomic_load_n(&gWakePulsesAtSleep, __ATOMIC_ACQUIRE);
         const uint32_t framesAtSleep = __atomic_load_n(&gTouchFramesAtSleep, __ATOMIC_ACQUIRE);
+        const uint32_t contactsAtSleep = __atomic_load_n(&gTouchContactsAtSleep, __ATOMIC_ACQUIRE);
+        const int lastXAtSleep = __atomic_load_n(&gTouchLastXAtSleep, __ATOMIC_ACQUIRE);
+        const int lastYAtSleep = __atomic_load_n(&gTouchLastYAtSleep, __ATOMIC_ACQUIRE);
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         if (&fuxi_mm_rails_program_sleep_wake) (void)fuxi_mm_rails_program_sleep_wake(0);
         // Full Wake for Power Button / Raise-to-Wake turns the OLED back on immediately.
@@ -377,14 +500,24 @@ IOReturn fuxiSleepWake(void *, void *, natural_t message, IOService *, void *, v
                 ? __atomic_load_n(&native_touch_frames, __ATOMIC_ACQUIRE) : framesAtSleep;
             const uint32_t contacts = (&native_touch_contacts)
                 ? __atomic_load_n(&native_touch_contacts, __ATOMIC_ACQUIRE) : 0u;
+            const int curLastX = (&native_touch_last_x)
+                ? __atomic_load_n(&native_touch_last_x, __ATOMIC_ACQUIRE) : lastXAtSleep;
+            const int curLastY = (&native_touch_last_y)
+                ? __atomic_load_n(&native_touch_last_y, __ATOMIC_ACQUIRE) : lastYAtSleep;
             const uint32_t deltaFrames = curFrames - framesAtSleep;
+            const bool proxNear = (qcom_qsh_proximity_state() != 0);
+            const bool coordUpdated = (curLastX != lastXAtSleep || curLastY != lastYAtSleep);
+            const bool bezelReject = coordUpdated && !fuxi_ttw_point_in_interior(curLastX, curLastY);
             if (curPulses != pulsesAtSleep) {
                 // FuxiTapToWakeCore already validated a completed tap and emitted a wake pulse.
                 wakeDisplay = true;
                 sendPulse = false;
-            } else if (contacts == 0u && deltaFrames <= 1u) {
+            } else if (deltaFrames == 1u && contacts == 0u && contactsAtSleep == 0u &&
+                       !proxNear && !bezelReject) {
                 // Ultra-fast single tap completed inside FTM5 hardware FIFO while AP was resuming
-                // from PSCI power-collapse (enter+leave collapsed into <=1 drain batch); preserve wake.
+                // from PSCI power-collapse (enter+leave collapsed into 1 drain batch): preserve wake
+                // ONLY when a real frame arrived (deltaFrames == 1, never 0), no contact was held
+                // at sleep, proximity is far (not pocket), and coordinates were not bezel-rejected.
                 wakeDisplay = true;
                 sendPulse = true;
             }
@@ -417,6 +550,8 @@ void fuxiSleepThread(void *, wait_result_t) {
     unsigned ttwEnabled = 1;
     (void)PE_parse_boot_argn("tap-to-wake", &ttwEnabled, sizeof ttwEnabled);
     __atomic_store_n(&gTapToWakeEnabled, ttwEnabled != 0u ? 1u : 0u, __ATOMIC_RELEASE);
+    gBtRxTlmmVa = mapGpioPage(kBtRxGpio, &gBtRxTlmmMap);
+    gTouchTlmmVa = mapGpioPage(FTB_GPIO_IRQ, &gTouchTlmmMap);
     const bool pdcTouchOk = setupTouchPdcWake();
     gFuxiSleepBoard.wake_spi_count = ttwEnabled != 0u
         ? (sizeof(kFuxiWakeSpis) / sizeof(kFuxiWakeSpis[0]))

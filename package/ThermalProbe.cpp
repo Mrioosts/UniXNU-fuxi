@@ -21,6 +21,8 @@ volatile int32_t native_thermal_limit[3][8];
 volatile int32_t native_fuxi_xo_mc = THERMAL_NONE;
 // Stateful pmk8550_xo_therm hysteresis tier (0=nominal/moderate/heavy, 1=trapping 78 C, 2=debounced critical 80 C).
 volatile uint32_t native_fuxi_xo_tier = 0;
+// Monotonic valid-sample sequence incremented by ShengBattery.cpp on every fresh ADC5 XO sample.
+extern volatile uint32_t native_fuxi_xo_seq __attribute__((weak_import));
 
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
@@ -96,7 +98,7 @@ void sampleDomains() {
 IOLock *gBoostLock = nullptr;
 IOLock *gBoostSnapLock = nullptr;
 ShengThermalBoostSnapshot gBoostSnap = {};
-FuxiXoThermalState gXoState = {0u, 0u};
+FuxiXoThermalState gXoState = {};
 volatile uint32_t gXoLevel = 0u;
 
 uint32_t readPanelOff() {
@@ -213,8 +215,10 @@ extern "C" void sheng_thermal_sample(void) {
     const uint32_t count = __atomic_load_n(&native_thermal_info[1], __ATOMIC_RELAXED) + 1u;
     __atomic_store_n(&native_thermal_info[1], count, __ATOMIC_RELEASE);
     __atomic_store_n(&native_thermal_info[0], 2u, __ATOMIC_RELEASE);
+    const int hasXoSeq = (&native_fuxi_xo_seq != nullptr) ? 1 : 0;
+    const uint32_t xoSeq = hasXoSeq ? __atomic_load_n(&native_fuxi_xo_seq, __ATOMIC_ACQUIRE) : 0u;
     const int32_t xoMc = __atomic_load_n(&native_fuxi_xo_mc, __ATOMIC_ACQUIRE);
-    const uint32_t xoLevel = fuxi_thermal_xo_level_step(&gXoState, xoMc);
+    const uint32_t xoLevel = fuxi_thermal_xo_level_step_seq(&gXoState, xoMc, hasXoSeq, xoSeq);
     const uint32_t xoTier = (xoLevel >= 4u) ? 2u : ((xoLevel >= 3u) ? 1u : 0u);
     __atomic_store_n(&gXoLevel, xoLevel, __ATOMIC_RELEASE);
     __atomic_store_n(&native_fuxi_xo_tier, xoTier, __ATOMIC_RELEASE);
@@ -255,7 +259,7 @@ extern "C" void sheng_thermal_probe(void) {
     }
     mapWindow(gGicd, kGicd);
     gBoostLock = IOLockAlloc();
-    gXoState = {0u, 0u};
+    fuxi_thermal_xo_init(&gXoState);
     __atomic_store_n(&gXoLevel, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&native_fuxi_xo_tier, 0u, __ATOMIC_RELEASE);
     if (periodMs) gPeriodMs = periodMs < 10 ? 10 : periodMs;

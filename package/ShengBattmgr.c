@@ -793,6 +793,9 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
         const int verified_pd = adapter >= 6 && adapter <= 8 && HAS(BmPdVerified) && V(BmPdVerified) != 0;
         s->adapter_watts = HAS(BmPowerMax) && V(BmPowerMax) > 0 && (verified_pd || measured_watts <= 0)
             ? V(BmPowerMax) : measured_watts;
+        s->charger_vbus_mv = s->adapter_mv;
+        s->charger_ibus_ma = HAS(BmUsbLimit) && V(BmUsbLimit) > 0 ? V(BmUsbLimit) / 1000
+                           : (HAS(BmUsbCurrent) && V(BmUsbCurrent) > 0 ? V(BmUsbCurrent) / 1000 : 0);
     } else if (wls_online) {
         /* 50W Qi wireless (IDT P9418): stock V57AP Qi/Inductive wireless family (0xe0024001),
          * clamping negative ADSP offline sentinel (-1000) to 0. */
@@ -804,9 +807,13 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
         const int measured_watts = (int)(((int64_t)s->adapter_mv * s->adapter_ma + 500000) / 1000000);
         s->adapter_watts = measured_watts > 0 ? measured_watts
                          : (HAS(BmPowerMax) && V(BmPowerMax) > 0 ? V(BmPowerMax) : 0);
+        s->charger_vbus_mv = s->adapter_mv;
+        s->charger_ibus_ma = HAS(BmWlsCurrent) && V(BmWlsCurrent) > 0 ? V(BmWlsCurrent) / 1000
+                           : (HAS(BmWlsMax) && V(BmWlsMax) > 0 ? V(BmWlsMax) / 1000 : 0);
     } else {
         s->adapter_family = 0;
         s->adapter_mv = s->adapter_ma = s->adapter_watts = 0;
+        s->charger_vbus_mv = s->charger_ibus_ma = 0;
     }
     s->health_valid = HAS(BmHealth);
     s->health = s->health_valid ? V(BmHealth) : 0;
@@ -968,7 +975,9 @@ int sheng_battmgr_should_notify_status(const ShengBatteryStatusKey *prev,
         quantize_adapter_watts(prev->adapter_watts) != quantize_adapter_watts(cur->adapter_watts) ||
         prev->adapter_nom_mv != cur->adapter_nom_mv ||
         quantize_adapter_ma(prev->adapter_ma) != quantize_adapter_ma(cur->adapter_ma) ||
-        prev->ac_pending_drop != cur->ac_pending_drop) {
+        prev->ac_pending_drop != cur->ac_pending_drop ||
+        prev->slow_charging_reason != cur->slow_charging_reason ||
+        prev->temp_c != cur->temp_c) {
         return 1;
     }
     if (heartbeat_ms > 0u && now_ms >= last_notify_ms && now_ms - last_notify_ms >= heartbeat_ms) {

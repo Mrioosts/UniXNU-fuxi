@@ -197,6 +197,7 @@ main(void)
 	assert(s.voltage_mv == 4210 && s.current_ma == 3200);
 	assert(s.full_mah == 3990 && s.design_mah == 4500 && s.cycles == 420);
 	assert(s.adapter_family == 0xe000400au && s.adapter_watts == 67);
+	assert(s.charger_vbus_mv == 11000 && s.charger_ibus_ma == 500);
 	assert(s.time_to_full_min == 40);
 	/* Prop 11 is thermal_fcc_ua (10 A), NOT level count: level max stays 15, FCC clamps to 10 A */
 	assert(sheng_battmgr_thermal_level_max(&bm) == 15u);
@@ -218,6 +219,7 @@ main(void)
 	assert(s.charging == 1 && s.current_ma == -180);
 	assert(s.percent == 72 && s.raw_mah == 2870); /* BmCharge mAh unit preserved */
 	assert(s.adapter_family == 0xe0004000u);
+	assert(s.charger_vbus_mv == 5000 && s.charger_ibus_ma == 500);
 
 	/* 5. 50W Qi wireless charging (IDT P9418, USB offline, -1000 sentinel guard, XM_PROP_WLSCHARGE_CONTROL_LIMIT 0x47) */
 	CycleSpec qi_50w = {
@@ -232,6 +234,7 @@ main(void)
 	sheng_battmgr_snapshot(&bm, &s);
 	assert(s.external == 1 && s.usb_online == 0 && s.wireless == 1 && s.charging == 1);
 	assert(s.adapter_family == 0xe0024001u && s.adapter_mv == 19500 && s.adapter_ma == 2500 && s.adapter_watts == 49);
+	assert(s.charger_vbus_mv == 19500 && s.charger_ibus_ma == 2500);
 	assert(sheng_battmgr_family_is_wireless(s.adapter_family) == 1);
 	assert(strcmp(sheng_battmgr_adapter_description(s.adapter_family), "wireless charger") == 0);
 
@@ -266,6 +269,7 @@ main(void)
 	assert(s.external == 0 && s.usb_online == 0 && s.wireless == 0 && s.charging == 0);
 	assert(s.percent == 18 && s.critical == 0 && s.current_ma == -950);
 	assert(s.adapter_family == 0 && s.adapter_mv == 0 && s.adapter_ma == 0 && s.adapter_watts == 0);
+	assert(s.charger_vbus_mv == 0 && s.charger_ibus_ma == 0);
 	assert(s.time_to_empty_min == 300);
 
 	/* 7. AdapterDetails nominal voltage snapping (eliminates mV ADC jitter poweradapter storm) */
@@ -289,6 +293,8 @@ main(void)
 		.adapter_family = 0xe0004000u, .adapter_watts = 3,
 		.adapter_nom_mv = sheng_battmgr_adapter_nominal_mv(5111), .adapter_ma = 500,
 		.ac_pending_drop = 0,
+		.slow_charging_reason = 0u,
+		.temp_c = sheng_battmgr_quantize_temp_c(1, 2820),
 	};
 	/* First publish always notifies */
 	assert(sheng_battmgr_should_notify_status(NULL, &base, 0, 1000u, 0u, SHENG_BATTMGR_STATUS_HEARTBEAT_MS) == 1);
@@ -318,6 +324,15 @@ main(void)
 	assert(sheng_battmgr_should_notify_status(&base, &changed, 1, 2000u, 1000u, SHENG_BATTMGR_STATUS_HEARTBEAT_MS) == 1);
 	changed = base; changed.ac_pending_drop = 1;
 	assert(sheng_battmgr_should_notify_status(&base, &changed, 1, 2000u, 1000u, SHENG_BATTMGR_STATUS_HEARTBEAT_MS) == 1);
+	/* SlowChargingReason and 1C-quantized temp changes trigger immediately without heartbeat lag */
+	changed = base; changed.slow_charging_reason = 0x2u;
+	assert(sheng_battmgr_should_notify_status(&base, &changed, 1, 2000u, 1000u, 180000u) == 1);
+	changed = base; changed.temp_c = sheng_battmgr_quantize_temp_c(1, 2840); /* 28.2C -> 28.4C stays 28C */
+	assert(sheng_battmgr_should_notify_status(&base, &changed, 1, 2000u, 1000u, 180000u) == 0);
+	changed = base; changed.temp_c = sheng_battmgr_quantize_temp_c(1, 2910); /* 28C -> 29C triggers immediately */
+	assert(sheng_battmgr_should_notify_status(&base, &changed, 1, 2000u, 1000u, 180000u) == 1);
+	assert(sheng_battmgr_quantize_temp_c(0, 2910) == -1000);
+	assert(sheng_battmgr_quantize_temp_c(1, -160) == -2);
 	assert(sheng_battmgr_should_notify_status(&base, NULL, 1, 35000u, 1000u, SHENG_BATTMGR_STATUS_HEARTBEAT_MS) == 0);
 
 	/* 9. SDP ICL debounce & sticky 500 mA recovery when upgrading to 9V PD */

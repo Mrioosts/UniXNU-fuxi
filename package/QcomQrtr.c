@@ -11,7 +11,7 @@ static void put32(uint8_t *p, uint32_t v) {put16(p, v); put16(p + 2, v >> 16);}
 
 void qcom_qrtr_init(QcomQrtr *q, uint32_t local_node, QcomQrtrSend send, void *send_context)
 {
-    *q = (QcomQrtr){0};
+    __builtin_memset(q, 0, sizeof *q);
     q->local_node = local_node;
     q->remote_node = QCOM_QRTR_NODE_BROADCAST;
     q->send = send;
@@ -20,10 +20,10 @@ void qcom_qrtr_init(QcomQrtr *q, uint32_t local_node, QcomQrtrSend send, void *s
 
 static int emit(QcomQrtr *q, uint32_t type, uint32_t from_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length)
 {
-    uint8_t packet[MAX_PACKET];
+    uint8_t *const packet = q->tx_buf;
     if (length > MAX_PACKET - QCOM_QRTR_HEADER) {q->tx_refused++; return -1;}
     const uint32_t padded = (length + 3u) & ~3u;
-    if (QCOM_QRTR_HEADER + padded > sizeof packet) {q->tx_refused++; return -1;}
+    if (QCOM_QRTR_HEADER + padded > sizeof q->tx_buf) {q->tx_refused++; return -1;}
     put32(packet, 1);
     put32(packet + 4, type);
     put32(packet + 8, q->local_node);

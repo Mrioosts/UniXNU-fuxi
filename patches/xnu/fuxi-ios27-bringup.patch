@@ -714,14 +714,24 @@ index 29d7dbe..af797d0 100644
  
  bool panic_on_exception_triage = false;
  
-@@ -957,9 +964,115 @@ exception_triage(
+@@ -957,9 +964,126 @@ exception_triage(
  		/* Note this may consume control flow if it decides the exception is unrecoverable. */
  		maybe_unrecoverable_exception_triage(exception, code);
  	}
 +#ifdef MACH_BSD
-+	/* Processes whose exceptions are dumped: launchd, plus the comma-separated names in exc-name. */
-+	char sheng_exc_names[256] = "backboardd,SpringBoard,chronod,liveactivitiesd,audiomxd,mediaplaybackd,cameracaptured,Camera,Files,Weather,Journal,Freeform,Podcasts,MobileStore,Translate,LauncherControlExtension,CalculatorWidget,WorldClockWidget";
-+	PE_parse_boot_argn("exc-name", sheng_exc_names, sizeof(sheng_exc_names));
++	/* Processes whose exceptions are dumped: launchd, plus the comma-separated names in exc-name (cached once). */
++	static char sheng_exc_names[256] = "backboardd,SpringBoard,chronod,liveactivitiesd,audiomxd,mediaplaybackd,cameracaptured,Camera,Files,Weather,Journal,Freeform,Podcasts,MobileStore,Translate,LauncherControlExtension,CalculatorWidget,WorldClockWidget";
++	static volatile int exc_name_inited = 0;
++	if (__improbable(__atomic_load_n(&exc_name_inited, __ATOMIC_ACQUIRE) != 2)) {
++		int expected = 0;
++		if (__atomic_compare_exchange_n(&exc_name_inited, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++			PE_parse_boot_argn("exc-name", sheng_exc_names, sizeof(sheng_exc_names));
++			__atomic_store_n(&exc_name_inited, 2, __ATOMIC_RELEASE);
++		} else {
++			while (__atomic_load_n(&exc_name_inited, __ATOMIC_ACQUIRE) != 2) {
++			}
++		}
++	}
 +	bool sheng_exc_match = false;
 +	if (get_bsdtask_info(task)) {
 +		const char *name = proc_best_name(get_bsdtask_info(task));
@@ -731,6 +741,7 @@ index 29d7dbe..af797d0 100644
 +			size_t n = end ? (size_t)(end - at) : strlen(at);
 +			if (n == length && !strncmp(at, name, n)) {
 +				sheng_exc_match = true;
++				break;
 +			}
 +			at += n + (end ? 1 : 0);
 +		}
@@ -745,7 +756,8 @@ index 29d7dbe..af797d0 100644
 +			uint64_t pc = get_saved_state_pc(ss);
 +			/* The boot log's copy (the message buffer wraps long before a late look at it): the last four, with the frame chain. */
 +			{
-+				struct sheng_exc_record *rec = &sheng_exc_ring[sheng_exc_count & 3];
++				const uint32_t slot = __atomic_fetch_add(&sheng_exc_count, 1, __ATOMIC_RELAXED) & 3;
++				struct sheng_exc_record *rec = &sheng_exc_ring[slot];
 +				*rec = (struct sheng_exc_record){};
 +				strlcpy(rec->name, proc_best_name(get_bsdtask_info(task)), sizeof(rec->name));
 +				rec->pid = (uint32_t)proc_pid(get_bsdtask_info(task));rec->type = (uint32_t)exception;
@@ -762,7 +774,6 @@ index 29d7dbe..af797d0 100644
 +					}
 +					fp = frame[0];
 +				}
-+				sheng_exc_count = sheng_exc_count + 1;
 +			}
 +			printf("sheng-exc: pc=0x%llx lr=0x%llx sp=0x%llx far=0x%llx esr=0x%x\n",
 +			    pc, get_saved_state_lr(ss), get_saved_state_sp(ss), get_saved_state_far(ss), get_saved_state_esr(ss));

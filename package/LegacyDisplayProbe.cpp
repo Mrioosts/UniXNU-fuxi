@@ -1127,11 +1127,25 @@ void native_legacy_display_late_probe(void) {
                             (canvasW == 1206u || canvasW == 1170u) ? 460u :
                             (canvasW == 1125u)                     ? 458u :
                                                                      (canvasW * 254u + 331u) / 663u;
+                        // Stock V57AP IOMobileFramebufferAP::getDotPitchFloat (0xfffffe000a155ee0)
+                        // reads "dot-pitch-float" as 4-byte OSData IEEE-754 single-precision float.
+                        // Encode exact IEEE-754 binary32 bits with pure integer math (no FP regs).
+                        uint32_t dotPitchFloatBits = 0u;
+                        if (dotPitch != 0u) {
+                            const unsigned msb = 31u - static_cast<unsigned>(__builtin_clz(dotPitch));
+                            const uint32_t mant = (msb <= 23u) ? (dotPitch << (23u - msb)) : (dotPitch >> (msb - 23u));
+                            dotPitchFloatBits = ((msb + 127u) << 23) | (mant & 0x007fffffu);
+                        }
                         if (OSData *pitchData = OSData::withBytes(&dotPitch, sizeof(dotPitch))) {
                             nub->setProperty("dot-pitch", pitchData);
                             pitchData->release();
-                            printf("NativeLegacyDisplay: dot-pitch=%u ppi (canvasW=%u)\n", dotPitch, canvasW);
                         }
+                        if (OSData *pitchFloatData = OSData::withBytes(&dotPitchFloatBits, sizeof(dotPitchFloatBits))) {
+                            nub->setProperty("dot-pitch-float", pitchFloatData);
+                            pitchFloatData->release();
+                        }
+                        printf("NativeLegacyDisplay: dot-pitch=%u ppi (dot-pitch-float=0x%08x, canvasW=%u)\n",
+                               dotPitch, dotPitchFloatBits, canvasW);
                         nub->setName("gop-display", gIODTPlane);
                         dtAttached = nub->attachToParent(displayTreeParent, gIODTPlane);
                     }

@@ -1,5 +1,5 @@
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index ceea8b9..1f5dfe8 100644
+index a5e91fe..30f1605 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -14909,6 +14909,8 @@ struct NMV2SingleSampleResolveCopy {
@@ -11,7 +11,7 @@ index ceea8b9..1f5dfe8 100644
      BOOL _viewportTransformEnabled;
      BOOL _pipelineStateDirty;
      BOOL _depthStencilDirty;
-@@ -34714,6 +34716,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
+@@ -34754,6 +34756,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
      for (int i = 0; i < 8; ++i) {
          enc->_colorAttachments[i] = colorTextures[i];
          enc->_resolveAttachments[i] = candidateResolveTextures[i];
@@ -19,7 +19,7 @@ index ceea8b9..1f5dfe8 100644
          if (colorTextures[i] && nm_v2_texture_gpu_rot_root(colorTextures[i])) {
              const uint32_t sa = rp.colors[i].store_action;
              if (sa == NM_STORE_ACTION_STORE ||
-@@ -34784,9 +34787,27 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
+@@ -34824,9 +34827,27 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
          } else {
              enc->_passOpenGLModeEnabled = NO;
          }
@@ -50,7 +50,7 @@ index ceea8b9..1f5dfe8 100644
          enc->_viewportScissorDirty = YES;
          enc->_depthBiasDirty = YES;
      } else {
-@@ -40290,6 +40311,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -40330,6 +40351,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
          [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported deferred color MTLStoreAction"];
          return;
      }
@@ -58,7 +58,7 @@ index ceea8b9..1f5dfe8 100644
      const BOOL wantsResolve =
          (mapped == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
           mapped == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
-@@ -40343,6 +40365,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -40383,6 +40405,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
          [self _recordError:rc message:@"nm_v2_batch_set_color_store_action failed"];
          return;
      }
@@ -66,7 +66,7 @@ index ceea8b9..1f5dfe8 100644
      if (NMV2Texture *cRotRoot = nm_v2_texture_gpu_rot_root(ctex)) {
          if (mapped == NM_STORE_ACTION_STORE ||
              mapped == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) {
-@@ -40717,9 +40740,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -40757,9 +40780,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
          const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
          const MTLScissorRect &sc = _slots->scissors[(i < scCount) ? i : (scCount - 1u)];
          entries[i].origin_x = (float)vp.originX;
@@ -83,7 +83,7 @@ index ceea8b9..1f5dfe8 100644
          entries[i].znear = (float)vp.znear;
          entries[i].zfar = (float)vp.zfar;
          uint64_t sx = (uint64_t)sc.x;
-@@ -40737,6 +40765,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -40777,6 +40805,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                  const uint64_t maxH = (uint64_t)_renderHeight - sy;
                  if (sw > maxW) sw = maxW;
                  if (sh > maxH) sh = maxH;
@@ -93,7 +93,7 @@ index ceea8b9..1f5dfe8 100644
              }
          }
          entries[i].scissor_x = (uint32_t)sx;
-@@ -41432,12 +41463,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -41472,12 +41503,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
              if (_pipeline->_binningSdsSlab) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_binningSdsSlab);
              if (_pipeline->_binningVsShaderSlab) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_binningVsShaderSlab);
              bnd.cached_pso = _pipeline->_rustCachedPso;
@@ -110,7 +110,7 @@ index ceea8b9..1f5dfe8 100644
              const NmV2ResourceInfo vsPvt = _pipeline->_vsPvtMemBO ? _pipeline->_vsPvtMemBO->_res : NmV2ResourceInfo{};
              const NmV2ResourceInfo fsPvt = _pipeline->_fsPvtMemBO ? _pipeline->_fsPvtMemBO->_res : NmV2ResourceInfo{};
              bnd.pipe_desc = &pipeDesc;
-@@ -41510,7 +41543,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -41550,7 +41583,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
              bnd.fs_prefetch = &_pipeline->_fsPrefetch;
          }
          if (_depthBias != 0.0f || _depthSlopeScale != 0.0f || _depthClipClamp != 0u ||
@@ -119,7 +119,7 @@ index ceea8b9..1f5dfe8 100644
              needDepthBias = YES;
          }
      }
-@@ -41525,9 +41558,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -41565,9 +41598,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
              const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
              const MTLScissorRect &sc = _slots->scissors[(i < scCount) ? i : (scCount - 1u)];
              vpEntries[i].origin_x = (float)vp.originX;
@@ -136,7 +136,7 @@ index ceea8b9..1f5dfe8 100644
              vpEntries[i].znear = (float)vp.znear;
              vpEntries[i].zfar = (float)vp.zfar;
              uint64_t sx = (uint64_t)sc.x;
-@@ -41542,6 +41580,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -41582,6 +41620,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                      const uint64_t maxH = (uint64_t)_renderHeight - sy;
                      if (sw > maxW) sw = maxW;
                      if (sh > maxH) sh = maxH;
@@ -146,7 +146,7 @@ index ceea8b9..1f5dfe8 100644
                  }
              }
              vpEntries[i].scissor_x = (uint32_t)sx;
-@@ -41565,10 +41606,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -41605,10 +41646,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
      }
  
      if (needDepthBias) {
@@ -159,7 +159,7 @@ index ceea8b9..1f5dfe8 100644
          if (_depthBias != 0.0f || _depthSlopeScale != 0.0f) {
              dbFlags |= NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN;
          }
-@@ -43826,7 +43868,7 @@ regularIndexed:
+@@ -43883,7 +43925,7 @@ regularIndexed:
      _depthClipClamp = 0u;
      _viewportTransformEnabled = YES;
      _depthBiasDirty = YES;
@@ -168,7 +168,7 @@ index ceea8b9..1f5dfe8 100644
          _viewportScissorDirty = YES;
      }
      _pipelineStateDirty = NO;
-@@ -43961,15 +44003,174 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+@@ -44018,15 +44060,183 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
  }
  - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
  - (void)setColorResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level atIndex:(NSUInteger)index {
@@ -261,8 +261,8 @@ index ceea8b9..1f5dfe8 100644
 +        _cmdBuf->_hasExternalIosurfaceWrite = YES;
 +    }
 +    const uint32_t curSa = _colorStoreActions[index];
++    const uint32_t cApiSamples = (ctex && ctex->_desc.sampleCount) ? (uint32_t)ctex->_desc.sampleCount : 1u;
 +    if (ctex) {
-+        const uint32_t cApiSamples = ctex->_desc.sampleCount ? (uint32_t)ctex->_desc.sampleCount : 1u;
 +        const uint32_t cHwSamples = nm_v2_tex_hw_sample_count(ctex);
 +        if (cApiSamples > 1u && cHwSamples == 1u) {
 +            BOOL updated = NO;
@@ -281,6 +281,11 @@ index ceea8b9..1f5dfe8 100644
 +                };
 +            }
 +            if (curSa == NM_STORE_ACTION_DONT_CARE) {
++                std::vector<NMV2CmdPhysAccess> acc;
++                nm_v2_append_texture_accesses(acc, ctex, YES);
++                if (![_cmdBuf _recordCommandAccesses:acc allowSplit:NO outDidSplit:nullptr]) {
++                    return;
++                }
 +                if (![self _flushPendingIndexedDraws]) return;
 +                const int32_t rc = nm_v2_batch_set_color_store_action(
 +                    _cmdBuf->_batch, (uint32_t)index, NM_STORE_ACTION_STORE, nullptr);
@@ -325,9 +330,13 @@ index ceea8b9..1f5dfe8 100644
 +            _colorStoreActions[index] = targetSa;
 +        }
 +    }
-+    if (NMV2Texture *rRotRoot = nm_v2_texture_gpu_rot_root(rtex)) {
-+        __atomic_store_n(&rRotRoot->_gpuRotLogicalInitialized, YES, __ATOMIC_RELEASE);
-+        _gpuRotColorStoreMask |= (1u << (8u + (uint32_t)index));
++    if (ctex != nil && cApiSamples > 1u) {
++        if (NMV2Texture *rRotRoot = nm_v2_texture_gpu_rot_root(rtex)) {
++            __atomic_store_n(&rRotRoot->_gpuRotLogicalInitialized, YES, __ATOMIC_RELEASE);
++            _gpuRotColorStoreMask |= (1u << (8u + (uint32_t)index));
++        } else {
++            _gpuRotColorStoreMask &= ~(1u << (8u + (uint32_t)index));
++        }
 +    } else {
 +        _gpuRotColorStoreMask &= ~(1u << (8u + (uint32_t)index));
      }
@@ -350,7 +359,7 @@ index ceea8b9..1f5dfe8 100644
  - (void)setDepthResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level {
      (void)texture; (void)slice; (void)depthPlane; (void)level;
  }
-@@ -44407,14 +44608,19 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+@@ -44464,14 +44674,19 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
  }
  - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
  - (void)setColorResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level atIndex:(NSUInteger)index {

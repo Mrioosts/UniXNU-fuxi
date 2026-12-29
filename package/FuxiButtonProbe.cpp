@@ -22,6 +22,7 @@ extern "C" {
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 extern "C" int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
+extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern "C" void fuxi_cpufreq_display_power(bool on);
 extern "C" void fuxi_gpu_display_power(bool on);
 extern "C" void fuxi_wifi_display_power(bool on);
@@ -67,6 +68,58 @@ uint32_t gPdcVersion;
 uint32_t gMissed;
 void (*volatile gSink)(void *, uint32_t);
 void *volatile gSinkContext;
+
+struct SleepSavedApid {
+    uint16_t apid;
+    uint32_t accEnable;
+};
+constexpr uint32_t kMaxSleepSavedApids = 128u;
+SleepSavedApid gSleepSavedApids[kMaxSleepSavedApids];
+uint32_t gSleepSavedCount = 0u;
+
+void cleanCacheRange(const void *addr, size_t len) {
+    uint64_t ctr = 0;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    const uintptr_t line = static_cast<uintptr_t>(4u) << ((ctr >> 16) & 15u);
+    const uintptr_t start = reinterpret_cast<uintptr_t>(addr) & ~(line - 1u);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(addr) + len;
+    for (uintptr_t p = start; p < end; p += line) {
+        __asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+bool isEe0IrqOwned(uint32_t apid) {
+    if (!gCore.va || !gCnfg.va || apid >= gApids) return false;
+    const uint32_t map = gCore.va[(BR_APID_MAP + 4u * apid) / 4u];
+    if (!map || !((map >> 24) & 1u)) return false;
+    return (gCnfg.va[(BR_CNFG_OWNER + 4u * apid) / 4u] & 7u) == gArb.ee;
+}
+
+void saveAndMaskSleepApid(uint32_t apid) {
+    if (!gChn.va || apid >= gApids) return;
+    volatile uint32_t *accReg = apidReg(static_cast<int>(apid), kAccEnable);
+    const uint32_t acc = *accReg;
+    if (!(acc & 1u)) return;
+    bool alreadySaved = false;
+    for (uint32_t k = 0; k < gSleepSavedCount; ++k) {
+        if (gSleepSavedApids[k].apid == static_cast<uint16_t>(apid)) {
+            alreadySaved = true;
+            break;
+        }
+    }
+    if (!alreadySaved && gSleepSavedCount < kMaxSleepSavedApids) {
+        gSleepSavedApids[gSleepSavedCount].apid = static_cast<uint16_t>(apid);
+        gSleepSavedApids[gSleepSavedCount].accEnable = acc;
+        ++gSleepSavedCount;
+    }
+    *accReg = 0u;
+}
+
+bool isPanelOffNow() {
+    return (&native_legacy_panel_off != nullptr) &&
+           (__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u);
+}
 
 void setPdcPinEnabled(bool enable) {
     if (!gPdc.va) return;
@@ -275,6 +328,8 @@ void buttonsThread(void *, wait_result_t) {
     uint32_t seen = gEvents, last = 0;
     uint64_t lastPressNs[4] = {};
     uint64_t lastReleaseNs[4] = {};
+    uint64_t pendingSinceNs[4] = {};
+    constexpr uint64_t kDebounceNs = 18000000ULL;       // 18 ms per-button mechanical switch debounce (preserves Power+VolUp combos).
     constexpr uint64_t kBounceGuardNs = 40000000ULL;    // 40 ms guard so release contact bounce does not synthesize a phantom missed click.
     uint32_t throttleCount = 0;
     uint32_t throttleTicksLeft = 0;
@@ -293,18 +348,46 @@ void buttonsThread(void *, wait_result_t) {
             }
         }
         const uint64_t now = nowNs();
-        const uint32_t mask = pressed();
+        const uint32_t rawMask = pressed();
         const uint32_t edges = __atomic_exchange_n(&gEdges, 0u, __ATOMIC_ACQUIRE);
-        // A button released before and after but with an interrupt in between was a whole click the level read missed: report it,
-        // unless that same button was just released within the contact-bounce window.
-        uint32_t missed = edges & ~mask & ~last;
+
+        // Per-button 18 ms settle debounce: each bit (Power, VolUp, VolDown) stabilizes independently
+        // so simultaneous or staggered Power+VolUp screenshot chords commit cleanly without contact chatter.
+        uint32_t nextMask = last;
+        uint32_t clearedPendingBits = 0u;
+        uint64_t minWaitNs = UINT64_MAX;
+        for (unsigned bit = 1; bit < 4; ++bit) {
+            const uint32_t b = 1u << bit;
+            if ((rawMask & b) != (last & b)) {
+                if (pendingSinceNs[bit] == 0ULL) {
+                    pendingSinceNs[bit] = now ? now : 1ULL;
+                }
+                const uint64_t elapsed = (now >= pendingSinceNs[bit]) ? (now - pendingSinceNs[bit]) : 0ULL;
+                if (elapsed >= kDebounceNs) {
+                    if (rawMask & b) nextMask |= b;
+                    else nextMask &= ~b;
+                    pendingSinceNs[bit] = 0ULL;
+                } else {
+                    const uint64_t rem = kDebounceNs - elapsed;
+                    if (rem < minWaitNs) minWaitNs = rem;
+                }
+            } else if (pendingSinceNs[bit] != 0ULL) {
+                // Contact bounced back to previous state before 18 ms settle window: drop chatter.
+                pendingSinceNs[bit] = 0ULL;
+                clearedPendingBits |= b;
+            }
+        }
+
+        // A button released before and after with an interrupt in between (and NOT a cancelled <18 ms
+        // press bounce or release contact bounce) was a whole click the level read missed while delayed.
+        uint32_t missed = edges & ~rawMask & ~last & ~clearedPendingBits;
         for (unsigned bit = 1; bit < 4; ++bit) {
             if ((missed & (1u << bit)) && lastReleaseNs[bit] && (now - lastReleaseNs[bit] < kBounceGuardNs)) {
                 missed &= ~(1u << bit);
             }
         }
         if (missed) {
-            if (missed & kReportPower) {
+            if ((missed & kReportPower) && isPanelOffNow()) {
                 fuxi_cpufreq_display_power(true);
                 fuxi_gpu_display_power(true);
                 fuxi_wifi_display_power(true);
@@ -323,9 +406,9 @@ void buttonsThread(void *, wait_result_t) {
             }
             printf("[fuxi-buttons] missed click 0x%x reported (missed=%u)\n", missed, gMissed);
         }
-        if (mask != last) {
-            const uint32_t newlyPressed = mask & ~last;
-            const uint32_t released = last & ~mask;
+        if (nextMask != last) {
+            const uint32_t newlyPressed = nextMask & ~last;
+            const uint32_t released = last & ~nextMask;
             uint64_t heldMs = 0;
             for (unsigned bit = 1; bit < 4; ++bit) {
                 if (newlyPressed & (1u << bit)) lastPressNs[bit] = now;
@@ -337,19 +420,21 @@ void buttonsThread(void *, wait_result_t) {
                     lastReleaseNs[bit] = now;
                 }
             }
-            if (newlyPressed & kReportPower) {
+            // Only boost/wake CPU/GPU/WiFi when Power wakes the display from panel-off;
+            // do NOT boost on a screen-lock Power press while the display is already on.
+            if ((newlyPressed & kReportPower) && isPanelOffNow()) {
                 fuxi_cpufreq_display_power(true);
                 fuxi_gpu_display_power(true);
                 fuxi_wifi_display_power(true);
             }
-            last = mask;
-            native_buttons_stats[3] = (int32_t)mask;
+            last = nextMask;
+            native_buttons_stats[3] = (int32_t)nextMask;
             printf("[fuxi-buttons] mask=0x%x (power=%u up=%u down=%u) irqs=%d spurious=%d other=%d sink=%d missed=%u held=%llums\n",
-                   mask, !!(mask & kReportPower), !!(mask & kReportVolumeUp), !!(mask & kReportVolumeDown),
+                   nextMask, !!(nextMask & kReportPower), !!(nextMask & kReportVolumeUp), !!(nextMask & kReportVolumeDown),
                    native_buttons_stats[1], native_buttons_stats[9], native_buttons_stats[6],
                    gSink != nullptr, gMissed, (unsigned long long)heldMs);
             void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
-            if (sink) {sink(gSinkContext, mask); native_buttons_stats[2] = native_buttons_stats[2] + 1;}
+            if (sink) {sink(gSinkContext, nextMask); native_buttons_stats[2] = native_buttons_stats[2] + 1;}
         }
         if (throttleTicksLeft > 0u) {
             IOSleep(50);
@@ -359,7 +444,12 @@ void buttonsThread(void *, wait_result_t) {
             seen = gEvents;
             continue;
         }
-        assert_wait((event_t)&gEvents, THREAD_UNINT);
+        if (minWaitNs != UINT64_MAX) {
+            const uint32_t waitMs = static_cast<uint32_t>((minWaitNs + 999999ULL) / 1000000ULL);
+            assert_wait_timeout((event_t)&gEvents, THREAD_UNINT, waitMs ? waitMs : 1u, kMillisecondScale);
+        } else {
+            assert_wait((event_t)&gEvents, THREAD_UNINT);
+        }
         if (gEvents != seen || __atomic_load_n(&gDeferredMask, __ATOMIC_ACQUIRE) ||
             __atomic_load_n(&gIrqThrottled, __ATOMIC_ACQUIRE)) {
             clear_wait(current_thread(), THREAD_AWAKENED);
@@ -379,14 +469,45 @@ extern "C" void fuxi_buttons_set_sink(void (*sink)(void *, uint32_t), void *cont
 // Hardware buttons are delivered natively via FuxiHidButtons (IOHIDEventService), not NativeHidInput report 2.
 extern "C" void native_buttons_set_sink(void (*)(void *, uint32_t), void *) {}
 
+extern "C" void fuxi_buttons_sleep_prepare(void) {
+    if (!gCore.va || !gCnfg.va || !gChn.va || gPon < 0 || !gApids) return;
+    gSleepSavedCount = 0u;
+    for (uint32_t i = 0u; i < gApids; ++i) {
+        if (static_cast<int>(i) == gPon || static_cast<int>(i) == gGpio) continue;
+        if (!isEe0IrqOwned(i)) continue;
+        saveAndMaskSleepApid(i);
+    }
+    cleanCacheRange(&gSleepSavedCount, sizeof(gSleepSavedCount));
+    if (gSleepSavedCount) {
+        cleanCacheRange(gSleepSavedApids, gSleepSavedCount * sizeof(SleepSavedApid));
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+extern "C" void fuxi_buttons_sleep_restore(void) {
+    if (!gChn.va || !gApids) {
+        gSleepSavedCount = 0u;
+        return;
+    }
+    const uint32_t count = gSleepSavedCount <= kMaxSleepSavedApids ? gSleepSavedCount : kMaxSleepSavedApids;
+    for (uint32_t k = 0u; k < count; ++k) {
+        const uint32_t apid = gSleepSavedApids[k].apid;
+        if (apid < gApids) {
+            *apidReg(static_cast<int>(apid), kAccEnable) = gSleepSavedApids[k].accEnable;
+        }
+    }
+    gSleepSavedCount = 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
 extern "C" int fuxi_buttons_sleep_should_wake(void) {
     if (!gIntr.va || !gChn.va || gPon < 0 || !gApids) return 0;
     int wake = 0;
     if (static_cast<uint32_t>(gPon) < gApids &&
         (gIntr.va[static_cast<uint32_t>(gPon) / 32u] & (1u << (static_cast<uint32_t>(gPon) % 32u)))) {
-        const uint32_t st = *apidReg(gPon, kIrqStatus) & static_cast<uint32_t>(kPowerBit | kResinBit);
+        const uint32_t st = *apidReg(gPon, kIrqStatus) & 0xffu;
         if (st & kPowerBit) {
-            // Keep PON status latched so buttonsIrq delivers the power press after wake.
+            // Keep PON power bit latched so buttonsIrq delivers the power press after wake.
             wake = 1;
         } else if (st) {
             *apidReg(gPon, kIrqClear) = st;
@@ -395,10 +516,30 @@ extern "C" int fuxi_buttons_sleep_should_wake(void) {
     }
     if (gGpio >= 0 && static_cast<uint32_t>(gGpio) < gApids &&
         (gIntr.va[static_cast<uint32_t>(gGpio) / 32u] & (1u << (static_cast<uint32_t>(gGpio) % 32u)))) {
-        const uint32_t st = *apidReg(gGpio, kIrqStatus) & static_cast<uint32_t>(kGpioBit);
+        const uint32_t st = *apidReg(gGpio, kIrqStatus) & 0xffu;
         if (st) {
             *apidReg(gGpio, kIrqClear) = st;
             (void)brWrite8Bounded(gChn.va, gGpio, kLatchedClr, static_cast<uint8_t>(st), 256u);
+        }
+    }
+    if (!wake) {
+        // Mask any unhandled pending non-button SPMI EE 0 APIDs (charger/ADC/RTC/haptics) before returning 0
+        // so level-triggered INTID 513 deasserts cleanly and never triggers ArmCpu's storm killer.
+        const uint32_t words = (gApids + 31u) / 32u;
+        for (uint32_t w = 0u; w < words && w < 32u; ++w) {
+            uint32_t pending = gIntr.va[w];
+            while (pending) {
+                const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(pending));
+                pending &= pending - 1u;
+                const uint32_t apid = w * 32u + bit;
+                if (apid >= gApids || static_cast<int>(apid) == gPon || static_cast<int>(apid) == gGpio) continue;
+                if (!isEe0IrqOwned(apid)) continue;
+                saveAndMaskSleepApid(apid);
+            }
+        }
+        cleanCacheRange(&gSleepSavedCount, sizeof(gSleepSavedCount));
+        if (gSleepSavedCount) {
+            cleanCacheRange(gSleepSavedApids, gSleepSavedCount * sizeof(SleepSavedApid));
         }
     }
     __asm__ volatile("dsb sy" ::: "memory");

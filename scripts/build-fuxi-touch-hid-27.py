@@ -646,7 +646,7 @@ def main():
     compile_from_record(cxx_rec, pkg / 'WifiAwdl.cpp', OUT / 'WifiAwdl.o', extra=wifi_inc, is_cpp=True)
     strip_mod_init(llvm, OUT / 'WifiNet.o', OUT / 'WifiNet.late.o', 'WifiNet.cpp')
     wifi_objects = [OUT / 'WifiProbe.o', OUT / 'WifiNet.late.o', OUT / 'WifiAwdl.o']
-    for src in (pkg / 'MhiBoot.c', pkg / 'FuxiWifiGlue.c'):
+    for src in (pkg / 'FuxiWifiGlue.c',):
         compile_from_record(c_rec, src, OUT / (src.stem + '.o'), extra=wifi_inc, is_cpp=False)
         wifi_objects.append(OUT / (src.stem + '.o'))
     wifi_objects += [

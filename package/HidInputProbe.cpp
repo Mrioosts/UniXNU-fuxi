@@ -17,6 +17,7 @@
 #include "ShengQrtr.h"
 extern "C" uint32_t sns_hid_personalities(uint32_t mask, char *out, uint32_t capacity);
 #include <kern/thread.h>
+#include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
 #include <mach/mach_time.h>
@@ -50,6 +51,7 @@ extern "C" void fuxi_camera_probe(void);  // CameraProbe.cpp, pure-kernel FuxiCa
 extern "C" void fuxi_usb_probe(void);     // UsbProbe.cpp, boot-arg usb=1 (native AppleUSBXDCI device stack)
 extern "C" void fuxi_modem_probe(void);   // ModemProbe.cpp, boot-arg modem=1 (SDX70 baseband + GNSS LOC)
 extern "C" void fuxi_cpufreq_wake(void);  // CpuFreqProbe.cpp: wake governor out of idlePoll immediately on input
+extern "C" void fuxi_cpufreq_wake_hid(void) __attribute__((weak_import));
 extern "C" void fuxi_gpu_dcvs_wake(void); // GpuPowerProbe.cpp: wake GPU DCVS out of idlePoll immediately on touch
 
 // Pure-kernel QRTR bridge exported for drivers/QcomQshSensors/fuxi_sensors.c.
@@ -208,23 +210,53 @@ __attribute__((noinline)) void native_hid_live_checkpoint(IOService *device) {
     __asm__ volatile("" ::: "memory");
 }
 
+static uint64_t gHidWakeMinAbs = 0;
+static uint64_t gLastTouchWakeAbs = 0;
+static uint64_t gLastKeyWakeAbs = 0;
+
+static uint64_t hidWakeMinIntervalAbs(void) {
+    uint64_t minAbs = __atomic_load_n(&gHidWakeMinAbs, __ATOMIC_RELAXED);
+    if (!minAbs) {
+        nanoseconds_to_absolutetime(16000000ULL, &minAbs); // >= 16 ms rate limit (~60 Hz max)
+        __atomic_store_n(&gHidWakeMinAbs, minAbs, __ATOMIC_RELAXED);
+    }
+    return minAbs;
+}
+
+static void pokeCpuFreqHid(void) {
+    if (&fuxi_cpufreq_wake_hid) fuxi_cpufreq_wake_hid();
+    else fuxi_cpufreq_wake();
+}
+
 void native_hid_input_observed(unsigned event, int result) {
     if (event < 8) {
         native_hid_input_events[event] = native_hid_input_events[event] + 1;
         native_hid_input_results[event] = result;
     }
     if (event == 6) {
+        const uint64_t now = mach_absolute_time();
         if (native_touch_report_ring) {
             const uint32_t n = native_touch_report_count;
-            native_touch_report_ring[n & 65535] = mach_absolute_time();
+            native_touch_report_ring[n & 65535] = now;
             native_touch_report_count = n + 1;
         }
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        fuxi_cpufreq_wake();
-        fuxi_gpu_dcvs_wake();
+        const uint64_t minAbs = hidWakeMinIntervalAbs();
+        const uint64_t prev = __atomic_load_n(&gLastTouchWakeAbs, __ATOMIC_RELAXED);
+        if (prev == 0ull || now < prev || (now - prev) >= minAbs) {
+            __atomic_store_n(&gLastTouchWakeAbs, now, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            pokeCpuFreqHid();
+            fuxi_gpu_dcvs_wake();
+        }
     } else if (event == 4 || event == 5) {
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        fuxi_cpufreq_wake();
+        const uint64_t now = mach_absolute_time();
+        const uint64_t minAbs = hidWakeMinIntervalAbs();
+        const uint64_t prev = __atomic_load_n(&gLastKeyWakeAbs, __ATOMIC_RELAXED);
+        if (prev == 0ull || now < prev || (now - prev) >= minAbs) {
+            __atomic_store_n(&gLastKeyWakeAbs, now, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            pokeCpuFreqHid();
+        }
     }
 }
 

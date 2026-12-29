@@ -78,7 +78,8 @@ enum {
 
 /* Exact V57AP AppleT8150CLPC AppleCLPCUserClient mode IDs (sel 4: 1..11) and power budget types (sel 2/8). */
 enum {
-    FUXI_CLPC_ABI_VERSION          = 3u,
+    FUXI_CLPC_PROP_VERSION         = 2u,  /* AppleCLPC "#clpc-version" IORegistry property (V57AP) */
+    FUXI_CLPC_ABI_VERSION          = 3u,  /* AppleCLPCUserClient sel 1 getVersion() (V57AP) */
     FUXI_CLPC_MODE_MIN             = 1u,
     FUXI_CLPC_MODE_LOW_POWER       = 1u,  /* Low Power Mode */
     FUXI_CLPC_MODE_GAME_MODE       = 2u,  /* System Game Mode (V57AP 0x097f49a4) */
@@ -86,20 +87,19 @@ enum {
     FUXI_CLPC_MODE_HIGH_POWER      = 4u,  /* HiP Mode */
     FUXI_CLPC_MODE_UNSUPPORTED_5   = 5u,  /* Always kIOReturnUnsupported */
     FUXI_CLPC_MODE_TASKING         = 6u,  /* Tasking Mode */
-    FUXI_CLPC_MODE_7               = 7u,  /* Validated scIn[2] in {0,1,2,3,4,8,16} when enabling */
+    FUXI_CLPC_MODE_7               = 7u,  /* Dynamic Power Scaling (DPS): validated scIn[2] in {1,2,4,8,16} */
     FUXI_CLPC_MODE_8               = 8u,
     FUXI_CLPC_MODE_ASSISTANT       = 9u,  /* Assistant Mode */
     FUXI_CLPC_MODE_LPM_SUBTIER     = 10u, /* Direct 64-bit value from scIn[2] (LPM budget sub-tier) */
     FUXI_CLPC_MODE_11              = 11u, /* Direct 64-bit value from scIn[2] */
     FUXI_CLPC_MODE_MAX             = 11u,
 
-    FUXI_CLPC_BUDGET_TYPE_CPU      = 4u,  /* sel 8: channel 0 (CPU/SoC mW budget) */
-    FUXI_CLPC_BUDGET_TYPE_GPU      = 5u,  /* sel 2 & sel 8: channel 1 (GPU/pkg mW budget) */
-    FUXI_CLPC_BUDGET_TYPE_PKG      = 9u,  /* sel 2: package mW budget */
+    FUXI_CLPC_BUDGET_TYPE_CPU      = 4u,  /* sel 8: CPU/SoC mW budget */
+    FUXI_CLPC_BUDGET_TYPE_GPU      = 5u,  /* sel 8: GPU mW budget */
+    FUXI_CLPC_BUDGET_SEL2_TYPE_CPU = 5u,  /* sel 2: CPU/SoC mW budget (routes to CPU like sel 8 type 4) */
+    FUXI_CLPC_BUDGET_SEL2_TYPE_GPU = 9u,  /* sel 2: GPU mW budget (routes to GPU like sel 8 type 5) */
     FUXI_CLPC_BUDGET_TYPE_UNSUP_12 = 12u, /* sel 8: returns kIOReturnUnsupported */
-    FUXI_CLPC_BUDGET_TARGET_CPU    = 0u,  /* sel 2 scIn[2] == 0 */
-    FUXI_CLPC_BUDGET_TARGET_GPU    = 1u,  /* sel 2 scIn[2] == 1 */
-    FUXI_CLPC_BUDGET_TARGET_PKG    = 2u,  /* sel 2 scIn[2] == 2 */
+    FUXI_CLPC_BUDGET_SEL2_APPLY    = 2u,  /* sel 2: only scIn[2] == 2 applies; other scIn[2] succeed silently */
     FUXI_CLPC_BUDGET_MAX_MW        = 100000u, /* 100 W upper bound for explicit mW targets */
     FUXI_CLPC_BUDGET_UNLIMITED_MW  = 0xffffffffu,
 
@@ -257,6 +257,14 @@ static inline uint8_t fuxi_clpc_power_budget_cpu_cap_pct(
     }
 }
 
+/* Dynamic Power Scaling (sel 4 Mode 7) per-domain non-turbo % ceiling (power/frequency cap, never a floor lift). */
+static inline uint8_t fuxi_clpc_dps_cpu_cap_pct(unsigned domain)
+{
+    static const uint8_t kDpsCap[FUXI_CLPC_DOMAINS] = {90u, 80u, 75u};
+    if (domain >= FUXI_CLPC_DOMAINS) return 100u;
+    return kDpsCap[domain];
+}
+
 /* Convert an active GPU power budget (mW, 0 = uncapped) into an Adreno 740 OPP ceiling (1..8). */
 static inline uint8_t fuxi_clpc_power_budget_gpu_max_level(uint32_t gpu_budget_mw)
 {
@@ -316,12 +324,17 @@ static inline FuxiClpcDomainAdvice fuxi_clpc_domain_advice(
 
     const uint8_t tier = h->dom_tier[domain];
 
-    /* 0. Active mW power/thermal budget (sel 2/8 or setProperties package_target_1s/100ms):
-     *    strictly caps OPP ceiling and disables turbo regardless of boosts or Game Mode. */
+    /* 0. Active mW power/thermal budget (sel 2/8 or setProperties package_target_1s/100ms)
+     *    and Dynamic Power Scaling (sel 4 Mode 7): strictly cap OPP ceiling and disable turbo. */
     uint8_t budget_no_turbo = 0u;
     const uint8_t budget_pct = fuxi_clpc_power_budget_cpu_cap_pct(domain, h->cpu_budget_mw, &budget_no_turbo);
     if (budget_pct < out.max_pct) out.max_pct = budget_pct;
     if (budget_no_turbo) out.block_turbo = 1u;
+    if (h->dps_active) {
+        const uint8_t dps_pct = fuxi_clpc_dps_cpu_cap_pct(domain);
+        if (dps_pct < out.max_pct) out.max_pct = dps_pct;
+        out.block_turbo = 1u;
+    }
 
     /* 1. BG/Utility-only domain ceiling: prevent background indexing/sync daemons from slamming
      *    SM8550 A510/A715/X3 to max OPP when only BG/Utility work ran on that cluster.
@@ -596,12 +609,13 @@ static inline int fuxi_clpc_user_client_release(FuxiClpcUserState *st, int clien
 
 static inline int fuxi_clpc_mode7_arg_valid(uint64_t v)
 {
-    return (v == 0ull || v == 1ull || v == 2ull || v == 3ull ||
-            v == 4ull || v == 8ull || v == 16ull) ? 1 : 0;
+    /* Exact V57AP AppleT8150CLPC 0x097f4bf0..0x097f4c6c: accept ONLY {1, 2, 4, 8, 16}. */
+    return (v == 1ull || v == 2ull || v == 4ull || v == 8ull || v == 16ull) ? 1 : 0;
 }
 
 /* Handle sel 4 (system modes 1..11) with full scalarInput[2..5] support (aux[0..3]).
- * Returns 0 on success, -1 invalid argument, -2 unsupported mode (5). */
+ * Returns 0 on success, -1 invalid argument, -2 unsupported mode (5).
+ * Matches V57AP AppleT8150CLPC 0x097e2a80: scalarOutput[0] is always 1-bit masked (& 1). */
 static inline int fuxi_clpc_user_handle_mode_ex(
     FuxiClpcUserState *st,
     int client_slot,
@@ -619,6 +633,8 @@ static inline int fuxi_clpc_user_handle_mode_ex(
 
     if (mode == FUXI_CLPC_MODE_GAME_MODE) {
         if (!is_get) {
+            /* V57AP 0x097f49a4: CPU game mode = val & ~(scIn[2] & 1);
+             * requested / AGXAccelerator game mode = val & 1 (stored at +0x36c1). */
             const uint8_t effective = (val && ((arg2 & 1ull) == 0ull)) ? 1u : 0u;
             if (client_slot >= 0 && (unsigned)client_slot < FUXI_CLPC_MAX_CLIENTS &&
                 st->clients[(unsigned)client_slot].in_use) {
@@ -630,7 +646,8 @@ static inline int fuxi_clpc_user_handle_mode_ex(
             }
             fuxi_clpc_user_recompute(st);
         }
-        if (out_val) *out_val = (uint64_t)st->modes[FUXI_CLPC_MODE_GAME_MODE];
+        /* V57AP 0x097f4a28 & 0x097e2a80: Mode 2 returns requested/GPU bit (1-bit masked). */
+        if (out_val) *out_val = (uint64_t)(st->game_mode_requested & 1u);
         return 0;
     }
 
@@ -639,7 +656,8 @@ static inline int fuxi_clpc_user_handle_mode_ex(
             /* V57AP 0x097f4a48: val==0 -> off(0); val==1 -> scIn[2]&1 ? auto(2) : dev opt-in(1). */
             st->modes[mode] = val ? ((arg2 & 1ull) ? 2u : 1u) : 0u;
         }
-        if (out_val) *out_val = (uint64_t)st->modes[mode];
+        /* V57AP 0x097f4ab8 & 0x097e2a80: returns 1-bit enabled state (state != 0 ? 1 : 0). */
+        if (out_val) *out_val = (st->modes[mode] != 0u) ? 1ull : 0ull;
         return 0;
     }
 
@@ -649,27 +667,27 @@ static inline int fuxi_clpc_user_handle_mode_ex(
             st->modes[mode] = val;
             st->mode7_arg = val ? arg2 : 0ull;
         }
-        if (out_val) *out_val = (uint64_t)st->modes[mode];
+        if (out_val) *out_val = (uint64_t)(st->modes[mode] & 1u);
         return 0;
     }
 
     if (mode == FUXI_CLPC_MODE_LPM_SUBTIER) {
-        /* V57AP 0x097f4da4: reads scIn[2] directly (NOT flags>>1). */
+        /* V57AP 0x097f4da8 / 0x097f4e50: stores scIn[2] directly; GET/output is 1-bit (val != 0). */
         if (!is_get) {
             st->mode10_val = arg2;
             st->modes[mode] = (arg2 != 0ull) ? 1u : 0u;
         }
-        if (out_val) *out_val = st->mode10_val;
+        if (out_val) *out_val = (uint64_t)(st->modes[mode] & 1u);
         return 0;
     }
 
     if (mode == FUXI_CLPC_MODE_11) {
-        /* V57AP 0x097f4e68: reads scIn[2] directly (NOT flags>>1). */
+        /* V57AP 0x097f4e6c / 0x097f4e7c: stores scIn[2] directly; GET/output is 1-bit (val != 0). */
         if (!is_get) {
             st->mode11_val = arg2;
             st->modes[mode] = (arg2 != 0ull) ? 1u : 0u;
         }
-        if (out_val) *out_val = st->mode11_val;
+        if (out_val) *out_val = (uint64_t)(st->modes[mode] & 1u);
         return 0;
     }
 
@@ -708,8 +726,10 @@ static inline int fuxi_clpc_user_handle_contextual(
     return 0;
 }
 
-/* Handle sel 2 (type in {5, 9}, target scIn[2] in 0..2) and sel 8 (type in {4, 5, 12}) power/thermal
- * budgets in mW (V57AP 0x097e1b48 / 0x097e1ba0). Budget 0 or 0xffffffff clears the client's budget.
+/* Handle sel 2 (type 5 -> CPU budget, type 9 -> GPU budget; applies only when scIn[2] == 2,
+ * silently returning success for other scIn[2]) and sel 8 (type 4 -> CPU budget, type 5 -> GPU budget,
+ * type 12 -> unsupported) power/thermal budgets in mW (V57AP 0x097e29a8 / 0x097e1ba4).
+ * Budget 0 or 0xffffffff clears the client's budget.
  * Returns 0 on success, -1 bad argument, -2 unsupported (sel 8 type 12). */
 static inline int fuxi_clpc_user_handle_power_budget(
     FuxiClpcUserState *st,
@@ -725,25 +745,22 @@ static inline int fuxi_clpc_user_handle_power_budget(
 
     uint32_t *cpu_dst = &st->standalone_cpu_budget_mw;
     uint32_t *gpu_dst = &st->standalone_gpu_budget_mw;
-    uint32_t *pkg_dst = &st->standalone_pkg_budget_mw;
     if (client_slot >= 0 && (unsigned)client_slot < FUXI_CLPC_MAX_CLIENTS &&
         st->clients[(unsigned)client_slot].in_use) {
         cpu_dst = &st->clients[(unsigned)client_slot].budget_cpu_mw;
         gpu_dst = &st->clients[(unsigned)client_slot].budget_gpu_mw;
-        pkg_dst = &st->clients[(unsigned)client_slot].budget_pkg_mw;
     }
 
     if (!is_sel8) {
-        if (type != FUXI_CLPC_BUDGET_TYPE_GPU && type != FUXI_CLPC_BUDGET_TYPE_PKG) return -1;
-        if (aux > FUXI_CLPC_BUDGET_TARGET_PKG) return -1;
+        if (type != FUXI_CLPC_BUDGET_SEL2_TYPE_CPU && type != FUXI_CLPC_BUDGET_SEL2_TYPE_GPU) return -1;
+        /* V57AP sel 2 only applies when scIn[2] == 2; other scIn[2] values silently succeed. */
+        if (aux != FUXI_CLPC_BUDGET_SEL2_APPLY) return 0;
         if (!fuxi_clpc_power_budget_mw_valid(budget_mw_u64)) return -1;
         const uint32_t mw = fuxi_clpc_normalize_budget_mw(budget_mw_u64);
-        if (aux == FUXI_CLPC_BUDGET_TARGET_CPU) {
+        if (type == FUXI_CLPC_BUDGET_SEL2_TYPE_CPU) {
             *cpu_dst = mw;
-        } else if (aux == FUXI_CLPC_BUDGET_TARGET_GPU) {
-            *gpu_dst = mw;
         } else {
-            *pkg_dst = mw;
+            *gpu_dst = mw;
         }
         fuxi_clpc_user_recompute(st);
         return 0;
@@ -758,8 +775,6 @@ static inline int fuxi_clpc_user_handle_power_budget(
         *cpu_dst = mw;
     } else {
         *gpu_dst = mw;
-        /* Clearing channel 5 via sel 8(0, 5, 0) also releases a sel 2 package cap on this client. */
-        if (mw == 0u) *pkg_dst = 0u;
     }
     fuxi_clpc_user_recompute(st);
     return 0;

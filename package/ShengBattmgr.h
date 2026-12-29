@@ -109,6 +109,7 @@ typedef struct {
     int time_to_empty_min, time_to_full_min;
     uint32_t adapter_family;
     int adapter_mv, adapter_ma, adapter_watts;
+    int charger_vbus_mv, charger_ibus_ma;
     int health, health_valid;
     int soh;
     int max_capacity_percent;
@@ -137,6 +138,8 @@ typedef struct {
     int adapter_nom_mv;
     int adapter_ma;
     int ac_pending_drop;
+    uint32_t slow_charging_reason;
+    int temp_c;
 } ShengBatteryStatusKey;
 
 typedef struct {
@@ -172,6 +175,11 @@ int sheng_battmgr_family_is_wireless(uint32_t adapter_family);
 const char *sheng_battmgr_adapter_description(uint32_t adapter_family);
 uint32_t sheng_battmgr_adapter_power_tier(int adapter_watts);
 int sheng_battmgr_adapter_nominal_mv(int raw_mv);
+static inline int sheng_battmgr_quantize_temp_c(int temperature_valid, int temperature_centi)
+{
+    if (!temperature_valid) return -1000;
+    return temperature_centi >= 0 ? (temperature_centi + 50) / 100 : (temperature_centi - 50) / 100;
+}
 uint32_t sheng_battmgr_slow_charging_reason(int external, int charging, int wireless,
                                             uint32_t adapter_family, int adapter_watts, int adapter_ma,
                                             uint32_t thermal_level, uint32_t jeita_tier,

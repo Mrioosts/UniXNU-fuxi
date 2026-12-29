@@ -200,7 +200,7 @@ static int cmdHelp(int argc, char **argv) {
     (void)argc; (void)argv;
     puts(
         "fuxi-sh built-in commands:\n"
-        "  dmesg [-n N]                Dump kern.msgbuf (last N lines if -n)\n"
+        "  dmesg [-n N]                Dump hw.unixnu_dmesg (last N lines if -n)\n"
         "  logstream [-d] [-t S] [flt] Live os_activity_stream (-d INFO/DEBUG, -t timeout)\n"
         "  ps                          List processes (PID, PPID, THR, RSS, CPU, NAME)\n"
         "  sysctl <key...>             Read sysctl value(s) via sysctlbyname\n"
@@ -240,16 +240,16 @@ static int cmdDmesg(int argc, char **argv) {
         }
     }
     size_t sz = 0;
-    if (sysctlbyname("kern.msgbuf", NULL, &sz, NULL, 0) != 0 || sz == 0) {
-        fprintf(stderr, "dmesg: sysctl kern.msgbuf failed: %s\n", strerror(errno));
+    if (sysctlbyname("hw.unixnu_dmesg", NULL, &sz, NULL, 0) != 0 || sz == 0) {
+        fprintf(stderr, "dmesg: sysctl hw.unixnu_dmesg failed: %s\n", strerror(errno));
         return 1;
     }
     size_t alloc = sz + 16384;
     char *buf = (char *)calloc(1, alloc);
     if (!buf) return 1;
     size_t got = alloc - 1;
-    if (sysctlbyname("kern.msgbuf", buf, &got, NULL, 0) != 0) {
-        fprintf(stderr, "dmesg: read kern.msgbuf failed: %s\n", strerror(errno));
+    if (sysctlbyname("hw.unixnu_dmesg", buf, &got, NULL, 0) != 0) {
+        fprintf(stderr, "dmesg: read hw.unixnu_dmesg failed: %s\n", strerror(errno));
         free(buf);
         return 1;
     }

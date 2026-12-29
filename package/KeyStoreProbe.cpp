@@ -121,16 +121,30 @@ int native_aks_ref_key_enabled(void) {
     return cached;
 }
 // Opt-in pure-integer software keybag mode (aks-keybag=1) and recovery wipe (passcode-reset=1).
-int native_aks_keybag_enabled(void) {
+static int keybag_boot_enabled(void) {
     static int cached = -2;
-    if (cached == -2) {
-        int mode = 0;
+    int mode = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (mode == -2) {
+        mode = 0;
         unsigned value = 0;
         if (PE_parse_boot_argn("aks-keybag", &value, sizeof(value)))
             mode = (value != 0) ? 1 : 0;
-        cached = mode;
+        __atomic_store_n(&cached, mode, __ATOMIC_RELEASE);
     }
-    return cached;
+    return mode;
+}
+#ifdef SHENG_HAVE_AKS_KEYBAG_FILE
+static void native_aks_keybag_try_load(void);
+#endif
+int native_aks_keybag_enabled(void) {
+    const int mode = keybag_boot_enabled();
+#ifdef SHENG_HAVE_AKS_KEYBAG_FILE
+    // Safe outside KeybagLockGuard: all callers of native_aks_keybag_enabled() run before
+    // acquiring gKeybagLock, so clients opened before Data mounted lazily load the keybag once
+    // Data is ready (fast-path single acquire load once loaded).
+    if (mode > 0) native_aks_keybag_try_load();
+#endif
+    return mode;
 }
 int native_aks_passcode_reset(void) {
     static int cached = -2;
@@ -161,9 +175,16 @@ static IOLock *keybag_lock_get(void) {
     }
     return lk;
 }
-static bool keybag_data_ready(void) {
-    return &native_owner_data_device && &native_owner_data_stage && &native_owner_data_status &&
-           native_owner_data_stage >= 4 && native_owner_data_status == 0 && native_owner_data_device != NODEV;
+static bool keybag_data_ready(dev_t *devOut = nullptr) {
+    if (!&native_owner_data_device || !&native_owner_data_stage || !&native_owner_data_status)
+        return false;
+    if (__atomic_load_n(&native_owner_data_stage, __ATOMIC_ACQUIRE) < 4 ||
+        __atomic_load_n(&native_owner_data_status, __ATOMIC_ACQUIRE) != 0)
+        return false;
+    const dev_t dataDev = __atomic_load_n(&native_owner_data_device, __ATOMIC_ACQUIRE);
+    if (dataDev == NODEV) return false;
+    if (devOut) *devOut = dataDev;
+    return true;
 }
 void native_aks_keybag_lock(void) {
     if (IOLock *lk = keybag_lock_get()) IOLockLock(lk);
@@ -197,8 +218,9 @@ void native_aks_keybag_free_scratch(void *ptr, size_t bytes) {
     IOFreeData(ptr, bytes);
 }
 bool native_aks_keybag_write_slot(uint32_t slotIndex, const uint8_t slotData[4096]) {
-    if (!keybag_data_ready() || !slotData || slotIndex > 1u) return false;
-    return unixnu::aks_keybag_file::writeSlot(native_owner_data_device, slotIndex, slotData) == 0;
+    dev_t dataDev = NODEV;
+    if (!keybag_data_ready(&dataDev) || !slotData || slotIndex > 1u) return false;
+    return unixnu::aks_keybag_file::writeSlot(dataDev, slotIndex, slotData) == 0;
 }
 static IOLock *volatile gKeybagLoadLock = nullptr;
 static IOLock *keybag_load_lock_get(void) {
@@ -223,7 +245,8 @@ static void native_aks_keybag_try_load(void) {
     // native_aks_keybag_load_slots() cannot deadlock) so no thread runs against an uninitialized keybag.
     static volatile uint32_t gKeybagLoaded = 0;
     if (__atomic_load_n(&gKeybagLoaded, __ATOMIC_ACQUIRE) >= 2u) return;
-    if (native_aks_keybag_enabled() <= 0 || !&native_aks_keybag_load_slots || !keybag_data_ready()) return;
+    dev_t dataDev = NODEV;
+    if (keybag_boot_enabled() <= 0 || !&native_aks_keybag_load_slots || !keybag_data_ready(&dataDev)) return;
     IOLock *loadLock = keybag_load_lock_get();
     if (!loadLock) return;
     IOLockLock(loadLock);
@@ -233,7 +256,7 @@ static void native_aks_keybag_try_load(void) {
         uint8_t *buf = static_cast<uint8_t *>(IOMallocData(kDual));
         if (buf) {
             memset(buf, 0, kDual);
-            const int err = unixnu::aks_keybag_file::loadDualSlots(native_owner_data_device, buf);
+            const int err = unixnu::aks_keybag_file::loadDualSlots(dataDev, buf);
             if (err == 0 || err == ENOENT) {
                 (void)native_aks_keybag_load_slots(buf, buf + unixnu::aks_keybag::kSlotSize);
                 __atomic_store_n(&gKeybagLoaded, 2u, __ATOMIC_RELEASE);

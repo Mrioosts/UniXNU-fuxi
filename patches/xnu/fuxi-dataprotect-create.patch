@@ -101,7 +101,7 @@ diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
  
  #if CONFIG_APPLEDOUBLE
  	if (_err == 0 && !NATIVE_XATTR(dvp)) {
-@@ -3747,55 +3788,115 @@
+@@ -3747,55 +3788,135 @@
   * protection keeps the class a caller sets in an extended attribute, and a file without one reads as class D, which is what an
   * unencrypted file is. Nothing is encrypted either way.
   */
@@ -111,6 +111,7 @@ diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
 +#define NATIVE_DP_CACHE_SIZE (1u << NATIVE_DP_CACHE_BITS)
 +#define NATIVE_DP_CACHE_MASK (NATIVE_DP_CACHE_SIZE - 1u)
 +static uint64_t native_dp_cache[NATIVE_DP_CACHE_SIZE];
++static uint64_t native_dp_cache_gen;
 +
 +static inline uint64_t
 +native_dp_cache_tag(vnode_t vp, uint32_t *idx_out)
@@ -148,6 +149,17 @@ diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
 +	const uint64_t tag = native_dp_cache_tag(vp, &idx);
 +	os_atomic_store(&native_dp_cache[idx], tag | (uint64_t)dp_class, relaxed);
 +}
++
++static void
++native_dp_cache_invalidate(vnode_t vp)
++{
++	uint32_t idx = 0;
++	const uint64_t tag = native_dp_cache_tag(vp, &idx);
++	uint64_t cur = os_atomic_load(&native_dp_cache[idx], relaxed);
++	if ((cur & ~0xFULL) == tag) {
++		__atomic_compare_exchange_n(&native_dp_cache[idx], &cur, 0ULL, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
++	}
++}
  
 -static int
 +int
@@ -183,6 +195,7 @@ diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
 +		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
 +		return;
 +	}
++	const uint64_t gen_before = __atomic_load_n(&native_dp_cache_gen, __ATOMIC_ACQUIRE);
 +	uint32_t dp_class = 0;
 +	size_t size = sizeof(dp_class);
 +	UIO_STACKBUF(uio_buf, 1);
@@ -199,7 +212,9 @@ diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
  	}
 -	uio_free(uio);
 -	vap->va_dataprotect_class = class;
-+	native_dp_cache_store(vp, dp_class);
++	if (__atomic_load_n(&native_dp_cache_gen, __ATOMIC_ACQUIRE) == gen_before) {
++		native_dp_cache_store(vp, dp_class);
++	}
 +	vap->va_dataprotect_class = dp_class;
  	VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
  }
@@ -227,8 +242,13 @@ diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
 -	uio_addiov(uio, CAST_USER_ADDR_T(&class), sizeof(class));
 -	if (vn_setxattr(vp, NATIVE_DATAPROTECT_XATTR, uio, XATTR_NOSECURITY, ctx) == 0) {
 +	uio_addiov(uio, CAST_USER_ADDR_T(&dp_class), sizeof(dp_class));
++	__atomic_fetch_add(&native_dp_cache_gen, 1ULL, __ATOMIC_ACQ_REL);
++	native_dp_cache_invalidate(vp);
 +	if (vn_setxattr(vp, NATIVE_DATAPROTECT_XATTR, uio, XATTR_NOSECURITY, ctx) == 0) {
-+		native_dp_cache_store(vp, dp_class);
++		const uint64_t gen_after = __atomic_add_fetch(&native_dp_cache_gen, 1ULL, __ATOMIC_ACQ_REL);
++		if (__atomic_load_n(&native_dp_cache_gen, __ATOMIC_ACQUIRE) == gen_after) {
++			native_dp_cache_store(vp, dp_class);
++		}
  		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
  		VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
  	}
@@ -236,7 +256,7 @@ diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
  }
  
  #if 0
-@@ -3985,7 +4086,9 @@ VNOP_GETATTR(vnode_t vp, struct vnode_attr * vap, vfs_context_t ctx)
+@@ -3985,7 +4106,9 @@ VNOP_GETATTR(vnode_t vp, struct vnode_attr * vap, vfs_context_t ctx)
  
  	_err = (*vp->v_op[vnop_getattr_desc.vdesc_offset])(&a);
  	DTRACE_FSINFO(getattr, vnode_t, vp);

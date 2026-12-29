@@ -46,6 +46,8 @@ struct QcomQrtr {
     void *on_server_context;
     /* counters for the log */
     uint32_t rx_packets, rx_data, rx_bad, rx_unrouted, tx_packets, tx_refused, resumes_sent;
+    /* transmit scratch packet buffer (kept off the kernel stack; serialized by owner lock) */
+    uint8_t tx_buf[QCOM_QRTR_MAX_PACKET];
 };
 
 void qcom_qrtr_init(QcomQrtr *q, uint32_t local_node, QcomQrtrSend send, void *send_context);
@@ -60,7 +62,7 @@ void qcom_qrtr_set_server_notify(QcomQrtr *q, QcomQrtrNotify notify, void *conte
 void qcom_qrtr_start(QcomQrtr *q);
 /* One received packet. Returns 0, or -1 when it was not a valid packet. */
 int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length);
-/* A data packet from our port to the remote's node:port. capacity bounds the packet built on the stack. Returns 0 when queued. */
+/* A data packet from our port to the remote's node:port (uses q->tx_buf off-stack). Returns 0 when queued. */
 int qcom_qrtr_send_data(QcomQrtr *q, uint32_t from_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length);
 /* Index of a remote service in the list, -1 when not announced. */
 int qcom_qrtr_find_remote(const QcomQrtr *q, uint32_t service);

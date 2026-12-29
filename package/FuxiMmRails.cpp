@@ -241,20 +241,13 @@ extern "C" void fuxi_mm_rail_put(uint32_t client_bit) {
     if (plan < 0) return;
     const bool init = (__atomic_load_n(&gMm.initialized, __ATOMIC_ACQUIRE) != 0u);
     if (plan == 0) {
-        // If Camera idle collapse cleared MM1 while VideoProbe or another Camera ref still holds rails,
-        // keep MM1 asserted.
-        if (client_bit == FUXI_MM_CLIENT_CAMERA && gMm.state.clients_mask != 0u && init) {
-            const uint32_t mm1On = fuxi_mm_rail_bcm_cmd(1u);
-            FuxiRpmhTcsLock tcsGuard;
-            if (tcsGuard.ready()) (void)sendActiveBatchLocked(&gMm.mm1Addr, &mm1On, 1u);
-        }
         return;
     }
     bool ok = false;
     if (init) {
         // NEVER send mmcx.lvl=0 or mxc.lvl=0 while awake: on SM8550 disp_cc_mdss_core_gdsc
         // (DPU9 + DSI0) is supplied by pm_v6e_s1_level (mmcx.lvl / mxc.lvl), so lowering them
-        // collapses the live display. Only gate off MM1 while awake; SLEEP_SET handles panel-off sleep.
+        // collapses the live display. Only gate off MM1 while awake.
         const uint32_t mm1Off = fuxi_mm_rail_bcm_cmd(0u);
         FuxiRpmhTcsLock tcsGuard;
         if (tcsGuard.ready()) ok = sendActiveBatchLocked(&gMm.mm1Addr, &mm1Off, 1u);
@@ -269,20 +262,17 @@ extern "C" int fuxi_mm_rails_program_sleep_wake(int panel_off) {
     if (__atomic_load_n(&gMm.initialized, __ATOMIC_ACQUIRE) == 0u) return -EIO;
     FuxiRpmhTcsLock tcsGuard;
     if (!tcsGuard.ready()) return -EBUSY;
-    if (!panel_off) {
+    // QcomDsiBacklight uses send_sleep_in=false so disp_cc_mdss_core_gdsc stays enabled across
+    // standby/sleep; NEVER lower mmcx.lvl or mxc.lvl in SLEEP_SET (TCS 3). Only gate MM1=0 in
+    // SLEEP_SET when the panel is off and no MM client holds refs (clients_mask == 0).
+    if (!panel_off || fuxi_mm_rail_clients_mask() != 0u) {
         const bool okSleep = programSleepWakeTcsLocked(kSleepTcs, nullptr, nullptr, 0u);
         const bool okWake  = programSleepWakeTcsLocked(kWakeTcs, nullptr, nullptr, 0u);
         return (okSleep && okWake) ? 0 : -EIO;
     }
-    // Sleep entry (panel already off): drop MM1 first, then mmcx.lvl and mxc.lvl to 0.
-    const uint32_t sleepAddrs[3] = {gMm.mm1Addr, gMm.mmcxAddr, gMm.mxcAddr};
-    const uint32_t sleepVals[3]  = {fuxi_mm_rail_bcm_cmd(0u), 0u, 0u};
-    // Wake exit: restore mxc.lvl and mmcx.lvl to NOM for MDSS/DSI0, plus MM1 if any MM client holds refs.
-    const uint32_t wakeAddrs[3] = {gMm.mxcAddr, gMm.mmcxAddr, gMm.mm1Addr};
-    const uint32_t wakeVals[3]  = {gMm.mxcNom,  gMm.mmcxNom,  fuxi_mm_rail_bcm_cmd(1u)};
-    const unsigned wakeCount = (gMm.state.clients_mask != 0u) ? 3u : 2u;
-    const bool okSleep = programSleepWakeTcsLocked(kSleepTcs, sleepAddrs, sleepVals, 3u);
-    const bool okWake  = programSleepWakeTcsLocked(kWakeTcs, wakeAddrs, wakeVals, wakeCount);
+    const uint32_t mm1Off = fuxi_mm_rail_bcm_cmd(0u);
+    const bool okSleep = programSleepWakeTcsLocked(kSleepTcs, &gMm.mm1Addr, &mm1Off, 1u);
+    const bool okWake  = programSleepWakeTcsLocked(kWakeTcs, nullptr, nullptr, 0u);
     return (okSleep && okWake) ? 0 : -EIO;
 }
 
