@@ -94,9 +94,6 @@ volatile uint64_t gLastAudioWiAbs = 0;
 volatile uint32_t gWiWinUtilPm = 0;
 volatile uint32_t gWiWinOverruns = 0;
 volatile uint32_t gAudioWinOverruns = 0;
-volatile uint32_t gTgInits = 0;
-volatile uint32_t gTgDeinit = 0;
-volatile uint32_t gTgFlagsUpdates = 0;
 
 uint64_t gWiActiveHorizonAbs = 0; // 120 ms in mach_absolute_time units
 bool gPerfControlActive = false;
@@ -104,7 +101,8 @@ bool gSfiEnabled = true;
 bool gBgCapEnabled = true;
 bool gWiEnabled = true;
 
-// SFI applied state (only written by CpuFreqProbe's governor thread).
+// SFI applied state, serialized across governorThread (apply_sfi) and IOPM sleep thread (reset_sfi).
+IOLock *gSfiLock = nullptr;
 FuxiClpcSfiPolicy gAppliedSfi = {0ull, 0ull, 0ull};
 
 // AppleCLPC service instance & UserClient protected mode/budget state.
@@ -211,18 +209,6 @@ void clpcWorkIntervalNotify(perfcontrol_state_t, perfcontrol_work_interval_t wi)
             if (gWiEnabled && &fuxi_cpufreq_wake) fuxi_cpufreq_wake();
         }
     }
-}
-
-void clpcThreadGroupInit(thread_group_data_t) {
-    __atomic_fetch_add(&gTgInits, 1u, __ATOMIC_RELAXED);
-}
-
-void clpcThreadGroupDeinit(thread_group_data_t) {
-    __atomic_fetch_add(&gTgDeinit, 1u, __ATOMIC_RELAXED);
-}
-
-void clpcThreadGroupFlagsUpdate(thread_group_data_t) {
-    __atomic_fetch_add(&gTgFlagsUpdates, 1u, __ATOMIC_RELAXED);
 }
 
 void syncUserStateAtomicsLocked() {
@@ -392,12 +378,27 @@ class AppleCLPCUserClient : public IOUserClient {
         const int isSel8 = static_cast<int>(reinterpret_cast<uintptr_t>(ref));
         if (!gUserLock || !client || !args) return kIOReturnNotReady;
         IOLockLock(gUserLock);
+        // Never fall back to global standalone_* slots for UserClient claims: allocate a tracked
+        // per-client slot lazily and return kIOReturnNoResources if all slots are occupied so
+        // clientClose()/stop() always releases every budget claim with zero leaks.
+        bool allocatedSlot = false;
+        if (client->clientSlot < 0) {
+            client->clientSlot = fuxi_clpc_user_client_alloc(&gUserState);
+            if (client->clientSlot < 0) {
+                IOLockUnlock(gUserLock);
+                return kIOReturnNoResources;
+            }
+            allocatedSlot = true;
+        }
         const int rc = fuxi_clpc_user_handle_power_budget(
             &gUserState, client->clientSlot, isSel8,
             args->scalarInput[0], args->scalarInput[1], args->scalarInput[2]);
         if (rc == 0) {
             syncUserStateAtomicsLocked();
             __atomic_fetch_add(&native_clpc_stats[5], 1, __ATOMIC_RELAXED);
+        } else if (allocatedSlot) {
+            (void)fuxi_clpc_user_client_release(&gUserState, client->clientSlot);
+            client->clientSlot = -1;
         }
         IOLockUnlock(gUserLock);
         if (rc == -2) return kIOReturnUnsupported;
@@ -423,8 +424,27 @@ class AppleCLPCUserClient : public IOUserClient {
         bool notifyCpu = false;
         bool notifyGpu = false;
         IOLockLock(gUserLock);
+        const uint64_t reqMode = args->scalarInput[0];
+        const uint64_t reqFlags = args->scalarInput[1];
+        const bool isGameModeSet = (reqMode == FUXI_CLPC_MODE_GAME_MODE && (reqFlags & 1ull) == 0ull);
+        if (isGameModeSet && client->clientSlot < 0) {
+            const uint8_t wantVal = static_cast<uint8_t>((reqFlags >> 1) & 1ull);
+            if (!wantVal) {
+                // Client has never claimed a slot; clearing Mode 2 is a no-op that returns live state.
+                outVal = static_cast<uint64_t>(gUserState.modes[FUXI_CLPC_MODE_GAME_MODE]);
+                __atomic_fetch_add(&native_clpc_stats[5], 1, __ATOMIC_RELAXED);
+                IOLockUnlock(gUserLock);
+                args->scalarOutput[0] = outVal;
+                return kIOReturnSuccess;
+            }
+            client->clientSlot = fuxi_clpc_user_client_alloc(&gUserState);
+            if (client->clientSlot < 0) {
+                IOLockUnlock(gUserLock);
+                return kIOReturnNoResources;
+            }
+        }
         const int rc = fuxi_clpc_user_handle_mode_ex(
-            &gUserState, client->clientSlot, args->scalarInput[0], args->scalarInput[1], aux, &outVal);
+            &gUserState, client->clientSlot, reqMode, reqFlags, aux, &outVal);
         if (rc == 0) {
             syncUserStateAtomicsLocked();
             __atomic_fetch_add(&native_clpc_stats[5], 1, __ATOMIC_RELAXED);
@@ -501,11 +521,9 @@ public:
     bool start(IOService *provider) override {
         if (!OSDynamicCast(AppleCLPC, provider) || !IOUserClient::start(provider)) return false;
         setProperty(kIOUserClientDefaultLockingKey, kOSBooleanTrue);
-        if (gUserLock) {
-            IOLockLock(gUserLock);
-            clientSlot = fuxi_clpc_user_client_alloc(&gUserState);
-            IOLockUnlock(gUserLock);
-        }
+        // Tracked clientSlot is allocated lazily on the first per-client claim (Mode 2 / power budget)
+        // so read-only getVersion/configHash/ContextualPowerMode clients never starve claim slots.
+        clientSlot = -1;
         __atomic_fetch_add(&native_clpc_stats[4], 1, __ATOMIC_RELAXED);
         return true;
     }
@@ -607,12 +625,14 @@ extern "C" void fuxi_clpc_consume_window(FuxiClpcWindowHint *out) {
 }
 
 extern "C" void fuxi_clpc_apply_sfi(uint32_t thermal_level, int low_power_mode, int panel_off, int sched_ready) {
-    if (!gPerfControlActive || !gSfiEnabled || !sched_ready) return;
+    if (!gPerfControlActive || !gSfiEnabled || !sched_ready || !gSfiLock) return;
     const int gameMode = __atomic_load_n(&gGameModeActive, __ATOMIC_ACQUIRE) ? 1 : 0;
     const FuxiClpcSfiPolicy want = fuxi_clpc_compute_sfi(thermal_level, low_power_mode, gameMode, panel_off);
+    IOLockLock(gSfiLock);
     if (want.window_us == gAppliedSfi.window_us &&
         want.bg_offtime_us == gAppliedSfi.bg_offtime_us &&
         want.utility_offtime_us == gAppliedSfi.utility_offtime_us) {
+        IOLockUnlock(gSfiLock);
         return;
     }
     if (want.window_us == 0ull) {
@@ -625,18 +645,22 @@ extern "C" void fuxi_clpc_apply_sfi(uint32_t thermal_level, int low_power_mode, 
         (void)sched_perfcontrol_sfi_set_utility_offtime(want.utility_offtime_us);
     }
     gAppliedSfi = want;
+    IOLockUnlock(gSfiLock);
     __atomic_fetch_add(&native_clpc_stats[6], 1, __ATOMIC_RELAXED);
 }
 
 extern "C" void fuxi_clpc_reset_sfi(void) {
-    if (!gPerfControlActive || !gSfiEnabled) return;
+    if (!gPerfControlActive || !gSfiEnabled || !gSfiLock) return;
+    IOLockLock(gSfiLock);
     if (gAppliedSfi.window_us == 0ull && gAppliedSfi.bg_offtime_us == 0ull && gAppliedSfi.utility_offtime_us == 0ull) {
+        IOLockUnlock(gSfiLock);
         return;
     }
     (void)sched_perfcontrol_sfi_set_bg_offtime(0ull);
     (void)sched_perfcontrol_sfi_set_utility_offtime(0ull);
     (void)sched_perfcontrol_sfi_set_window(0ull);
     gAppliedSfi = {0ull, 0ull, 0ull};
+    IOLockUnlock(gSfiLock);
     __atomic_fetch_add(&native_clpc_stats[6], 1, __ATOMIC_RELAXED);
 }
 
@@ -697,23 +721,23 @@ extern "C" void fuxi_clpc_probe(void) {
 
     gUserLock = IOLockAlloc();
     gPowerApplyLock = IOLockAlloc();
-    if (!gUserLock || !gPowerApplyLock) {
+    gSfiLock = IOLockAlloc();
+    if (!gUserLock || !gPowerApplyLock || !gSfiLock) {
         if (gUserLock) { IOLockFree(gUserLock); gUserLock = nullptr; }
         if (gPowerApplyLock) { IOLockFree(gPowerApplyLock); gPowerApplyLock = nullptr; }
+        if (gSfiLock) { IOLockFree(gSfiLock); gSfiLock = nullptr; }
         native_clpc_stats[0] = -2;
         return;
     }
 
     // 1. Register native XNU sched_perfcontrol callbacks (VERSION_8, zero per-thread state).
-    //    Matches V57AP AppleT8150CLPC (0xfffffe0008202598): max_runnable_latency is NULL.
+    //    Matches V57AP AppleT8150CLPC (0xfffffe0008202598): max_runnable_latency and unused
+    //    thread_group_* callbacks are left NULL.
     struct sched_perfcontrol_callbacks cbs = {};
     cbs.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_8;
     cbs.work_interval_notify = clpcWorkIntervalNotify;
-    cbs.thread_group_init = clpcThreadGroupInit;
-    cbs.thread_group_deinit = clpcThreadGroupDeinit;
     cbs.csw = clpcCsw;
     cbs.state_update = clpcStateUpdate;
-    cbs.thread_group_flags_update = clpcThreadGroupFlagsUpdate;
     sched_perfcontrol_register_callbacks(&cbs, 0);
     gPerfControlActive = true;
     native_clpc_stats[0] = 1;

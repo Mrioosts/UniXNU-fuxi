@@ -492,6 +492,61 @@ main(void)
 		assert(g.resets == 2u && g.blocked == 1u);
 	}
 
-	printf("PASS: battery_snapshot_host (single-cell BP4G + Mac SDP + 50W Qi 0xe0024001 + prop 11 + WLS 0x47 + nominal mV + status notify + SDP ICL + root AC + slow-chg + HR guard)\n");
+	/* 12. Adapter mA/W quantization jitter suppression & battery-mode 18-property poll skip */
+	{
+		ShengBatteryStatusKey qbase = base;
+		qbase.adapter_watts = 29;
+		qbase.adapter_ma = 2980;
+		ShengBatteryStatusKey qjit = qbase;
+		/* 1-20 mA noise & 29W<->30W rounding jitter MUST NOT fire updateStatus storm */
+		qjit.adapter_ma = 3015;
+		qjit.adapter_watts = 30;
+		assert(sheng_battmgr_should_notify_status(&qbase, &qjit, 1, 2000u, 1000u, 180000u) == 0);
+		/* Heartbeat disabled (0) stays suppressed */
+		assert(sheng_battmgr_should_notify_status(&qbase, &qjit, 1, 999999u, 1000u, 0u) == 0);
+		/* Crossing 100 mA bucket triggers immediately */
+		qjit.adapter_ma = 3100;
+		assert(sheng_battmgr_should_notify_status(&qbase, &qjit, 1, 2000u, 1000u, 180000u) == 1);
+		/* Low-watt tier boundary (7W vs 8W) still triggers immediately */
+		ShengBatteryStatusKey low7 = base, low8 = base;
+		low7.adapter_watts = 7; low8.adapter_watts = 8;
+		assert(sheng_battmgr_should_notify_status(&low7, &low8, 1, 2000u, 1000u, 180000u) == 1);
+
+		/* Unplugged cycle skips all 18 USB/WLS/ext-only properties (19 slow responses, 12 fast responses) */
+		ShengBattmgr u;
+		sheng_battmgr_init(&u);
+		feed_cycle_spec(&u, &unplugged);
+		assert(u.responses == 19u);
+		/* Fast unplugged cycle (slow=0) skips slow fields too -> 12 responses */
+		const uint32_t before_fast = u.responses;
+		sheng_battmgr_refresh(&u, 0);
+		for (unsigned step = 0; step < 64; ++step) {
+			uint8_t req[SHENG_BATTMGR_REQUEST_BYTES];
+			if (!sheng_battmgr_next(&u, req)) break;
+			uint32_t op = get32_le(req + 8), prop = get32_le(req + 16);
+			uint8_t rsp[24];
+			put32_le(rsp + 0, SHENG_BATTMGR_OWNER);
+			put32_le(rsp + 4, SHENG_BATTMGR_TYPE_REQUEST);
+			put32_le(rsp + 8, op);
+			put32_le(rsp + 12, prop);
+			put32_le(rsp + 16, 0u);
+			put32_le(rsp + 20, 0u);
+			if (sheng_battmgr_receive(&u, rsp, sizeof(rsp)) == BmCycleDone) break;
+		}
+		assert(u.responses - before_fast == 12u);
+
+		/* After USB disconnect from 11V, BmUsbVoltage is polled ONCE to observe VBUS collapse, then skipped */
+		feed_cycle_spec(&u, &mipps);
+		const uint32_t before_drop = u.responses;
+		feed_cycle_spec(&u, &unplugged);
+		assert(u.responses - before_drop == 20u);
+		assert(((u.valid >> BmUsbVoltage) & 1u) != 0 && u.value[BmUsbVoltage] == 0);
+		const uint32_t before_steady = u.responses;
+		feed_cycle_spec(&u, &unplugged);
+		assert(u.responses - before_steady == 19u);
+		assert(((u.valid >> BmUsbVoltage) & 1u) == 0);
+	}
+
+	printf("PASS: battery_snapshot_host (single-cell BP4G + Mac SDP + 50W Qi 0xe0024001 + prop 11 + WLS 0x47 + nominal mV + status notify + SDP ICL + root AC + slow-chg + HR guard + jitter/offline-skip)\n");
 	return 0;
 }

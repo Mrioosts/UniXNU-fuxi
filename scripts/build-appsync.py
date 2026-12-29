@@ -24,10 +24,12 @@ HELPER = ('System/Library/PrivateFrameworks/MobileInstallation.framework/XPCServ
           'com.apple.MobileInstallationHelperService.xpc')
 SPRINGBOARD = 'System/Library/CoreServices/SpringBoard.app'
 SPRINGBOARD_COPY = 'coreservices/SpringBoard.app'
-TARGETS = {
+BASE_TARGETS = {
     'usr/libexec/installd': 'libexec/installd',
     HELPER + '/com.apple.MobileInstallationHelperService':
         'helper/com.apple.MobileInstallationHelperService',
+}
+SPRINGBOARD_TARGET = {
     SPRINGBOARD + '/SpringBoard': 'coreservices/SpringBoard.app/SpringBoard',
 }
 MACHO = (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf')
@@ -80,10 +82,17 @@ def load_module(name, path):
     return mod
 
 
-def build(unixnu, os_root, output, pagesize=16384):
+def build(unixnu, os_root, output, pagesize=16384, include_springboard=False):
     appsync_root = unixnu / 'scripts/appsync'
     macho_mod = load_module('unixnu_appsync_macho', appsync_root / 'macho.py')
     signer_mod = load_module('unixnu_appsync_signer', appsync_root / 'signer.py')
+
+    targets = dict(BASE_TARGETS)
+    if include_springboard:
+        targets.update(SPRINGBOARD_TARGET)
+    work_dirs = ('lib', 'libexec', 'helper') + ((SPRINGBOARD_COPY,) if include_springboard else ())
+    bundle_copies = ((HELPER, 'helper'),) + (((SPRINGBOARD, SPRINGBOARD_COPY),) if include_springboard else ())
+    out_dirs = ('lib', 'libexec', 'helper') + (('coreservices',) if include_springboard else ())
 
     output.mkdir(parents=True, exist_ok=True)
     (output / 'report.json').unlink(missing_ok=True)
@@ -91,7 +100,7 @@ def build(unixnu, os_root, output, pagesize=16384):
     # Preflight every OS executable before compiling or writing outputs.
     patched = {}
     original_shas = {}
-    for source, dest in TARGETS.items():
+    for source, dest in targets.items():
         src_path = os_root / source
         if not src_path.is_file():
             raise SystemExit(f'Missing AppSync OS executable: {src_path}')
@@ -102,7 +111,7 @@ def build(unixnu, os_root, output, pagesize=16384):
 
     with tempfile.TemporaryDirectory(prefix='build-', dir=output) as temporary:
         work = Path(temporary)
-        for directory in ('lib', 'libexec', 'helper', SPRINGBOARD_COPY):
+        for directory in work_dirs:
             (work / directory).mkdir(parents=True)
 
         sdk = run('xcrun', '--sdk', 'iphoneos', '--show-sdk-path', capture=True).stdout.strip()
@@ -136,7 +145,8 @@ def build(unixnu, os_root, output, pagesize=16384):
         sign(work / 'libexec/unixnu-appinst', 'org.unixnu.appinst', entitlement_file, pagesize=pagesize)
 
         # Copy complete bundles so Info.plist and resource envelopes stay consistent when union-mounted.
-        for source, dest in ((HELPER, 'helper'), (SPRINGBOARD, SPRINGBOARD_COPY)):
+        # SpringBoard.app is skipped by default when appsync-sb=0 unless --include-springboard is requested.
+        for source, dest in bundle_copies:
             src_dir = os_root / source
             if not src_dir.is_dir():
                 raise SystemExit(f'Missing AppSync OS bundle directory: {src_dir}')
@@ -144,7 +154,7 @@ def build(unixnu, os_root, output, pagesize=16384):
             (work / dest / 'UniXNUAppSync.runtime').write_text('24A446\n')
 
         originals = {}
-        for source, dest in TARGETS.items():
+        for source, dest in targets.items():
             original, target = os_root / source, work / dest
             before = entitlements(original)
             identity = details(original)['identifier']
@@ -161,7 +171,7 @@ def build(unixnu, os_root, output, pagesize=16384):
             files[relative] = dict(details(path), sha256=sha(path))
 
         system_executables = {}
-        for original_dir, directory in ((HELPER, 'helper'), (SPRINGBOARD, SPRINGBOARD_COPY)):
+        for original_dir, directory in bundle_copies:
             for path in (work / directory).rglob('*'):
                 if not path.is_file() or path.relative_to(work).as_posix() in files:
                     continue
@@ -181,31 +191,41 @@ def build(unixnu, os_root, output, pagesize=16384):
             scope='all-user-bundles',
             dynamic_user_trust=True,
             signature_repair=True,
+            springboard_overlay=include_springboard,
             signer=signing,
             system_executables=system_executables,
-            directories={f'appsync/{name}': name for name in ('lib', 'libexec', 'helper', 'coreservices')},
+            directories={f'appsync/{name}': name for name in out_dirs},
         )
-        for directory in ('lib', 'libexec', 'helper', 'coreservices'):
+        for directory in out_dirs:
             previous = output / directory
             if previous.exists():
                 shutil.rmtree(previous)
             shutil.move(work / directory, previous)
+        if not include_springboard:
+            stale_cs = output / 'coreservices'
+            if stale_cs.exists():
+                shutil.rmtree(stale_cs)
         (output / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
 
-    print(f'PASS: fuxi AppSync 24A446 adapter built ({len(files)} signed files, {len(system_executables)} nested system Mach-Os)')
+    sb_note = 'with SpringBoard overlay' if include_springboard else 'SpringBoard overlay skipped (appsync-sb=0 default)'
+    print(f'PASS: fuxi AppSync 24A446 adapter built ({len(files)} signed files, {len(system_executables)} nested system Mach-Os; {sb_note})')
 
 
 def main():
     default_pagesize = int(os.environ.get('UNIXNU_PAGE_SIZE') or '16384')
+    default_sb = os.environ.get('APPSYNC_INCLUDE_SPRINGBOARD', '0') == '1'
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--unixnu', type=Path, required=True, help='Path to the UniXNU checkout')
     parser.add_argument('--os-root', type=Path, required=True, help='Mounted OS image root or cached appsync OS-assets root')
     parser.add_argument('--output', type=Path, required=True, help='Output directory for AppSync addon tree and report.json')
     parser.add_argument('--pagesize', type=int, default=default_pagesize, choices=(4096, 16384),
                         help='Code-signature page size in bytes (default: UNIXNU_PAGE_SIZE or 16384)')
+    parser.add_argument('--include-springboard', action='store_true', default=default_sb,
+                        help='Also resign and package SpringBoard.app overlay for appsync-sb=1 (skipped by default)')
     args = parser.parse_args()
     build(args.unixnu.expanduser().resolve(), args.os_root.expanduser().resolve(),
-          args.output.expanduser().resolve(), pagesize=args.pagesize)
+          args.output.expanduser().resolve(), pagesize=args.pagesize,
+          include_springboard=args.include_springboard)
 
 
 if __name__ == '__main__':

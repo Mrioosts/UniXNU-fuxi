@@ -1,0 +1,702 @@
+--- a/NativeUfs.cpp	2026-12-25 12:13:25.492861251 -0600
++++ b/NativeUfs.cpp	2026-12-29 06:02:26.928012577 -0600
+@@ -1196,7 +1196,8 @@
+   }
+   __atomic_add_fetch (&gIrqCount, 1, __ATOMIC_RELEASE);
+   __atomic_fetch_add (&native_ufs_irqs, 1, __ATOMIC_RELAXED);
+-  uint32_t done = __atomic_load_n (&gOutstanding, __ATOMIC_ACQUIRE) & ~read32 (gHost.hc, 0x58);
++  const uint32_t completed = __atomic_load_n (&gOutstanding, __ATOMIC_ACQUIRE) & ~read32 (gHost.hc, 0x58);
++  uint32_t done = completed & ~__atomic_fetch_or (&gSlotNotified, completed, __ATOMIC_ACQ_REL);
+   const uint64_t now = done ? mach_absolute_time () : 0;
+   while (done) {
+     const unsigned entry = static_cast<unsigned> (__builtin_ctz (done));
+@@ -2644,8 +2645,10 @@
+   }
+   return true;
+ }
+-// Time spent hashing/verifying and reading from the UFS transport, in generic-timer ticks (diagnostic only).
++// Time spent hashing/verifying and reading from the UFS transport, in generic-timer ticks (diagnostic only, opt-in via native-ufs-timing=1).
+ volatile uint64_t native_ufs_verify_ticks = 0, native_ufs_read_ticks = 0;
++static bool gUfsBlockTiming = false;
++static bool gUfsBlockTimingParsed = false;
+ static inline uint64_t timerTicks (void) {uint64_t v; __asm__ volatile ("isb\n\tmrs %0, cntpct_el0" : "=r" (v)); return v;}
+ volatile uint32_t native_ufs_integrity_failures = 0;
+ 
+@@ -3000,6 +3003,13 @@
+   }
+   OSSafeReleaseNULL (medium);
+   OSSafeReleaseNULL (characteristics);
++#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
++  if (!gUfsBlockTimingParsed) {
++    uint32_t timing = 0;
++    if (PE_parse_boot_argn ("native-ufs-timing", &timing, sizeof (timing))) gUfsBlockTiming = timing != 0;
++    gUfsBlockTimingParsed = true;
++  }
++#endif
+   online = true;
+   registerService ();
+   return true;
+@@ -3023,18 +3033,27 @@
+ #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+     const vr_view *view;
+     const VrootTable *table;   // cached table mode when view->hashes is null
++    uint64_t readTicks;
++    uint64_t verifyTicks;
++    uint64_t verifiedBlocks;
++    bool timing;
+ #endif
++    uint64_t copiedBlocks;
+     void lock () {}     // the request's own bounce buffer holds its snapshot
+     void unlock () {}
+     IOReturn read (uint64_t lba, uint32_t blocks, void *out) {
+-      uint64_t t0 = timerTicks ();
++#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
++      const uint64_t t0 = timing ? timerTicks () : 0;
++#endif
+       IOReturn r = hostRead4k (0, lba, blocks, out);
+-      __atomic_fetch_add (&native_ufs_read_ticks, timerTicks () - t0, __ATOMIC_RELAXED);
++#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
++      if (timing) readTicks += timerTicks () - t0;
++#endif
+       return r;
+     }
+     IOReturn verify (uint64_t index, const void *data, size_t length) {
+ #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+-      uint64_t t0 = timerTicks ();
++      const uint64_t t0 = timing ? timerTicks () : 0;
+       int status;
+       if (view->hashes) {
+         status = vr_verify_block (view, index, data, length, &vr_xnu_crypto);
+@@ -3042,14 +3061,14 @@
+         VrootKernelOps ops;
+         status = vrootVerifyBlock (gVrootCache, ops, *table, *view, index, data, length, &vr_xnu_crypto);
+       }
+-      __atomic_fetch_add (&native_ufs_verify_ticks, timerTicks () - t0, __ATOMIC_RELAXED);
++      if (timing) verifyTicks += timerTicks () - t0;
+       if (status != VR_OK) {
+         gRootDiagnostic.stage = "read block integrity";
+         gRootDiagnostic.verify = static_cast<uint32_t> (status);
+         __atomic_fetch_add (&native_ufs_integrity_failures, 1, __ATOMIC_RELAXED);
+         return kIOReturnNotPrivileged;
+       }
+-      __atomic_fetch_add (&native_ufs_verified_blocks, 1, __ATOMIC_RELAXED);
++      ++verifiedBlocks;
+ #if defined(NATIVE_UFS_SOURCE_API) && NATIVE_UFS_SOURCE_API
+       boot_progress_poll ();
+ #else
+@@ -3062,18 +3081,25 @@
+     }
+     uint64_t copy (uint64_t offset, const void *data, uint64_t length) {
+       uint64_t copied = buffer->writeBytes (offset, data, length);
+-      if (copied == length) __atomic_fetch_add (&native_ufs_block_reads, 1, __ATOMIC_RELAXED);
++      if (copied == length) ++copiedBlocks;
+       return copied;
+     }
+   } operations = { buffer
+ #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+-    , &verified, &table
++    , &verified, &table, 0, 0, 0, gUfsBlockTiming
+ #endif
++    , 0
+   };
+   const uint64_t entered = mach_absolute_time ();
+   uint8_t *bounce = takeBounce ();
+   UfsWindowResult outcome = ufsReadWindow (operations, absolute, bytes, block, count, bounce);
+   giveBounce (bounce);
++#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
++  if (operations.readTicks) __atomic_fetch_add (&native_ufs_read_ticks, operations.readTicks, __ATOMIC_RELAXED);
++  if (operations.verifyTicks) __atomic_fetch_add (&native_ufs_verify_ticks, operations.verifyTicks, __ATOMIC_RELAXED);
++  if (operations.verifiedBlocks) __atomic_fetch_add (&native_ufs_verified_blocks, operations.verifiedBlocks, __ATOMIC_RELAXED);
++#endif
++  if (operations.copiedBlocks) __atomic_fetch_add (&native_ufs_block_reads, operations.copiedBlocks, __ATOMIC_RELAXED);
+   __atomic_fetch_add (&gWindowRequests, 1, __ATOMIC_RELAXED);
+   __atomic_fetch_add (&gWindowBytes, outcome.done, __ATOMIC_RELAXED);
+   __atomic_fetch_add (&gWindowTicks, mach_absolute_time () - entered, __ATOMIC_RELAXED);
+--- a/RootCommands.h	2026-12-25 12:13:25.492861251 -0600
++++ b/RootCommands.h	2026-12-29 06:02:26.920679242 -0600
+@@ -20,9 +20,11 @@
+ static bool gUfsProbing = false;
+ static int8_t gEntrySlot[32] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+                                  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
+-// Doorbell bits of the commands rung and not yet seen complete (read by the completion interrupt), and per slot the completions the
+-// interrupt has seen (what a waiting command sleeps on).
++// Doorbell bits of the commands rung and not yet seen complete (read by the completion interrupt), doorbell bits for which the
++// interrupt has already bumped gSlotGen / woken waiters (prevents repeated thread_wakeup on unscheduled slots), and per slot
++// the completions the interrupt has seen (what a waiting command sleeps on).
+ static volatile uint32_t gOutstanding = 0;
++static volatile uint32_t gSlotNotified = 0;
+ static volatile uint32_t gSlotGen[kSlots] = {};
+ 
+ static void hostSlotGeometry (unsigned index, uint8_t *utrd, uint32_t entry, uint8_t *ucd, uint64_t ucdPhys, uint8_t *data,
+@@ -103,7 +105,7 @@
+ 
+ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dataBytes, uint32_t timeoutUs, uint64_t *deadline,
+                            uint32_t *ocs, const UfsPrd *prd = nullptr, unsigned prds = 0, const void *buffer = nullptr,
+-                           bool quarantine = true)
++                           bool quarantine = true, bool prdtPrepared = false)
+ {
+   *ocs = 15;
+   if (prds > kMaxPrds || (prds && !buffer)) return kIOReturnBadArgument;
+@@ -124,15 +126,17 @@
+     }
+     return recordTransport (kIOReturnIOError, *ocs);
+   }
+-  gRootDiagnostic.command++;
+-  gRootDiagnostic.type = slot.ucd[0];
+-  gRootDiagnostic.lun = slot.ucd[2];
+-  gRootDiagnostic.opcode = slot.ucd[gRootDiagnostic.type == 1 ? 16 : 12];
+-  gRootDiagnostic.scsi = 0xffff;
+-  gRootDiagnostic.response = 0;
+-  gRootDiagnostic.protocol = 0;
+-  gRootDiagnostic.residual = 0;
+-  gRootDiagnostic.sense = 0;
++  const uint8_t ucdType = slot.ucd[0];
++  const uint8_t ucdOpcode = slot.ucd[ucdType == 1 ? 16 : 12];
++  __atomic_fetch_add (&gRootDiagnostic.command, 1U, __ATOMIC_RELAXED);
++  __atomic_store_n (&gRootDiagnostic.type, ucdType, __ATOMIC_RELAXED);
++  __atomic_store_n (&gRootDiagnostic.lun, slot.ucd[2], __ATOMIC_RELAXED);
++  __atomic_store_n (&gRootDiagnostic.opcode, ucdOpcode, __ATOMIC_RELAXED);
++  __atomic_store_n (&gRootDiagnostic.scsi, 0xffffU, __ATOMIC_RELAXED);
++  __atomic_store_n (&gRootDiagnostic.response, 0U, __ATOMIC_RELAXED);
++  __atomic_store_n (&gRootDiagnostic.protocol, 0U, __ATOMIC_RELAXED);
++  __atomic_store_n (&gRootDiagnostic.residual, 0U, __ATOMIC_RELAXED);
++  __atomic_store_n (&gRootDiagnostic.sense, 0U, __ATOMIC_RELAXED);
+   uint8_t *utrd = slot.utrd;
+   uint64_t ucdPhys = slot.ucdPhys;
+   uint32_t *words = reinterpret_cast<uint32_t *> (utrd);
+@@ -150,7 +154,7 @@
+   if (dataBytes) {
+     uint32_t *table = reinterpret_cast<uint32_t *> (slot.ucd + kPrdtOffset);
+     if (prds && !prd) {
+-      if (hostBuildPrdsToTable (buffer, dataBytes, table) != prds) return kIOReturnBadArgument;
++      if (!prdtPrepared && hostBuildPrdsToTable (buffer, dataBytes, table) != prds) return kIOReturnBadArgument;
+     } else {
+       uint64_t sum = 0;
+       for (unsigned i = 0; i < entries; ++i) {
+@@ -167,7 +171,7 @@
+     }
+   }
+   if (!gListUncached && !gUfsCoherent) cacheCivac (slot.utrd, 32);
+-  cacheCivac (slot.ucd, kPrdtOffset + 16 * (entries ? entries : 1U));
++  if (!gUfsCoherent) cacheCivac (slot.ucd, kPrdtOffset + 16 * (entries ? entries : 1U));
+   if (gUfsCoherent || gUfsProbing) {
+     ufsCoherentRelease ();
+   } else if (dataBytes) {
+@@ -177,10 +181,11 @@
+   }
+   if (!hostInterruptMode ()) hostWrite (0x20, 1);  // Acknowledge completion only; preserve error evidence. With interrupts the handler does.
+   clock_interval_to_deadline (timeoutUs, kMicrosecondScale, deadline);
+-  __atomic_or_fetch (&gOutstanding, slot.bit, __ATOMIC_RELEASE);
+-  gSlotOpcode[slot.index] = slot.ucd[slot.ucd[0] == 1 ? 16 : 12];
++  __atomic_and_fetch (&gSlotNotified, ~slot.bit, __ATOMIC_RELEASE);
++  gSlotOpcode[slot.index] = ucdOpcode;
+   __atomic_store_n (&gSlotIssuedAt[slot.index], mach_absolute_time (), __ATOMIC_RELAXED);
+   hostWrite (0x58, slot.bit);
++  __atomic_or_fetch (&gOutstanding, slot.bit, __ATOMIC_RELEASE);
+   return kIOReturnSuccess;
+ }
+ 
+@@ -197,11 +202,12 @@
+   __atomic_store_n (&gSlotIssuedAt[slot.index], 0, __ATOMIC_RELAXED);
+   if (end == UfsTransferEnd::Completed) {
+     __atomic_and_fetch (&gOutstanding, ~slot.bit, __ATOMIC_RELEASE);
++    __atomic_and_fetch (&gSlotNotified, ~slot.bit, __ATOMIC_RELEASE);
+     hostWaitDone (port.started);
+   }
+-  gRootDiagnostic.polls = state.polls;
+-  gRootDiagnostic.dbSeen = state.doorbellSeen;
+-  gRootDiagnostic.isSeen = state.interruptSeen;
++  __atomic_store_n (&gRootDiagnostic.polls, state.polls, __ATOMIC_RELAXED);
++  __atomic_store_n (&gRootDiagnostic.dbSeen, state.doorbellSeen, __ATOMIC_RELAXED);
++  __atomic_store_n (&gRootDiagnostic.isSeen, state.interruptSeen, __ATOMIC_RELAXED);
+   *ocs = state.ocs;
+   if (end != UfsTransferEnd::Completed) {
+     // No cancel/reset/retry: the controller may still own the buffer, even
+@@ -222,7 +228,7 @@
+       cacheInvalidate (buffer ? buffer : slot.data, dataBytes);
+     }
+   }
+-  gRootDiagnostic.response = loadBe32 (slot.ucd + kRspOffset);
++  __atomic_store_n (&gRootDiagnostic.response, loadBe32 (slot.ucd + kRspOffset), __ATOMIC_RELAXED);
+   return recordTransport (*ocs == 0 ? kIOReturnSuccess : kIOReturnIOError, *ocs);
+ }
+ 
+@@ -233,10 +239,10 @@
+   return result != kIOReturnSuccess ? result : hostAwait (slot, dataBytes, deadline, ocs, nullptr, direction);
+ }
+ 
+-static bool hostClearUcd (const UfsSlot &slot, bool quarantine = true)
++static bool hostSlotCanWriteUcd (const UfsSlot &slot, bool quarantine = true)
+ {
+   if (gHost.poisoned) return false;
+-  // Check before touching the command/response area, not just before ringing.
++  // Check before touching the command/response/PRDT area, not just before ringing.
+   if (read32 (gHost.hc, 0x58) & slot.bit) {
+     if (quarantine) {
+       gHost.poisoned = true;
+@@ -253,8 +259,15 @@
+     recordTransport (kIOReturnIOError, 15);
+     return false;
+   }
++  return true;
++}
++
++static bool hostClearUcd (const UfsSlot &slot, bool quarantine = true, bool clearPrdt = true)
++{
++  if (!hostSlotCanWriteUcd (slot, quarantine)) return false;
+   uint32_t *words = reinterpret_cast<uint32_t *> (slot.ucd);
+-  for (unsigned index = 0; index < (kPrdtOffset + 16) / 4; index++) {
++  const unsigned clearWords = (clearPrdt ? (kPrdtOffset + 16) : kPrdtOffset) / 4;
++  for (unsigned index = 0; index < clearWords; index++) {
+     words[index] = 0;
+   }
+   return true;
+@@ -262,10 +275,10 @@
+ 
+ static IOReturn hostProtocolError (uint32_t reason)
+ {
+-  gRootDiagnostic.protocol = reason;
++  __atomic_store_n (&gRootDiagnostic.protocol, reason, __ATOMIC_RELAXED);
+   gHost.ready = false;
+   gHost.poisoned = true;
+-  return recordTransport (kIOReturnIOError, gRootDiagnostic.ocs);
++  return recordTransport (kIOReturnIOError, __atomic_load_n (&gRootDiagnostic.ocs, __ATOMIC_RELAXED));
+ }
+ 
+ // Validate a completed response before interpreting zero-filled status bytes.
+@@ -306,12 +319,12 @@
+ static IOReturn hostScsiIssue (const UfsSlot &slot, uint8_t lun, const uint8_t *cdb, unsigned cdbLength, unsigned direction,
+                                uint32_t dataBytes, uint32_t timeoutUs, uint64_t *deadline, uint32_t *scsiStatus,
+                                const UfsPrd *prd = nullptr, unsigned prds = 0, const void *buffer = nullptr,
+-                               bool quarantine = true)
++                               bool quarantine = true, bool prdtPrepared = false)
+ {
+   *scsiStatus = 0xffff;
+   if (!cdb || !cdbLength || cdbLength > 16 || dataBytes > (prds ? kXferMax : kDataMax) || direction > 2 ||
+       (dataBytes & 3) || (dataBytes ? !direction : direction)) return kIOReturnBadArgument;
+-  if (!hostClearUcd (slot, quarantine)) return kIOReturnNotReady;
++  if (!hostClearUcd (slot, quarantine, !prdtPrepared)) return kIOReturnNotReady;
+   uint8_t *ucd = slot.ucd;
+   const uint8_t tag = static_cast<uint8_t> (slot.entry);
+   ucd[0] = 0x01;                      // COMMAND UPIU
+@@ -323,7 +336,7 @@
+     ucd[16 + index] = cdb[index];
+   }
+   uint32_t ocs = 0xf;
+-  return hostIssue (slot, direction ? direction : 0U, dataBytes, timeoutUs, deadline, &ocs, prd, prds, buffer, quarantine);
++  return hostIssue (slot, direction ? direction : 0U, dataBytes, timeoutUs, deadline, &ocs, prd, prds, buffer, quarantine, prdtPrepared);
+ }
+ 
+ static IOReturn hostScsiAwait (const UfsSlot &slot, uint8_t lun, uint32_t dataBytes, uint64_t deadline, uint32_t *scsiStatus,
+@@ -337,31 +350,35 @@
+   status = hostResponseHeader (slot, 0x21, lun, tag);
+   if (status != kIOReturnSuccess) return status;
+   const uint8_t *rsp = slot.ucd + kRspOffset;
+-  *scsiStatus = (uint32_t (rsp[6]) << 8) | rsp[7];
+-  gRootDiagnostic.scsi = *scsiStatus;
+-  gRootDiagnostic.residual = loadBe32 (rsp + 12);
++  const uint32_t scsi = (uint32_t (rsp[6]) << 8) | rsp[7];
++  const uint32_t residual = loadBe32 (rsp + 12);
++  *scsiStatus = scsi;
++  __atomic_store_n (&gRootDiagnostic.scsi, scsi, __ATOMIC_RELAXED);
++  __atomic_store_n (&gRootDiagnostic.residual, residual, __ATOMIC_RELAXED);
+   unsigned length = (unsigned (rsp[10]) << 8) | rsp[11];
+   if (length) {
+     unsigned senseLength = (unsigned (rsp[32]) << 8) | rsp[33];
+     if (length < 2 || senseLength > length - 2) return hostProtocolError (4);
+     const uint8_t *sense = rsp + 34;
+     if (senseLength >= 14 && ((sense[0] & 0x7f) == 0x70 || (sense[0] & 0x7f) == 0x71))
+-      gRootDiagnostic.sense = (uint32_t (sense[2] & 15) << 16) | (uint32_t (sense[12]) << 8) | sense[13];
++      __atomic_store_n (&gRootDiagnostic.sense, (uint32_t (sense[2] & 15) << 16) | (uint32_t (sense[12]) << 8) | sense[13], __ATOMIC_RELAXED);
+     else if (senseLength >= 4 && ((sense[0] & 0x7f) == 0x72 || (sense[0] & 0x7f) == 0x73))
+-      gRootDiagnostic.sense = (uint32_t (sense[1] & 15) << 16) | (uint32_t (sense[2]) << 8) | sense[3];
++      __atomic_store_n (&gRootDiagnostic.sense, (uint32_t (sense[1] & 15) << 16) | (uint32_t (sense[2]) << 8) | sense[3], __ATOMIC_RELAXED);
+   }
+-  if (!*scsiStatus && ((rsp[1] & 0x60) || gRootDiagnostic.residual)) return hostProtocolError (6);
+-  IOReturn result = *scsiStatus == 0 ? kIOReturnSuccess : kIOReturnNotReady;
+-  gRootDiagnostic.result = static_cast<uint32_t> (result);
++  if (!scsi && ((rsp[1] & 0x60) || residual)) return hostProtocolError (6);
++  IOReturn result = scsi == 0 ? kIOReturnSuccess : kIOReturnNotReady;
++  __atomic_store_n (&gRootDiagnostic.result, static_cast<uint32_t> (result), __ATOMIC_RELAXED);
+   return result;
+ }
+ 
+ static IOReturn hostScsiDir (const UfsSlot &slot, uint8_t lun, const uint8_t *cdb, unsigned cdbLength, unsigned direction,
+                              uint32_t dataBytes, uint32_t timeoutUs, uint32_t *scsiStatus,
+-                             const UfsPrd *prd = nullptr, unsigned prds = 0, const void *buffer = nullptr)
++                             const UfsPrd *prd = nullptr, unsigned prds = 0, const void *buffer = nullptr,
++                             bool prdtPrepared = false)
+ {
+   uint64_t deadline = 0;
+-  IOReturn status = hostScsiIssue (slot, lun, cdb, cdbLength, direction, dataBytes, timeoutUs, &deadline, scsiStatus, prd, prds, buffer);
++  IOReturn status = hostScsiIssue (slot, lun, cdb, cdbLength, direction, dataBytes, timeoutUs, &deadline, scsiStatus, prd, prds, buffer,
++                                   true, prdtPrepared);
+   return status != kIOReturnSuccess ? status
+                                     : hostScsiAwait (slot, lun, dataBytes, deadline, scsiStatus, prds ? buffer : nullptr, direction);
+ }
+@@ -543,22 +560,27 @@
+     const uint32_t rem = blocks - done;
+     uint32_t chunk = rem > kXferMax / 4096 ? kXferMax / 4096 : rem;
+     uint8_t *curDst = static_cast<uint8_t *> (dst) + uint64_t (done) * 4096;
+-    unsigned prds = hostBuildPrdsToTable (curDst, uint64_t (chunk) * 4096, nullptr);
++    bool pooled;
++    const UfsSlot slot = hostSlotTake (&pooled);
++    if (!hostSlotCanWriteUcd (slot)) {
++      hostSlotGive (slot, pooled);
++      return kIOReturnNotReady;
++    }
++    uint32_t *prdt = reinterpret_cast<uint32_t *> (slot.ucd + kPrdtOffset);
++    unsigned prds = hostBuildPrdsToTable (curDst, uint64_t (chunk) * 4096, prdt);
+     if (!prds && chunk > kDataMax / 4096) {
+       chunk = kDataMax / 4096;
+-      prds = hostBuildPrdsToTable (curDst, uint64_t (chunk) * 4096, nullptr);
++      prds = hostBuildPrdsToTable (curDst, uint64_t (chunk) * 4096, prdt);
+     }
+     const uint64_t curLba = lba + done;
+-    bool pooled;
+-    const UfsSlot slot = hostSlotTake (&pooled);
+-    gRootDiagnostic.lba = curLba;
++    __atomic_store_n (&gRootDiagnostic.lba, curLba, __ATOMIC_RELAXED);
+     __atomic_fetch_add (prds ? &gDirectCommands : &gStagedCommands, 1, __ATOMIC_RELAXED);
+     uint8_t cdb[10] = { 0x28, 0, uint8_t (curLba >> 24), uint8_t (curLba >> 16), uint8_t (curLba >> 8), uint8_t (curLba),
+                         0, uint8_t (chunk >> 8), uint8_t (chunk), 0 };
+     uint32_t scsi = 0;
+     IOReturn status;
+     for (unsigned attempt = 0;; ++attempt) {
+-      status = hostScsiDir (slot, lun, cdb, 10, 2, chunk * 4096U, 10000000, &scsi, nullptr, prds, prds ? curDst : nullptr);
++      status = hostScsiDir (slot, lun, cdb, 10, 2, chunk * 4096U, 10000000, &scsi, nullptr, prds, prds ? curDst : nullptr, prds != 0);
+       if (!hostRetryable (status, scsi, attempt)) break;
+     }
+     if (status == kIOReturnSuccess && !prds) {
+@@ -611,16 +633,24 @@
+     for (unsigned i = 0; i < n; ++i) {
+       const UfsReadRun &r = runs[base + i];
+       if (r.blocks > kXferMax / 4096) continue;
+-      const unsigned prds = hostBuildPrdsToTable (r.dst, uint64_t (r.blocks) * 4096, nullptr);
+-      if (!prds && r.blocks > kDataMax / 4096) continue;
+       if (i == 0) slot[i] = hostSlotTake (&pooled[i]);
+       else if (!hostSlotTryTake (&slot[i], &pooled[i])) continue;
+-      gRootDiagnostic.lba = r.lba;
++      if (!hostSlotCanWriteUcd (slot[i])) {
++        hostSlotGive (slot[i], pooled[i]);
++        continue;
++      }
++      uint32_t *prdt = reinterpret_cast<uint32_t *> (slot[i].ucd + kPrdtOffset);
++      const unsigned prds = hostBuildPrdsToTable (r.dst, uint64_t (r.blocks) * 4096, prdt);
++      if (!prds && r.blocks > kDataMax / 4096) {
++        hostSlotGive (slot[i], pooled[i]);
++        continue;
++      }
++      __atomic_store_n (&gRootDiagnostic.lba, r.lba, __ATOMIC_RELAXED);
+       __atomic_fetch_add (prds ? &gDirectCommands : &gStagedCommands, 1, __ATOMIC_RELAXED);
+       const uint8_t cdb[10] = { 0x28, 0, uint8_t (r.lba >> 24), uint8_t (r.lba >> 16), uint8_t (r.lba >> 8), uint8_t (r.lba),
+                                 0, uint8_t (r.blocks >> 8), uint8_t (r.blocks), 0 };
+       if (hostScsiIssue (slot[i], lun, cdb, 10, 2, r.blocks * 4096U, 10000000, &deadline[i], &scsi[i], nullptr, prds,
+-                         prds ? r.dst : nullptr) == kIOReturnSuccess) {
++                         prds ? r.dst : nullptr, true, prds != 0) == kIOReturnSuccess) {
+         inFlight[i] = true;
+         zeroCopy[i] = prds != 0;
+       } else {
+@@ -689,15 +719,20 @@
+     const uint32_t rem = blocks - done;
+     uint32_t chunk = rem;
+     const uint8_t *curSrc = static_cast<const uint8_t *> (src) + uint64_t (done) * 4096;
+-    unsigned prds = hostBuildPrdsToTable (curSrc, uint64_t (chunk) * 4096, nullptr);
++    bool pooled;
++    const UfsSlot slot = hostSlotTake (&pooled);
++    if (!hostSlotCanWriteUcd (slot)) {
++      hostSlotGive (slot, pooled);
++      return kIOReturnNotReady;
++    }
++    uint32_t *prdt = reinterpret_cast<uint32_t *> (slot.ucd + kPrdtOffset);
++    unsigned prds = hostBuildPrdsToTable (curSrc, uint64_t (chunk) * 4096, prdt);
+     if (!prds && chunk > kDataMax / 4096) {
+       chunk = kDataMax / 4096;
+-      prds = hostBuildPrdsToTable (curSrc, uint64_t (chunk) * 4096, nullptr);
++      prds = hostBuildPrdsToTable (curSrc, uint64_t (chunk) * 4096, prdt);
+     }
+     const uint64_t curLba = lba + done;
+-    bool pooled;
+-    const UfsSlot slot = hostSlotTake (&pooled);
+-    gRootDiagnostic.lba = curLba;
++    __atomic_store_n (&gRootDiagnostic.lba, curLba, __ATOMIC_RELAXED);
+     __atomic_fetch_add (prds ? &gDirectCommands : &gStagedCommands, 1, __ATOMIC_RELAXED);
+     if (!prds) memcpy (slot.data, curSrc, chunk * 4096U);
+     uint8_t cdb[10] = { 0x2a, uint8_t (fua ? 0x08 : 0), uint8_t (curLba >> 24), uint8_t (curLba >> 16), uint8_t (curLba >> 8), uint8_t (curLba),
+@@ -705,7 +740,7 @@
+     uint32_t scsi = 0;
+     IOReturn status;
+     for (unsigned attempt = 0;; ++attempt) {
+-      status = hostScsiDir (slot, 0, cdb, 10, 1, chunk * 4096U, 15000000, &scsi, nullptr, prds, prds ? curSrc : nullptr);
++      status = hostScsiDir (slot, 0, cdb, 10, 1, chunk * 4096U, 15000000, &scsi, nullptr, prds, prds ? curSrc : nullptr, prds != 0);
+       if (!hostRetryable (status, scsi, attempt)) break;
+     }
+     hostSlotGive (slot, pooled);
+@@ -809,6 +844,7 @@
+   }
+   hostWrite (0x20, read32 (gHost.hc, 0x20));
+   __atomic_store_n (&gOutstanding, 0U, __ATOMIC_RELEASE);
++  __atomic_store_n (&gSlotNotified, 0U, __ATOMIC_RELEASE);
+   if (!hostStopQueue (why)) return false;
+   setUp ();
+   if (!hostStartQueue (why)) return false;
+@@ -871,8 +907,8 @@
+ 
+ static IOReturn rpmbReject (uint32_t reason)
+ {
+-  gRootDiagnostic.protocol = reason;
+-  return recordTransport (kIOReturnIOError, gRootDiagnostic.ocs);
++  __atomic_store_n (&gRootDiagnostic.protocol, reason, __ATOMIC_RELAXED);
++  return recordTransport (kIOReturnIOError, __atomic_load_n (&gRootDiagnostic.ocs, __ATOMIC_RELAXED));
+ }
+ 
+ static IOReturn rpmbDescriptor (const UfsSlot &slot, uint8_t idn, uint8_t index, unsigned need, const uint8_t **desc)
+@@ -920,8 +956,9 @@
+   const uint8_t *rsp = slot.ucd + kRspOffset;
+   if (uint32_t reason = rpmbHeaderFault (rsp, 0x21, kRpmbLun, static_cast<uint8_t> (slot.entry))) return rpmbReject (reason);
+   scsi = (uint32_t (rsp[6]) << 8) | rsp[7];
+-  gRootDiagnostic.scsi = scsi;
+-  gRootDiagnostic.residual = loadBe32 (rsp + 12);
++  const uint32_t residual = loadBe32 (rsp + 12);
++  __atomic_store_n (&gRootDiagnostic.scsi, scsi, __ATOMIC_RELAXED);
++  __atomic_store_n (&gRootDiagnostic.residual, residual, __ATOMIC_RELAXED);
+   unsigned key = 0;
+   const unsigned length = (unsigned (rsp[10]) << 8) | rsp[11];
+   if (length) {
+@@ -930,16 +967,16 @@
+     const uint8_t *sense = rsp + 34;
+     if (senseLength >= 14 && ((sense[0] & 0x7f) == 0x70 || (sense[0] & 0x7f) == 0x71)) {
+       key = static_cast<unsigned> (sense[2] & 15);
+-      gRootDiagnostic.sense = (uint32_t (key) << 16) | (uint32_t (sense[12]) << 8) | sense[13];
++      __atomic_store_n (&gRootDiagnostic.sense, (uint32_t (key) << 16) | (uint32_t (sense[12]) << 8) | sense[13], __ATOMIC_RELAXED);
+     } else if (senseLength >= 4 && ((sense[0] & 0x7f) == 0x72 || (sense[0] & 0x7f) == 0x73)) {
+       key = static_cast<unsigned> (sense[1] & 15);
+-      gRootDiagnostic.sense = (uint32_t (key) << 16) | (uint32_t (sense[2]) << 8) | sense[3];
++      __atomic_store_n (&gRootDiagnostic.sense, (uint32_t (key) << 16) | (uint32_t (sense[2]) << 8) | sense[3], __ATOMIC_RELAXED);
+     }
+   }
+-  if (!scsi && ((rsp[1] & 0x60) || gRootDiagnostic.residual)) return rpmbReject (6);
++  if (!scsi && ((rsp[1] & 0x60) || residual)) return rpmbReject (6);
+   if (!scsi) return kIOReturnSuccess;
+   *attention = scsi == 0x02 && key == 6;
+-  gRootDiagnostic.result = static_cast<uint32_t> (kIOReturnNotReady);
++  __atomic_store_n (&gRootDiagnostic.result, static_cast<uint32_t> (kIOReturnNotReady), __ATOMIC_RELAXED);
+   return kIOReturnNotReady;
+ }
+ 
+--- a/VerifiedTableCache.h	2026-12-25 12:13:25.492861251 -0600
++++ b/VerifiedTableCache.h	2026-12-29 06:03:08.759076600 -0600
+@@ -22,11 +22,14 @@
+ };
+ 
+ enum : uint32_t { kVrootEmpty = 0, kVrootFilling = 1, kVrootValid = 2 };
++static constexpr uint32_t kVrootFreeTag = 0xffffffffU;
+ struct VrootCacheEntry {
+   const VrootTable *table;
+   uint64_t page;
+   uint64_t used;               // LRU stamp; 0 while empty
+   uint32_t state;
++  uint32_t lruPrev;            // 1-based prev in valid LRU list, 0 if head, or kVrootFreeTag on free list
++  uint32_t lruNext;            // 1-based next in valid LRU list or free list, 0 if none
+ };
+ // Counters change under the cache lock; the board's log reads them without it.
+ struct VrootCacheStats {
+@@ -43,6 +46,10 @@
+   uint32_t count;
+   uint64_t clock;
+   VrootCacheStats stats;
++  uint32_t lruHead = 0;        // 1-based MRU valid entry, 0 if none
++  uint32_t lruTail = 0;        // 1-based LRU valid entry, 0 if none
++  uint32_t freeHead = 0;       // 1-based head of freed empty entries, 0 if none
++  uint32_t nextFresh = 0;      // next never-used index in [0, count]
+ };
+ 
+ static inline bool vrootSame (const uint8_t *a, const uint8_t *b, size_t n)
+@@ -52,6 +59,83 @@
+   return diff == 0;
+ }
+ 
++// O(1) intrusive doubly-linked LRU and free-list helpers (all called under cache lock).
++static inline void vrootSyncLists (VrootTableCache &cache)
++{
++  const bool stale =
++      cache.lruHead > cache.count || cache.lruTail > cache.count ||
++      cache.freeHead > cache.count || cache.nextFresh > cache.count ||
++      (cache.lruHead != 0) != (cache.lruTail != 0) ||
++      (cache.lruHead != 0 && cache.entries[cache.lruHead - 1].state != kVrootValid) ||
++      (cache.lruTail != 0 && cache.entries[cache.lruTail - 1].state != kVrootValid) ||
++      (cache.freeHead != 0 && (cache.entries[cache.freeHead - 1].state != kVrootEmpty ||
++                               cache.entries[cache.freeHead - 1].lruPrev != kVrootFreeTag)) ||
++      (cache.lruHead == 0 && cache.freeHead == 0 && cache.nextFresh > 0 &&
++       cache.entries[0].state != kVrootFilling);
++  if (stale) {
++    cache.lruHead = 0;
++    cache.lruTail = 0;
++    cache.freeHead = 0;
++    cache.nextFresh = 0;
++  }
++}
++
++static inline void vrootLruPushFront (VrootTableCache &cache, uint32_t idx)
++{
++  const uint32_t id = idx + 1;
++  VrootCacheEntry &e = cache.entries[idx];
++  e.lruPrev = 0;
++  e.lruNext = cache.lruHead;
++  if (cache.lruHead) cache.entries[cache.lruHead - 1].lruPrev = id;
++  else cache.lruTail = id;
++  cache.lruHead = id;
++}
++
++static inline void vrootLruRemove (VrootTableCache &cache, uint32_t idx)
++{
++  VrootCacheEntry &e = cache.entries[idx];
++  if (e.lruPrev) cache.entries[e.lruPrev - 1].lruNext = e.lruNext;
++  else cache.lruHead = e.lruNext;
++  if (e.lruNext) cache.entries[e.lruNext - 1].lruPrev = e.lruPrev;
++  else cache.lruTail = e.lruPrev;
++  e.lruPrev = 0;
++  e.lruNext = 0;
++}
++
++static inline void vrootLruTouch (VrootTableCache &cache, uint32_t idx)
++{
++  if (cache.lruHead == idx + 1) return;
++  vrootLruRemove (cache, idx);
++  vrootLruPushFront (cache, idx);
++}
++
++static inline void vrootFreePush (VrootTableCache &cache, uint32_t idx)
++{
++  VrootCacheEntry &e = cache.entries[idx];
++  e.lruPrev = kVrootFreeTag;
++  e.lruNext = cache.freeHead;
++  cache.freeHead = idx + 1;
++}
++
++static inline uint32_t vrootFreePop (VrootTableCache &cache)
++{
++  if (cache.freeHead) {
++    const uint32_t idx = cache.freeHead - 1;
++    VrootCacheEntry &e = cache.entries[idx];
++    cache.freeHead = e.lruNext;
++    e.lruPrev = 0;
++    e.lruNext = 0;
++    return idx;
++  }
++  if (cache.nextFresh < cache.count) {
++    const uint32_t idx = cache.nextFresh++;
++    cache.entries[idx].lruPrev = 0;
++    cache.entries[idx].lruNext = 0;
++    return idx;
++  }
++  return UINT32_MAX;
++}
++
+ // Copies the table entry of `block` to `hash`. False when the block is outside the table or its table page cannot be read or
+ // does not match its kept hash; the caller then refuses the block.
+ template <class Ops>
+@@ -61,12 +145,14 @@
+   const uint64_t page = block / 128, at = (block % 128) * 32;
+   if (page >= table.pages) return false;
+   ops.lock ();
++  vrootSyncLists (cache);
+   for (;;) {
+     const uint32_t held = table.where[page];
+     if (held) {
+       VrootCacheEntry &entry = cache.entries[held - 1];
+       if (entry.state == kVrootValid) {
+         entry.used = ++cache.clock;
++        vrootLruTouch (cache, held - 1);
+         memcpy (hash, cache.pages + uint64_t (held - 1) * 4096 + at, 32);
+         ++cache.stats.hits;
+         ops.unlock ();
+@@ -76,12 +162,11 @@
+       ops.sleep (&entry);
+       continue;
+     }
+-    // The least recently used entry that is not being filled; empty entries (stamp 0) go first.
+-    uint32_t victim = UINT32_MAX;
+-    uint64_t oldest = UINT64_MAX;
+-    for (uint32_t i = 0; i < cache.count; ++i) {
+-      const VrootCacheEntry &entry = cache.entries[i];
+-      if (entry.state != kVrootFilling && entry.used < oldest) { oldest = entry.used; victim = i; if (!oldest) break; }
++    // O(1) victim selection: empty entries go first, then the tail of the valid LRU list.
++    uint32_t victim = vrootFreePop (cache);
++    if (victim == UINT32_MAX && cache.lruTail) {
++      victim = cache.lruTail - 1;
++      vrootLruRemove (cache, victim);
+     }
+     if (victim == UINT32_MAX) {
+       ++cache.stats.waits;
+@@ -113,12 +198,14 @@
+     if (ok) {
+       entry.state = kVrootValid;
+       entry.used = ++cache.clock;
++      vrootLruPushFront (cache, victim);
+       memcpy (hash, data + at, 32);
+     } else {
+       table.where[page] = 0;
+       entry.table = nullptr;
+       entry.used = 0;
+       entry.state = kVrootEmpty;
++      vrootFreePush (cache, victim);
+       ++cache.stats.failures;
+     }
+     ops.wakeup (&entry);
+@@ -133,14 +220,17 @@
+ static void vrootTableDrop (VrootTableCache &cache, Ops &ops, const VrootTable &table)
+ {
+   ops.lock ();
++  vrootSyncLists (cache);
+   for (uint32_t i = 0; i < cache.count; ++i) {
+     VrootCacheEntry &entry = cache.entries[i];
+     while (entry.table == &table && entry.state == kVrootFilling) ops.sleep (&entry);
+     if (entry.table == &table) {
++      if (entry.state == kVrootValid) vrootLruRemove (cache, i);
+       table.where[entry.page] = 0;
+       entry.table = nullptr;
+       entry.used = 0;
+       entry.state = kVrootEmpty;
++      vrootFreePush (cache, i);
+     }
+   }
+   ops.wakeup (&cache);
+--- a/tests/RootCommands.cpp	2026-12-25 12:13:25.500563353 -0600
++++ b/tests/RootCommands.cpp	2026-12-29 06:02:26.939012579 -0600
+@@ -215,8 +215,8 @@
+   assert(ufs_test_read(0,1,1,out.data())==0 && lastSlot==0 && ufs_test_free_slots()==1);
+   ufs_test_panic(); assert(ufs_test_read(0,1,1,out.data())==0 && lastSlot==0);
+   {
+-    // Coherent WB-IS mode: skips UTRD and dataBytes cache maintenance (matches WB-IS SMMU with 32-byte UTRD stride)
+-    // while keeping slot.ucd cleaned on issue; non-coherent cached mode maintains UTRD + UCD + data.
++    // Coherent WB-IS mode: skips UTRD, UCD, and dataBytes cache maintenance (matches WB-IS SMMU);
++    // non-coherent cached mode maintains UTRD + UCD + data.
+     reset();
+     assert(ufs_test_read(0,1,4,out.data())==0);
+     const unsigned nonCohReadReleases = releases;
+@@ -229,11 +229,11 @@
+     ufs_test_set_coherent(1); snoops=true;
+     const unsigned beforeCohNop = releases;
+     assert(ufs_test_nop()==0);
+-    assert(releases - beforeCohNop == 1); // UCD only; UTRD uses WB-IS hardware coherency
++    assert(releases - beforeCohNop == 0); // UTRD and UCD both use WB-IS hardware coherency
+     const unsigned beforeCohRd = releases;
+     dataAcquired = false;
+     assert(ufs_test_read(0,1,4,out.data())==0);
+-    assert(releases - beforeCohRd == 1 && !dataAcquired); // UCD only; UTRD & dataBytes clean/invalidate skipped!
++    assert(releases - beforeCohRd == 0 && !dataAcquired); // UTRD, UCD & dataBytes clean/invalidate skipped!
+     ufs_test_set_coherent(0);
+   }
+   // The coherence probe: its page is the data area of the slot it takes, so the device's answer lands there (0x7b + slot 0).
+--- a/tests/RootCommandsBridge.cpp	2026-12-25 12:13:25.500563353 -0600
++++ b/tests/RootCommandsBridge.cpp	2026-12-29 06:02:26.935345912 -0600
+@@ -63,7 +63,7 @@
+   callback=cb; memset(memory,0,sizeof(memory));
+   gHost={memory,physical,true,false,0,nullptr}; gRootDiagnostic=UfsRootDiagnostics{};
+   gStoreOpen=gLogOpen=false; gStoreFirst=gStoreBlocks=gLogFirst=gLogBlocks=0;
+-  hostSlotGeometryRegionA(kRegionSlots); hostSlotsInit(kRegionSlots,nullptr); gHostPanic=false; gOutstanding=0;
++  hostSlotGeometryRegionA(kRegionSlots); hostSlotsInit(kRegionSlots,nullptr); gHostPanic=false; gOutstanding=0; gSlotNotified=0;
+   gUfsCoherent=false; gRpmbState=0;
+ }
+ void ufs_test_slots(unsigned count) { hostSlotGeometryRegionA(count); hostSlotsInit(count,nullptr); }

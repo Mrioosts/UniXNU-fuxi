@@ -79,7 +79,7 @@ static const char lite_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
 char PE_builtin_boot_args[] =
     "owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=0 log=1 "
     "sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040 "
-    "timebase-user=1 cs-lazy=1 boot-payload-release=1 "
+    "timebase-user=1 boot-payload-release=1 "
     "thermal=1 thermal-ms=100 board-clock=1 "
     "cpufreq-boost=1 cpufreq-boost-max-c=90 gpu-pool=0 "
     "gpu-ifpc=1 gpu-dcvs-boost-ms=100 gpu-dcvs-hid-boost=1 "
@@ -197,6 +197,24 @@ static int job_in_list(const char *list, const char *start, size_t len) {
     return 0;
 }
 
+static int key_equals_lit(const char *key, size_t klen, const char *lit) {
+    const size_t n = strlen(lit);
+    return klen == n && memcmp(key, lit, n) == 0;
+}
+
+// Keys governed by board policy or boot-args (lite=, modem=, disable-watchdogd=, always_disabled_jobs):
+// stale <true/> entries left in disabled.plist by an earlier boot must NEVER override the current boot's
+// explicit enabled policy (e.g. lite=0, modem=1, disable-watchdogd=0).
+static int is_board_managed_job(const char *key, size_t klen) {
+    if (key_equals_lit(key, klen, "com.apple.watchdogd") ||
+        key_equals_lit(key, klen, "com.apple.CommCenter") ||
+        key_equals_lit(key, klen, "com.apple.iconservices.iconservicesagent")) {
+        return 1;
+    }
+    return job_in_list(always_disabled_jobs, key, klen) ||
+           job_in_list(lite_jobs, key, klen);
+}
+
 static int xml_key_char_valid(char ch) {
     const unsigned char u = (unsigned char)ch;
     if (u <= 0x20u || u >= 0x7fu) return 0;
@@ -301,7 +319,7 @@ static unsigned merge_existing_policy(char *buf, size_t *len, size_t cap,
         for (size_t i = 0; valid && i < klen; ++i) {
             if (!xml_key_char_valid(kstart[i])) valid = 0;
         }
-        if (!valid || policy_has_key(buf, *len, kstart, klen)) continue;
+        if (!valid || is_board_managed_job(kstart, klen) || policy_has_key(buf, *len, kstart, klen)) continue;
         if (policy_append_kv(buf, len, cap, kstart, klen, disabled) != 0) break;
         preserved++;
     }
@@ -361,14 +379,6 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
     if (vm_dir_error) {
         printf("fuxi vm swap dir (/private/var/vm) mkdir failed: %d\n", vm_dir_error);
     }
-    if (!enabled && !always_disabled_jobs[0] && !jobs[0] && !enable_jobs[0] && !lite && modem != 0) {
-        sheng_watchdog_policy_status = 0;
-        printf("fuxi launch policy: 0 (no jobs; vm_dir=%d vm_compressor=%u freeze=%d)\n",
-            vm_dir_error,
-            (&vm_compressor_mode) ? vm_compressor_mode : 0u,
-            (&memorystatus_freeze_enabled) ? memorystatus_freeze_enabled : -1);
-        return 0;
-    }
 
     char *policy = (char *)kalloc_data(kPolicyBufCap, Z_WAITOK);
     char *existing = NULL;
@@ -408,11 +418,11 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
             }
             if ((error = append_job(policy, &policy_len, kPolicyBufCap, &c))) goto done;
         }
-        // Only disable CommCenter when modem=0 is explicitly requested.
-        if (modem == 0 && !job_in_list(enable_jobs, "com.apple.CommCenter", sizeof("com.apple.CommCenter") - 1u)) {
-            const char *cc = "com.apple.CommCenter";
-            if ((error = append_job(policy, &policy_len, kPolicyBufCap, &cc))) goto done;
-        }
+    }
+    // Disable CommCenter whenever modem=0 is explicitly requested (even when lite=0).
+    if (modem == 0 && !job_in_list(enable_jobs, "com.apple.CommCenter", sizeof("com.apple.CommCenter") - 1u)) {
+        const char *cc = "com.apple.CommCenter";
+        if ((error = append_job(policy, &policy_len, kPolicyBufCap, &cc))) goto done;
     }
     if (lite == 2) {
         const char *icon_agent = "com.apple.iconservices.iconservicesagent";

@@ -33,6 +33,7 @@ extern "C" int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks,
 extern "C" const struct qcom_sdx70_voice_callbacks *fuxi_audio_voice_callbacks(void) __attribute__((weak_import));
 
 extern "C" {
+extern volatile uint64_t marble_system_sleep[24];
 volatile int32_t native_modem_probe_stats[8];
 volatile uint32_t native_gnss_loc_stats[6];
 }
@@ -79,12 +80,89 @@ struct ModemFatPart {
     uint8_t block[4096];
 };
 
+constexpr uint32_t kMaxFatChainClusters = 65536u;
+
 IOLock *gFatLock = nullptr;
 ModemFatPart *gFatPart = nullptr;
 FatVolume *gFatVol = nullptr;
-char gFatCachedName[128];
+char gFatCachedName[256];
 FatFile gFatCachedFile{};
 bool gFatCachedValid = false;
+uint32_t *gFatChain = nullptr;
+uint32_t gFatChainLen = 0u;
+uint32_t gFatChainCap = 0u;
+
+void resetFatChainLocked() {
+    gFatChainLen = 0u;
+}
+
+int fatNextClusterLocked(FatVolume *v, uint32_t cluster, uint32_t *next) {
+    if (!v || !next || cluster < 2u || cluster - 2u >= v->clusters) return FatDamaged;
+    const uint64_t at = v->fat_offset + static_cast<uint64_t>(cluster) * (v->fat32 ? 4u : 2u);
+    const uint64_t sector = at / v->sector_bytes;
+    if (sector != v->cached_sector) {
+        v->cached_sector = UINT64_MAX;
+        const uint64_t secOff = sector * v->sector_bytes;
+        if (secOff > v->size || v->sector_bytes > v->size - secOff) return FatDamaged;
+        if (v->read(v->context, secOff, v->sector, v->sector_bytes)) return FatReadError;
+        v->cached_sector = sector;
+    }
+    const uint8_t *e = v->sector + (at % v->sector_bytes);
+    if (v->fat32) {
+        const uint32_t raw = static_cast<uint32_t>(e[0]) | (static_cast<uint32_t>(e[1]) << 8) |
+                             (static_cast<uint32_t>(e[2]) << 16) | (static_cast<uint32_t>(e[3]) << 24);
+        *next = raw & 0x0fffffffu;
+    } else {
+        *next = static_cast<uint32_t>(e[0]) | (static_cast<uint32_t>(e[1]) << 8);
+    }
+    return FatOk;
+}
+
+bool ensureFatChainIndexLocked(uint32_t wantIdx) {
+    if (!gFatVol || !gFatCachedValid || !gFatVol->cluster_bytes || wantIdx >= kMaxFatChainClusters) return false;
+    if (gFatCachedFile.first_cluster < 2u || gFatCachedFile.first_cluster - 2u >= gFatVol->clusters) return false;
+    if (wantIdx < gFatChainLen) return true;
+    const uint32_t need = wantIdx + 1u;
+    if (need > gFatChainCap) {
+        uint32_t cap = gFatChainCap ? gFatChainCap : 256u;
+        while (cap < need) cap = (cap > kMaxFatChainClusters / 2u) ? kMaxFatChainClusters : (cap * 2u);
+        auto *buf = static_cast<uint32_t *>(IOMallocData(static_cast<vm_size_t>(cap) * sizeof(uint32_t)));
+        if (!buf) return false;
+        if (gFatChain && gFatChainLen) memcpy(buf, gFatChain, static_cast<size_t>(gFatChainLen) * sizeof(uint32_t));
+        if (gFatChain && gFatChainCap) IOFreeData(gFatChain, static_cast<vm_size_t>(gFatChainCap) * sizeof(uint32_t));
+        gFatChain = buf;
+        gFatChainCap = cap;
+    }
+    if (gFatChainLen == 0u) {
+        gFatChain[0] = gFatCachedFile.first_cluster;
+        gFatChainLen = 1u;
+    }
+    while (gFatChainLen <= wantIdx) {
+        uint32_t next = 0;
+        if (fatNextClusterLocked(gFatVol, gFatChain[gFatChainLen - 1u], &next) != FatOk) return false;
+        if (next < 2u || next - 2u >= gFatVol->clusters) return false;
+        gFatChain[gFatChainLen++] = next;
+    }
+    return true;
+}
+
+int readCachedFatLocked(uint64_t offset, void *dst, size_t length) {
+    if (!gFatVol || !gFatCachedValid) return -ENOENT;
+    if (offset > gFatCachedFile.size || length > gFatCachedFile.size - offset) return -EINVAL;
+    if (!length) return 0;
+    const uint32_t cb = gFatVol->cluster_bytes;
+    if (cb) {
+        const uint64_t idx64 = offset / cb;
+        if (idx64 < kMaxFatChainClusters && ensureFatChainIndexLocked(static_cast<uint32_t>(idx64))) {
+            FatFile sub{};
+            sub.first_cluster = gFatChain[static_cast<uint32_t>(idx64)];
+            sub.size = gFatCachedFile.size - static_cast<uint32_t>(idx64 * cb);
+            sub.directory = 0;
+            return fat_read(gFatVol, &sub, offset % cb, dst, length) == 0 ? 0 : -EIO;
+        }
+    }
+    return fat_read(gFatVol, &gFatCachedFile, offset, dst, length) == 0 ? 0 : -EIO;
+}
 
 int fatPartRead(void *ctx, uint64_t offset, void *to, size_t length) {
     auto *p = static_cast<ModemFatPart *>(ctx);
@@ -201,6 +279,49 @@ int rmtfsOpen(void *, const char *path, uint32_t *fileId, uint32_t *sectors) {
     return -ENOENT;
 }
 
+// Safe aligned MMIO copy helpers for Device-GRE / Write-Combine RMTFS shared window:
+// avoids ARMv8 unaligned STP/LDP/DC ZVA faults from general-purpose libc memcpy().
+void mmioCopyToDevice(void *dst, const void *src, size_t len) {
+    auto *d = static_cast<volatile uint8_t *>(dst);
+    const auto *s = static_cast<const uint8_t *>(src);
+    while (len && (reinterpret_cast<uintptr_t>(d) & 7u)) {
+        *d++ = *s++;
+        --len;
+    }
+    while (len >= 8u) {
+        uint64_t w;
+        memcpy(&w, s, sizeof(w));
+        *reinterpret_cast<volatile uint64_t *>(d) = w;
+        d += 8u;
+        s += 8u;
+        len -= 8u;
+    }
+    while (len) {
+        *d++ = *s++;
+        --len;
+    }
+}
+
+void mmioCopyFromDevice(void *dst, const void *src, size_t len) {
+    auto *d = static_cast<uint8_t *>(dst);
+    const auto *s = static_cast<const volatile uint8_t *>(src);
+    while (len && (reinterpret_cast<uintptr_t>(s) & 7u)) {
+        *d++ = *s++;
+        --len;
+    }
+    while (len >= 8u) {
+        const uint64_t w = *reinterpret_cast<const volatile uint64_t *>(s);
+        memcpy(d, &w, sizeof(w));
+        d += 8u;
+        s += 8u;
+        len -= 8u;
+    }
+    while (len) {
+        *d++ = *s++;
+        --len;
+    }
+}
+
 int rmtfsRead(void *, uint32_t fileId, uint32_t sector, uint32_t count, uint64_t, void *dstVirt) {
     if (fileId < 1u || fileId > kMaxRmtfsFiles || !dstVirt) return -EINVAL;
     const RmtfsSlot &slot = gRmtfsSlots[fileId - 1u];
@@ -208,7 +329,7 @@ int rmtfsRead(void *, uint32_t fileId, uint32_t sector, uint32_t count, uint64_t
     const uint64_t off = static_cast<uint64_t>(sector) * kRmtfsSectorBytes;
     const uint64_t len = static_cast<uint64_t>(count) * kRmtfsSectorBytes;
     if (off + len > slot.bytes) return -EINVAL;
-    memcpy(dstVirt, slot.ram + off, static_cast<size_t>(len));
+    mmioCopyToDevice(dstVirt, slot.ram + off, static_cast<size_t>(len));
     __asm__ volatile("dsb sy" ::: "memory");
     return 0;
 }
@@ -221,7 +342,7 @@ int rmtfsWrite(void *, uint32_t fileId, uint32_t sector, uint32_t count, uint64_
     const uint64_t off = static_cast<uint64_t>(sector) * kRmtfsSectorBytes;
     const uint64_t len = static_cast<uint64_t>(count) * kRmtfsSectorBytes;
     if (off + len > slot.bytes) return -EINVAL;
-    memcpy(slot.ram + off, srcVirt, static_cast<size_t>(len));
+    mmioCopyFromDevice(slot.ram + off, srcVirt, static_cast<size_t>(len));
     return 0;
 }
 
@@ -306,6 +427,29 @@ int tftpStat(void *, const char *relPath, uint32_t *sizeOut) {
     return rc;
 }
 
+bool openCachedFatLocked(const char *relPath, bool allowRawFallback) {
+    char path[256];
+    const bool hasNorm = normalizeFatPath(relPath, path, sizeof(path));
+    if (hasNorm && gFatCachedValid && strcmp(gFatCachedName, path) == 0) return true;
+    if (allowRawFallback && gFatCachedValid && strcmp(gFatCachedName, relPath) == 0) return true;
+    FatFile f{};
+    if (hasNorm && fat_open(gFatVol, path, &f) == 0) {
+        gFatCachedFile = f;
+        strlcpy(gFatCachedName, path, sizeof(gFatCachedName));
+        gFatCachedValid = true;
+        resetFatChainLocked();
+        return true;
+    }
+    if (allowRawFallback && fat_open(gFatVol, relPath, &f) == 0) {
+        gFatCachedFile = f;
+        strlcpy(gFatCachedName, relPath, sizeof(gFatCachedName));
+        gFatCachedValid = true;
+        resetFatChainLocked();
+        return true;
+    }
+    return false;
+}
+
 int tftpRead(void *, const char *relPath, uint32_t offset, void *dst, uint32_t length, uint32_t *readOut) {
     if (!relPath || (!dst && length) || !gFatLock) return -EINVAL;
     if (readOut) *readOut = 0;
@@ -320,23 +464,13 @@ int tftpRead(void *, const char *relPath, uint32_t offset, void *dst, uint32_t l
             if (readOut) *readOut = take;
             rc = 0;
         }
-    } else if (ensureModemFatLocked()) {
-        FatFile f{};
-        char path[256];
-        bool ok = (normalizeFatPath(relPath, path, sizeof(path)) && fat_open(gFatVol, path, &f) == 0);
-        if (!ok) ok = (fat_open(gFatVol, relPath, &f) == 0);
-        if (ok) {
-            if (offset >= f.size) {
-                rc = 0;
-            } else {
-                const uint32_t take = (f.size - offset < length) ? (f.size - offset) : length;
-                if (fat_read(gFatVol, &f, offset, dst, take) == 0) {
-                    if (readOut) *readOut = take;
-                    rc = 0;
-                } else {
-                    rc = -EIO;
-                }
-            }
+    } else if (ensureModemFatLocked() && openCachedFatLocked(relPath, true)) {
+        if (offset >= gFatCachedFile.size) {
+            rc = 0;
+        } else {
+            const uint32_t take = (gFatCachedFile.size - offset < length) ? (gFatCachedFile.size - offset) : length;
+            rc = readCachedFatLocked(offset, dst, take);
+            if (rc == 0 && readOut) *readOut = take;
         }
     }
     IOLockUnlock(gFatLock);
@@ -435,19 +569,9 @@ int fwStatFile(void *, const char *name, uint64_t *sizeOut) {
     *sizeOut = 0;
     IOLockLock(gFatLock);
     int rc = -ENOENT;
-    if (ensureModemFatLocked()) {
-        char path[256];
-        if (normalizeFatPath(name, path, sizeof(path))) {
-            if (gFatCachedValid && strcmp(gFatCachedName, path) == 0) {
-                *sizeOut = gFatCachedFile.size;
-                rc = 0;
-            } else if (fat_open(gFatVol, path, &gFatCachedFile) == 0) {
-                strlcpy(gFatCachedName, path, sizeof(gFatCachedName));
-                gFatCachedValid = true;
-                *sizeOut = gFatCachedFile.size;
-                rc = 0;
-            }
-        }
+    if (ensureModemFatLocked() && openCachedFatLocked(name, false)) {
+        *sizeOut = gFatCachedFile.size;
+        rc = 0;
     }
     IOLockUnlock(gFatLock);
     return rc;
@@ -457,27 +581,8 @@ int fwReadRange(void *, const char *name, uint64_t offset, void *dst, size_t len
     if (!name || (!dst && length) || !gFatLock) return -EINVAL;
     IOLockLock(gFatLock);
     int rc = -ENOENT;
-    if (ensureModemFatLocked()) {
-        char path[256];
-        if (normalizeFatPath(name, path, sizeof(path))) {
-            if (!gFatCachedValid || strcmp(gFatCachedName, path) != 0) {
-                if (fat_open(gFatVol, path, &gFatCachedFile) == 0) {
-                    strlcpy(gFatCachedName, path, sizeof(gFatCachedName));
-                    gFatCachedValid = true;
-                } else {
-                    gFatCachedValid = false;
-                }
-            }
-            if (gFatCachedValid) {
-                if (offset > gFatCachedFile.size || length > gFatCachedFile.size - offset) {
-                    rc = -EINVAL;
-                } else if (fat_read(gFatVol, &gFatCachedFile, static_cast<uint32_t>(offset), dst, length) == 0) {
-                    rc = 0;
-                } else {
-                    rc = -EIO;
-                }
-            }
-        }
+    if (ensureModemFatLocked() && openCachedFatLocked(name, false)) {
+        rc = readCachedFatLocked(offset, dst, length);
     }
     IOLockUnlock(gFatLock);
     return rc;
@@ -635,9 +740,18 @@ extern "C" void fuxi_gnss_display_power(bool on) {
     (void)on;
 }
 
-// Weak no-inline fallback overridden if QcomSdx70Baseband provides a strong low-power hook.
+// Propagates system sleep/wake epochs into QcomSdx70Baseband's marble_system_sleep[] telemetry
+// (read by MarbleCellular / MarbleCellularService on wake to trigger NAS/link re-verification);
+// weak so a future strong low-power hook in QcomSdx70Baseband can override it cleanly.
 extern "C" __attribute__((weak, noinline)) void qcom_sdx70_sleep_notify(int sleeping) {
-    (void)sleeping;
+    if (sleeping) {
+        __atomic_store_n(&marble_system_sleep[0], 1ULL, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&marble_system_sleep[1], 1ULL, __ATOMIC_RELAXED);
+    } else {
+        __atomic_store_n(&marble_system_sleep[0], 0ULL, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&marble_system_sleep[2], 1ULL, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&marble_system_sleep[23], 1ULL, __ATOMIC_RELAXED);
+    }
 }
 
 extern "C" void fuxi_modem_sleep_notify(int sleeping) {

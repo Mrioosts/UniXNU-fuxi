@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -23,7 +24,7 @@ DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / 'scripts'))
 sys.path.insert(0, str(ROOT / 'kits/XnuPrelink'))
 
-from kernel_target import ARCH, IOS_VERSION, TRIPLE
+from kernel_target import ARCH, IOS_VERSION, TRIPLE, check_object
 
 _parser = argparse.ArgumentParser(add_help=False)
 _parser.add_argument('--pagesize', default=os.environ.get('UNIXNU_PAGE_SIZE') or '16384')
@@ -57,6 +58,28 @@ def require(v, why):
 
 def sha(p):
     return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+
+def stage_patched_driver(name, src_dir, staged_names=None, always_stage=False):
+    """Copy a driver submodule into build/native-legacy-display/staged-drivers/<name> and apply
+    DEVICE/patches/drivers/<name>/*.patch with zero fuzz so git submodules stay clean."""
+    patch_dir = DEVICE / 'patches/drivers' / name
+    patches = sorted(patch_dir.glob('*.patch')) if patch_dir.is_dir() else []
+    if not patches and not always_stage:
+        return src_dir
+    staged = OUT / 'staged-drivers' / name
+    if staged.exists():
+        shutil.rmtree(staged)
+    staged.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(src_dir, staged, ignore=shutil.ignore_patterns('.git', 'deps', 'out', 'build'))
+    deps = src_dir / 'deps'
+    if deps.exists():
+        (staged / 'deps').symlink_to(deps)
+    for patch_path in patches:
+        run(['patch', '-f', '-F', '0', '-p1', '-i', str(patch_path)], cwd=staged)
+    if staged_names is not None and patches:
+        staged_names.append(f'{name}:{len(patches)}')
+    return staged
 
 
 def discriminator(name):
@@ -393,14 +416,46 @@ def adapt_fuxi_legacy_display(source):
     return source
 
 
+r = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
+
+
+def compile_cpp(src, dst, extra=(), opt_oz=True):
+    cmd, args, i = [], r['arguments'], 0
+    while i < len(args):
+        value = args[i]
+        if value == r['file']:
+            cmd.append(str(src))
+        elif value == '-o':
+            cmd += ['-o', str(dst)]
+            i += 1
+        elif value in ('-MF', '-MT', '-MJ'):
+            i += 1
+        elif value == '-Xclang' and args[i + 1].startswith('-W'):
+            i += 1
+        elif not value.startswith('-W'):
+            cmd.append(value)
+        i += 1
+    if opt_oz:
+        cmd.append('-Oz')
+    cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier',
+            '-Wno-c99-designator', '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
+            '-I', str(ROOT / '.cache/xnu-work/osfmk'), *extra]
+    run(cmd, cwd=r['directory'])
+
+
 (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
-legacy_cpp = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
-legacy_original = legacy_cpp.read_text()
-try:
-    legacy_cpp.write_text(adapt_fuxi_legacy_display(legacy_original))
-    print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
-finally:
-    legacy_cpp.write_text(legacy_original)
+gop_dir = DEVICE / 'drivers/GopFramebuffer'
+if not (gop_dir / 'NativeLegacyDisplay.cpp').is_file():
+    gop_dir = ROOT / 'drivers/GopFramebuffer'
+patched_drivers = []
+gop_staged = stage_patched_driver('GopFramebuffer', gop_dir, patched_drivers, always_stage=True)
+staged_legacy_cpp = gop_staged / 'NativeLegacyDisplay.cpp'
+staged_legacy_cpp.write_text(adapt_fuxi_legacy_display(staged_legacy_cpp.read_text()))
+obj = OUT / 'NativeLegacyDisplay.o'
+compile_cpp(staged_legacy_cpp, obj, extra=['-I', str(OUT), '-I', str(gop_staged)], opt_oz=False)
+check_object(obj.read_bytes(), 'NativeLegacyDisplay')
+if patched_drivers:
+    print(f'Staged driver patches: {", ".join(patched_drivers)}')
 
 
 def macho(data):
@@ -450,7 +505,6 @@ def object_vtable(data, found, name, count):
     return [entries.get(va + 16 + i * 8) for i in range(count)]
 
 
-obj = OUT / 'NativeLegacyDisplay.o'
 raw = obj.read_bytes()
 symbols = object_symbols(raw)
 compiled = object_vtable(raw, symbols, '__ZTV19NativeLegacyDisplay', len(slots) + 1)
@@ -494,31 +548,6 @@ llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
 late = OUT / 'NativeLegacyDisplay.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp', obj, late])
-
-r = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
-
-
-def compile_cpp(src, dst, extra=()):
-    cmd, args, i = [], r['arguments'], 0
-    while i < len(args):
-        value = args[i]
-        if value == r['file']:
-            cmd.append(str(src))
-        elif value == '-o':
-            cmd += ['-o', str(dst)]
-            i += 1
-        elif value in ('-MF', '-MT', '-MJ'):
-            i += 1
-        elif value == '-Xclang' and args[i + 1].startswith('-W'):
-            i += 1
-        elif not value.startswith('-W'):
-            cmd.append(value)
-        i += 1
-    cmd += ['-Oz', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier',
-            '-Wno-c99-designator', '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
-            '-I', str(ROOT / '.cache/xnu-work/osfmk'), *extra]
-    run(cmd, cwd=r['directory'])
-
 
 pkg = DEVICE / 'package'
 plat = ROOT / 'kits/Sm8550Platform'
@@ -759,12 +788,10 @@ run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'or
      aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o',
      netstack_late])
 
-gop_dir = DEVICE / 'drivers/GopFramebuffer'
-if not (gop_dir / 'NativeLegacyDisplay.cpp').is_file():
-    gop_dir = ROOT / 'drivers/GopFramebuffer'
-
 sources = [
     gop_dir / 'NativeLegacyDisplay.cpp',
+    *(sorted((DEVICE / 'patches/drivers/GopFramebuffer').glob('*.patch'))
+      if (DEVICE / 'patches/drivers/GopFramebuffer').is_dir() else []),
     gop_dir / 'NativeLegacyRequest.h',
     gop_dir / 'NativeDpuBackend.h',
     gop_dir / 'NativeLatchSchedule.h',

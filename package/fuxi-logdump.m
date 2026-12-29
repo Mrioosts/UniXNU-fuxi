@@ -12,6 +12,8 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
 #include <notify.h>
@@ -77,11 +79,28 @@ static void loadProcesses(void)
 
 static bool plausible(uint64_t p)
 {
-    return p >= 0x100000000ULL && p < 0x1000000000ULL;   // strings need not be aligned (round 19 kept nothing)
+    if (p < 0x100000000ULL || p >= 0x0000800000000000ULL) return false;
+    vm_size_t pageRem = (vm_size_t)(4096ULL - (p & 4095ULL));
+    vm_size_t probeLen = pageRem < 32 ? pageRem : 32;
+    if (probeLen < 2) probeLen = 2;
+    char probe[32];
+    vm_size_t outSize = 0;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)p, probeLen,
+                          (vm_address_t)probe, &outSize) != KERN_SUCCESS || outSize < 2) {
+        return false;
+    }
+    if (probe[0] != '/') return false;
+    if ((unsigned char)probe[1] < 0x21 || (unsigned char)probe[1] >= 0x7f) return false;
+    for (vm_size_t i = 1; i < outSize; ++i) {
+        unsigned char c = (unsigned char)probe[i];
+        if (c == '\0') return true;
+        if (c < 0x20 || c >= 0x7f) return false;
+    }
+    return true;
 }
 
-// The image path: at word40 in the layout with the extra word, else at word32. A pointer counts when it is plausible and
-// points at "/". *messageOffset gets where the log message starts.
+// The image path: at word40 in the layout with the extra word, else at word32. A pointer counts when it is mapped,
+// readable, and points at a "/..." path string. *messageOffset gets where the log message starts.
 static const char *imagePath(const fx_stream_entry *e, size_t *messageOffset)
 {
     // fuxi round 22: the iOS 27 entry is packed on 4 bytes (round 21 raw dump): pointers at 20 and 28. The message is taken
@@ -90,7 +109,7 @@ static const char *imagePath(const fx_stream_entry *e, size_t *messageOffset)
     for (unsigned k = 0; k < 4; ++k) {
         uint64_t p;
         memcpy(&p, (const uint8_t *)e + at[k], 8);
-        if (plausible(p) && *(const char *)(uintptr_t)p == '/') {*messageOffset = at[k] + 24; return (const char *)(uintptr_t)p;}
+        if (plausible(p)) {*messageOffset = at[k] + 24; return (const char *)(uintptr_t)p;}
     }
     return NULL;
 }
@@ -146,8 +165,11 @@ static bool noisy(const char *text)
 static bool urgent(const char *text)
 {
     static const char *const words[] = {
-        "rror", "ail", "fault", "ault", "denied", "Denied", "nvalid", "nable to", "annot",
-        "imeout", "imed out", "rejected", "not allowed", "unsupported", "nsupported",
+        "error", "Error", "ERROR", "fail", "Fail", "FAIL", "fault", "Fault", "FAULT",
+        "denied", "Denied", "DENIED", "invalid", "Invalid", "INVALID",
+        "unable to", "Unable to", "cannot", "Cannot",
+        "timeout", "Timeout", "TIMEOUT", "timed out", "Timed out",
+        "rejected", "not allowed", "unsupported", "Unsupported", "UNSUPPORTED",
         "EXCEPTION", "Exception", "Terminating", "unrecognized", "ASSERTION", "PRECONDITION", "CAException", "ExceptionBarrier",
         "Could not", "Unknown product", "Initial route", "SubPort", "ssrc",
         "NativeIOA2", "19.2MHz", "AHSFirmwareReadyNotifier",
@@ -499,13 +521,19 @@ static void *fuxiMslPrewarmThread(void *arg)
         const unsigned pcmCount = fuxiChmodTreeReadable(kModDir);
         const BOOL haveTs = (access(kTsPath, R_OK) == 0);
         if (okCount > 0 && haveTs) {
-            int fd = open(kStampPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            char tmpPath[PATH_MAX];
+            snprintf(tmpPath, sizeof(tmpPath), "%s.tmp.%d", kStampPath, (int)getpid());
+            int fd = open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
             if (fd >= 0) {
                 char stampBuf[128];
                 int n = snprintf(stampBuf, sizeof(stampBuf), "%s\n", ctx->osVersion);
-                if (n > 0) (void)write(fd, stampBuf, (size_t)n);
-                close(fd);
-                (void)chmod(kStampPath, 0644);
+                bool writeOk = (n > 0 && write(fd, stampBuf, (size_t)n) == (ssize_t)n);
+                (void)fchmod(fd, 0644);
+                bool syncOk = writeOk && (fsync(fd) == 0);
+                int closeRc = close(fd);
+                if (!syncOk || closeRc != 0 || rename(tmpPath, kStampPath) != 0) {
+                    (void)unlink(tmpPath);
+                }
             }
         }
         umask(oldMask);

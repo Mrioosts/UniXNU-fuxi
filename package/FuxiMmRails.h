@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Shared refcounted SM8550 multimedia RPMh rail helper (mmcx.lvl, mxc.lvl, MM1) for
  * QcomIris (VideoProbe) and FuxiCamera. Pure-C refcount state machine is host-testable;
- * kernel implementation (FuxiMmRails.cpp) serializes APPS_RSC TCS 2 under AppsSmmuLock. */
+ * kernel implementation (FuxiMmRails.cpp) serializes APPS_RSC TCS 2/3/5 under fuxi_rpmh_tcs_lock. */
 #ifndef FUXI_MM_RAILS_H
 #define FUXI_MM_RAILS_H
 
+#ifndef __cplusplus
+#include <stdbool.h>
+#endif
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -134,7 +137,12 @@ static inline void fuxi_mm_rail_commit_put(FuxiMmRailState *st, uint32_t client_
     }
 }
 
-/* Kernel API (implemented in FuxiMmRails.cpp, serialized under AppsSmmuLock). */
+/* Dedicated APPS RSC RPMh TCS 2/3/5 serialization lock (independent of sm8550_apps_smmu_lock).
+ * Implemented in CpuFreqProbe.cpp; always acquired and released on the same thread. */
+bool fuxi_rpmh_tcs_lock(void);
+void fuxi_rpmh_tcs_unlock(void);
+
+/* Kernel API (implemented in FuxiMmRails.cpp, serialized under local state lock + fuxi_rpmh_tcs_lock). */
 int fuxi_mm_rail_get(uint32_t client_bit);
 void fuxi_mm_rail_put(uint32_t client_bit);
 uint32_t fuxi_mm_rail_active_mask(void);
@@ -146,6 +154,17 @@ int fuxi_mm_rails_program_sleep_wake(int panel_off);
 
 #ifdef __cplusplus
 }
+
+/* RAII guard for fuxi_rpmh_tcs_lock (non-transferable: guarantees same-thread IOLockUnlock). */
+class FuxiRpmhTcsLock {
+    bool held;
+public:
+    FuxiRpmhTcsLock() : held(fuxi_rpmh_tcs_lock()) {}
+    ~FuxiRpmhTcsLock() { if (held) fuxi_rpmh_tcs_unlock(); }
+    bool ready() const { return held; }
+    FuxiRpmhTcsLock(const FuxiRpmhTcsLock &) = delete;
+    FuxiRpmhTcsLock &operator=(const FuxiRpmhTcsLock &) = delete;
+};
 #endif
 
 #endif /* FUXI_MM_RAILS_H */

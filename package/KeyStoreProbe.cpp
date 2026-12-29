@@ -199,29 +199,51 @@ bool native_aks_keybag_write_slot(uint32_t slotIndex, const uint8_t slotData[409
     if (!keybag_data_ready() || !slotData || slotIndex > 1u) return false;
     return unixnu::aks_keybag_file::writeSlot(native_owner_data_device, slotIndex, slotData) == 0;
 }
+static IOLock *volatile gKeybagLoadLock = nullptr;
+static IOLock *keybag_load_lock_get(void) {
+    IOLock *lk = __atomic_load_n(&gKeybagLoadLock, __ATOMIC_ACQUIRE);
+    if (!lk) {
+        IOLock *created = IOLockAlloc();
+        if (!created) return nullptr;
+        IOLock *expected = nullptr;
+        if (__atomic_compare_exchange_n(&gKeybagLoadLock, &expected, created, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            lk = created;
+        } else {
+            IOLockFree(created);
+            lk = expected;
+        }
+    }
+    return lk;
+}
 static void native_aks_keybag_try_load(void) {
+    // 0 = uninitialized, 2 = loaded, 3 = permanent error.
+    // Serialize concurrent first-use callers under gKeybagLoadLock (separate from gKeybagLock so
+    // native_aks_keybag_load_slots() cannot deadlock) so no thread runs against an uninitialized keybag.
     static volatile uint32_t gKeybagLoaded = 0;
-    if (__atomic_load_n(&gKeybagLoaded, __ATOMIC_ACQUIRE) != 0) return;
+    if (__atomic_load_n(&gKeybagLoaded, __ATOMIC_ACQUIRE) >= 2u) return;
     if (native_aks_keybag_enabled() <= 0 || !&native_aks_keybag_load_slots || !keybag_data_ready()) return;
-    uint32_t expected = 0;
-    if (!__atomic_compare_exchange_n(&gKeybagLoaded, &expected, 1u, false,
-                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
-    // Allocate the 8 KiB dual-slot buffer off the kernel stack.
-    constexpr size_t kDual = unixnu::aks_keybag::kDualSlotBytes;
-    uint8_t *buf = static_cast<uint8_t *>(IOMallocData(kDual));
-    if (!buf) {
-        __atomic_store_n(&gKeybagLoaded, 0u, __ATOMIC_RELEASE);
-        return;
+    IOLock *loadLock = keybag_load_lock_get();
+    if (!loadLock) return;
+    IOLockLock(loadLock);
+    if (__atomic_load_n(&gKeybagLoaded, __ATOMIC_ACQUIRE) < 2u) {
+        // Allocate the 8 KiB dual-slot buffer off the kernel stack.
+        constexpr size_t kDual = unixnu::aks_keybag::kDualSlotBytes;
+        uint8_t *buf = static_cast<uint8_t *>(IOMallocData(kDual));
+        if (buf) {
+            memset(buf, 0, kDual);
+            const int err = unixnu::aks_keybag_file::loadDualSlots(native_owner_data_device, buf);
+            if (err == 0 || err == ENOENT) {
+                (void)native_aks_keybag_load_slots(buf, buf + unixnu::aks_keybag::kSlotSize);
+                __atomic_store_n(&gKeybagLoaded, 2u, __ATOMIC_RELEASE);
+            } else {
+                // Any non-ENOENT error (e.g. bad permissions/device/read failure) leaves keybag uninitialized/closed.
+                __atomic_store_n(&gKeybagLoaded, 3u, __ATOMIC_RELEASE);
+            }
+            native_aks_keybag_free_scratch(buf, kDual);
+        }
     }
-    memset(buf, 0, kDual);
-    int err = unixnu::aks_keybag_file::loadDualSlots(native_owner_data_device, buf);
-    if (err == 0 || err == ENOENT) {
-        (void)native_aks_keybag_load_slots(buf, buf + unixnu::aks_keybag::kSlotSize);
-    } else {
-        // Any non-ENOENT error (e.g. bad permissions/device/read failure) leaves keybag uninitialized/closed.
-        __atomic_store_n(&gKeybagLoaded, 2u, __ATOMIC_RELEASE);
-    }
-    native_aks_keybag_free_scratch(buf, kDual);
+    IOLockUnlock(loadLock);
 }
 #endif
 static void aks_publish(void) {

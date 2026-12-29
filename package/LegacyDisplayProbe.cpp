@@ -237,33 +237,14 @@ volatile uint32_t native_legacy_prepare_calls, native_legacy_prepare_reason, nat
 volatile uint32_t native_legacy_prepare_failures, native_legacy_prepare_retried, native_legacy_prepare_max_attempts;
 volatile uint64_t native_legacy_prepare_wait_us;
 
-static uint64_t probeNowUs(void) {
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    return ns / 1000;
-}
-
 bool native_legacy_prepare_scanout(void) {
     native_legacy_prepare_calls = native_legacy_prepare_calls + 1;
     native_legacy_prepare_reason = 0;
-    native_legacy_prepare_attempts = 0;
+    native_legacy_prepare_attempts = 1;
     if (ml_at_interrupt_context()) { native_legacy_prepare_reason = 1; return false; }
     if (!ml_get_interrupts_enabled()) { native_legacy_prepare_reason = 2; return false; }
-    const uint64_t began = probeNowUs();
-    for (unsigned attempt = 0; attempt < 100; ++attempt) {
-        native_legacy_prepare_attempts = attempt + 1;
-        if (boot_progress_prepare_scanout()) {
-            if (attempt) {
-                native_legacy_prepare_retried = native_legacy_prepare_retried + 1;
-                native_legacy_prepare_wait_us = native_legacy_prepare_wait_us + (probeNowUs() - began);
-                if (attempt + 1 > native_legacy_prepare_max_attempts) native_legacy_prepare_max_attempts = attempt + 1;
-            }
-            return true;
-        }
-        IOSleep(1);
-    }
+    if (boot_progress_prepare_scanout()) return true;
     native_legacy_prepare_failures = native_legacy_prepare_failures + 1;
-    native_legacy_prepare_wait_us = native_legacy_prepare_wait_us + (probeNowUs() - began);
     native_legacy_prepare_reason = 3;
     boot_progress_cancel_scanout();
     return false;
@@ -320,10 +301,6 @@ void native_legacy_pm_observed(unsigned stage, IOReturn status, unsigned long or
             fuxi_display_pm_async_notify(on);
         }
     }
-}
-
-__attribute__((noinline)) void native_legacy_swap_validation_checkpoint(bool, unsigned, const void *, const void *) {
-    __asm__ volatile("" ::: "memory");
 }
 
 volatile uint32_t native_legacy_swap_accepted_count, native_legacy_swap_rejected_count, native_legacy_rej_reason;
@@ -419,37 +396,11 @@ void native_legacy_frame_colors_observed(const uint32_t *colors, const uint64_t 
     native_legacy_frame_color_other[n] = other;
 }
 
-struct SwapEvent { uint64_t submitted, offered, done; uint32_t number; };
-static SwapEvent swapEvents[64];
-static uint32_t swapEventCount;
+void native_legacy_swap_stage(unsigned) {}
 
-void native_legacy_swap_stage(unsigned stage) {
-    const uint64_t now = probeNowUs();
-    uint32_t total = swapEventCount;
-    if (stage == 0) {
-        SwapEvent &e = swapEvents[total % 64];
-        e = {now, 0, 0, total + 1};
-        swapEventCount = total + 1;
-        return;
-    }
-    uint32_t first = total > 64 ? total - 64 : 0;
-    for (uint32_t i = first; i < total; ++i) {
-        SwapEvent &e = swapEvents[i % 64];
-        if (stage == 1 && !e.offered && !e.done) { e.offered = now; return; }
-        if (stage == 2 && !e.done) { e.done = now; if (!e.offered) e.offered = now; return; }
-    }
-}
-
-static volatile uint64_t vsyncEvents[6];
-static volatile unsigned vsyncHz;
-
-void native_legacy_vsync_observed(unsigned event, unsigned hz) {
-    if (event < 6) vsyncEvents[event] = vsyncEvents[event] + 1;
-    vsyncHz = hz;
-}
+void native_legacy_vsync_observed(unsigned, unsigned) {}
 
 void native_legacy_swap_validation_observed(bool accepted, unsigned reason, const void *request, const void *surface) {
-    if (accepted) native_legacy_swap_stage(0);
     if (accepted) native_legacy_swap_accepted_count = native_legacy_swap_accepted_count + 1;
     else { native_legacy_swap_rejected_count = native_legacy_swap_rejected_count + 1; recordRejectedSwap(reason, request, surface); }
     native_legacy_swap_validation_calls = native_legacy_swap_validation_calls + 1;
@@ -457,7 +408,6 @@ void native_legacy_swap_validation_observed(bool accepted, unsigned reason, cons
     native_legacy_swap_validation_reason = reason;
     native_legacy_swap_request = (uintptr_t)request;
     native_legacy_swap_surface = (uintptr_t)surface;
-    native_legacy_swap_validation_checkpoint(accepted, reason, request, surface);
 }
 
 volatile uint64_t native_legacy_copy_n, native_legacy_copy_last, native_legacy_copy_max, native_legacy_copy_sum, native_legacy_copy_bytes_last, native_legacy_copy_bytes_sum;
@@ -478,7 +428,6 @@ void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t bytes) {
 
 __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status, const void *request, uint64_t bytes) {
     native_legacy_transfer_calls = native_legacy_transfer_calls + 1;
-    if (status == kIOReturnSuccess) native_legacy_swap_stage(2);
     native_legacy_transfer_status = status;
     native_legacy_transfer_request = (uintptr_t)request;
     native_legacy_transfer_bytes = bytes;
@@ -728,11 +677,15 @@ extern "C" volatile uint32_t fuxi_diag_heartbeat[4] = {};
 
 static void fuxiStallDiagThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "fuxi-stall-diag");
-    unsigned interval = 10;
-    const bool customInterval = PE_parse_boot_argn("stall-diag", &interval, sizeof(interval));
-    if (!interval) thread_terminate(current_thread());
-    if (interval < 5) interval = 5;
-    if (interval > 60) interval = 60;
+    // Off by default to avoid periodic task-list locking, user-stack backtraces, and msgbuf churn;
+    // enable explicitly via stall-diag=1 (10 s boot -> 30 s steady) or stall-diag=<5..60>.
+    unsigned interval = 0;
+    const bool hasArg = PE_parse_boot_argn("stall-diag", &interval, sizeof(interval));
+    if (!hasArg || !interval) thread_terminate(current_thread());
+    const bool customInterval = (interval > 1u);
+    if (!customInterval) interval = 10u;
+    if (interval < 5u) interval = 5u;
+    if (interval > 60u) interval = 60u;
     fuxi_diag_heartbeat[0] = 1;
     IOSleep(35000);
     unsigned sec = 35;
@@ -858,16 +811,17 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
             }
         }
         {
-            char abuf[256];
+            char abuf[320];
             snprintf(abuf, sizeof abuf,
-                     "[fuxi-audio t=%us] fixup=%u/%u appsync=%d/%d,%d/%d | stage=%d pd=%d st1=%d smmu=%#x amps=%#x ioa2=%d(st=%d ctl=%d buf=%d) | mic=%d(id=%#x cap=%d/%d pk=%d)",
+                     "[fuxi-audio t=%us] fixup=%u/%u appsync=%d/%d,%d/%d | stage=%d pd=%d st1=%d tx=%d rx=%d smmu=%#x amps=%#x lk=%#x starts=%#x ioa2=%d(st=%d ctl=%d buf=%d) | mic=%d(id=%#x cap=%d/%d pk=%d)",
                      sec,
                      cs_text_fixup_parsed, cs_text_fixup_applied,
                      native_appsync_lib_stage, native_appsync_lib_status,
                      native_appsync_sb_stage, native_appsync_sb_status,
                      (int)native_audio_stats[0], (int)native_audio_stats[10],
-                     (int)native_audio_stats[1], (unsigned)native_audio_stats[9],
-                     (unsigned)native_audio_stats[6],
+                     (int)native_audio_stats[1], (int)native_audio_stats[4], (int)native_audio_stats[5],
+                     (unsigned)native_audio_stats[9], (unsigned)native_audio_stats[6],
+                     (unsigned)native_audio_stats[7], (unsigned)native_audio_stats[14],
                      (int)native_audio_service[0], (int)native_audio_service[1],
                      (int)native_audio_service[3], (int)native_audio_service[5],
                      (int)native_mic_stats[0], (unsigned)native_mic_stats[9],
@@ -955,17 +909,6 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
                        &native_vtpv_stats ? native_vtpv_stats[1] : -9,
                        (&native_video_fw_error && native_video_fw_error[0][0]) ? " fwerr=" : "",
                        (&native_video_fw_error && native_video_fw_error[0][0]) ? native_video_fw_error[0] : "");
-            }
-            if (&native_audio_stats) {
-                printf("[fuxi-audio t=%us] st=%d err=%d tx=%d rx=%d amps=%#x lk=%#x starts=%#x svc=%d/%d mic=%d/%d\n",
-                       sec, (int)native_audio_stats[0], (int)native_audio_stats[1],
-                       (int)native_audio_stats[4], (int)native_audio_stats[5],
-                       (unsigned)native_audio_stats[6], (unsigned)native_audio_stats[7],
-                       (unsigned)native_audio_stats[14],
-                       &native_audio_service ? (int)native_audio_service[0] : -1,
-                       &native_audio_service ? (int)native_audio_service[1] : 0,
-                       &native_mic_stats ? (int)native_mic_stats[0] : -1,
-                       &native_mic_capture ? (int)native_mic_capture[3] : 0);
             }
             if (&native_camera_stats || &native_flash_stats) {
                 printf("[fuxi-cam t=%us] cam=%d(%d/%d/%d/%d) id=%#x/%#x perr=%d/%d rpmh=%#x fr=%d/%d | flash=%d ppid=%#x apid=%d lvl=%d ma=%d st=%#x\n",
@@ -1265,10 +1208,13 @@ void native_legacy_display_late_probe(void) {
                                     thread_deallocate(dpuDiag);
                                 }
                             }
-                            thread_t stallDiag = nullptr;
-                            if (kernel_thread_start(fuxiStallDiagThread, nullptr, &stallDiag) == KERN_SUCCESS) {
-                                fuxi_diag_heartbeat[3] |= 2u;
-                                thread_deallocate(stallDiag);
+                            unsigned stallDiagArg = 0u;
+                            if (PE_parse_boot_argn("stall-diag", &stallDiagArg, sizeof(stallDiagArg)) && stallDiagArg != 0u) {
+                                thread_t stallDiag = nullptr;
+                                if (kernel_thread_start(fuxiStallDiagThread, nullptr, &stallDiag) == KERN_SUCCESS) {
+                                    fuxi_diag_heartbeat[3] |= 2u;
+                                    thread_deallocate(stallDiag);
+                                }
                             }
                         }
                         sheng_thermal_probe();

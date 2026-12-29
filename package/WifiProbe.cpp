@@ -21,7 +21,6 @@
 #include "QcomRpmh.h"
 #include "AppsSmmuLock.h"
 #include "BootResetCore.h"
-#include "MhiBoot.h"
 #include "nw_abi.h"
 #include "WifiFirmware.h"
 #include "WcnPower.h"
@@ -68,18 +67,10 @@ volatile uint32_t native_wifi_pmic[24 + 2 * 2 * 112];
 // [14] BHI status, [15] BHI error code.
 volatile uint32_t native_wifi_ep[16];
 volatile uint32_t native_wifi_pon[12];
-volatile uint32_t native_wifi_cfg[32];
-volatile uint32_t native_wifi_chip[16];
-volatile uint32_t native_wifi_ev[48];
 volatile uint32_t native_wifi_ldo[24];
-// The firmware download (stage 5): [0] step (1 Data firmware found, 2 amss.bin read, 3 DMA buffers, 4 SMMU stream mapped, 5 MHI opened and SBL started,
-// 6 contexts programmed, 7 mission mode), negative: the step that failed; [1] SMMU slot | bank << 16 (or the planner's error index); [2] partition LUN | first block << 8;
-// [3] amss.bin size; [4] segments; [5] MhiBoot phase | error << 8 | failed phase << 16; [6] execution environment; [7] MHI state; [8] BHI status; [9] BHI error code;
-// [10..12] BHI debug words; [13] MHI status register; [14] ms spent; [15] BHIe status.
+// The firmware/stack status (stage 5): [0] step (20 start, 21 running, negative/0x8000xxxx error),
+// [1] stage | scans << 8 | bss_seen << 16.
 volatile uint32_t native_wifi_mhi[16];
-// Milliseconds since the download started when: [0] the buffers were ready, [1] Data firmware was found, [2] the image was read, [3] the SMMU stream was mapped,
-// [4] the boot loader was started, [5] the contexts were programmed, [6] the run ended.
-volatile uint32_t native_wifi_mhi_ms[8];
 // The WiFi module's messages: compact rings kept small for V57AP native __DATA budget (fuxi prints notes to serial).
 char native_wifi_text[16][112]; volatile uint32_t native_wifi_text_n;
 // The same messages of level 6 and below (notices, warnings, errors) in a ring of their own, which the driver's debug lines do not push out.
@@ -516,22 +507,6 @@ extern "C" void fuxi_wifi_sn7_sleep(int sleeping) {
 // The MEM window of pcie@1c00000: CPU and PCI addresses are the same, 0x60300000 for 0x3d00000 bytes (sm8550.dtsi ranges).
 constexpr uint64_t kMemBase = 0x60300000, kMemSize = 0x3d00000;
 
-// ---- stage 5: the firmware into the endpoint (SMMU stream, DMA buffers, BHI secondary boot loader, MHI contexts, BHIe full image) ----
-constexpr uint32_t kSegment = 128 * 1024, kSbl = 512 * 1024, kMaxSegments = 48;
-
-// DMA memory: carved in order out of the buffer the storage driver mapped for the endpoint's stream (see NativeUfs); pa is the address the endpoint uses.
-struct Dma {uint8_t *va; uint64_t pa; size_t bytes;};
-uint32_t gDmaUsed;
-bool dmaAlloc(Dma &b, size_t bytes) {
-    if (&native_ufs_extra_va == nullptr || !native_ufs_extra_va || gDmaUsed + bytes > native_ufs_extra_bytes) {native_wifi_mhi[11] = 1; return false;}
-    b.va = native_ufs_extra_va + gDmaUsed;
-    b.pa = (uint64_t)native_ufs_extra_iova + gDmaUsed;
-    b.bytes = bytes;
-    gDmaUsed += (uint32_t)((bytes + 4095) & ~4095ull);
-    bzero(b.va, bytes);
-    return true;
-}
-
 int pFwGet(const char *path, const uint8_t **data, size_t *size);
 struct Fw {const uint8_t *image; uint32_t amssSize;};
 bool findFirmware(Fw &f) {
@@ -545,167 +520,8 @@ bool findFirmware(Fw &f) {
     return false;
 }
 
-struct BarIo {volatile uint32_t *m;};
-uint32_t barRead(void *ctx, uint32_t reg) {return static_cast<BarIo *>(ctx)->m[reg / 4];}
-uint32_t gTraceWrites, gSkipReg;   // a register whose write is left out (the boot loader's doorbell)
-uint32_t gSkipped;
-   // while non-zero every register write is announced in the log and followed by a pause long enough for a log slot to be written
-void barWrite(void *ctx, uint32_t reg, uint32_t value) {
-    if (gTraceWrites) {
-        native_wifi_mhi[14] = (gTraceWrites << 16) | (reg & 0xffff); native_wifi_mhi[13] = value;
-        IOSleep(2500);
-        ++gTraceWrites;
-    }
-    if (gSkipReg && reg == gSkipReg) {gSkipped = value | 0x80000000u; return;}
-    static_cast<BarIo *>(ctx)->m[reg / 4] = value; __asm__ volatile("dsb sy" ::: "memory");
-}
-
-void put64(volatile uint32_t *regs, uint32_t lowOffset, uint64_t value) {regs[lowOffset / 4] = (uint32_t)value; regs[(lowOffset + 4) / 4] = (uint32_t)(value >> 32);}
-
-// The device context arrays and rings (mhi_init_dev_ctxt): 128 channel contexts left disabled, two event rings (control 32 elements, data 256) and the
-// primary command ring, in one buffer; then the registers that point the device at them (mhi_init_mmio).
-uint8_t *gEvVa[2]; uint8_t *gCtxVa; uint8_t *gSinkVa;
-void programContexts(volatile uint32_t *m, Dma &c, uint64_t mapped) {
-    constexpr uint32_t kCtx = 44, kChannels = 128, kEvents = 2, kCmdEl = 8, kEl = 16;
-    const uint32_t evLen[kEvents] = {32 * kEl, 256 * kEl};
-    uint8_t *va = c.va;
-    gCtxVa = va;
-    const uint64_t pa = c.pa;
-    const uint32_t chOff = 0, evOff = kChannels * kCtx, cmdOff = evOff + kEvents * kCtx;
-    uint32_t ringOff = (cmdOff + kCtx + 4095) & ~4095u;
-    uint32_t cur = ringOff;
-    auto w32 = [&](uint32_t at, uint32_t v) {memcpy(va + at, &v, 4);};
-    auto w64 = [&](uint32_t at, uint64_t v) {memcpy(va + at, &v, 8);};
-    uint64_t evBase[kEvents];
-    for (uint32_t i = 0; i < kEvents; ++i) {
-        evBase[i] = pa + cur;
-        gEvVa[i] = va + cur;
-        const uint32_t at = evOff + i * kCtx;
-        w32(at, i == 0 ? 0 : 1u << 16);          // interrupt moderation 0 / 1 ms
-        w32(at + 4, 1);                          // MHI_ER_TYPE_VALID
-        w32(at + 8, i + 1);                      // MSI vector
-        w64(at + 12, evBase[i]);
-        w64(at + 20, evLen[i]);
-        w64(at + 28, evBase[i]);                 // read pointer
-        w64(at + 36, evBase[i] + evLen[i] - kEl);   // write pointer: the whole ring is free for the device
-        cur += evLen[i];
-    }
-    const uint64_t cmdBase = pa + cur;
-    w64(cmdOff + 12, cmdBase);
-    w64(cmdOff + 20, kCmdEl * kEl);
-    w64(cmdOff + 28, cmdBase);
-    w64(cmdOff + 36, cmdBase);
-    __asm__ volatile("dsb sy" ::: "memory");
-    put64(m, 0x58, pa + chOff);                  // CCABAP
-    put64(m, 0x60, pa + evOff);                  // ECABAP
-    put64(m, 0x68, pa + cmdOff);                 // CRCBAP
-    put64(m, 0x80, 0); put64(m, 0x88, 0xffffffffull);   // control base and limit
-    put64(m, 0x98, 0); put64(m, 0xa0, 0xffffffffull);   // data base and limit
-    m[0x10 / 4] = (m[0x10 / 4] & ~0xff000000u & ~0x00ff0000u) | (kEvents << 16);   // MHICFG: NER = 2, NHWER = 0
-    // event ring doorbells (ERDBOFF + 8 * ring): the write pointers
-    const uint32_t erdb = m[0x20 / 4];
-    if (erdb + 8 * kEvents <= mapped) for (uint32_t i = 0; i < kEvents; ++i) put64(m, erdb + 8 * i, evBase[i] + evLen[i] - kEl);
-    __asm__ volatile("dsb sy" ::: "memory");
-}
-
-// The endpoint's and the root port's configuration view, kept for looking at the link while the boot loader runs. When the endpoint answers in
-// configuration space but its BAR0 or memory enable was cleared (its PCIe core restarting), they are written back.
+// The endpoint's and the root port's configuration view.
 volatile uint32_t *gCfg, *gDbi;
-uint32_t gBar0, gRestored;
-void linkSnapshot(volatile uint32_t *out) {
-    out[0] = gCfg[0]; out[1] = gCfg[1]; out[2] = gCfg[0x10 / 4]; out[3] = gCfg[0x14 / 4];
-    out[4] = gDbi[0x80 / 4]; out[5] = gDbi[kPortDebug0 / 4]; out[6] = gDbi[0x20 / 4]; out[7] = gDbi[1];
-}
-void linkRecover() {
-    if (gCfg[0] != 0x110717cb) return;
-    if ((gCfg[0x10 / 4] & ~0xfu) != (gBar0 & ~0xfu) || (gCfg[1] & 6u) != 6u) {
-        gCfg[0x10 / 4] = gBar0; gCfg[0x14 / 4] = 0;
-        gCfg[1] = (gCfg[1] & 0xffffu) | 0x6u;
-        __asm__ volatile("dsb sy" ::: "memory");
-        ++gRestored;
-    }
-}
-
-// The chip's own power-up recipe (ath12k_pci_power_up): the boot loader is only started on a chip whose power control, interrupts and warm-boot marker were
-// put in order first. Chip registers above 0x80000 are seen through a window: the window register at BAR + 0x310c takes 0x40000000 | (offset & GENMASK(24, 19)),
-// (the field value, offset bits 24 to 19 shifted down), the register is then at BAR + 0x80000 + (offset & 0x7ffff); the MHI block (0x1e0e100 and up) is at the start of the BAR.
-uint32_t gWindow = 0xffffffffu;
-uint32_t chipRead(volatile uint32_t *m, uint32_t off) {
-    if (off < 0x80000) return m[off / 4];
-    const uint32_t window = (off >> 19) & 0x3fu;
-    if (window != gWindow) {m[0x310c / 4] = 0x40000000u | window; (void)m[0x310c / 4]; gWindow = window;}
-    if (off >= 0x1e0e100u && off <= 0x1e0effcu) return m[((off - 0x1e0e100u) & 0x7ffffu) / 4];
-    return m[(0x80000u + (off & 0x7ffffu)) / 4];
-}
-void chipWrite(volatile uint32_t *m, uint32_t off, uint32_t value) {
-    if (off < 0x80000) {m[off / 4] = value; __asm__ volatile("dsb sy" ::: "memory"); return;}
-    const uint32_t window = (off >> 19) & 0x3fu;
-    if (window != gWindow) {m[0x310c / 4] = 0x40000000u | window; (void)m[0x310c / 4]; gWindow = window;}
-    if (off >= 0x1e0e100u && off <= 0x1e0effcu) m[((off - 0x1e0e100u) & 0x7ffffu) / 4] = value;
-    else m[(0x80000u + (off & 0x7ffffu)) / 4] = value;
-    __asm__ volatile("dsb sy" ::: "memory");
-}
-// ath12k_pci_sw_reset(power on). Values seen along the way go to native_wifi_chip: [0] LTSSM word, [1] hot reset word, [2] Q6 cookie, [3] warm entry,
-// [4] warm entry after clearing, [5] reset cause, [6] global reset word before, [7] after, [8] MHISTATUS before the MHI reset, [9] MHISTATUS after, [10] EE after.
-void chipPowerUp(volatile uint32_t *m) {
-    volatile uint32_t *c = native_wifi_chip;
-    gWindow = 0xffffffffu;
-    uint32_t v = chipRead(m, 0x1e081b0u);
-    for (unsigned i = 0; v != 0x111u && i < 5; ++i) {
-        if (v == 0xffffffffu) IOSleep(5);
-        chipWrite(m, 0x1e081b0u, 0x111u);
-        v = chipRead(m, 0x1e081b0u);
-    }
-    c[0] = v;
-    v = chipRead(m, 0x1e40304u); v |= 0x10u; chipWrite(m, 0x1e40304u, v); c[1] = chipRead(m, 0x1e40304u);
-    IOSleep(5);
-    chipWrite(m, 0x1e08228u, 0xffffffffu);   // interrupts left over from a hot reset
-    v = chipRead(m, 0x1f8031cu); v &= ~0x4u; chipWrite(m, 0x1f8031cu, v);
-    chipWrite(m, 0x360, 0); chipWrite(m, 0x368, 0); chipWrite(m, 0x394, 0); chipWrite(m, 0x39c, 0);   // BHIe vector doorbells and status
-    c[2] = chipRead(m, 0x1f80500u);
-    c[3] = chipRead(m, 0x1f80504u);
-    IOSleep(10);
-    chipWrite(m, 0x1f80504u, 0);             // keeps the Q6 off the warm boot path
-    IOSleep(10);
-    c[4] = chipRead(m, 0x1f80504u);
-    c[5] = chipRead(m, 0x1f8060cu);          // read-clear
-    v = chipRead(m, 0x3008u); c[6] = v;
-    chipWrite(m, 0x3008u, v | 1u); (void)chipRead(m, 0x3008u);
-    IOSleep(10);
-    chipWrite(m, 0x3008u, v & ~1u); (void)chipRead(m, 0x3008u);
-    IOSleep(10);
-    c[7] = chipRead(m, 0x3008u);
-    m[0x310c / 4] = 0x40000000u | (gWindow == 0xffffffffu ? 0u : gWindow);   // the window register is cleared by the reset; put the cached window back
-    (void)m[0x310c / 4];
-    c[8] = m[0x48 / 4];
-    m[0x38 / 4] = 2;                         // MHICTRL reset: clears a SYSERR left by the global reset
-    __asm__ volatile("dsb sy" ::: "memory");
-    IOSleep(10);
-    c[9] = m[0x48 / 4];
-    c[10] = m[(m[0x28 / 4] + 0x28) / 4];
-}
-// Without ASPM during the load, and MSI enabled (the endpoint raises its completions as MSI writes; they land in a sink in the DMA buffer, polled later).
-void endpointLinkSetup(uint64_t sinkAddress) {
-    uint8_t cap = (uint8_t)(gCfg[0x34 / 4] & 0xff);
-    for (unsigned guard = 0; cap >= 0x40 && guard < 48; ++guard) {
-        const uint32_t w = gCfg[cap / 4];
-        const uint8_t id = (uint8_t)w, next = (uint8_t)(w >> 8);
-        if (id == 0x10) {   // PCI Express: link control, ASPM bits
-            const uint32_t lc = gCfg[(cap + 0x10) / 4];
-            native_wifi_chip[11] = lc;
-            gCfg[(cap + 0x10) / 4] = lc & ~3u;
-        } else if (id == 0x05) {   // MSI: address, data, then 4 vectors and enable
-            const bool is64 = (w >> 16) & 0x80;
-            gCfg[(cap + 4) / 4] = (uint32_t)sinkAddress;
-            if (is64) {gCfg[(cap + 8) / 4] = (uint32_t)(sinkAddress >> 32); gCfg[(cap + 0xc) / 4] = 0;}
-            else gCfg[(cap + 8) / 4] = 0;
-            gCfg[cap / 4] = (w & 0xffffu) | (((w >> 16) & ~0x70u) | 0x20u | 1u) << 16;
-            native_wifi_chip[12] = gCfg[cap / 4];
-        }
-        cap = next;
-    }
-    __asm__ volatile("dsb sy" ::: "memory");
-}
 
 
 // ---- Stage 6: the WiFi module (Ath12kWifi) on this board. It does its own chip power-up, MHI boot, QRTR/QMI and driver start; the board provides
@@ -807,6 +623,7 @@ void pPoll() {
 // Each line carries the milliseconds since the first one; a line equal to one of the last sixteen is only counted, so that the messages the driver
 // repeats every round (the seven interrupt groups it polls each millisecond, a send that waits for credits) cannot push the history out of the ring.
 uint32_t gLogRepeats;
+IOSimpleLock *gLogLock;
 volatile uint32_t *gNwBar;   // the endpoint's registers, for the RAM dump reader
 void rddmScan();
 extern "C" int boot_log_export_put(uint32_t generation, uint32_t total, uint32_t offset, const void *data, uint32_t size) __attribute__((weak_import));
@@ -814,40 +631,62 @@ bool has(const char *s, const char *w) {for (; *s; ++s) {size_t k = 0; while (w[
 bool hasRddm(const char *s) {return has(s, "MHI_CB_EE_RDDM");}
 void pLog(int level, const char *line) {
     // one line per channel would push the start-up messages out of the ring
-    if (has(line, "chan scan list") || has(line, "mac channel [")) {++gLogRepeats; return;}
+    if (has(line, "chan scan list") || has(line, "mac channel [")) {__atomic_fetch_add(&gLogRepeats, 1u, __ATOMIC_RELAXED); return;}
     // nor may the lines of every received buffer and interrupt (the beacon count is in [wifi-nw])
     if (level >= 7 && (has(line, "htc rx completion") || has(line, "rx ce pipe") || has(line, "ext irq:") || has(line, "event mgmt rx") ||
-                       has(line, "mgmt rx event") || has(line, "chan info vdev_id") || has(line, "scan event foreign channel"))) {++gLogRepeats; return;}
+                       has(line, "mgmt rx event") || has(line, "chan info vdev_id") || has(line, "scan event foreign channel"))) {
+        __atomic_fetch_add(&gLogRepeats, 1u, __ATOMIC_RELAXED);
+        return;
+    }
     static uint64_t first;
     static uint32_t recent[16];
+    static uint32_t fuxiPrinted, fuxiRequests, fuxiScanRows;
+    static bool rootShown, faultShown;
     uint32_t h = 2166136261u;
     for (const char *c = line; *c; ++c) h = (h ^ static_cast<uint8_t>(*c)) * 16777619u;
     h ^= static_cast<uint32_t>(level);
-    for (uint32_t r : recent) if (r == h) {++gLogRepeats; return;}
-    memmove(&recent[1], &recent[0], sizeof recent - sizeof recent[0]);
-    recent[0] = h;
     const uint64_t now = pNow();
-    if (!first) first = now;
-    const uint32_t i = __atomic_fetch_add(const_cast<uint32_t *>(&native_wifi_text_n), 1u, __ATOMIC_RELAXED) % 16;
-    snprintf(native_wifi_text[i], sizeof native_wifi_text[i], "%u %d %.100s", static_cast<uint32_t>(now - first), level, line);
-    // fuxi probe: this board has no sheng log reader; the notes (level <= 6, first 400) also go to the serial console.
-    // Keep level <= 6 operational logs on serial without letting level 7 regd/beacon chatter exhaust the cap.
-    static uint32_t fuxiPrinted, fuxiRequests, fuxiScanRows;
     const bool request = has(line, "wifi-net: request");
     const bool scanRow = has(line, "wifi-net: scan result ");
     const bool reqErr = request && has(line, "-> 102");
+    const bool isStuck = gDbi && has(line, "stuck: wmi credits");
+    const bool isRddm = (&native_ufs_extra_fault != nullptr) && hasRddm(line);
+    char formatted[112];
+    bool shouldPrint = false, doRootDump = false, doFaultDump = false;
+
+    IOSimpleLock *lk = __atomic_load_n(&gLogLock, __ATOMIC_ACQUIRE);
+    if (lk) IOSimpleLockLock(lk);
+    for (uint32_t r : recent) {
+        if (r == h) {
+            __atomic_fetch_add(&gLogRepeats, 1u, __ATOMIC_RELAXED);
+            if (lk) IOSimpleLockUnlock(lk);
+            return;
+        }
+    }
+    memmove(&recent[1], &recent[0], sizeof recent - sizeof recent[0]);
+    recent[0] = h;
+    if (!first) first = now;
+    const uint32_t i = __atomic_fetch_add(const_cast<uint32_t *>(&native_wifi_text_n), 1u, __ATOMIC_RELAXED) % 16;
+    snprintf(formatted, sizeof formatted, "%u %d %.100s", static_cast<uint32_t>(now - first), level, line);
+    memcpy(native_wifi_text[i], formatted, sizeof native_wifi_text[i]);
+    // fuxi probe: this board has no sheng log reader; the notes (level <= 6, first 4000) also go to the serial console.
+    // Keep level <= 6 operational logs on serial without letting level 7 regd/beacon chatter exhaust the cap.
     if (request ? (level <= 6 && (fuxiRequests++ < 40 || (reqErr && fuxiPrinted++ < 4000)))
                 : scanRow ? (level <= 6 && fuxiScanRows++ < 40)
-                          : (level <= 6 && fuxiPrinted++ < 4000))
-        printf("[fuxi-wifi] %s\n", native_wifi_text[i]);
+                          : (level <= 6 && fuxiPrinted++ < 4000)) {
+        shouldPrint = true;
+    }
     if (level <= 6) {
         const uint32_t j = __atomic_fetch_add(const_cast<uint32_t *>(&native_wifi_note_n), 1u, __ATOMIC_RELAXED) % 16;
-        memcpy(native_wifi_note[j], native_wifi_text[i], sizeof native_wifi_note[j]);
+        memcpy(native_wifi_note[j], formatted, sizeof native_wifi_note[j]);
     }
+    if (isStuck && !rootShown) {rootShown = true; doRootDump = true;}
+    if (isRddm && !faultShown) {faultShown = true; doFaultDump = true;}
+    if (lk) IOSimpleLockUnlock(lk);
+
+    if (shouldPrint) printf("[fuxi-wifi] %s\n", formatted);
     // when the driver reports a command stuck: what the root port saw (device status, link, advanced error reporting)
-    static bool rootShown;
-    if (!rootShown && gDbi && has(line, "stuck: wmi credits")) {
-        rootShown = true;
+    if (doRootDump) {
         char text[112];
         snprintf(text, sizeof text, "root port: devctl/sta %08x link %08x ue %08x mask %08x ce %08x rootsta %08x src %08x",
                  gDbi[0x78 / 4], gDbi[0x80 / 4], gDbi[0x104 / 4], gDbi[0x108 / 4], gDbi[0x110 / 4], gDbi[0x130 / 4], gDbi[0x134 / 4]);
@@ -856,9 +695,7 @@ void pLog(int level, const char *line) {
         pLog(3, text);
     }
     // the first time the device reports its RAM dump state: did its DMA fault in the SMMU (global FSR, context FSR, FAR, FSYNR0)?
-    static bool faultShown;
-    if (!faultShown && &native_ufs_extra_fault && hasRddm(line)) {
-        faultShown = true;
+    if (doFaultDump) {
         uint32_t f[10] = {};
         native_ufs_extra_fault(f);
         char text[112];
@@ -1204,19 +1041,29 @@ void netStart() {
 // the WiFi thread, which otherwise sleeps: no polling while the link is quiet.
 constexpr uint32_t kMsiAddrLo = 0x820, kMsiAddrHi = 0x824, kMsiEnable0 = 0x828, kMsiMask0 = 0x82c, kMsiStatus0 = 0x830, kMsiSpi = 141;
 Window gMsiDbi;
-volatile uint32_t gMsiCount, gMsiBits, gMsiWake;
+volatile uint32_t gMsiCount, gMsiBits, gMsiWake, gMsiSleeping;
+inline void msiSignal() {
+    __atomic_store_n(&gMsiWake, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gMsiSleeping, __ATOMIC_SEQ_CST) &&
+        __atomic_exchange_n(&gMsiSleeping, 0u, __ATOMIC_ACQ_REL)) {
+        thread_wakeup(event_t(&gMsiWake));
+    }
+}
 void msiIrq(void *) {
     const uint32_t status = gMsiDbi.va[kMsiStatus0 / 4];
-    if (status) gMsiDbi.va[kMsiStatus0 / 4] = status;   // write-one-to-clear: the level line drops before the end of interrupt
+    if (status) {
+        gMsiDbi.va[kMsiStatus0 / 4] = status;   // write-one-to-clear: the level line drops before the end of interrupt
+        __asm__ volatile("dsb sy" ::: "memory");
+        (void)gMsiDbi.va[kMsiStatus0 / 4];      // readback flushes posted DBI write before GIC EOI
+    }
     gMsiCount = gMsiCount + 1;
     gMsiBits = gMsiBits | status;
     __atomic_fetch_or(&gMsiPending, status, __ATOMIC_RELEASE);
     // a line with nothing to clear would storm: turn the receiver off and let the loop poll again
     static uint32_t empty;
     empty = status ? 0 : empty + 1;
-    if (empty > 100000) {gMsiDbi.va[kMsiEnable0 / 4] = 0; gMsiAttached = false;}
-    __atomic_store_n(&gMsiWake, 1u, __ATOMIC_RELEASE);
-    thread_wakeup(event_t(&gMsiWake));
+    if (empty > 100000) {gMsiDbi.va[kMsiEnable0 / 4] = 0; __asm__ volatile("dsb sy" ::: "memory"); gMsiAttached = false;}
+    msiSignal();
 }
 int msiAttach() {
     if (!armcpu_spi_attach) return -78;
@@ -1225,6 +1072,7 @@ int msiAttach() {
     gMsiDbi.va[kMsiAddrHi / 4] = uint32_t(gArena.iova >> 32);
     gMsiDbi.va[kMsiMask0 / 4] = 0;
     gMsiDbi.va[kMsiEnable0 / 4] = 0xffffffffu;
+    __asm__ volatile("dsb sy" ::: "memory");
     const int rc = armcpu_spi_attach(32 + kMsiSpi, false, msiIrq, nullptr, nullptr, nullptr);
     gMsiAttached = rc == 0;
     return rc;
@@ -1233,13 +1081,19 @@ int msiAttach() {
 void msiWait(unsigned ms) {
     if (__atomic_exchange_n(&gMsiWake, 0u, __ATOMIC_ACQ_REL)) return;
     assert_wait_timeout(event_t(&gMsiWake), THREAD_UNINT, ms, NSEC_PER_MSEC);
-    if (__atomic_exchange_n(&gMsiWake, 0u, __ATOMIC_ACQ_REL)) {clear_wait(current_thread(), THREAD_AWAKENED); return;}
+    __atomic_store_n(&gMsiSleeping, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_exchange_n(&gMsiWake, 0u, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&gMsiSleeping, 0u, __ATOMIC_RELEASE);
+        clear_wait(current_thread(), THREAD_AWAKENED);
+        return;
+    }
     thread_block(THREAD_CONTINUE_NULL);
+    __atomic_store_n(&gMsiSleeping, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gMsiWake, 0u, __ATOMIC_RELEASE);
 }
 }  // namespace
 // The network side calls this after it queued a frame: the WiFi thread sends it now instead of at its next wake.
-extern "C" void sheng_wifi_wake(void) {__atomic_store_n(&gMsiWake, 1u, __ATOMIC_RELEASE); thread_wakeup(event_t(&gMsiWake));}
+extern "C" void sheng_wifi_wake(void) {msiSignal();}
 extern "C" int sheng_wifi_aspm_control(int set, int value) {
     if (__atomic_load_n(&gAspmReady, __ATOMIC_ACQUIRE) == 0u || !gAspmLock) return -1;
     if (!set) return (int)__atomic_load_n(&gAspmEnabled, __ATOMIC_ACQUIRE);
@@ -1337,6 +1191,13 @@ int controlStart() {
 }
 
 void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
+    if (!__atomic_load_n(&gLogLock, __ATOMIC_ACQUIRE)) {
+        IOSimpleLock *lk = IOSimpleLockAlloc();
+        IOSimpleLock *expected = nullptr;
+        if (lk && !__atomic_compare_exchange_n(&gLogLock, &expected, lk, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+            IOSimpleLockFree(lk);
+        }
+    }
     volatile uint32_t *st = native_wifi_mhi;
     if (!arenaInit()) {st[0] = (uint32_t)-11; return;}
     pLog(6, native_ufs_extra_uncached ? "wifi: DMA window mapped uncached" : "wifi: DMA window mapped cached (no second mapping)");
@@ -1422,177 +1283,31 @@ void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
             // This checks pending preemption without adding a fixed sleep.
             thread_yield_to_preemption(); yields++; sliceStarted = pNowNs();
         }
-        const uint64_t now = pNow();
-        if (now >= nextReport) {
-            nextReport = now + 30000;
-            native_wifi_logf(6, "wifi: %u MSIs so far, vectors seen %08x", gMsiCount, gMsiBits);
-            native_wifi_logf(6, "wifi: DMA used %zu peak %zu total %zu failures %u", gArena.used, gArena.peak, gArena.bytes, gArena.failures);
-            nw_control_stats cs{}; nw_wifi_control_stats_get(&cs);
-            native_wifi_logf(6, "wifi: control owner %llu opens %llu closes %llu last %u status %u", cs.active_session, cs.connections, cs.disconnections, cs.last_operation, cs.last_status);
-            char link[128]; nw_wifi_link_state(link, sizeof(link));
-            if (link[0]) native_wifi_logf(6, "wifi: link %s", link);
-            const uint64_t end = pNowNs(), elapsed = end - reportStarted;
-            native_wifi_logf(6, "wifi: worker rounds %llu active-permille %llu max-step-us %llu yields %llu",
-                            rounds, elapsed ? activeNs * 1000 / elapsed : 0, longestStep / 1000, yields);
-            // What this thread cost in that time and what it moved: its processor time (the steps' time above includes their
-            // waits), the frames handed to the network side and the interrupts that woke it.
-            const uint64_t cpu = thread_get_runtime_self(); uint64_t cpuNs = 0; absolutetime_to_nanoseconds(cpu - reportedCpu, &cpuNs);
-            const uint32_t frames = nw_wifi_stats.frames, msis = gMsiCount;
-            native_wifi_logf(6, "wifi: worker cpu-ms %llu step-ms %llu frames %u interrupts %u", cpuNs / 1000000, activeNs / 1000000,
-                            frames - reportedFrames, msis - reportedMsis);
-            reportedCpu = cpu; reportedFrames = frames; reportedMsis = msis;
-            activeNs = longestStep = rounds = yields = 0; reportStarted = end;
+        if (diagnostics) {
+            const uint64_t now = pNow();
+            if (now >= nextReport) {
+                nextReport = now + 30000;
+                native_wifi_logf(6, "wifi: %u MSIs so far, vectors seen %08x", gMsiCount, gMsiBits);
+                native_wifi_logf(6, "wifi: DMA used %zu peak %zu total %zu failures %u", gArena.used, gArena.peak, gArena.bytes, gArena.failures);
+                nw_control_stats cs{}; nw_wifi_control_stats_get(&cs);
+                native_wifi_logf(6, "wifi: control owner %llu opens %llu closes %llu last %u status %u", cs.active_session, cs.connections, cs.disconnections, cs.last_operation, cs.last_status);
+                char link[128]; nw_wifi_link_state(link, sizeof(link));
+                if (link[0]) native_wifi_logf(6, "wifi: link %s", link);
+                const uint64_t end = pNowNs(), elapsed = end - reportStarted;
+                native_wifi_logf(6, "wifi: worker rounds %llu active-permille %llu max-step-us %llu yields %llu",
+                                rounds, elapsed ? activeNs * 1000 / elapsed : 0, longestStep / 1000, yields);
+                // What this thread cost in that time and what it moved: its processor time (the steps' time above includes their
+                // waits), the frames handed to the network side and the interrupts that woke it.
+                const uint64_t cpu = thread_get_runtime_self(); uint64_t cpuNs = 0; absolutetime_to_nanoseconds(cpu - reportedCpu, &cpuNs);
+                const uint32_t frames = nw_wifi_stats.frames, msis = gMsiCount;
+                native_wifi_logf(6, "wifi: worker cpu-ms %llu step-ms %llu frames %u interrupts %u", cpuNs / 1000000, activeNs / 1000000,
+                                frames - reportedFrames, msis - reportedMsis);
+                reportedCpu = cpu; reportedFrames = frames; reportedMsis = msis;
+                activeNs = longestStep = rounds = yields = 0; reportStarted = end;
+            }
         }
         if ((n & 63) == 0) st[1] = nw_wifi_stats.stage | nw_wifi_stats.scans << 8 | nw_wifi_stats.bss_seen << 16;
     }
-}
-
-// The host's half of the event rings (mhi_process_ctrl_ev_ring): the device advances the ring context's read pointer past each event it posts; the host takes
-// them and tells the device the ring is free again by moving the write pointer to just behind that and ringing the ring's doorbell. Returns how many rings moved.
-unsigned eventAck(volatile uint32_t *m) {
-    constexpr uint32_t kCtx = 44, kChannels = 128;
-    unsigned moved = 0;
-    const uint32_t erdb = m[0x20 / 4];
-    static uint64_t acked[2];
-    for (unsigned r = 0; r < 2; ++r) {
-        uint8_t *ctx = gCtxVa + kChannels * kCtx + r * kCtx;
-        uint64_t base, len, rp;
-        memcpy(&base, ctx + 12, 8); memcpy(&len, ctx + 20, 8); memcpy(&rp, ctx + 28, 8);
-        if (rp == acked[r] || rp < base || rp >= base + len) continue;
-        acked[r] = rp;
-        const uint64_t wp = rp == base ? base + len - 16 : rp - 16;
-        memcpy(ctx + 36, &wp, 8);
-        __asm__ volatile("dc civac, %0\n dsb sy" :: "r"(ctx + 36) : "memory");
-        m[(erdb + 8 * r) / 4] = (uint32_t)wp; m[(erdb + 8 * r + 4) / 4] = (uint32_t)(wp >> 32);
-        ++moved;
-    }
-    return moved;
-}
-
-// What the device left for the host: the first events of both event rings, the event ring contexts' read and write pointers, the MSI sink and the BHIe block.
-void eventSnapshot(volatile uint32_t *m, uint32_t slot) {
-    volatile uint32_t *o = native_wifi_ev + slot * 24;
-    if (!gCtxVa || !gEvVa[0]) return;
-    for (unsigned i = 0; i < 8; ++i) {uint32_t w; memcpy(&w, gEvVa[0] + 4 * i, 4); o[i] = w;}      // ring 0: two entries
-    for (unsigned i = 0; i < 4; ++i) {uint32_t w; memcpy(&w, gEvVa[1] + 4 * i, 4); o[8 + i] = w;}   // ring 1: one entry
-    for (unsigned r = 0; r < 2; ++r) {
-        uint32_t rp, wp;
-        memcpy(&rp, gCtxVa + 128 * 44 + r * 44 + 28, 4); memcpy(&wp, gCtxVa + 128 * 44 + r * 44 + 36, 4);
-        o[12 + 2 * r] = rp; o[13 + 2 * r] = wp;
-    }
-    for (unsigned i = 0; i < 2; ++i) {uint32_t w; memcpy(&w, gSinkVa + 4 * i, 4); o[16 + i] = w;}
-    const uint32_t bhie = m[0x2c / 4];
-    for (unsigned i = 0; i < 6; ++i) o[18 + i] = m[(bhie + 0x2c + 4 * i + (i >= 4 ? 4 : 0)) / 4];   // ADDR_LOW, ADDR_HIGH, SIZE, (0x38), DB, STATUS
-}
-
-void mhiBring(volatile uint32_t *m, uint64_t barBytes) {
-    volatile uint32_t *st = native_wifi_mhi;
-    const uint64_t t0 = mach_absolute_time();
-    auto elapsed = [&]() {uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns); return (uint32_t)(ns / 1000000);};
-    static Dma seg[kMaxSegments], sbl, table, ctx;
-    // the endpoint's DMA is limited to 32 bits (the Linux driver sets that mask): see whether the allocator has any memory below 4 GiB at all
-    const bool low = &native_ufs_extra_va != nullptr && native_ufs_extra_va && native_ufs_extra_bytes >= 7u << 20;
-    native_wifi_mhi_ms[7] = low ? native_ufs_extra_iova : 0xdead0000u | st[11];
-    for (uint32_t i = 0; i < kMaxSegments; ++i)
-        if (!dmaAlloc(seg[i], kSegment)) {st[0] = (uint32_t)-3; st[10] = 100 + i; return;}
-    sbl = seg[0];   // the boot loader is the first 512 KiB of the image, consecutive segments
-    if (!dmaAlloc(table, 4096)) {st[0] = (uint32_t)-3; st[10] = 201; return;}
-    if (!dmaAlloc(ctx, 32 * 1024)) {st[0] = (uint32_t)-3; st[10] = 202; return;}
-    st[15] = (uint32_t)(seg[0].pa >> 12);   // where the buffers landed (page numbers), kept until the registers are read after the load
-    st[8] = (uint32_t)(sbl.pa >> 12); st[9] = (uint32_t)(table.pa >> 12); st[12] = (uint32_t)(ctx.pa >> 12);
-    st[0] = 1; native_wifi_mhi_ms[0] = elapsed();
-    Fw fw = {};
-    if (!findFirmware(fw)) {st[0] = (uint32_t)-1; return;}
-    native_wifi_mhi_ms[1] = elapsed();
-    st[3] = fw.amssSize;
-    const uint32_t segments = (fw.amssSize + kSegment - 1) / kSegment;
-    st[4] = segments;
-    if (segments > kMaxSegments) {st[0] = (uint32_t)-2; return;}
-    constexpr size_t kChunk = 128 * 1024;
-    uint8_t *bounce = static_cast<uint8_t *>(IOMallocData(kChunk));
-    if (!bounce) {st[0] = (uint32_t)-3; st[10] = 2; return;}
-    for (uint32_t done = 0; done < fw.amssSize; done += kChunk) {
-        const uint32_t left = fw.amssSize - done, bytes = left < kChunk ? left : kChunk;
-        memcpy(bounce, fw.image + done, bytes);
-        for (uint32_t off = 0; off < bytes; off += kSegment) memcpy(seg[(done + off) / kSegment].va, bounce + off, bytes - off < kSegment ? bytes - off : kSegment);
-    }
-    IOFreeData(bounce, kChunk);
-    st[0] = 2; native_wifi_mhi_ms[2] = elapsed();
-    uint64_t addresses[kMaxSegments];
-    for (uint32_t i = 0; i < segments; ++i) addresses[i] = seg[i].pa;
-    const uint32_t entries = mhi_bhie_table(reinterpret_cast<MhiBhieEntry *>(table.va), 4096 / sizeof(MhiBhieEntry), addresses, fw.amssSize, kSegment);
-    if (!entries) {st[0] = (uint32_t)-3; st[10] = 3; return;}
-    {
-        uint32_t sum = 0;
-        for (uint32_t off = 0; off < kSbl; off += 4) {uint32_t w; memcpy(&w, seg[0].va + off, 4); sum += w;}
-        uint32_t first; memcpy(&first, seg[0].va, 4);
-        native_wifi_cfg[28] = sum; native_wifi_cfg[29] = first; native_wifi_cfg[31] = fw.amssSize;
-    }
-    for (uint32_t off = 0; off < gDmaUsed; off += 64) __asm__ volatile("dc civac, %0" :: "r"(native_ufs_extra_va + off) : "memory");   // the endpoint reads DRAM
-    __asm__ volatile("dsb sy" ::: "memory");
-    st[0] = 3;
-    // the endpoint's pass-through stream 0x1401 was set up by the storage driver when it came up (it reads wifi): slot | bank << 16, bit 31 set
-    st[1] = native_ufs_extra_stream;
-    if (!(st[1] & 0x80000000u)) {st[0] = (uint32_t)-4; return;}
-    st[0] = 4; native_wifi_mhi_ms[3] = elapsed();
-    static Dma sink;
-    if (!dmaAlloc(sink, 4096)) {st[0] = (uint32_t)-3; st[10] = 203; return;}
-    gSinkVa = sink.va;
-    uint32_t level0 = 0;
-    PE_parse_boot_argn("wifi", &level0, sizeof level0);
-    if (level0 >= 4) {chipPowerUp(m); endpointLinkSetup(sink.pa);}
-    BarIo io = {m};
-    MhiBoot boot = {};
-    MhiIo mio = {barRead, barWrite, &io, (uint32_t)barBytes};
-    if (mhi_boot_open(&boot, &mio)) {st[0] = (uint32_t)-5; return;}
-    // the log writer needs a while to start; the next step is the one that can end the boot, so let it write a few slots first
-    st[0] = 4; st[13] = elapsed();
-    uint32_t level = 0;
-    if (!PE_parse_boot_argn("wifi", &level, sizeof level) || level < 3 || !low) return;   // the load itself starts with wifi=3
-    IOSleep(8000);
-    programContexts(m, ctx, barBytes);
-    for (uint32_t off = 0; off < gDmaUsed; off += 64) __asm__ volatile("dc civac, %0" :: "r"(native_ufs_extra_va + off) : "memory");
-    __asm__ volatile("dsb sy" ::: "memory");   // the driver for this chip sets the device's context arrays up before the boot loader is started
-    gTraceWrites = 1;
-    gSkipReg = level >= 4 ? 0 : m[0x28 / 4] + MHI_BHI_IMGTXDB;   // wifi=3 sets everything up but leaves the doorbell alone
-    st[14] = 1;   // about to write the boot loader's address and size into BHI
-    uint32_t phase = mhi_boot_begin(&boot, 0, sbl.pa, kSbl < fw.amssSize ? kSbl : fw.amssSize, table.pa, entries * (uint32_t)sizeof(MhiBhieEntry), 0x5eed);
-    gTraceWrites = 0;
-    // the doorbell is written: stay off the endpoint for a while, each marker telling the log how far the boot got without touching it
-    for (uint32_t quiet = 0; quiet < 3; ++quiet) {st[14] = 0x200 + quiet; IOSleep(2500);}
-    st[14] = 0x203;
-    st[14] = 2; st[0] = 5; native_wifi_mhi_ms[4] = elapsed();
-    // one step per millisecond; every phase gets two seconds
-    uint32_t last = phase, since = 0;
-    for (unsigned i = 0; i < 20000 && phase != MhiDone && phase != MhiFailed; ++i) {   // five milliseconds a step, twenty seconds a phase (the driver for this chip waits as long)
-        if (phase == MhiNeedContexts) {programContexts(m, ctx, barBytes); /* the boot loader resets the MHI registers when it starts: the contexts go in again once the device reports READY */ st[0] = 6; native_wifi_mhi_ms[5] = elapsed(); phase = mhi_boot_contexts_done(&boot);}
-        else {
-            if (i % 100 == 0 && (m[0x48 / 4] == 0xffffffffu)) {   // not answering: look at the link, put a cleared BAR back
-                if (!native_wifi_cfg[16]) {linkSnapshot(native_wifi_cfg); native_wifi_cfg[16] = i + 1;}
-                linkRecover();
-                native_wifi_cfg[17] = gRestored;
-            }
-            phase = mhi_boot_step(&boot);
-        }
-        st[5] = boot.phase | boot.error << 8 | boot.failed_phase << 16; st[6] = boot.ee; st[7] = boot.state; st[14] = 100 + i;   // live, for a log slot written just before a reset
-        if (phase != MhiNeedContexts && phase != MhiDone && phase != MhiFailed) native_wifi_chip[13] += eventAck(m);
-        if (phase == MhiImageLoading && since == 600) eventSnapshot(m, 0);
-        if (phase != last) {last = phase; since = 0;}
-        else if (++since > 4000) {phase = mhi_boot_timeout(&boot); last = phase; since = 0;}
-        IOSleep(5);
-    }
-    if (phase == MhiDone) st[0] = 7;
-    eventSnapshot(m, 1);
-    IOSleep(3000);
-    linkSnapshot(native_wifi_cfg + 8);
-    {uint32_t sum = 0; for (uint32_t off = 0; off < kSbl; off += 4) {uint32_t w; memcpy(&w, seg[0].va + off, 4); sum += w;} native_wifi_cfg[30] = sum;}
-    if (&native_ufs_extra_fault) native_ufs_extra_fault(const_cast<uint32_t *>(native_wifi_cfg) + 18);
-    st[5] = boot.phase | boot.error << 8 | boot.failed_phase << 16;
-    st[6] = mhi_boot_ee(&boot); st[7] = mhi_boot_state(&boot);
-    const uint32_t bhi = m[0x28 / 4], bhie = m[0x2c / 4];
-    st[8] = m[(bhi + 0x2c) / 4]; st[9] = m[(bhi + 0x30) / 4];
-    st[10] = m[(bhi + 0x34) / 4]; st[11] = m[(bhi + 0x38) / 4]; st[12] = m[(bhi + 0x3c) / 4];
-    st[13] = m[0x48 / 4]; st[14] = elapsed(); st[15] = m[(bhie + 0x44) / 4]; native_wifi_mhi_ms[6] = st[14];
 }
 
 // Stage 4: forward the window to bus 1 (the root port's memory base and limit, outbound iATU region 1), give the endpoint's BAR0 an address in it, turn
@@ -1630,7 +1345,6 @@ void endpointProbe(volatile uint32_t *a, volatile uint32_t *c, volatile uint32_t
     c[0x10 / 4] = address | (mask & 0xfu);
     if ((mask & 6u) == 4u) c[0x14 / 4] = 0;
     c[0x04 / 4] = (c[0x04 / 4] & 0xffffu) | 0x6u;
-    gBar0 = address | (mask & 0xfu);
     ep[2] = c[0x10 / 4];
     ep[3] = c[0x04 / 4];
     ep[0] = 2;
@@ -1652,7 +1366,6 @@ void endpointProbe(volatile uint32_t *a, volatile uint32_t *c, volatile uint32_t
         ep[14] = m[(bhi + 0x2c) / 4];
         ep[15] = m[(bhi + 0x30) / 4];
         ep[0] = 4;
-        mhiBring(m, size < 0x20000 ? size : 0x20000);
     }
     release(bar);
 }
@@ -1861,6 +1574,13 @@ extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *s
 extern "C" void sheng_wifi_probe(void) {
     unsigned stage = 0;
     if (!PE_parse_boot_argn("wifi", &stage, sizeof stage) || stage < 1 || native_wifi_stats[0]) return;
+    if (!__atomic_load_n(&gLogLock, __ATOMIC_ACQUIRE)) {
+        IOSimpleLock *lk = IOSimpleLockAlloc();
+        IOSimpleLock *expected = nullptr;
+        if (lk && !__atomic_compare_exchange_n(&gLogLock, &expected, lk, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+            IOSimpleLockFree(lk);
+        }
+    }
     thread_t thread = nullptr;
     if (kernel_thread_start(wifiThread, reinterpret_cast<void *>(uintptr_t(stage)), &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else native_wifi_stats[0] = -7;

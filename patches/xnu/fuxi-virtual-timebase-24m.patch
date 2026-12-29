@@ -15,7 +15,7 @@ inlining `ml_get_timebase`) while the booted `DEVELOPMENT_ARM64_BCM2837` kernel 
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -495,10 +495,94 @@
+@@ -495,10 +495,119 @@
   * USER_TIMEBASE_NOSPEC: EL0 has access to non speculative timebase reads (CNTVCTSS_EL0)
   *
   */
@@ -35,12 +35,14 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +ml_timebase_user_scaled(void)
 +{
 +	static int asked = -1;   /* -1 not read yet */
-+	if (asked < 0) {
++	int v = __atomic_load_n(&asked, __ATOMIC_RELAXED);
++	if (__improbable(v < 0)) {
 +		uint32_t value = 1;
 +		(void)PE_parse_boot_argn("timebase-user", &value, sizeof(value));
-+		asked = (value != 0) ? 1 : 0;
++		v = (value != 0) ? 1 : 0;
++		__atomic_store_n(&asked, v, __ATOMIC_RELAXED);
 +	}
-+	return asked > 0 && ml_timebase_scale_num == 5 && ml_timebase_scale_den == 4;
++	return v > 0 && ml_timebase_scale_num == 5 && ml_timebase_scale_den == 4;
 +}
 +
 +volatile uint32_t ml_timebase_user_fixups = 0;   /* routines changed since boot */
@@ -66,30 +68,53 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +	if (!ml_timebase_user_scaled()) {
 +		return 0;
 +	}
-+	for (unsigned int i = 0; i + 10 <= nwords; i++) {
-+		if (words[i] == abs_routine[0] && memcmp(&words[i], abs_routine, sizeof(abs_routine)) == 0) {
-+			words[i + 6] = 0x8b400800;      /* add x0, x0, x0, lsr #2 */
-+			words[i + 7] = 0x8b010000;      /* add x0, x0, x1 */
-+			words[i + 8] = 0xd65f03c0;      /* ret */
-+			changed++;
++	/*
++	 * Both patterns contain `isb` (0xd5033fdf): at word +0 of abs_routine and at word +18
++	 * (cont_tail[2]) of _mach_continuous_time. Scan the L1-hot page in a single 4x-unrolled
++	 * 64-bit SWAR pass for `isb` (512 iterations per 16 KiB page instead of 8,161 across two
++	 * loops); pages without `isb` (>99.9% of all code pages) take zero inner checks.
++	 */
++	const uint64_t *qwords = (const uint64_t *)page;
++	const unsigned int nqwords = nwords / 2;
++	const uint64_t isb_splat = 0xd5033fdfd5033fdfULL;
++	const uint64_t lo_ones = 0x0000000100000001ULL;
++	const uint64_t hi_bits = 0x8000000080000000ULL;
++	for (unsigned int q = 0; q + 4 <= nqwords; q += 4) {
++		uint64_t v0 = qwords[q + 0] ^ isb_splat;
++		uint64_t v1 = qwords[q + 1] ^ isb_splat;
++		uint64_t v2 = qwords[q + 2] ^ isb_splat;
++		uint64_t v3 = qwords[q + 3] ^ isb_splat;
++		uint64_t m = (((v0 - lo_ones) & ~v0) | ((v1 - lo_ones) & ~v1) |
++		    ((v2 - lo_ones) & ~v2) | ((v3 - lo_ones) & ~v3)) & hi_bits;
++		if (__probable(m == 0)) {
++			continue;
 +		}
-+	}
-+	for (unsigned int i = 0; i + 23 <= nwords; i++) {
-+		if (words[i] == 0x54000241 &&
-+		    words[i + 16] == cont_tail[0] &&
-+		    memcmp(&words[i + 16], cont_tail, sizeof(cont_tail)) == 0) {
-+			words[i]      = 0x54000201;     /* b.ne #64 -> words[i + 16] */
-+			words[i + 16] = 0xd5033fdf;     /* isb */
-+			words[i + 17] = 0xd53be049;     /* mrs x9, cntvct_el0 */
-+			words[i + 18] = 0x8b490929;     /* add x9, x9, x9, lsr #2 */
-+			words[i + 19] = 0xf9400d08;     /* ldr x8, [x8, #24] */
-+			words[i + 20] = 0x8b090100;     /* add x0, x8, x9 */
-+			words[i + 21] = 0xd65f03c0;     /* ret */
-+			changed++;
++		for (unsigned int k = q * 2; k < (q + 4) * 2; k++) {
++			if (words[k] != 0xd5033fdfu) {
++				continue;
++			}
++			if (k + 10 <= nwords && words[k + 2] == abs_routine[2] &&
++			    memcmp(&words[k], abs_routine, sizeof(abs_routine)) == 0) {
++				words[k + 6] = 0x8b400800;      /* add x0, x0, x0, lsr #2 */
++				words[k + 7] = 0x8b010000;      /* add x0, x0, x1 */
++				words[k + 8] = 0xd65f03c0;      /* ret */
++				changed++;
++			} else if (k >= 18 && k + 5 <= nwords && words[k + 1] == cont_tail[3] &&
++			    words[k - 18] == 0x54000241u &&
++			    memcmp(&words[k - 2], cont_tail, sizeof(cont_tail)) == 0) {
++				words[k - 18] = 0x54000201;     /* b.ne #64 -> words[k - 2] */
++				words[k - 2]  = 0xd5033fdf;     /* isb */
++				words[k - 1]  = 0xd53be049;     /* mrs x9, cntvct_el0 */
++				words[k + 0]  = 0x8b490929;     /* add x9, x9, x9, lsr #2 */
++				words[k + 1]  = 0xf9400d08;     /* ldr x8, [x8, #24] */
++				words[k + 2]  = 0x8b090100;     /* add x0, x8, x9 */
++				words[k + 3]  = 0xd65f03c0;     /* ret */
++				changed++;
++			}
 +		}
 +	}
 +	if (changed) {
-+		ml_timebase_user_fixups = ml_timebase_user_fixups + changed;
++		__atomic_fetch_add(&ml_timebase_user_fixups, changed, __ATOMIC_RELAXED);
 +	}
 +	return changed;
 +}
@@ -110,7 +135,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  #if HAS_ACNTVCT
  	return USER_TIMEBASE_NOSPEC_APPLE;
  #elif HAS_APPLE_GENERIC_TIMER
-@@ -2466,20 +2550,94 @@
+@@ -2466,20 +2575,97 @@
  #endif
  
  /*
@@ -139,11 +164,14 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +timebase_from_counter(uint64_t counter)
 +{
 +	const uint64_t num = ml_timebase_scale_num, den = ml_timebase_scale_den;
-+	const uint32_t shift = ml_timebase_scale_den_shift;
 +
++	if (__probable(num == 5 && den == 4)) {
++		return counter + (counter >> 2);
++	}
 +	if (__probable(num == den)) {
 +		return counter;
 +	}
++	const uint32_t shift = ml_timebase_scale_den_shift;
 +	if (__probable(shift != TIMEBASE_SCALE_NO_SHIFT)) {
 +		/* den is 1 << shift: the quotient is a shift and the remainder a mask. */
 +		return (counter >> shift) * num + (((counter & (den - 1)) * num) >> shift);
@@ -205,7 +233,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +#endif
  }
  
-@@ -2490,7 +2648,11 @@
+@@ -2490,7 +2676,11 @@
  static inline uint64_t
  speculative_timebase(void)
  {
@@ -217,7 +245,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  }
  
  /**
-@@ -2502,7 +2664,11 @@
+@@ -2502,7 +2692,11 @@
  nonspeculative_timebase(void)
  {
  #if   __ARM_ARCH_8_6__
@@ -229,7 +257,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  #else
  	// ISB required by ARMV7C.b section B8.1.2 & ARMv8 section D6.1.2
  	// "Reads of CNT[PV]CT[_EL0] can occur speculatively and out of order relative
-@@ -2619,6 +2785,13 @@
+@@ -2619,6 +2813,13 @@
  		assert(wide_val == (uint64_t)dec);
  	}
  
@@ -243,7 +271,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	return dec;
  }
  
-@@ -2685,7 +2858,12 @@
+@@ -2685,7 +2886,12 @@
  	 * If the SOC supports it (and it isn't broken), enable
  	 * EL0 access to the timebase registers.
  	 */

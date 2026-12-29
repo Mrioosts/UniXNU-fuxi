@@ -1,3 +1,53 @@
+diff --git a/include/QcomDpu9CmdVblank.h b/include/QcomDpu9CmdVblank.h
+index 09cae45..e4d5e4e 100644
+--- a/include/QcomDpu9CmdVblank.h
++++ b/include/QcomDpu9CmdVblank.h
+@@ -105,6 +105,8 @@ typedef struct {
+ } qcom_dpu9_vblank_io_t;
+ 
+ typedef void (*qcom_dpu9_vblank_cb_t)(void *ctx);
++typedef uint64_t (*qcom_dpu9_irq_lock_fn_t)(void *cookie);
++typedef void (*qcom_dpu9_irq_unlock_fn_t)(void *cookie, uint64_t irq_state);
+ 
+ typedef struct {
+     qcom_dpu9_vblank_io_t io;
+@@ -120,6 +122,9 @@ typedef struct {
+     volatile uint64_t max_age_abs;
+     qcom_dpu9_vblank_cb_t cb;
+     void *cb_ctx;
++    void *irq_lock_cookie;
++    qcom_dpu9_irq_lock_fn_t irq_lock;
++    qcom_dpu9_irq_unlock_fn_t irq_unlock;
+ } qcom_dpu9_cmd_vblank_t;
+ 
+ /* Compute SM8550 DPU 9.0 INTF_1 CMD-mode TE registers locked strictly to 120 Hz. */
+@@ -138,6 +143,11 @@ bool qcom_dpu9_cmd_te_program_120hz(
+     uint32_t te_pin_select);
+ 
+ void qcom_dpu9_cmd_vblank_init(qcom_dpu9_cmd_vblank_t *vb, const qcom_dpu9_vblank_io_t *io);
++void qcom_dpu9_cmd_vblank_set_irq_lock(
++    qcom_dpu9_cmd_vblank_t *vb,
++    qcom_dpu9_irq_lock_fn_t lock_fn,
++    qcom_dpu9_irq_unlock_fn_t unlock_fn,
++    void *cookie);
+ int qcom_dpu9_cmd_vblank_register(qcom_dpu9_cmd_vblank_t *vb, qcom_dpu9_vblank_cb_t cb, void *ctx);
+ void qcom_dpu9_cmd_vblank_arm(qcom_dpu9_cmd_vblank_t *vb, bool enable);
+ void qcom_dpu9_cmd_vblank_suspend(qcom_dpu9_cmd_vblank_t *vb);
+diff --git a/include/QcomDpu9FuxiScanout.h b/include/QcomDpu9FuxiScanout.h
+index 0ceadb2..20f4190 100644
+--- a/include/QcomDpu9FuxiScanout.h
++++ b/include/QcomDpu9FuxiScanout.h
+@@ -300,6 +300,10 @@ void native_adreno_clear_ubwc_by_anchor(uint64_t anchor_pa);
+ bool native_dpu_query_ubwc_surface(uint64_t anchor_pa, uint32_t *out_total_bytes,
+                                    uint32_t *out_pixel_offset, uint32_t *out_pixel_pitch,
+                                    uint32_t *out_flag_pitch);
++uint32_t native_dpu_ubwc_generation(void);
++bool native_dpu_query_ubwc_surface_ex(uint64_t anchor_pa, uint32_t *out_total_bytes,
++                                      uint32_t *out_pixel_offset, uint32_t *out_pixel_pitch,
++                                      uint32_t *out_flag_pitch, bool *out_has_companion);
+ 
+ #ifdef QCOM_DPU9_FUXI_HOST_TEST
+ typedef struct {
 diff --git a/include/QcomDsiBacklight.h b/include/QcomDsiBacklight.h
 index b499456..e0fac82 100644
 --- a/include/QcomDsiBacklight.h
@@ -22,11 +72,209 @@ index b499456..e0fac82 100644
  void qcom_dsi_backlight_probe(void);
  int32_t qcom_dsi_backlight_set_level(int32_t level_q16);
  int32_t qcom_dsi_backlight_set_nits(int32_t nits_q16);
+diff --git a/include/QcomDsiCmdDma.h b/include/QcomDsiCmdDma.h
+index 344850b..4ed29bb 100644
+--- a/include/QcomDsiCmdDma.h
++++ b/include/QcomDsiCmdDma.h
+@@ -121,12 +121,14 @@ extern "C" {
+ #define QCOM_DSI_DEFAULT_TIMEOUT_US     50000u
+ /* Wait up to 20 ms (> 2x 120 Hz frames and > 1x 60 Hz frame) for CMD-mode MDP_BUSY == 0.
+  * Under continuous 120 Hz INTF_1_TEAR_AUTOREFRESH, STATUS0.MDP_BUSY == 0 is an unlatched
+- * ~300-1000 us inter-frame idle valley: fine-poll (10 us for 200 us, then 25 us through
+- * 9500 us > 1 full 120 Hz period) so IOSleep(1) never aliases across the idle valley,
+- * then drop to 1 ms sleep steps beyond 9500 us for 60 Hz frames or stuck-MDP teardown. */
++ * ~300-1000 us inter-frame idle valley: briefly check under lock (< 50 us), then drop the
++ * shared DPU9/DSI0 lock and sleep in TE-aligned / 80 us sleepable steps through 9500 us
++ * (> 1 full 120 Hz period) so we catch the idle valley without CPU busy-spinning or blocking
++ * DPU9 CTL_0 kickoffs, then drop to 1 ms sleep steps beyond 9500 us. */
+ #define QCOM_DSI_MDP_QUIESCE_US         20000u
+ #define QCOM_DSI_MDP_FINE_POLL_US       9500u
+-#define QCOM_DSI_MDP_FINE_STEP_US       25u
++#define QCOM_DSI_MDP_FINE_STEP_US       80u
++#define QCOM_DSI_MDP_SPIN_US            50u
+ #define QCOM_DSI_KICKOFF_QUIESCE_US     17000u
+ #define QCOM_DSI_SPIN_BUDGET_US         200u
+ 
+@@ -166,6 +168,8 @@ typedef struct {
+ } qcom_dsi_io_ops_t;
+ 
+ typedef bool (*qcom_dsi_busy_fn_t)(void *cookie);
++typedef void (*qcom_dsi_lock_fn_t)(void *cookie);
++typedef uint32_t (*qcom_dsi_te_sleep_hint_fn_t)(void *cookie);
+ 
+ typedef struct {
+     uint64_t tx_ok;
+@@ -192,6 +196,11 @@ typedef struct {
+     uint32_t saved_dma;
+     uint32_t saved_sched;
+     uint32_t saved_len;
++    qcom_dsi_lock_fn_t tx_lock;
++    qcom_dsi_lock_fn_t tx_unlock;
++    void *tx_lock_cookie;
++    qcom_dsi_te_sleep_hint_fn_t te_sleep_hint_us;
++    void *te_hint_cookie;
+ } qcom_dsi_cmd_dma_t;
+ 
+ /* Page-safe MMIO range alignment helper (supports both 4 KiB and 16 KiB CPU pages). */
+@@ -232,6 +241,21 @@ void qcom_dsi_cmd_dma_set_busy_hook(
+     qcom_dsi_busy_fn_t is_kickoff_pending,
+     void *cookie);
+ 
++/* Register an optional outer DSI-vs-DSI serialization lock so multi-command batches and
++ * sleepable waits serialize DSI callers without holding the shared DPU9/DSI0 MMIO lock. */
++void qcom_dsi_cmd_dma_set_tx_lock(
++    qcom_dsi_cmd_dma_t *dma,
++    qcom_dsi_lock_fn_t lock_fn,
++    qcom_dsi_lock_fn_t unlock_fn,
++    void *cookie);
++
++/* Register an optional TE-phase sleep hint returning a suggested microsecond sleep toward
++ * the next inter-frame idle valley (0 = use default QCOM_DSI_MDP_FINE_STEP_US). */
++void qcom_dsi_cmd_dma_set_te_hint(
++    qcom_dsi_cmd_dma_t *dma,
++    qcom_dsi_te_sleep_hint_fn_t hint_fn,
++    void *cookie);
++
+ /* Pack a 4-byte MIPI DSI short write (DT 0x05 or 0x15) into MSM DMA wire format. */
+ int qcom_dsi_pack_short(
+     uint8_t vc,
 diff --git a/src/QcomDpu9CmdVblank.c b/src/QcomDpu9CmdVblank.c
-index 29f401b..6930c7d 100644
+index 29f401b..9c6c949 100644
 --- a/src/QcomDpu9CmdVblank.c
 +++ b/src/QcomDpu9CmdVblank.c
-@@ -187,6 +187,8 @@ void qcom_dpu9_cmd_vblank_resume(qcom_dpu9_cmd_vblank_t *vb)
+@@ -8,6 +8,7 @@
+ #if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+ #include <IOKit/IODeviceMemory.h>
+ #include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
+ #include <kern/clock.h>
+ #include <mach/mach_time.h>
+ #include <mach/vm_param.h>
+@@ -105,22 +106,43 @@ bool qcom_dpu9_cmd_te_program_120hz(
+     return true;
+ }
+ 
+-static void vblank_apply_hw(qcom_dpu9_cmd_vblank_t *vb, bool enable)
++static inline uint64_t vb_lock(qcom_dpu9_cmd_vblank_t *vb)
++{
++    return (vb && vb->irq_lock) ? vb->irq_lock(vb->irq_lock_cookie) : 0ull;
++}
++
++static inline void vb_unlock(qcom_dpu9_cmd_vblank_t *vb, uint64_t state)
++{
++    if (vb && vb->irq_unlock) {
++        vb->irq_unlock(vb->irq_lock_cookie, state);
++    }
++}
++
++static void vblank_disable_and_clear_hw_locked(qcom_dpu9_cmd_vblank_t *vb)
+ {
+     if (!vb || !vb->enabled || !vb->io.rd_mdp || !vb->io.wr_mdp) {
+         return;
+     }
++    const uint32_t cur = vb_rd_mdp(vb, QCOM_DPU9_INTF1_TEAR_INTR_EN);
++    vb_wr_mdp(vb, QCOM_DPU9_INTF1_TEAR_INTR_EN, cur & ~QCOM_DPU9_TEAR_IRQ_RD_PTR);
++    vb_wr_mdp(vb, QCOM_DPU9_INTF1_TEAR_INTR_CLR, QCOM_DPU9_TEAR_IRQ_RD_PTR);
++}
++
++static void vblank_apply_hw_locked(qcom_dpu9_cmd_vblank_t *vb, bool enable)
++{
++    if (!vb || !vb->enabled || !vb->io.rd_mdp || !vb->io.wr_mdp) {
++        return;
++    }
++    if (!enable) {
++        vblank_disable_and_clear_hw_locked(vb);
++        return;
++    }
+     if (__atomic_load_n(&vb->faulted, __ATOMIC_ACQUIRE) != 0u) {
+         return;
+     }
+     const uint32_t cur = vb_rd_mdp(vb, QCOM_DPU9_INTF1_TEAR_INTR_EN);
+-    if (enable) {
+-        vb_wr_mdp(vb, QCOM_DPU9_INTF1_TEAR_INTR_CLR, QCOM_DPU9_TEAR_IRQ_RD_PTR);
+-        vb_wr_mdp(vb, QCOM_DPU9_INTF1_TEAR_INTR_EN, cur | QCOM_DPU9_TEAR_IRQ_RD_PTR);
+-    } else {
+-        vb_wr_mdp(vb, QCOM_DPU9_INTF1_TEAR_INTR_EN, cur & ~QCOM_DPU9_TEAR_IRQ_RD_PTR);
+-        vb_wr_mdp(vb, QCOM_DPU9_INTF1_TEAR_INTR_CLR, QCOM_DPU9_TEAR_IRQ_RD_PTR);
+-    }
++    vb_wr_mdp(vb, QCOM_DPU9_INTF1_TEAR_INTR_CLR, QCOM_DPU9_TEAR_IRQ_RD_PTR);
++    vb_wr_mdp(vb, QCOM_DPU9_INTF1_TEAR_INTR_EN, cur | QCOM_DPU9_TEAR_IRQ_RD_PTR);
+ }
+ 
+ void qcom_dpu9_cmd_vblank_init(qcom_dpu9_cmd_vblank_t *vb, const qcom_dpu9_vblank_io_t *io)
+@@ -135,13 +157,29 @@ void qcom_dpu9_cmd_vblank_init(qcom_dpu9_cmd_vblank_t *vb, const qcom_dpu9_vblan
+     vb->enabled = (io && io->rd_mdss && io->rd_mdp && io->wr_mdp);
+ }
+ 
++void qcom_dpu9_cmd_vblank_set_irq_lock(
++    qcom_dpu9_cmd_vblank_t *vb,
++    qcom_dpu9_irq_lock_fn_t lock_fn,
++    qcom_dpu9_irq_unlock_fn_t unlock_fn,
++    void *cookie)
++{
++    if (!vb) {
++        return;
++    }
++    vb->irq_lock = lock_fn;
++    vb->irq_unlock = unlock_fn;
++    vb->irq_lock_cookie = cookie;
++}
++
+ int qcom_dpu9_cmd_vblank_register(qcom_dpu9_cmd_vblank_t *vb, qcom_dpu9_vblank_cb_t cb, void *ctx)
+ {
+     if (!vb || !vb->enabled) {
+         return -1;
+     }
++    const uint64_t irq_st = vb_lock(vb);
+     __atomic_store_n(&vb->cb_ctx, ctx, __ATOMIC_RELEASE);
+     __atomic_store_n(&vb->cb, cb, __ATOMIC_RELEASE);
++    vb_unlock(vb, irq_st);
+     return 0;
+ }
+ 
+@@ -151,13 +189,12 @@ void qcom_dpu9_cmd_vblank_arm(qcom_dpu9_cmd_vblank_t *vb, bool enable)
+         return;
+     }
+     const uint32_t want = enable ? 1u : 0u;
++    const uint64_t irq_st = vb_lock(vb);
+     const uint32_t prev = __atomic_exchange_n(&vb->armed, want, __ATOMIC_ACQ_REL);
+-    if (prev == want) {
+-        return;
+-    }
+-    if (__atomic_load_n(&vb->suspended, __ATOMIC_ACQUIRE) == 0u) {
+-        vblank_apply_hw(vb, enable);
++    if (prev != want && __atomic_load_n(&vb->suspended, __ATOMIC_ACQUIRE) == 0u) {
++        vblank_apply_hw_locked(vb, enable);
+     }
++    vb_unlock(vb, irq_st);
+ }
+ 
+ void qcom_dpu9_cmd_vblank_suspend_te(qcom_dpu9_cmd_vblank_t *vb, bool reset_te)
+@@ -165,11 +202,16 @@ void qcom_dpu9_cmd_vblank_suspend_te(qcom_dpu9_cmd_vblank_t *vb, bool reset_te)
+     if (!vb || !vb->enabled) {
+         return;
+     }
++    const uint64_t irq_st = vb_lock(vb);
+     if (reset_te) {
+         __atomic_store_n(&vb->te_reset_pending, 1u, __ATOMIC_RELEASE);
+     }
++    /* Level-triggered GIC SPI 83 safety: disable & clear HW interrupt BEFORE setting suspended=1
++     * under the same interrupt-safe lock held by the ISR, so the ISR can never return leaving
++     * the level line asserted. */
++    vblank_disable_and_clear_hw_locked(vb);
+     __atomic_store_n(&vb->suspended, 1u, __ATOMIC_RELEASE);
+-    vblank_apply_hw(vb, false);
++    vb_unlock(vb, irq_st);
+ }
+ 
+ void qcom_dpu9_cmd_vblank_suspend(qcom_dpu9_cmd_vblank_t *vb)
+@@ -182,15 +224,19 @@ void qcom_dpu9_cmd_vblank_resume(qcom_dpu9_cmd_vblank_t *vb)
+     if (!vb || !vb->enabled) {
+         return;
+     }
++    const uint64_t irq_st = vb_lock(vb);
+     /* After panel Sleep In, INTF_1 TE state is lost; reprogram locked 120 Hz TE before unmasking IRQ. */
+     if (__atomic_exchange_n(&vb->te_reset_pending, 0u, __ATOMIC_ACQ_REL) != 0u) {
          (void)qcom_dpu9_cmd_te_program_120hz(vb, QCOM_E6_PANEL_HEIGHT, QCOM_E6_VTOTAL,
                                               QCOM_E6_TE_PIN_SELECT);
      }
@@ -34,8 +282,47 @@ index 29f401b..6930c7d 100644
 +    __atomic_store_n(&vb->faulted, 0u, __ATOMIC_RELEASE);
      __atomic_store_n(&vb->suspended, 0u, __ATOMIC_RELEASE);
      if (__atomic_load_n(&vb->armed, __ATOMIC_ACQUIRE) != 0u) {
-         vblank_apply_hw(vb, true);
-@@ -254,6 +256,7 @@ void qcom_dpu9_cmd_vblank_isr(void *ctx)
+-        vblank_apply_hw(vb, true);
++        vblank_apply_hw_locked(vb, true);
+     }
++    vb_unlock(vb, irq_st);
+ }
+ 
+ uint64_t qcom_dpu9_cmd_vblank_last_abs(const qcom_dpu9_cmd_vblank_t *vb)
+@@ -235,9 +281,19 @@ uint64_t qcom_dpu9_cmd_vblank_irq_count(const qcom_dpu9_cmd_vblank_t *vb)
+ void qcom_dpu9_cmd_vblank_isr(void *ctx)
+ {
+     qcom_dpu9_cmd_vblank_t *vb = (qcom_dpu9_cmd_vblank_t *)ctx;
+-    if (!vb || !vb->enabled ||
+-        __atomic_load_n(&vb->faulted, __ATOMIC_ACQUIRE) != 0u ||
++    if (!vb || !vb->enabled) {
++        return;
++    }
++    const uint64_t irq_st = vb_lock(vb);
++    if (__atomic_load_n(&vb->faulted, __ATOMIC_ACQUIRE) != 0u ||
+         __atomic_load_n(&vb->suspended, __ATOMIC_ACQUIRE) != 0u) {
++        /* Defensive level-IRQ quiesce: never return with INTF_1 RD_PTR still enabled or pending. */
++        const uint32_t en = vb_rd_mdp(vb, QCOM_DPU9_INTF1_TEAR_INTR_EN);
++        const uint32_t st = vb_rd_mdp(vb, QCOM_DPU9_INTF1_TEAR_INTR_STAT);
++        if (((en | st) & QCOM_DPU9_TEAR_IRQ_RD_PTR) != 0u) {
++            vblank_disable_and_clear_hw_locked(vb);
++        }
++        vb_unlock(vb, irq_st);
+         return;
+     }
+ 
+@@ -245,20 +301,22 @@ void qcom_dpu9_cmd_vblank_isr(void *ctx)
+     if ((mdss_st & QCOM_DPU9_MDSS_INTR_MDP) == 0u) {
+         if (__atomic_fetch_add(&vb->spurious, 1u, __ATOMIC_RELAXED) > QCOM_DPU9_VBLANK_MAX_SPURIOUS) {
+             __atomic_store_n(&vb->faulted, 1u, __ATOMIC_RELEASE);
+-            const uint32_t en = vb_rd_mdp(vb, QCOM_DPU9_INTF1_TEAR_INTR_EN);
+-            vb_wr_mdp(vb, QCOM_DPU9_INTF1_TEAR_INTR_EN, en & ~QCOM_DPU9_TEAR_IRQ_RD_PTR);
++            vblank_disable_and_clear_hw_locked(vb);
+         }
++        vb_unlock(vb, irq_st);
+         return;
+     }
+ 
      const uint32_t tear_st = vb_rd_mdp(vb, QCOM_DPU9_INTF1_TEAR_INTR_STAT);
      if ((tear_st & QCOM_DPU9_TEAR_IRQ_RD_PTR) != 0u) {
          vb_wr_mdp(vb, QCOM_DPU9_INTF1_TEAR_INTR_CLR, QCOM_DPU9_TEAR_IRQ_RD_PTR);
@@ -43,8 +330,233 @@ index 29f401b..6930c7d 100644
          const uint64_t now = vb->io.now_abs ? vb->io.now_abs(vb->io.cookie) : 0ull;
          __atomic_store_n(&vb->last_vblank_abs, now, __ATOMIC_RELEASE);
          __atomic_fetch_add(&vb->irq_count, 1ull, __ATOMIC_RELEASE);
+         qcom_dpu9_vblank_cb_t cb = __atomic_load_n(&vb->cb, __ATOMIC_ACQUIRE);
+         void *cb_ctx = __atomic_load_n(&vb->cb_ctx, __ATOMIC_ACQUIRE);
++        vb_unlock(vb, irq_st);
+         if (cb) {
+             cb(cb_ctx);
+         }
+@@ -267,9 +325,9 @@ void qcom_dpu9_cmd_vblank_isr(void *ctx)
+ 
+     if (__atomic_fetch_add(&vb->spurious, 1u, __ATOMIC_RELAXED) > QCOM_DPU9_VBLANK_MAX_SPURIOUS) {
+         __atomic_store_n(&vb->faulted, 1u, __ATOMIC_RELEASE);
+-        const uint32_t en = vb_rd_mdp(vb, QCOM_DPU9_INTF1_TEAR_INTR_EN);
+-        vb_wr_mdp(vb, QCOM_DPU9_INTF1_TEAR_INTR_EN, en & ~QCOM_DPU9_TEAR_IRQ_RD_PTR);
++        vblank_disable_and_clear_hw_locked(vb);
+     }
++    vb_unlock(vb, irq_st);
+ }
+ 
+ #if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+@@ -278,12 +336,27 @@ typedef struct {
+     volatile uint8_t *mdss_va;
+     IOMemoryMap *mdp_map;
+     volatile uint8_t *mdp_va;
++    IOSimpleLock *irq_lock;
+     bool te_programmed;
+     qcom_dpu9_cmd_vblank_t vb;
+ } qcom_dpu9_kernel_vblank_t;
+ 
+ static qcom_dpu9_kernel_vblank_t *volatile g_kernel_vb;
+ 
++static uint64_t k_vb_irq_lock(void *cookie)
++{
++    qcom_dpu9_kernel_vblank_t *k = (qcom_dpu9_kernel_vblank_t *)cookie;
++    return k && k->irq_lock ? (uint64_t)IOSimpleLockLockDisableInterrupt(k->irq_lock) : 0ull;
++}
++
++static void k_vb_irq_unlock(void *cookie, uint64_t state)
++{
++    qcom_dpu9_kernel_vblank_t *k = (qcom_dpu9_kernel_vblank_t *)cookie;
++    if (k && k->irq_lock) {
++        IOSimpleLockUnlockEnableInterrupt(k->irq_lock, (IOInterruptState)state);
++    }
++}
++
+ static uint32_t k_vb_rd_mdss(void *cookie, uint32_t off)
+ {
+     const qcom_dpu9_kernel_vblank_t *k = (const qcom_dpu9_kernel_vblank_t *)cookie;
+@@ -348,16 +421,20 @@ void qcom_dpu9_cmd_vblank_probe(void)
+         return;
+     }
+     memset(k, 0, sizeof(*k));
+-    if (!map_page_safe(QCOM_DPU9_MDSS_PHYS_BASE, QCOM_DPU9_MDSS_MMIO_SIZE, &k->mdss_map, &k->mdss_va) ||
++    k->irq_lock = IOSimpleLockAlloc();
++    if (!k->irq_lock ||
++        !map_page_safe(QCOM_DPU9_MDSS_PHYS_BASE, QCOM_DPU9_MDSS_MMIO_SIZE, &k->mdss_map, &k->mdss_va) ||
+         !map_page_safe(QCOM_DPU9_MDP_PHYS_BASE, QCOM_DPU9_MDP_MMIO_SIZE, &k->mdp_map, &k->mdp_va)) {
+         if (k->mdss_map) k->mdss_map->release();
+         if (k->mdp_map) k->mdp_map->release();
++        if (k->irq_lock) IOSimpleLockFree(k->irq_lock);
+         IOFreeData(k, sizeof(*k));
+         return;
+     }
+ 
+     qcom_dpu9_vblank_io_t io = {k, k_vb_rd_mdss, k_vb_rd_mdp, k_vb_wr_mdp, k_vb_now_abs, k_vb_barrier};
+     qcom_dpu9_cmd_vblank_init(&k->vb, &io);
++    qcom_dpu9_cmd_vblank_set_irq_lock(&k->vb, k_vb_irq_lock, k_vb_irq_unlock, k);
+     uint64_t stale_abs = 0ull;
+     nanoseconds_to_absolutetime(QCOM_DPU9_VBLANK_STALE_NS, &stale_abs);
+     qcom_dpu9_cmd_vblank_set_max_age(&k->vb, stale_abs);
+@@ -381,6 +458,7 @@ void qcom_dpu9_cmd_vblank_probe(void)
+                           &k->vb, NULL, NULL) != 0) {
+         k->mdss_map->release();
+         k->mdp_map->release();
++        if (k->irq_lock) IOSimpleLockFree(k->irq_lock);
+         IOFreeData(k, sizeof(*k));
+         return;
+     }
+diff --git a/src/QcomDpu9FuxiScanout.cpp b/src/QcomDpu9FuxiScanout.cpp
+index 9a9783d..4c48d47 100644
+--- a/src/QcomDpu9FuxiScanout.cpp
++++ b/src/QcomDpu9FuxiScanout.cpp
+@@ -1131,13 +1131,20 @@ static bool fuxiDpu9Blank(void *ctx, bool blankOn) {
+         st->usedMrMask = 0u;
+         st->lastPlan = emptyPlan;
+         st->hasLayout = false;
++        if (st->io.dsiLock) st->io.dsiLock(st->io.dsiLockCookie);
+         __atomic_store_n(&st->blanked, true, __ATOMIC_RELEASE);
++        /* Avoid leaving a stale pendingFlushMask if panel already received DCS 0x28. */
++        __atomic_store_n(&st->pendingFlushMask, 0u, __ATOMIC_RELEASE);
++        if (st->io.dsiUnlock) st->io.dsiUnlock(st->io.dsiLockCookie);
+         if (clearAllScanoutBusy(*st)) {
+             notifyScanoutReleased(*st);
+         }
+     } else {
++        if (st->io.dsiLock) st->io.dsiLock(st->io.dsiLockCookie);
++        __atomic_store_n(&st->pendingFlushMask, 0u, __ATOMIC_RELEASE);
+         __atomic_store_n(&st->blanked, false, __ATOMIC_RELEASE);
+         st->hasLayout = false;
++        if (st->io.dsiUnlock) st->io.dsiUnlock(st->io.dsiLockCookie);
+         if (st->io.vblankResume) {
+             st->io.vblankResume(st->io.cookie);
+         }
+@@ -1298,6 +1305,13 @@ struct UbwcRegistryEntry {
+ UbwcRegistryEntry gUbwcEntries[kUbwcMaxEntries];
+ uint64_t gScanoutSlotPa[kScanoutMaxSlots];
+ uint32_t gUbwcEntryCount = 0u;
++volatile uint32_t gUbwcGeneration = 1u;
++
++static inline void ubwcBumpGenerationLocked() {
++    uint32_t next = __atomic_load_n(&gUbwcGeneration, __ATOMIC_RELAXED) + 1u;
++    if (!next) next = 1u;
++    __atomic_store_n(&gUbwcGeneration, next, __ATOMIC_RELEASE);
++}
+ #ifndef QCOM_DPU9_FUXI_HOST_TEST
+ IOLock *gUbwcLock = nullptr;
+ void ubwcLock() { if (gUbwcLock) IOLockLock(gUbwcLock); }
+@@ -1357,7 +1371,8 @@ bool ubwcStoreEntry(uint64_t physical, void *compDesc, uint32_t totalBytes,
+     }
+     if (!matched && emptyIdx >= 0) {
+         gUbwcEntries[emptyIdx] = {physical, compDesc, totalBytes, pixelOffset, pixelPitch, flagPitch, 1u};
+-        ++gUbwcEntryCount;
++        __atomic_store_n(&gUbwcEntryCount, gUbwcEntryCount + 1u, __ATOMIC_RELEASE);
++        ubwcBumpGenerationLocked();
+         /* Retain inside gUbwcLock (matching native_dpu_retain_ubwc_companion) so a concurrent
+          * native_adreno_clear_ubwc_by_anchor/companion cannot release before the registry's ref exists. */
+         if (compDesc) ubwcRetainComp(compDesc);
+@@ -1369,6 +1384,7 @@ bool ubwcStoreEntry(uint64_t physical, void *compDesc, uint32_t totalBytes,
+ 
+ bool ubwcCompanionMatches(uint64_t anchor_pa, const void *comp_desc, bool cur_active) {
+     if (!anchor_pa) return !cur_active;
++    if (__atomic_load_n(&gUbwcEntryCount, __ATOMIC_ACQUIRE) == 0u) return !cur_active;
+ #ifndef QCOM_DPU9_FUXI_HOST_TEST
+     if (!gUbwcLock) return !cur_active;
+ #endif
+@@ -1454,14 +1470,21 @@ bool native_adreno_note_ubwc_companion(uint64_t anchor_pa, void *companion_desc,
+     return ok;
+ }
+ 
+-bool native_dpu_query_ubwc_surface(uint64_t anchor_pa, uint32_t *out_total_bytes,
+-                                   uint32_t *out_pixel_offset, uint32_t *out_pixel_pitch,
+-                                   uint32_t *out_flag_pitch) {
++uint32_t native_dpu_ubwc_generation(void) {
++    return __atomic_load_n(&gUbwcGeneration, __ATOMIC_ACQUIRE);
++}
++
++bool native_dpu_query_ubwc_surface_ex(uint64_t anchor_pa, uint32_t *out_total_bytes,
++                                      uint32_t *out_pixel_offset, uint32_t *out_pixel_pitch,
++                                      uint32_t *out_flag_pitch, bool *out_has_companion) {
++    if (out_has_companion) *out_has_companion = false;
+     if (!anchor_pa) return false;
++    if (__atomic_load_n(&gUbwcEntryCount, __ATOMIC_ACQUIRE) == 0u) return false;
+ #ifndef QCOM_DPU9_FUXI_HOST_TEST
+     if (!gUbwcLock) return false;
+ #endif
+     bool found = false;
++    bool hasComp = false;
+     uint32_t total = 0u, off = 0u, pitch = 0u, flag = 0u;
+     ubwcLock();
+     for (const auto &e : gUbwcEntries) {
+@@ -1470,6 +1493,7 @@ bool native_dpu_query_ubwc_surface(uint64_t anchor_pa, uint32_t *out_total_bytes
+             off = e.pixelOffset;
+             pitch = e.pixelPitch;
+             flag = e.flagPitch;
++            hasComp = (e.compDesc != nullptr);
+             found = true;
+             break;
+         }
+@@ -1480,9 +1504,17 @@ bool native_dpu_query_ubwc_surface(uint64_t anchor_pa, uint32_t *out_total_bytes
+     if (out_pixel_offset) *out_pixel_offset = off;
+     if (out_pixel_pitch) *out_pixel_pitch = pitch;
+     if (out_flag_pitch) *out_flag_pitch = flag;
++    if (out_has_companion) *out_has_companion = hasComp;
+     return true;
+ }
+ 
++bool native_dpu_query_ubwc_surface(uint64_t anchor_pa, uint32_t *out_total_bytes,
++                                   uint32_t *out_pixel_offset, uint32_t *out_pixel_pitch,
++                                   uint32_t *out_flag_pitch) {
++    return native_dpu_query_ubwc_surface_ex(anchor_pa, out_total_bytes, out_pixel_offset,
++                                            out_pixel_pitch, out_flag_pitch, nullptr);
++}
++
+ void native_adreno_clear_ubwc_surface(uint64_t first_pa) {
+     if (!first_pa) return;
+ #ifndef QCOM_DPU9_FUXI_HOST_TEST
+@@ -1491,7 +1523,11 @@ void native_adreno_clear_ubwc_surface(uint64_t first_pa) {
+     ubwcLock();
+     for (auto &e : gUbwcEntries) {
+         if (e.physical == first_pa && !e.compDesc && e.users) {
+-            if (!--e.users) { e = {}; if (gUbwcEntryCount) --gUbwcEntryCount; }
++            if (!--e.users) {
++                e = {};
++                if (gUbwcEntryCount) __atomic_store_n(&gUbwcEntryCount, gUbwcEntryCount - 1u, __ATOMIC_RELEASE);
++                ubwcBumpGenerationLocked();
++            }
+             break;
+         }
+     }
+@@ -1509,7 +1545,8 @@ void native_adreno_clear_ubwc_by_companion(void *companion_desc) {
+     for (auto &e : gUbwcEntries) {
+         if (e.compDesc == companion_desc) {
+             e = {};
+-            if (gUbwcEntryCount) --gUbwcEntryCount;
++            if (gUbwcEntryCount) __atomic_store_n(&gUbwcEntryCount, gUbwcEntryCount - 1u, __ATOMIC_RELEASE);
++            ubwcBumpGenerationLocked();
+             found = true;
+             break;
+         }
+@@ -1530,7 +1567,8 @@ void native_adreno_clear_ubwc_by_anchor(uint64_t anchor_pa) {
+         if (e.physical == anchor_pa) {
+             detachedComp = e.compDesc;
+             e = {};
+-            if (gUbwcEntryCount) --gUbwcEntryCount;
++            if (gUbwcEntryCount) __atomic_store_n(&gUbwcEntryCount, gUbwcEntryCount - 1u, __ATOMIC_RELEASE);
++            ubwcBumpGenerationLocked();
+             break;
+         }
+     }
+@@ -1594,6 +1632,7 @@ void qcom_dpu9_fuxi_host_reset(const qcom_dpu9_fuxi_host_io_t *io) {
+     memset(gUbwcEntries, 0, sizeof(gUbwcEntries));
+     memset(gScanoutSlotPa, 0, sizeof(gScanoutSlotPa));
+     gUbwcEntryCount = 0u;
++    __atomic_store_n(&gUbwcGeneration, 1u, __ATOMIC_RELEASE);
+     gHostUbwcCookie = nullptr;
+     gHostUbwcLock = nullptr;
+     gHostUbwcUnlock = nullptr;
 diff --git a/src/QcomDsiBacklight.cpp b/src/QcomDsiBacklight.cpp
-index 70e6a19..68f477d 100644
+index 70e6a19..f9d1d99 100644
 --- a/src/QcomDsiBacklight.cpp
 +++ b/src/QcomDsiBacklight.cpp
 @@ -158,11 +158,44 @@ bool qcom_dsi_backlight_wake_cleared_need_on(int rc, bool was_awake, bool now_aw
@@ -157,15 +669,27 @@ index 70e6a19..68f477d 100644
      /* Serialize panel wake (DCS 0x29 + 120 Hz lock + TE ON) exclusively on the workloop.
       * Never silently drop wake failures: retry until panel->awake && panel->locked_120hz
       * so the display can never remain stuck in DCS 0x28 Display OFF while powered ON. */
-@@ -347,6 +410,7 @@ class QcomDsiBacklight : public IOService {
+@@ -302,6 +365,7 @@ class QcomDsiBacklight : public IOService {
+         }
+ 
+         int rc = QCOM_DSI_OK;
++        const uint32_t writesBefore = panel->brightness_writes;
+         if (needOn) {
+             const bool wasAwake = panel->awake;
+             if (targetDbv >= kMinDbv) {
+@@ -345,8 +409,10 @@ class QcomDsiBacklight : public IOService {
+         wakeRetries = 0u;
+         __atomic_store_n(&gNeedDisplayOn, false, __ATOMIC_RELEASE);
          __atomic_store_n(&gWakePending, false, __ATOMIC_RELEASE);
-         gLastSentDbv = 0xffffffffu;
+-        gLastSentDbv = 0xffffffffu;
++        /* Avoid an immediate redundant second DCS 0x51 when standby_wake() already wrote targetDbv. */
++        gLastSentDbv = (panel->brightness_writes != writesBefore) ? panel->last_dbv : 0xffffffffu;
          qcom_dpu9_cmd_vblank_kernel_resume();
 +        signalWakeWaiters();
          return true;
      }
  
-@@ -414,6 +478,9 @@ class QcomDsiBacklight : public IOService {
+@@ -414,6 +480,9 @@ class QcomDsiBacklight : public IOService {
              __atomic_load_n(&gSleepPending, __ATOMIC_ACQUIRE)) {
              if (self->tryPanelSleep()) {
                  self->applyDbv(0u);
@@ -175,7 +699,7 @@ index 70e6a19..68f477d 100644
              }
              return;
          }
-@@ -424,11 +491,8 @@ class QcomDsiBacklight : public IOService {
+@@ -424,11 +493,8 @@ class QcomDsiBacklight : public IOService {
          auto *self = static_cast<QcomDsiBacklight *>(owner);
          if (!self) return;
          const uint64_t elapsed = now() - self->start;
@@ -189,7 +713,7 @@ index 70e6a19..68f477d 100644
          const bool powered = __atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
          if (next == 0u && !powered && next == self->to) {
              self->level = 0u;
-@@ -436,8 +500,11 @@ class QcomDsiBacklight : public IOService {
+@@ -436,8 +502,11 @@ class QcomDsiBacklight : public IOService {
              __atomic_store_n(&gSleepPending, true, __ATOMIC_RELEASE);
              self->sleepRetries = 0u;
              if (self->tryPanelSleep()) {
@@ -202,7 +726,7 @@ index 70e6a19..68f477d 100644
              }
              return;
          }
-@@ -455,6 +522,13 @@ class QcomDsiBacklight : public IOService {
+@@ -455,6 +524,13 @@ class QcomDsiBacklight : public IOService {
  
      void beginFade(uint32_t goal, uint32_t milliseconds) {
          fade->cancelTimeout();
@@ -216,7 +740,7 @@ index 70e6a19..68f477d 100644
          from = level;
          to = goal;
          start = now();
-@@ -475,8 +549,7 @@ class QcomDsiBacklight : public IOService {
+@@ -475,8 +551,7 @@ class QcomDsiBacklight : public IOService {
      static void sleepPowerFired(OSObject *, IOTimerEventSource *) {
          if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
              if (&fuxi_cpufreq_display_power) fuxi_cpufreq_display_power(false);
@@ -226,7 +750,7 @@ index 70e6a19..68f477d 100644
          }
      }
  
-@@ -628,11 +701,12 @@ public:
+@@ -628,11 +703,12 @@ public:
  
      bool startBacklight() {
          loop = IOWorkLoop::workLoop();
@@ -240,7 +764,7 @@ index 70e6a19..68f477d 100644
              loop->addEventSource(fade) || loop->addEventSource(request) ||
              loop->addEventSource(retry) || loop->addEventSource(sleepPower)) {
              return false;
-@@ -671,31 +745,94 @@ public:
+@@ -671,31 +747,94 @@ public:
          return true;
      }
  
@@ -345,7 +869,7 @@ index 70e6a19..68f477d 100644
  
              const uint32_t wakeBase = qcom_dsi_backlight_wake_dbv(
                  __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE),
-@@ -716,17 +853,23 @@ public:
+@@ -716,17 +855,23 @@ public:
          } else {
              __atomic_store_n(&gNeedDisplayOn, false, __ATOMIC_RELEASE);
              __atomic_store_n(&gWakePending, false, __ATOMIC_RELEASE);
@@ -374,7 +898,7 @@ index 70e6a19..68f477d 100644
              __atomic_store_n(&gForceSend, true, __ATOMIC_RELEASE);
              __atomic_store_n(&gRequest, (1ull << 63) | (uint64_t)fadeMs, __ATOMIC_RELEASE);
              __atomic_store_n(&gReqScheduled, true, __ATOMIC_RELEASE);
-@@ -842,15 +985,16 @@ public:
+@@ -842,15 +987,16 @@ public:
              if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
                  onDisplayPower(true);
              }
@@ -393,7 +917,7 @@ index 70e6a19..68f477d 100644
              const int32_t raw = (int32_t)lvl->unsigned32BitValue();
              goal = qcom_dsi_backlight_dbv_for_level(raw, QCOM_DSI_BL_MAX_NITS_Q16, kMaxDbv);
              if (goal && !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) onDisplayPower(true);
-@@ -890,6 +1034,20 @@ extern "C" void qcom_dsi_backlight_display_power(bool on) {
+@@ -890,6 +1036,20 @@ extern "C" void qcom_dsi_backlight_display_power(bool on) {
      }
  }
  
@@ -414,7 +938,7 @@ index 70e6a19..68f477d 100644
  extern "C" void qcom_dsi_backlight_start(void) {
      qcom_dsi_cmd_dma_t *dma = qcom_dsi0_kernel_dma();
      if (!dma) {
-@@ -953,6 +1111,7 @@ extern "C" void qcom_dsi_backlight_probe(void) {
+@@ -953,6 +1113,7 @@ extern "C" void qcom_dsi_backlight_probe(void) {
  extern "C" int32_t qcom_dsi_backlight_set_level(int32_t level_q16) {
      QcomDsiBacklight *bl = __atomic_load_n(&QcomDsiBacklight::gInstance, __ATOMIC_ACQUIRE);
      if (!bl) return kIOReturnNotReady;
@@ -422,7 +946,7 @@ index 70e6a19..68f477d 100644
      const uint32_t goal = qcom_dsi_backlight_dbv_for_level(level_q16, QCOM_DSI_BL_MAX_NITS_Q16, kMaxDbv);
      if (goal && !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
          bl->onDisplayPower(true);
-@@ -964,6 +1123,7 @@ extern "C" int32_t qcom_dsi_backlight_set_level(int32_t level_q16) {
+@@ -964,6 +1125,7 @@ extern "C" int32_t qcom_dsi_backlight_set_level(int32_t level_q16) {
  extern "C" int32_t qcom_dsi_backlight_set_nits(int32_t nits_q16) {
      QcomDsiBacklight *bl = __atomic_load_n(&QcomDsiBacklight::gInstance, __ATOMIC_ACQUIRE);
      if (!bl) return kIOReturnNotReady;
@@ -430,11 +954,486 @@ index 70e6a19..68f477d 100644
      const uint32_t goal = qcom_dsi_backlight_dbv_for_nits(nits_q16, kMaxDbv);
      if (goal && !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
          bl->onDisplayPower(true);
+diff --git a/src/QcomDsiCmdDma.c b/src/QcomDsiCmdDma.c
+index 9b7da94..4ed173a 100644
+--- a/src/QcomDsiCmdDma.c
++++ b/src/QcomDsiCmdDma.c
+@@ -4,10 +4,15 @@
+ #include <string.h>
+ 
+ #if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
++#include "QcomDpu9CmdVblank.h"
+ #include <IOKit/IODeviceMemory.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOLocks.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <mach/mach_time.h>
+ #include <mach/vm_param.h>
++#include <machine/machine_routines.h>
+ #endif
+ 
+ static inline uint32_t dsi_rd(const qcom_dsi_cmd_dma_t *dma, uint32_t reg)
+@@ -30,6 +35,22 @@ static inline void dsi_delay(const qcom_dsi_cmd_dma_t *dma, uint32_t us)
+     }
+ }
+ 
++/* Drop the shared DPU9/DSI0 MMIO lock across coarse/TE-aligned sleeps so DPU9 kickoffCtl0()
++ * on NativeLegacyDisplay's workloop is never blocked by backlight or panel DCS waits. */
++static inline void dsi_sleep_unlocked(const qcom_dsi_cmd_dma_t *dma, uint32_t us)
++{
++    if (!us) {
++        return;
++    }
++    if (dma->io.unlock) {
++        dma->io.unlock(dma->io.cookie);
++    }
++    dsi_delay(dma, us);
++    if (dma->io.lock) {
++        dma->io.lock(dma->io.cookie);
++    }
++}
++
+ /* Read & clear underlying SM8550 DSI0 error status registers and W1C DSI_INTR_CTRL BIT 24
+  * (QCOM_DSI_INT_ERROR) while keeping all polled-only IRQ enable mask bits cleared to 0. */
+ static void dsi_clear_link_errors_locked(qcom_dsi_cmd_dma_t *dma)
+@@ -159,6 +180,44 @@ void qcom_dsi_cmd_dma_set_busy_hook(
+     }
+ }
+ 
++void qcom_dsi_cmd_dma_set_tx_lock(
++    qcom_dsi_cmd_dma_t *dma,
++    qcom_dsi_lock_fn_t lock_fn,
++    qcom_dsi_lock_fn_t unlock_fn,
++    void *cookie)
++{
++    if (!dma) {
++        return;
++    }
++    if (dma->io.lock) {
++        dma->io.lock(dma->io.cookie);
++    }
++    dma->tx_lock = lock_fn;
++    dma->tx_unlock = unlock_fn;
++    dma->tx_lock_cookie = cookie;
++    if (dma->io.unlock) {
++        dma->io.unlock(dma->io.cookie);
++    }
++}
++
++void qcom_dsi_cmd_dma_set_te_hint(
++    qcom_dsi_cmd_dma_t *dma,
++    qcom_dsi_te_sleep_hint_fn_t hint_fn,
++    void *cookie)
++{
++    if (!dma) {
++        return;
++    }
++    if (dma->io.lock) {
++        dma->io.lock(dma->io.cookie);
++    }
++    dma->te_sleep_hint_us = hint_fn;
++    dma->te_hint_cookie = cookie;
++    if (dma->io.unlock) {
++        dma->io.unlock(dma->io.cookie);
++    }
++}
++
+ int qcom_dsi_pack_short(
+     uint8_t vc,
+     uint8_t dt,
+@@ -284,18 +343,30 @@ static bool dsi_wait_mdp_idle_locked(qcom_dsi_cmd_dma_t *dma, uint32_t budget_us
+             }
+             return false;
+         }
+-        uint32_t step;
+-        if (waited_us < QCOM_DSI_SPIN_BUDGET_US) {
+-            step = 10u;
+-        } else if (waited_us < QCOM_DSI_MDP_FINE_POLL_US) {
+-            step = QCOM_DSI_MDP_FINE_STEP_US;
++        const uint32_t rem = budget_us - waited_us;
++        if (waited_us < QCOM_DSI_MDP_SPIN_US) {
++            const uint32_t dt = (10u < rem) ? 10u : rem;
++            dsi_delay(dma, dt);
++            waited_us += dt;
+         } else {
+-            step = 1000u;
++            uint32_t step;
++            if (waited_us < QCOM_DSI_MDP_FINE_POLL_US) {
++                uint32_t hint = 0u;
++                if (dma->te_sleep_hint_us) {
++                    hint = dma->te_sleep_hint_us(dma->te_hint_cookie);
++                }
++                step = (hint >= QCOM_DSI_MDP_FINE_STEP_US) ? hint : QCOM_DSI_MDP_FINE_STEP_US;
++                const uint32_t fine_rem = QCOM_DSI_MDP_FINE_POLL_US - waited_us;
++                if (step > fine_rem) {
++                    step = (fine_rem >= QCOM_DSI_MDP_FINE_STEP_US) ? fine_rem : QCOM_DSI_MDP_FINE_STEP_US;
++                }
++            } else {
++                step = 1000u;
++            }
++            const uint32_t dt = (step < rem) ? step : rem;
++            dsi_sleep_unlocked(dma, dt);
++            waited_us += dt;
+         }
+-        const uint32_t rem = budget_us - waited_us;
+-        const uint32_t dt = (step < rem) ? step : rem;
+-        dsi_delay(dma, dt);
+-        waited_us += dt;
+         st0 = dsi_rd(dma, QCOM_DSI_REG_STATUS0);
+     }
+     dma->stats.last_status0 = st0;
+@@ -330,7 +401,8 @@ static int tx_words_locked(
+         return QCOM_DSI_ERR_NOT_CMD_MODE;
+     }
+ 
+-    /* Wait for any already-armed DPU9 CMD-mode CTL_0 kickoff to latch on TE before touching DSI0. */
++    /* Wait for any already-armed DPU9 CMD-mode CTL_0 kickoff to latch on TE before touching DSI0.
++     * Release the shared DPU9/DSI0 lock across sleep steps so DPU9 is never starved. */
+     if (dma->is_kickoff_pending) {
+         uint32_t kickoff_wait_us = 0u;
+         bool saw_pending = false;
+@@ -339,15 +411,20 @@ static int tx_words_locked(
+             if (kickoff_wait_us >= QCOM_DSI_KICKOFF_QUIESCE_US) {
+                 break;
+             }
+-            const uint32_t step = (kickoff_wait_us < QCOM_DSI_SPIN_BUDGET_US) ? 10u : 1000u;
+             const uint32_t rem = QCOM_DSI_KICKOFF_QUIESCE_US - kickoff_wait_us;
+-            const uint32_t dt = (step < rem) ? step : rem;
+-            dsi_delay(dma, dt);
+-            kickoff_wait_us += dt;
++            if (kickoff_wait_us < QCOM_DSI_MDP_SPIN_US) {
++                const uint32_t dt = (10u < rem) ? 10u : rem;
++                dsi_delay(dma, dt);
++                kickoff_wait_us += dt;
++            } else {
++                const uint32_t dt = (1000u < rem) ? 1000u : rem;
++                dsi_sleep_unlocked(dma, dt);
++                kickoff_wait_us += dt;
++            }
+         }
+         if (saw_pending && !dma->is_kickoff_pending(dma->busy_cookie)) {
+             /* Let TE-triggered MDP pixel burst assert STATUS0.MDP_BUSY before inspecting idle state. */
+-            dsi_delay(dma, 50u);
++            dsi_sleep_unlocked(dma, 50u);
+         }
+     }
+ 
+@@ -358,6 +435,10 @@ static int tx_words_locked(
+         return QCOM_DSI_ERR_MDP_BUSY;
+     }
+ 
++    if ((dsi_rd(dma, QCOM_DSI_REG_CTRL) & QCOM_DSI_CTRL_CMD_READY_MASK) != QCOM_DSI_CTRL_CMD_READY_MASK) {
++        return QCOM_DSI_ERR_NOT_CMD_MODE;
++    }
++
+     /* Finish any TPG/DMA teardown safely deferred when MDP_BUSY was active on a prior TX. */
+     if (dma->pending_restore) {
+         dsi_restore_tpg_dma_locked(dma, dma->saved_dma, dma->saved_sched, dma->saved_len);
+@@ -423,11 +504,16 @@ static int tx_words_locked(
+             rc = QCOM_DSI_OK;
+             break;
+         }
+-        const uint32_t step = (elapsed_us < QCOM_DSI_SPIN_BUDGET_US) ? 10u : 1000u;
+         const uint32_t rem = limit_us - elapsed_us;
+-        const uint32_t dt = (step < rem) ? step : rem;
+-        dsi_delay(dma, dt);
+-        elapsed_us += dt;
++        if (elapsed_us < QCOM_DSI_SPIN_BUDGET_US) {
++            const uint32_t dt = (10u < rem) ? 10u : rem;
++            dsi_delay(dma, dt);
++            elapsed_us += dt;
++        } else {
++            const uint32_t dt = (1000u < rem) ? 1000u : rem;
++            dsi_sleep_unlocked(dma, dt);
++            elapsed_us += dt;
++        }
+     }
+ 
+     /* Acknowledge CMD_DMA_DONE and clear sticky BIT 24 (ERROR) + underlying error registers
+@@ -474,6 +560,9 @@ int qcom_dsi_cmd_dma_tx_words(
+     if (!dma || !dma->initialized || !words || !word_count || word_count > QCOM_DSI_MAX_TPG_WORDS) {
+         return QCOM_DSI_ERR_INVALID_ARG;
+     }
++    if (dma->tx_lock) {
++        dma->tx_lock(dma->tx_lock_cookie);
++    }
+     if (dma->io.lock) {
+         dma->io.lock(dma->io.cookie);
+     }
+@@ -481,6 +570,9 @@ int qcom_dsi_cmd_dma_tx_words(
+     if (dma->io.unlock) {
+         dma->io.unlock(dma->io.cookie);
+     }
++    if (dma->tx_unlock) {
++        dma->tx_unlock(dma->tx_lock_cookie);
++    }
+     return rc;
+ }
+ 
+@@ -513,8 +605,8 @@ int qcom_dsi_cmd_dma_tx_batch(
+     if (!dma || !dma->initialized || !cmds || !count) {
+         return QCOM_DSI_ERR_INVALID_ARG;
+     }
+-    if (dma->io.lock) {
+-        dma->io.lock(dma->io.cookie);
++    if (dma->tx_lock) {
++        dma->tx_lock(dma->tx_lock_cookie);
+     }
+     int rc = QCOM_DSI_OK;
+     for (size_t i = 0; i < count; ++i) {
+@@ -526,16 +618,23 @@ int qcom_dsi_cmd_dma_tx_batch(
+         if (rc != QCOM_DSI_OK) {
+             break;
+         }
++        if (dma->io.lock) {
++            dma->io.lock(dma->io.cookie);
++        }
+         rc = tx_words_locked(dma, words, word_count, mode);
++        if (dma->io.unlock) {
++            dma->io.unlock(dma->io.cookie);
++        }
+         if (rc != QCOM_DSI_OK) {
+             break;
+         }
++        /* Never hold g_dsi0_shared_lock across post_delay_us (20-120 ms panel delays). */
+         if (cmds[i].post_delay_us > 0u) {
+             dsi_delay(dma, cmds[i].post_delay_us);
+         }
+     }
+-    if (dma->io.unlock) {
+-        dma->io.unlock(dma->io.cookie);
++    if (dma->tx_unlock) {
++        dma->tx_unlock(dma->tx_lock_cookie);
+     }
+     return rc;
+ }
+@@ -545,16 +644,19 @@ typedef struct {
+     IOMemoryMap *map;
+     volatile uint8_t *va;
+     IOLock *lock;
++    IOLock *tx_lock;
+     qcom_dsi_cmd_dma_t dma;
+     bool ready;
+ } qcom_dsi0_kernel_ctx_t;
+ 
+ static qcom_dsi0_kernel_ctx_t g_dsi0_kernel;
+ static IOLock *volatile g_dsi0_shared_lock;
++static IOLock *volatile g_dsi0_tx_lock;
++static int g_dsi0_sleep_event;
+ 
+-static IOLock *dsi0_ensure_shared_lock(void)
++static IOLock *dsi0_ensure_lock(IOLock *volatile *slot)
+ {
+-    IOLock *lock = __atomic_load_n(&g_dsi0_shared_lock, __ATOMIC_ACQUIRE);
++    IOLock *lock = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+     if (lock) {
+         return lock;
+     }
+@@ -563,7 +665,7 @@ static IOLock *dsi0_ensure_shared_lock(void)
+         return NULL;
+     }
+     IOLock *expected = NULL;
+-    if (!__atomic_compare_exchange_n(&g_dsi0_shared_lock, &expected, fresh, false,
++    if (!__atomic_compare_exchange_n(slot, &expected, fresh, false,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+         IOLockFree(fresh);
+         return expected;
+@@ -571,6 +673,11 @@ static IOLock *dsi0_ensure_shared_lock(void)
+     return fresh;
+ }
+ 
++static IOLock *dsi0_ensure_shared_lock(void)
++{
++    return dsi0_ensure_lock(&g_dsi0_shared_lock);
++}
++
+ void qcom_dsi_cmd_lock(void)
+ {
+     IOLock *lock = dsi0_ensure_shared_lock();
+@@ -602,15 +709,51 @@ static void k_dsi0_wr32(void *cookie, uint32_t off, uint32_t val)
+ static void k_dsi0_delay_us(void *cookie, uint32_t us)
+ {
+     (void)cookie;
+-    if (us >= 1000u) {
+-        IOSleep(us / 1000u);
+-        us %= 1000u;
++    if (us >= QCOM_DSI_MDP_SPIN_US && !ml_at_interrupt_context() && ml_get_interrupts_enabled()) {
++        if (us >= 1000u) {
++            IOSleep(us / 1000u);
++            us %= 1000u;
++        }
++        if (us >= QCOM_DSI_MDP_SPIN_US) {
++            assert_wait_timeout((event_t)&g_dsi0_sleep_event, THREAD_UNINT, us, NSEC_PER_USEC);
++            thread_block(THREAD_CONTINUE_NULL);
++            return;
++        }
+     }
+     if (us > 0u) {
+         IODelay(us);
+     }
+ }
+ 
++static uint32_t k_dsi0_te_sleep_hint_us(void *cookie)
++{
++    (void)cookie;
++    const uint64_t last_te = sheng_dpu_vblank_last_abs();
++    if (!last_te) {
++        return 0u;
++    }
++    const uint64_t now = mach_absolute_time();
++    if (now < last_te) {
++        return 0u;
++    }
++    uint64_t dt_ns = 0ull;
++    absolutetime_to_nanoseconds(now - last_te, &dt_ns);
++    if (dt_ns > QCOM_DPU9_VBLANK_STALE_NS) {
++        return 0u;
++    }
++    const uint32_t phase_us = (uint32_t)((dt_ns / 1000ull) % 8333ull);
++    /* During active pixel burst before the ~7.8-8.3 ms inter-frame idle valley, sleep cleanly
++     * in TE-aligned chunks (outside g_dsi0_shared_lock) instead of fine polling. */
++    if (phase_us < 7200u) {
++        uint32_t target = 7500u - phase_us;
++        if (target > 2000u) {
++            target = 2000u;
++        }
++        return (target >= QCOM_DSI_MDP_FINE_STEP_US) ? target : QCOM_DSI_MDP_FINE_STEP_US;
++    }
++    return 0u;
++}
++
+ static void k_dsi0_barrier(void *cookie)
+ {
+     (void)cookie;
+@@ -633,13 +776,30 @@ static void k_dsi0_unlock(void *cookie)
+     }
+ }
+ 
++static void k_dsi0_tx_lock(void *cookie)
++{
++    qcom_dsi0_kernel_ctx_t *ctx = (qcom_dsi0_kernel_ctx_t *)cookie;
++    if (ctx->tx_lock) {
++        IOLockLock(ctx->tx_lock);
++    }
++}
++
++static void k_dsi0_tx_unlock(void *cookie)
++{
++    qcom_dsi0_kernel_ctx_t *ctx = (qcom_dsi0_kernel_ctx_t *)cookie;
++    if (ctx->tx_lock) {
++        IOLockUnlock(ctx->tx_lock);
++    }
++}
++
+ qcom_dsi_cmd_dma_t *qcom_dsi0_kernel_dma(void)
+ {
+     if (__atomic_load_n(&g_dsi0_kernel.ready, __ATOMIC_ACQUIRE)) {
+         return &g_dsi0_kernel.dma;
+     }
+     IOLock *lock = dsi0_ensure_shared_lock();
+-    if (!lock) {
++    IOLock *tx_lock = dsi0_ensure_lock(&g_dsi0_tx_lock);
++    if (!lock || !tx_lock) {
+         return NULL;
+     }
+     IOLockLock(lock);
+@@ -656,6 +816,7 @@ qcom_dsi_cmd_dma_t *qcom_dsi0_kernel_dma(void)
+                 g_dsi0_kernel.map = map;
+                 g_dsi0_kernel.va = (volatile uint8_t *)(map->getVirtualAddress() + off);
+                 g_dsi0_kernel.lock = lock;
++                g_dsi0_kernel.tx_lock = tx_lock;
+                 qcom_dsi_io_ops_t ops = {
+                     &g_dsi0_kernel,
+                     k_dsi0_rd32,
+@@ -666,6 +827,11 @@ qcom_dsi_cmd_dma_t *qcom_dsi0_kernel_dma(void)
+                     k_dsi0_unlock,
+                 };
+                 qcom_dsi_cmd_dma_init_common(&g_dsi0_kernel.dma, &ops, false);
++                g_dsi0_kernel.dma.tx_lock = k_dsi0_tx_lock;
++                g_dsi0_kernel.dma.tx_unlock = k_dsi0_tx_unlock;
++                g_dsi0_kernel.dma.tx_lock_cookie = &g_dsi0_kernel;
++                g_dsi0_kernel.dma.te_sleep_hint_us = k_dsi0_te_sleep_hint_us;
++                g_dsi0_kernel.dma.te_hint_cookie = &g_dsi0_kernel;
+                 __atomic_store_n(&g_dsi0_kernel.ready, true, __ATOMIC_RELEASE);
+             }
+         }
+diff --git a/tests/test_dpu9_fuxi_scanout.cpp b/tests/test_dpu9_fuxi_scanout.cpp
+index febdafe..3fa44b6 100644
+--- a/tests/test_dpu9_fuxi_scanout.cpp
++++ b/tests/test_dpu9_fuxi_scanout.cpp
+@@ -1068,6 +1068,57 @@ void testUbwcClearByAnchorAndRepair() {
+     assert(hooks.totalRetains == hooks.totalReleases);
+ }
+ 
++void testBlankClearsPendingFlushAndUbwcGeneration() {
++    MockDpuHw hw;
++    hw.seedBootState(true);
++    const auto io = makeIo(hw);
++    qcom_dpu9_fuxi_host_reset(&io);
++    MockUbwcHooks hooks;
++    qcom_dpu9_fuxi_host_set_ubwc_hooks(cbUbwcLock, cbUbwcUnlock, cbUbwcRetain, cbUbwcRelease, &hooks);
++    const NativeDpuBackendOps *ops = qcom_dpu9_fuxi_backend_ops();
++    assert(ops->start(ops->context, 1080u, 2400u, 120u));
++
++    /* 1. Blank after DCS 0x28 leaves HW CTL_FLUSH non-zero, yet blank(true) and blank(false)
++     *    MUST clear pendingFlushMask so wake DCS commands are never dragged by ctl0FlushPending! */
++    hw.keepCtlFlushPending = true;
++    native_dpu::LayerDesc l = makeRgbLayer(0x60000000u, 0xC0000000ull, 0, 0, 1080, 2400, 0, 0, 1080, 2400, 4352u);
++    assert(ops->presentWithBackground(ops->context, &l, 1u, 0xff000000u, false, nullptr));
++    assert(qcom_dpu9_fuxi_host_ctl0_flush_pending(ops->context));
++    assert(ops->blank(ops->context, true));
++    /* Simulate panel already in DCS 0x28: CTL_FLUSH hardware bits remain latched non-zero. */
++    assert(hw.rdMdp(sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush) != 0u);
++    assert(!qcom_dpu9_fuxi_host_ctl0_flush_pending(ops->context));
++    assert(ops->blank(ops->context, false));
++    assert(!qcom_dpu9_fuxi_host_ctl0_flush_pending(ops->context));
++
++    /* 2. Empty UBWC registry fast-path takes ZERO gUbwcLock acquisitions. */
++    const uint32_t gen0 = native_dpu_ubwc_generation();
++    assert(gen0 >= 1u);
++    const uint32_t locksBeforeEmpty = hooks.lockCalls;
++    bool hasComp = true;
++    assert(!native_dpu_query_ubwc_surface_ex(0xBEEF0000ull, nullptr, nullptr, nullptr, nullptr, &hasComp));
++    assert(!hasComp);
++    assert(native_dpu_ubwc_companion_matches(0xBEEF0000ull, nullptr, false));
++    assert(hooks.lockCalls == locksBeforeEmpty);
++
++    /* 3. Registering & clearing a companion surface bumps generation and query_ex returns hasComp in 1 lock. */
++    MockUbwcCompanion comp{};
++    const uint32_t off = 4096u, pitch = 1024u, flag = 64u, tot = off + 256u * pitch;
++    assert(native_adreno_note_ubwc_companion(0xBEEF0000ull, &comp, tot, off, pitch, flag));
++    const uint32_t gen1 = native_dpu_ubwc_generation();
++    assert(gen1 != gen0);
++    const uint32_t locksBeforeQueryEx = hooks.lockCalls;
++    uint32_t qTot = 0, qOff = 0, qPitch = 0, qFlag = 0;
++    assert(native_dpu_query_ubwc_surface_ex(0xBEEF0000ull, &qTot, &qOff, &qPitch, &qFlag, &hasComp));
++    assert(hasComp && qTot == tot && qOff == off && qPitch == pitch && qFlag == flag);
++    assert(hooks.lockCalls == locksBeforeQueryEx + 1u);
++
++    native_adreno_clear_ubwc_by_anchor(0xBEEF0000ull);
++    const uint32_t gen2 = native_dpu_ubwc_generation();
++    assert(gen2 != gen1 && comp.liveRefs == 1);
++    ops->stop(ops->context);
++}
++
+ int main() {
+     testV2OpsAndDefaults();
+     testRec1Ext4LmBlendAndQosSnapshot();
+@@ -1079,6 +1130,7 @@ int main() {
+     testTwoLayerVideoAndBgraOverlay();
+     testFrameCounterVblankIrqWrapAndGating();
+     testUbwcClearByAnchorAndRepair();
+-    std::puts("PASS: test_dpu9_fuxi_scanout (all 14 DPU 9.0 + RD_PTR VBlank frameCounter + UBWC anchor unpair + 2-layer video/BGRA + DSI0 kickoff serialization suites passed)");
++    testBlankClearsPendingFlushAndUbwcGeneration();
++    std::puts("PASS: test_dpu9_fuxi_scanout (all 15 DPU 9.0 + RD_PTR VBlank frameCounter + UBWC generation/anchor unpair + blank flush clear + DSI0 kickoff serialization suites passed)");
+     return 0;
+ }
 diff --git a/tests/test_dsi_dcs_120hz.c b/tests/test_dsi_dcs_120hz.c
-index 3ed6a69..56e340d 100644
+index 3ed6a69..d11e257 100644
 --- a/tests/test_dsi_dcs_120hz.c
 +++ b/tests/test_dsi_dcs_120hz.c
-@@ -1214,6 +1214,83 @@ static void test_aurora_cltm_upo_entry_conditions(void)
+@@ -1214,6 +1214,304 @@ static void test_aurora_cltm_upo_entry_conditions(void)
      assert(!aurora_cap_allows_hbm(max_nits, 1200.0f, 1.18f, true));
  }
  
@@ -515,23 +1514,246 @@ index 3ed6a69..56e340d 100644
 +    assert(big_mid >= 499u && big_mid <= 501u);
 +}
 +
++typedef struct {
++    mock_dsi_t hw;
++    uint32_t lock_depth;
++    uint32_t tx_lock_depth;
++    uint32_t max_delay_while_io_locked;
++    uint32_t unlocked_sleeps;
++    uint32_t te_hint_calls;
++    uint32_t te_hint_value;
++    uint32_t mdp_clear_after_us;
++    uint32_t total_delay_us;
++} mock_dsi_lock_audit_t;
++
++static uint32_t audit_dsi_rd32(void *cookie, uint32_t off)
++{
++    mock_dsi_lock_audit_t *a = (mock_dsi_lock_audit_t *)cookie;
++    assert(a->lock_depth == 1u);
++    if (off == QCOM_DSI_REG_STATUS0 && a->total_delay_us >= a->mdp_clear_after_us) {
++        a->hw.regs[QCOM_DSI_REG_STATUS0 / 4u] &= ~QCOM_DSI_STATUS0_MDP_BUSY;
++    }
++    return mock_dsi_rd32(&a->hw, off);
++}
++
++static void audit_dsi_wr32(void *cookie, uint32_t off, uint32_t val)
++{
++    mock_dsi_lock_audit_t *a = (mock_dsi_lock_audit_t *)cookie;
++    assert(a->lock_depth == 1u);
++    mock_dsi_wr32(&a->hw, off, val);
++}
++
++static void audit_dsi_delay(void *cookie, uint32_t us)
++{
++    mock_dsi_lock_audit_t *a = (mock_dsi_lock_audit_t *)cookie;
++    a->total_delay_us += us;
++    if (a->lock_depth > 0u) {
++        if (us > a->max_delay_while_io_locked) {
++            a->max_delay_while_io_locked = us;
++        }
++    } else {
++        a->unlocked_sleeps += 1u;
++    }
++}
++
++static void audit_dsi_io_lock(void *cookie)
++{
++    mock_dsi_lock_audit_t *a = (mock_dsi_lock_audit_t *)cookie;
++    assert(a->lock_depth == 0u);
++    a->lock_depth = 1u;
++}
++
++static void audit_dsi_io_unlock(void *cookie)
++{
++    mock_dsi_lock_audit_t *a = (mock_dsi_lock_audit_t *)cookie;
++    assert(a->lock_depth == 1u);
++    a->lock_depth = 0u;
++}
++
++static void audit_dsi_tx_lock(void *cookie)
++{
++    mock_dsi_lock_audit_t *a = (mock_dsi_lock_audit_t *)cookie;
++    assert(a->tx_lock_depth == 0u && a->lock_depth == 0u);
++    a->tx_lock_depth = 1u;
++}
++
++static void audit_dsi_tx_unlock(void *cookie)
++{
++    mock_dsi_lock_audit_t *a = (mock_dsi_lock_audit_t *)cookie;
++    assert(a->tx_lock_depth == 1u && a->lock_depth == 0u);
++    a->tx_lock_depth = 0u;
++}
++
++static uint32_t audit_dsi_te_hint(void *cookie)
++{
++    mock_dsi_lock_audit_t *a = (mock_dsi_lock_audit_t *)cookie;
++    a->te_hint_calls += 1u;
++    return a->te_hint_value;
++}
++
++static void test_dsi_cmd_dma_unlocks_across_delays_and_mdp_wait(void)
++{
++    assert(QCOM_DSI_MDP_FINE_STEP_US == 80u);
++    static mock_dsi_lock_audit_t a;
++    memset(&a, 0, sizeof(a));
++    a.hw.regs[QCOM_DSI_REG_CTRL / 4u] = QCOM_DSI_CTRL_CMD_READY_MASK;
++    a.hw.regs[QCOM_DSI_REG_STATUS0 / 4u] = QCOM_DSI_STATUS0_MDP_BUSY;
++    a.hw.regs[QCOM_DSI_REG_CMD_DMA_CTRL / 4u] = 0x10000000u;
++    a.mdp_clear_after_us = 1800u;
++    a.te_hint_value = 900u;
++
++    qcom_dsi_io_ops_t ops = {
++        &a, audit_dsi_rd32, audit_dsi_wr32, audit_dsi_delay,
++        mock_dsi_barrier, audit_dsi_io_lock, audit_dsi_io_unlock
++    };
++    qcom_dsi_cmd_dma_t dma;
++    qcom_dsi_cmd_dma_init(&dma, &ops);
++    qcom_dsi_cmd_dma_set_tx_lock(&dma, audit_dsi_tx_lock, audit_dsi_tx_unlock, &a);
++    qcom_dsi_cmd_dma_set_te_hint(&dma, audit_dsi_te_hint, &a);
++
++    const uint8_t dcs_slpout[1] = {0x11u};
++    const uint8_t dcs_dispon[1] = {0x29u};
++    const qcom_dsi_dcs_cmd_t batch[2] = {
++        {QCOM_MIPI_DSI_DCS_SHORT_WRITE, 1u, dcs_slpout, 120000u},
++        {QCOM_MIPI_DSI_DCS_SHORT_WRITE, 1u, dcs_dispon, 20000u},
++    };
++    assert(qcom_dsi_cmd_dma_tx_batch(&dma, batch, 2u, QCOM_DSI_TX_HS) == QCOM_DSI_OK);
++    assert(a.lock_depth == 0u && a.tx_lock_depth == 0u);
++    /* Shared DPU9/DSI0 io.lock MUST NEVER be held across coarse MDP_BUSY sleeps or post_delay_us! */
++    assert(a.max_delay_while_io_locked <= 10u);
++    assert(a.te_hint_calls >= 1u);
++    assert(a.unlocked_sleeps >= 4u);
++    assert(a.total_delay_us >= 141800u);
++}
++
++typedef struct {
++    mock_dpu_vb_t base;
++    qcom_dpu9_cmd_vblank_t *vb;
++    uint32_t irq_lock_depth;
++    uint32_t irq_lock_calls;
++    bool saw_en_clear_before_suspended;
++    bool cb_ran_unlocked;
++} mock_vb_level_audit_t;
++
++static uint64_t audit_vb_lock(void *cookie)
++{
++    mock_vb_level_audit_t *a = (mock_vb_level_audit_t *)cookie;
++    assert(a->irq_lock_depth == 0u);
++    a->irq_lock_depth = 1u;
++    a->irq_lock_calls += 1u;
++    return 0x5au;
++}
++
++static void audit_vb_unlock(void *cookie, uint64_t st)
++{
++    mock_vb_level_audit_t *a = (mock_vb_level_audit_t *)cookie;
++    assert(st == 0x5au && a->irq_lock_depth == 1u);
++    a->irq_lock_depth = 0u;
++}
++
++static uint32_t audit_vb_rd_mdss(void *cookie, uint32_t off)
++{
++    mock_vb_level_audit_t *a = (mock_vb_level_audit_t *)cookie;
++    return mock_vb_rd_mdss(&a->base, off);
++}
++
++static uint32_t audit_vb_rd_mdp(void *cookie, uint32_t off)
++{
++    mock_vb_level_audit_t *a = (mock_vb_level_audit_t *)cookie;
++    return mock_vb_rd_mdp(&a->base, off);
++}
++
++static void audit_vb_wr_mdp(void *cookie, uint32_t off, uint32_t val)
++{
++    mock_vb_level_audit_t *a = (mock_vb_level_audit_t *)cookie;
++    if (off == QCOM_DPU9_INTF1_TEAR_INTR_EN && (val & QCOM_DPU9_TEAR_IRQ_RD_PTR) == 0u &&
++        a->vb && __atomic_load_n(&a->vb->suspended, __ATOMIC_ACQUIRE) == 0u) {
++        a->saw_en_clear_before_suspended = true;
++    }
++    mock_vb_wr_mdp(&a->base, off, val);
++}
++
++static uint64_t audit_vb_now(void *cookie)
++{
++    mock_vb_level_audit_t *a = (mock_vb_level_audit_t *)cookie;
++    return mock_vb_now(&a->base);
++}
++
++static void audit_vb_cb(void *ctx)
++{
++    mock_vb_level_audit_t *a = (mock_vb_level_audit_t *)ctx;
++    /* Callback MUST execute after irq_lock has been released to avoid lock inversion. */
++    assert(a->irq_lock_depth == 0u);
++    a->cb_ran_unlocked = true;
++    a->base.cb_calls += 1u;
++}
++
++static void test_dpu9_vblank_level_irq_suspend_and_lock_safety(void)
++{
++    static mock_vb_level_audit_t a;
++    memset(&a, 0, sizeof(a));
++    qcom_dpu9_cmd_vblank_t vb;
++    a.vb = &vb;
++    qcom_dpu9_vblank_io_t io = {
++        &a, audit_vb_rd_mdss, audit_vb_rd_mdp, audit_vb_wr_mdp, audit_vb_now, mock_dsi_barrier
++    };
++    qcom_dpu9_cmd_vblank_init(&vb, &io);
++    qcom_dpu9_cmd_vblank_set_irq_lock(&vb, audit_vb_lock, audit_vb_unlock, &a);
++    assert(qcom_dpu9_cmd_vblank_register(&vb, audit_vb_cb, &a) == 0);
++    qcom_dpu9_cmd_vblank_arm(&vb, true);
++    assert(a.irq_lock_depth == 0u && a.irq_lock_calls >= 2u);
++
++    /* Normal VBlank fires callback OUTSIDE irq_lock. */
++    a.base.mdss_intr = QCOM_DPU9_MDSS_INTR_MDP;
++    a.base.mdp_regs[QCOM_DPU9_INTF1_TEAR_INTR_STAT / 4u] = QCOM_DPU9_TEAR_IRQ_RD_PTR;
++    a.base.clock_abs = 1000000ull;
++    qcom_dpu9_cmd_vblank_isr(&vb);
++    assert(a.cb_ran_unlocked && a.base.cb_calls == 1u && a.irq_lock_depth == 0u);
++
++    /* suspend_te() MUST mask HW TEAR_INTR_EN BEFORE setting suspended=1. */
++    qcom_dpu9_cmd_vblank_suspend_te(&vb, false);
++    assert(a.saw_en_clear_before_suspended);
++    assert(vb.suspended == 1u && a.irq_lock_depth == 0u);
++    assert((a.base.mdp_regs[QCOM_DPU9_INTF1_TEAR_INTR_EN / 4u] & QCOM_DPU9_TEAR_IRQ_RD_PTR) == 0u);
++
++    /* Level-IRQ storm guard: if a stale RD_PTR status arrives while suspended, ISR MUST
++     * clear & mask it (never return with level IRQ still asserted!) without firing cb. */
++    a.base.mdp_regs[QCOM_DPU9_INTF1_TEAR_INTR_EN / 4u] = QCOM_DPU9_TEAR_IRQ_RD_PTR;
++    a.base.mdp_regs[QCOM_DPU9_INTF1_TEAR_INTR_STAT / 4u] = QCOM_DPU9_TEAR_IRQ_RD_PTR;
++    qcom_dpu9_cmd_vblank_isr(&vb);
++    assert(a.base.cb_calls == 1u);
++    assert((a.base.mdp_regs[QCOM_DPU9_INTF1_TEAR_INTR_EN / 4u] & QCOM_DPU9_TEAR_IRQ_RD_PTR) == 0u);
++    assert((a.base.mdp_regs[QCOM_DPU9_INTF1_TEAR_INTR_STAT / 4u] & QCOM_DPU9_TEAR_IRQ_RD_PTR) == 0u);
++    assert(a.irq_lock_depth == 0u);
++
++    /* arm(true) while suspended MUST NOT re-enable HW IRQ until resume(). */
++    qcom_dpu9_cmd_vblank_arm(&vb, false);
++    qcom_dpu9_cmd_vblank_arm(&vb, true);
++    assert((a.base.mdp_regs[QCOM_DPU9_INTF1_TEAR_INTR_EN / 4u] & QCOM_DPU9_TEAR_IRQ_RD_PTR) == 0u);
++    qcom_dpu9_cmd_vblank_resume(&vb);
++    assert((a.base.mdp_regs[QCOM_DPU9_INTF1_TEAR_INTR_EN / 4u] & QCOM_DPU9_TEAR_IRQ_RD_PTR) != 0u);
++    assert(a.irq_lock_depth == 0u);
++}
++
  int main(void)
  {
      test_page_alignment();
-@@ -1222,6 +1299,8 @@ int main(void)
+@@ -1222,6 +1520,10 @@ int main(void)
      test_backlight_curve_and_dcs51();
      test_dpu9_120hz_te_vblank();
      test_dpu9_vblank_irq_count_gating_and_staleness();
 +    test_dpu9_vblank_spurious_reset_and_resume_recovery();
 +    test_perceptual_fade_out_curve();
++    test_dsi_cmd_dma_unlocks_across_delays_and_mdp_wait();
++    test_dpu9_vblank_level_irq_suspend_and_lock_safety();
      test_ubwc4_and_qseed4_packing();
      test_dsi_error_recovery_restores_regs();
      test_dsi_intr_ctrl_masks_polled_irqs();
-@@ -1237,6 +1316,6 @@ int main(void)
+@@ -1237,6 +1539,6 @@ int main(void)
      test_millinits_clamping_and_hbm_roundtrip();
      test_nits_cap_and_iomfb_level_mapping();
      test_aurora_cltm_upo_entry_conditions();
 -    printf("PASS: test_dsi_dcs_120hz (all 21 test suites passed)\n");
-+    printf("PASS: test_dsi_dcs_120hz (all 23 test suites passed)\n");
++    printf("PASS: test_dsi_dcs_120hz (all 25 test suites passed)\n");
      return 0;
  }

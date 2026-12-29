@@ -1,0 +1,871 @@
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index 2f3f762..5a7a341 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -327,6 +327,9 @@ extern "C" bool native_dpu_retain_ubwc_companion(uint64_t anchor_pa,IOMemoryDesc
+     uint32_t *out_total_bytes,uint32_t *out_pixel_offset,uint32_t *out_pixel_pitch,uint32_t *out_flag_pitch) __attribute__((weak_import));
+ extern "C" bool native_dpu_query_ubwc_surface(uint64_t anchor_pa,uint32_t *out_total_bytes,
+     uint32_t *out_pixel_offset,uint32_t *out_pixel_pitch,uint32_t *out_flag_pitch) __attribute__((weak_import));
++extern "C" uint32_t native_dpu_ubwc_generation(void) __attribute__((weak_import));
++extern "C" bool native_dpu_query_ubwc_surface_ex(uint64_t anchor_pa,uint32_t *out_total_bytes,
++    uint32_t *out_pixel_offset,uint32_t *out_pixel_pitch,uint32_t *out_flag_pitch,bool *out_has_companion) __attribute__((weak_import));
+ extern "C" bool native_dpu_ubwc_companion_matches(uint64_t anchor_pa,const IOMemoryDescriptor *comp_desc,bool cur_active) __attribute__((weak_import));
+ // Optional weak IOSurface planar & attribute bindings for YUV NV12/P010 direct scanout.
+ extern "C" uint64_t native_legacy_surface_plane_offset(OSObject *,uint32_t) __attribute__((weak_import));
+@@ -699,6 +702,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         uint32_t pages;
+         uint64_t used,physical,midPhysical,lastPhysical,anchorPhysical;
+         native_dpu::UbwcInfo ubwc;
++        uint32_t ubwcGen;
+     };
+     static constexpr unsigned kDirectSlots=4;
+     DirectSlot directSlots[kDirectSlots]={};
+@@ -752,12 +756,17 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+             const OSObject *surface;
+             const IOMemoryDescriptor *memory;
+             uint64_t anchorPhysical;
++            uint32_t ubwcGen;
++            bool ubwcHasCompanion;
++            native_dpu::UbwcInfo ubwc;
+         };
+         DirectSlot slots[kMaxSlots];
+         SlotAnchor slotAnchors[kMaxSlots];
+         int shownSlots[native_dpu::kMaxLayers];
+         int pendingSlots[native_dpu::kMaxLayers];
+         int stagedSlots[native_dpu::kMaxLayers];
++        native_dpu::LayerDesc stagedLayer0;
++        uint32_t stagedBackground;
+         uint32_t allocatingSlotMask;
+         uint32_t reservedSlotMask;
+         LayerCurState curLayerState[native_dpu::kMaxLayers];
+@@ -789,10 +798,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     void mlSetSlotAnchor(unsigned slot,const OSObject *surface,const IOMemoryDescriptor *memory,uint64_t anchorPa) {
+         if(!ml || slot>=MultiLayerState::kMaxSlots)return;
+         const IOInterruptState st=mlLock();
+-        ml->slotAnchors[slot]={surface,memory,anchorPa};
++        ml->slotAnchors[slot]={surface,memory,anchorPa,0u,false,{}};
+         for(unsigned k=0;k<MultiLayerState::kMaxSlots;++k) {
+             if(k!=slot && ml->slotAnchors[k].surface==surface && ml->slotAnchors[k].memory==memory) {
+                 ml->slotAnchors[k].anchorPhysical=anchorPa;
++                ml->slotAnchors[k].ubwcGen=0u;
++                ml->slotAnchors[k].ubwcHasCompanion=false;
++                ml->slotAnchors[k].ubwc={};
+             }
+         }
+         mlUnlock(st);
+@@ -822,6 +834,46 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         mlUnlock(st);
+         return anchor;
+     }
++    uint64_t mlLookupSlotAnchorUbwc(const OSObject *surface,const IOMemoryDescriptor *memory,
++                                    uint32_t *outGen,native_dpu::UbwcInfo *outUbwc,bool *outHasComp) const {
++        if(outGen)*outGen=0u;
++        if(outUbwc)*outUbwc={};
++        if(outHasComp)*outHasComp=false;
++        if(!ml || !surface || !memory)return 0u;
++        const IOInterruptState st=mlLock();
++        uint64_t anchor=0u;
++        for(unsigned k=0;k<MultiLayerState::kMaxSlots;++k) {
++            if(ml->slotAnchors[k].surface==surface && ml->slotAnchors[k].memory==memory) {
++                anchor=ml->slotAnchors[k].anchorPhysical;
++                if(outGen)*outGen=ml->slotAnchors[k].ubwcGen;
++                if(outUbwc)*outUbwc=ml->slotAnchors[k].ubwc;
++                if(outHasComp)*outHasComp=ml->slotAnchors[k].ubwcHasCompanion;
++                break;
++            }
++        }
++        mlUnlock(st);
++        return anchor;
++    }
++    void mlCacheSlotAnchorUbwc(const OSObject *surface,const IOMemoryDescriptor *memory,
++                               uint64_t anchorPa,uint32_t gen,const native_dpu::UbwcInfo &ubwc,bool hasComp) {
++        if(!ml || !surface || !memory || !anchorPa || !gen)return;
++        const IOInterruptState st=mlLock();
++        for(unsigned k=0;k<MultiLayerState::kMaxSlots;++k) {
++            if(ml->slotAnchors[k].surface==surface && ml->slotAnchors[k].memory==memory &&
++               ml->slotAnchors[k].anchorPhysical==anchorPa) {
++                ml->slotAnchors[k].ubwcGen=gen;
++                ml->slotAnchors[k].ubwc=ubwc;
++                ml->slotAnchors[k].ubwcHasCompanion=hasComp;
++            }
++        }
++        mlUnlock(st);
++    }
++    bool hwVblankLive(uint64_t nowAbs) const {
++        if(!gopHwVblank || !&sheng_dpu_vblank_last_abs)return false;
++        const uint64_t hwTs=sheng_dpu_vblank_last_abs();
++        const uint64_t maxAge=vsyncInterval?(vsyncInterval*4ull):800000ull;
++        return hwTs!=0ull && nowAbs>=hwTs && (nowAbs-hwTs)<=maxAge;
++    }
+     bool mlIsLiveRequest(const OriginalLegacySwapRequest *r) const {
+         return r && (r==latchRequest || r==fenceFor || r==gpuRequest || r==stagedRequest || r==pendingSwapRequest());
+     }
+@@ -1175,6 +1227,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         stagedRequest=nullptr;stagedSlot=-1;stagedStride=0;stagedReady=false;
+         stagedContentHash=0;stagedObs5FrameId=0;stagedFenceWaitUs=0;stagedDigestFlags=0;
+         stagedE1={};
++        if(ml) {
++            for(unsigned l=0;l<native_dpu::kMaxLayers;++l)ml->stagedSlots[l]=-1;
++            ml->stagedLayer0={};
++            ml->stagedBackground=0u;
++        }
+     }
+     void disarmFenceWatch() {
+         if(fenceWatchArmed) {
+@@ -1195,23 +1252,31 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         static_cast<NativeLegacyDisplay *>(owner)->hwVblankTick();
+     }
+     void hwVblankTick() {
++        const uint64_t nowAbs=mach_absolute_time();
++        const uint64_t nowCont=mach_continuous_time();
+         const uint64_t hwTs=(&sheng_dpu_vblank_last_abs)?sheng_dpu_vblank_last_abs():0;
+-        const uint64_t now=hwTs?hwTs:mach_absolute_time();
++        const uint64_t maxSkew=vsyncInterval?(vsyncInterval*2ull):400000ull;
++        const uint64_t now=(hwTs && hwTs<=nowAbs && (nowAbs-hwTs)<=maxSkew)?hwTs:nowAbs;
++        const uint64_t cont=(now<=nowAbs && nowCont>=(nowAbs-now))?(nowCont-(nowAbs-now)):nowCont;
+         if(gopVsyncPll)vsyncPllAnchor=now;
+-        if(latchRequest){if(latchTimer)latchTimer->cancelTimeout();latchCoarseWake=false;latchTick();}
++        // Notify CARenderServer with the exact HW TE timestamp BEFORE latchTick()/kickSwapQueue()
++        // so the compositor gets the full 8.33 ms frame budget without workloop latency.
++        bool kickDeferred=false;
+         if(vsyncArmed && vsyncWanted() && vsyncTimer) {
+-            native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
++            native_legacy_vsync_notify(this,now,cont,vsyncInterval);
+             native_legacy_vsync_observed(1,vsyncHz);
+             vsyncNext=now+vsyncInterval;
+             // Keep software timer strictly as a 25 ms watchdog fallback while HW VBlank drives vsync.
+             uint64_t wd=0;nanoseconds_to_absolutetime(25000000ull,&wd);
+             vsyncTimer->wakeAtTime(now+wd);
+-            if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}
++            if(timedKickDeferred){timedKickDeferred=false;kickDeferred=true;}
+         } else if(vsyncArmed && !vsyncWanted()) {
+             vsyncArmed=false;
+             if(vsyncTimer)vsyncTimer->cancelTimeout();
+             native_legacy_vsync_observed(2,vsyncHz);
+         }
++        if(latchRequest){if(latchTimer)latchTimer->cancelTimeout();latchCoarseWake=false;latchTick();}
++        if(kickDeferred && !transferred)kickSwapQueue();
+         if(!vsyncWanted() && !latchRequest && &sheng_dpu_vblank_arm) {
+             sheng_dpu_vblank_arm(false);
+         }
+@@ -1521,12 +1586,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         bool anyActive=false;
+         for(uint32_t i=0;i<count;++i)if(layers[i].active){anyActive=true;break;}
+         const auto fl=native_dpu::FetchLayout::fromLayers(layers,count,background);
+-        const bool fastFlip=anyActive && hasBackendLayout && fl.matches(lastBackendLayout);
++        const bool hasBgV2=nativeDpuBackendHasV2(ops) && ops->presentWithBackground;
++        auto matchLayout=fl;
++        if(hasBgV2)matchLayout.background=lastBackendLayout.background;
++        const bool fastFlip=anyActive && hasBackendLayout && matchLayout.matches(lastBackendLayout);
+         if(!fastFlip && ops->canScanout && anyActive && !ops->canScanout(ops->context,layers,count)) {
+             hasBackendLayout=false;
+             return false;
+         }
+-        const bool ok=(nativeDpuBackendHasV2(ops) && ops->presentWithBackground)
++        const bool ok=hasBgV2
+             ? ops->presentWithBackground(ops->context,layers,count,background,fastFlip,nullptr)
+             : (ops->present && ops->present(ops->context,layers,count,fastFlip,nullptr));
+         if(!ok) {
+@@ -1556,6 +1624,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         const uint32_t maxPages=directPagesCap?directPagesCap:8192u;
+         uint32_t covW=reqW,covH=reqH;
+         if(!covW || !covH)getDisplayDimensions(&covW,&covH);
++        const uint32_t curUbwcGen=(&native_dpu_ubwc_generation)?native_dpu_ubwc_generation():0u;
+         int pick=-1;
+         for(unsigned k=0;k<maxSlots;++k) {
+             if(!(allowedMask & (1u<<k)))continue;
+@@ -1563,6 +1632,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+                 bool stale=false;
+                 if(isVideo) {
+                     stale=pool[k].ubwc.active;
++                } else if(curUbwcGen && pool[k].ubwcGen==curUbwcGen) {
++                    // Zero mutations to the UBWC registry since this slot was verified: skip gUbwcLock.
++                    if(pool[k].ubwc.active && !validUbwcCoverage(pool[k].ubwc,covW,covH))stale=true;
+                 } else {
+                     stale=(&native_dpu_ubwc_companion_matches &&
+                            !native_dpu_ubwc_companion_matches(pool[k].anchorPhysical,
+@@ -1578,6 +1650,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+                         }
+                     }
+                     if(!stale && pool[k].ubwc.active && !validUbwcCoverage(pool[k].ubwc,covW,covH))stale=true;
++                    if(!stale && curUbwcGen)pool[k].ubwcGen=curUbwcGen;
+                 }
+                 if(!stale){pool[k].used=directClock;return int(k);}
+                 // Matches caihong build_pad_display.py:267: mark stale slot LRU=0; if pinned, leave it live
+@@ -1609,6 +1682,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         if(memory->getLength()>uint64_t(maxPages)*4096ull || memory->prepare()!=kIOReturnSuccess){native_legacy_direct[2]=native_legacy_direct[2]+1;return -1;}
+         IOByteCount seg0Len=0;
+         const addr64_t anchorPa=memory->getPhysicalSegment(0,&seg0Len,kIOMemoryMapperNone);
++        const uint32_t mapUbwcGen=(&native_dpu_ubwc_generation)?native_dpu_ubwc_generation():0u;
+         IOMemoryDescriptor *compMem=nullptr;
+         native_dpu::UbwcInfo ubwc={};
+         if(!isVideo && anchorPa && !(anchorPa&0xfff) && backendActive &&
+@@ -1656,7 +1730,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         const uint64_t firstPa=count?directPages[0]:0;
+         const uint64_t midPa=count?directPages[count/2]:0;
+         const uint64_t lastPa=count?directPages[count-1]:0;
+-        slot={surface,memory,compMem,iova,count,directClock,firstPa,midPa,lastPa,anchorPa,ubwc};
++        slot={surface,memory,compMem,iova,count,directClock,firstPa,midPa,lastPa,anchorPa,ubwc,isVideo?0u:mapUbwcGen};
+         if(ml && anchorPa && !(anchorPa&0xfff))mlSetSlotAnchor(unsigned(pick),surface,memory,anchorPa);
+         if(&native_dpu_set_scanout_slot)native_dpu_set_scanout_slot(unsigned(pick),anchorPa);
+         native_legacy_direct[1]=native_legacy_direct[1]+1;
+@@ -2081,6 +2155,65 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         const OriginalLegacySwapRequest *request=stagedRequest;
+         const int slot=stagedSlot;
+         const uint32_t stride=stagedStride;
++        if(ml) {
++            if(ml->stagedSlots[0]!=slot) {
++                untake(request);
++                clearStaged();
++                transferred=false;
++                kickSwapQueue();
++                return;
++            }
++            const native_dpu::LayerDesc ld=ml->stagedLayer0;
++            const uint32_t bg=ml->stagedBackground;
++            pendingE1=stagedE1;
++            clearStaged();
++            const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
++            ml->pendingHasCounter=false;
++            ml->pendingStartCounter=0u;
++            bool armedVblankForCounter=false;
++            if(nativeDpuBackendHasV2(ops) && ops->frameCounter) {
++                if(backendActive && gopHwVblank && &sheng_dpu_vblank_arm) {
++                    sheng_dpu_vblank_arm(true);
++                    armedVblankForCounter=true;
++                }
++                const uint32_t fc=ops->frameCounter(ops->context);
++                if(fc){ml->pendingStartCounter=fc;ml->pendingHasCounter=true;}
++            }
++            native_dpu::LayerDesc descs[native_dpu::kMaxLayers]={};
++            descs[0]=ld;
++            if(flipLayers(descs,native_dpu::kMaxLayers,bg)) {
++                {
++                    const IOInterruptState st=mlLock();
++                    directBoot=false;
++                    mlUnlock(st);
++                }
++                ml->pendingSlots[0]=slot;
++                ml->nextLayerState[0]={true,ld.format,ld.transfer,ld.stride,ld.geom,ld.video,ld.ubwc};
++                for(unsigned l=1;l<native_dpu::kMaxLayers;++l) {
++                    ml->pendingSlots[l]=-1;
++                    ml->nextLayerState[l]={};
++                }
++                ml->nextBackground=bg;
++                ml->pendingActiveCount=1u;
++                pendingSlot=slot;
++                native_legacy_swap_stage(1);
++                native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
++                stat(9);note(4,slot,request);noteFlipDelay(request);
++                shadowValid=false;latchRequest=request;transferred=true;
++                latchStart=mach_absolute_time();armLatchTimer(true);
++                if(gopDirectPipeline)tryStageNext();
++                return;
++            }
++            ml->pendingHasCounter=false;
++            ml->pendingStartCounter=0u;
++            if(armedVblankForCounter && !vsyncWanted() && !latchRequest && &sheng_dpu_vblank_arm) {
++                sheng_dpu_vblank_arm(false);
++            }
++            untake(request);
++            transferred=false;
++            kickSwapQueue();
++            return;
++        }
+         if(phase1) {
+             pendingContentHash=stagedContentHash;
+             pendingObs5FrameId=stagedObs5FrameId;
+@@ -2110,13 +2243,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     }
+     void advanceStagedFence() {
+         if(!stagedRequest || stagedSlot<0 || stagedReady)return;
+-        if(!gpuWrote(stagedRequest,&directSlots[stagedSlot],&stagedE1))return;
++        DirectSlot *pool=mlSlotPool();
++        if(unsigned(stagedSlot)>=mlSlotCount())return;
++        if(!gpuWrote(stagedRequest,&pool[stagedSlot],&stagedE1))return;
+         stagedFenceWaitUs=lastFenceWaitUs;
+-        if(phase1) {
++        if(phase1 && !ml) {
+             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+             bool obs5Valid=false,readErr=false;
+-            if(!directSlots[stagedSlot].ubwc.active) {
+-                sampleSurfaceDigest(directSlots[stagedSlot].memory,stagedStride,width,height,
++            if(!pool[stagedSlot].ubwc.active) {
++                sampleSurfaceDigest(pool[stagedSlot].memory,stagedStride,width,height,
+                                     &stagedContentHash,&stagedObs5FrameId,&obs5Valid,&readErr);
+             }
+             stagedDigestFlags=(uint8_t)((readErr?(1u<<4):0u)|(obs5Valid?(1u<<5):0u));
+@@ -2124,13 +2259,62 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         stagedReady=true;
+         if(!latchRequest && !snapshotPin.hasDeferredRetire())flipStagedNow();
+     }
++    void tryStageNextMultiLayer(const OriginalLegacySwapRequest *next) {
++        // Safely pipeline steady-state single-layer layer-0 swaps (triple-buffered 3rd slot,
++        // matching layout/geometry) while strictly bypassing multi-layer Control Center overlays,
++        // landscape/rotation geometry transitions, video layers, and blanks.
++        if(!ml || !backendActive || directBoot || ml->pendingActiveCount!=1u || !ml->nextLayerState[0].active)return;
++        ValidatedPlan plan={};
++        if(!mlCopyValidatedPlan(next,&plan))return;
++        if(plan.blank || !plan.layers[0].updated || !plan.layers[0].active ||
++           plan.layers[0].video.enabled() || !plan.layers[0].surface)return;
++        for(unsigned l=1;l<native_dpu::kMaxLayers;++l) {
++            if(plan.layers[l].updated ? plan.layers[l].active : ml->nextLayerState[l].active)return;
++        }
++        const auto &prev0=ml->nextLayerState[0];
++        const auto &g=plan.layers[0].geom;
++        if(plan.layers[0].format!=prev0.format || plan.layers[0].transfer!=prev0.transfer ||
++           g.sx!=prev0.geom.sx || g.sy!=prev0.geom.sy || g.sw!=prev0.geom.sw || g.sh!=prev0.geom.sh ||
++           g.dx!=prev0.geom.dx || g.dy!=prev0.geom.dy || g.dw!=prev0.geom.dw || g.dh!=prev0.geom.dh)return;
++        OSObject *surf=plan.layers[0].surface;
++        IOMemoryDescriptor *mem=native_legacy_surface_descriptor(surf);
++        if(!mem || !mem->metaCast("IOMemoryDescriptor"))return;
++        const int slot=directSlot(surf,mem,g.sx+g.sw,g.sy+g.sh,false);
++        if(slot<0 || isSlotPinned(slot))return;
++        const DirectSlot &ds=ml->slots[slot];
++        const bool pitchOk=ds.compMemory?(plan.layers[0].stride<=ds.ubwc.pixelPitch):(plan.layers[0].stride==ds.ubwc.pixelPitch);
++        const bool useUbwc=ds.ubwc.active && pitchOk && validUbwcCoverage(ds.ubwc,g.sx+g.sw,g.sy+g.sh);
++        if(ds.ubwc.active && !useUbwc)return;
++        native_dpu::LayerDesc ld={};
++        ld.active=true;
++        ld.format=plan.layers[0].format;
++        ld.transfer=plan.layers[0].transfer;
++        ld.geom=g;
++        ld.iova=ds.iova;
++        ld.ubwc=useUbwc?ds.ubwc:native_dpu::UbwcInfo{};
++        ld.stride=useUbwc?ds.ubwc.pixelPitch:plan.layers[0].stride;
++        ld.mrEligible=!ld.ubwc.active && !g.scaled() &&
++                      ld.format!=native_dpu::kFmtRgba16f && ld.transfer==0u;
++        ld.surface={ds.physical,ds.midPhysical,ds.lastPhysical,ds.iova,ds.pages,ds.used,ds.anchorPhysical};
++        noteSurface(surf,mem);
++        ml->stagedSlots[0]=slot;
++        ml->stagedLayer0=ld;
++        ml->stagedBackground=plan.bgUpdated?plan.background:ml->nextBackground;
++        stagedRequest=next;
++        stagedSlot=slot;
++        stagedStride=ld.stride;
++        stagedReady=false;
++        stagedE1={};
++        noteScanTaken(next,ds.memory);
++        advanceStagedFence();
++    }
+     void tryStageNext() {
+-        if(ml)return;
+         if(!gopDirectPipeline || !directOn || !latchRequest || stagedRequest || gpuBypass)return;
+         if(!logicalPM || !bootMapping || !primary)return;
+         const OriginalLegacySwapRequest *next=firstUntaken();
+-        if(!next || !isValidated(next))return;
++        if(!next || next==latchRequest || !isValidated(next))return;
+         if(presentNotDue(next))return;
++        if(ml){tryStageNextMultiLayer(next);return;}
+         OSObject *surface=nullptr;
+         memcpy(&surface,reinterpret_cast<const unsigned char *>(next)+kRequestSurfaces,sizeof(surface));
+         if(!surface || !surface->metaCast("IOSurface"))return;
+@@ -2161,12 +2345,22 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     }
+     void armLatchTimer(bool initial) {
+         if(!latchTimer)return;
++        const uint64_t now=mach_absolute_time();
++        if(initial && hwVblankLive(now)) {
++            // Hardware TE VBlank IRQ drives latchTick() directly: arm a single safety watchdog
++            // (>= 1.5 frame period / 12 ms) instead of 300/150 us polling wakes.
++            latchCoarseWake=false;
++            uint64_t wd=vsyncInterval?(vsyncInterval+vsyncInterval/2ull):0ull;
++            uint64_t minWd=0ull;nanoseconds_to_absolutetime(12000000ull,&minWd);
++            if(wd<minWd)wd=minWd;
++            latchTimer->wakeAtTime(now+wd);
++            return;
++        }
+         if(!gopVsyncPll) {
+             latchCoarseWake=false;
+             latchTimer->setTimeoutUS(500);
+             return;
+         }
+-        const uint64_t now=mach_absolute_time();
+         const native_latch::Config cfg={gopVsyncPll,gopLatch2Stage,vsyncInterval,latchLeadAbs,latchPollAbs};
+         const native_latch::Plan plan=native_latch::planArm(cfg,vsyncPllAnchor,now,initial);
+         latchCoarseWake=plan.coarseWake;
+@@ -2223,10 +2417,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         }
+         gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),flush,ns,shownSlot,pendingSlot);
+         if(pending && !late){armLatchTimer(false);return;}
++        const uint64_t hwAnchor=(!pending && !late && hwVblankLive(latchNow))?sheng_dpu_vblank_last_abs():0ull;
+         if(native_latch::finishLatch(gopVsyncPll,pending,late,latchNow,vsyncPllAnchor,latchCoarseWake)==native_latch::LatchOutcome::CoarseOvershoot) {
+             ++latchCoarseOvershoots;
+             __atomic_store_n(&native_legacy_latch_stats[2],latchCoarseOvershoots,__ATOMIC_RELAXED);
+         }
++        if(gopVsyncPll && hwAnchor) {
++            // Preserve the exact hardware TE anchor; never let a delayed latchTick() overwrite it.
++            vsyncPllAnchor=hwAnchor;
++        }
+         if(late)native_legacy_direct[3]=native_legacy_direct[3]+1;
+ #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+         if(!pending) {
+@@ -2848,13 +3047,9 @@ public:
+                 }
+                 if(snapshotPin.deferFallbackKickIfActive())return true;
+                 if(!native_legacy_prepare_scanout()){native_legacy_transfer_observed(kIOReturnNotReady,request,0);return true;}
+-                if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+-                    bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
+-                    native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return true;
+-                }
+-                __asm__ volatile("dsb sy" ::: "memory");
+                 const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
+                 if(backendActive && ops && ops->blank) {
++                    // Hardware LM_BORDER_COLOR blanks the panel cleanly without a 10.4 MB uncached bootMapping fill.
+                     const bool wasLive=!directBoot;
+                     latchCoarseWake=false;
+                     if(latchTimer)latchTimer->cancelTimeout();
+@@ -2882,6 +3077,11 @@ public:
+                     }
+                     if(wasLive)native_legacy_direct[8]=native_legacy_direct[8]+1;
+                 } else {
++                    if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
++                        bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
++                        native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return true;
++                    }
++                    __asm__ volatile("dsb sy" ::: "memory");
+                     directToBoot();
+                 }
+                 hasBackendLayout=false;
+@@ -2896,12 +3096,13 @@ public:
+                 return true;
+             }
+             if(!gpuBypass && !native_legacy_prepare_scanout()){native_legacy_transfer_observed(kIOReturnNotReady,request,0);return true;}
++            // Wait for panel wake DCS commands BEFORE ops->blank(false) resumes VBlank/CTL_FLUSH checks.
++            if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
+             const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
+             if(directBoot) {
+                 hasBackendLayout=false;
+                 if(ops && ops->blank)(void)ops->blank(ops->context,false);
+             }
+-            if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
+             ml->pendingHasCounter=false;
+             ml->pendingStartCounter=0u;
+             bool armedVblankForCounter=false;
+@@ -3033,6 +3234,9 @@ public:
+                 transferred=true;
+                 return true;
+             }
++            // Wait for panel wake DCS commands BEFORE ops->blank(false) resumes VBlank/CTL_FLUSH checks,
++            // so the 12 wake DCS commands are never dragged by QCOM_DSI_KICKOFF_QUIESCE_US.
++            if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
+             if(directBoot) {
+                 hasBackendLayout=false;
+                 if(ops && ops->blank)(void)ops->blank(ops->context,false);
+@@ -3040,7 +3244,6 @@ public:
+             // Every DPU commit (including single-plane cursor/overlay or background-only updates)
+             // must wait for hardware CTL_FLUSH latch before retiring so the next swap cannot
+             // overwrite SSPP/LM/CTL shadow registers or pendingFlushMask mid-frame.
+-            if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
+             ml->pendingHasCounter=false;
+             ml->pendingStartCounter=0u;
+             bool armedVblankForCounter=false;
+@@ -3106,7 +3309,7 @@ public:
+         stat(1);
+         if(enabled!=1 || !logicalPM || !bootMapping || !primary){stat(3);return;}
+         if(transferred) {
+-            if(!ml && gopDirectPipeline && directOn && latchRequest && !stagedRequest) {
++            if(gopDirectPipeline && directOn && latchRequest && !stagedRequest) {
+                 tryStageNext();
+                 return;
+             }
+@@ -3137,12 +3340,26 @@ public:
+             }
+             if(snapshotPin.deferFallbackKickIfActive())return;
+             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+-            if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+-                bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
+-                native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
++            const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
++            if(backendActive && ops && ops->blank) {
++                const bool wasLive=!directBoot;
++                latchCoarseWake=false;
++                if(latchTimer)latchTimer->cancelTimeout();
++                vsyncPllAnchor=0;
++                if(phase1)lastConfirmedLatchUs=0;
++                (void)ops->blank(ops->context,true);
++                shownSlot=-1;
++                directBoot=true;
++                hasBackendLayout=false;
++                if(wasLive)native_legacy_direct[8]=native_legacy_direct[8]+1;
++            } else {
++                if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
++                    bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
++                    native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
++                }
++                __asm__ volatile("dsb sy" ::: "memory");
++                directToBoot();
+             }
+-            __asm__ volatile("dsb sy" ::: "memory");
+-            directToBoot();
+             noteScanTaken(request,&scanBlank);
+             shadowValid=false;
+             transferred=true;
+@@ -3746,7 +3963,11 @@ public:
+                             native_dpu::UbwcInfo ubwc={};
+                             if(backendActive && &native_dpu_ubwc_ready && native_dpu_ubwc_ready() &&
+                                &native_dpu_retain_ubwc_companion && &native_dpu_query_ubwc_surface) {
+-                                addr64_t anchorPa=mlLookupSlotAnchor(surf,memory);
++                                const uint32_t curUbwcGen=(&native_dpu_ubwc_generation)?native_dpu_ubwc_generation():0u;
++                                uint32_t cachedGen=0u;
++                                native_dpu::UbwcInfo cachedUbwc={};
++                                bool cachedHasComp=false;
++                                addr64_t anchorPa=mlLookupSlotAnchorUbwc(surf,memory,&cachedGen,&cachedUbwc,&cachedHasComp);
+                                 if(!anchorPa) {
+                                     if(memory->prepare()!=kIOReturnSuccess) {
+                                         reason=4;layersOk=false;
+@@ -3758,13 +3979,30 @@ public:
+                                     memory->complete();
+                                 }
+                                 if(anchorPa && !(anchorPa&0xfff)) {
+-                                    uint32_t uTotal=0,uOff=0,uPitch=0,uFlag=0;
+-                                    if(native_dpu_query_ubwc_surface(anchorPa,&uTotal,&uOff,&uPitch,&uFlag)) {
+-                                        const native_dpu::UbwcInfo cand={true,uOff,uPitch,uFlag,uTotal};
++                                    bool found=false;
++                                    native_dpu::UbwcInfo cand={};
++                                    bool isCompanion=false;
++                                    if(curUbwcGen && cachedGen==curUbwcGen) {
++                                        found=cachedUbwc.active;
++                                        cand=cachedUbwc;
++                                        isCompanion=cachedHasComp;
++                                    } else {
++                                        uint32_t uTotal=0,uOff=0,uPitch=0,uFlag=0;
++                                        if(&native_dpu_query_ubwc_surface_ex) {
++                                            found=native_dpu_query_ubwc_surface_ex(anchorPa,&uTotal,&uOff,&uPitch,&uFlag,&isCompanion);
++                                        } else {
++                                            found=native_dpu_query_ubwc_surface(anchorPa,&uTotal,&uOff,&uPitch,&uFlag);
++                                            if(found) {
++                                                isCompanion=(&native_dpu_ubwc_companion_matches)
++                                                    ? !native_dpu_ubwc_companion_matches(anchorPa,nullptr,true)
++                                                    : (ops && ((ops->capabilities & native_dpu::kCapUbwcCompanion)!=0u));
++                                            }
++                                        }
++                                        if(found)cand={true,uOff,uPitch,uFlag,uTotal};
++                                        if(curUbwcGen)mlCacheSlotAnchorUbwc(surf,memory,anchorPa,curUbwcGen,cand,isCompanion);
++                                    }
++                                    if(found) {
+                                         const uint32_t maxPages=directPagesCap?directPagesCap:native_dpu::kMaxSlotPages;
+-                                        const bool isCompanion=(&native_dpu_ubwc_companion_matches)
+-                                            ? !native_dpu_ubwc_companion_matches(anchorPa,nullptr,true)
+-                                            : (ops && ((ops->capabilities & native_dpu::kCapUbwcCompanion)!=0u));
+                                         const bool pitchOk=isCompanion?(stride<=cand.pixelPitch):(stride==cand.pixelPitch);
+                                         const bool lenOk=isCompanion || memory->getLength()>=cand.totalBytes;
+                                         if(!validUbwcCoverage(cand,geom.sx+geom.sw,geom.sy+geom.sh) ||
+diff --git a/Test/check-multilayer.py b/Test/check-multilayer.py
+index 20c5287..6a77c27 100644
+--- a/Test/check-multilayer.py
++++ b/Test/check-multilayer.py
+@@ -221,6 +221,8 @@ static struct BackendMock {
+     uint64_t ubwcAnchor = 0;
+     IOMemoryDescriptor *ubwcComp = nullptr;
+     uint32_t ubwcTotal = 0, ubwcOff = 0, ubwcPitch = 0, ubwcFlag = 0;
++    uint32_t ubwcGen = 0;
++    unsigned ubwcQueryCalls = 0, ubwcMatchCalls = 0;
+     bool ubwcForceRetainFail = false;
+     bool ubwcForceMatch = false;
+     bool canScanoutEnforceSmartDma = false;
+@@ -241,16 +243,25 @@ static bool native_dpu_retain_ubwc_companion(uint64_t anchor_pa, IOMemoryDescrip
+     if (out_flag) *out_flag = gB.ubwcFlag;
+     return true;
+ }
+-static bool native_dpu_query_ubwc_surface(uint64_t anchor_pa, uint32_t *out_total,
+-    uint32_t *out_off, uint32_t *out_pitch, uint32_t *out_flag) {
++static uint32_t native_dpu_ubwc_generation(void) { return gB.ubwcGen; }
++static bool native_dpu_query_ubwc_surface_ex(uint64_t anchor_pa, uint32_t *out_total,
++    uint32_t *out_off, uint32_t *out_pitch, uint32_t *out_flag, bool *out_has_comp) {
++    ++gB.ubwcQueryCalls;
++    if (out_has_comp) *out_has_comp = false;
+     if (!gB.ubwcAnchor || anchor_pa != gB.ubwcAnchor) return false;
+     if (out_total) *out_total = gB.ubwcTotal;
+     if (out_off) *out_off = gB.ubwcOff;
+     if (out_pitch) *out_pitch = gB.ubwcPitch;
+     if (out_flag) *out_flag = gB.ubwcFlag;
++    if (out_has_comp) *out_has_comp = (gB.ubwcComp != nullptr);
+     return true;
+ }
++static bool native_dpu_query_ubwc_surface(uint64_t anchor_pa, uint32_t *out_total,
++    uint32_t *out_off, uint32_t *out_pitch, uint32_t *out_flag) {
++    return native_dpu_query_ubwc_surface_ex(anchor_pa, out_total, out_off, out_pitch, out_flag, nullptr);
++}
+ static bool native_dpu_ubwc_companion_matches(uint64_t anchor_pa, const IOMemoryDescriptor *comp_desc, bool cur_active) {
++    ++gB.ubwcMatchCalls;
+     if (gB.ubwcForceMatch) return true;
+     const bool found = (gB.ubwcAnchor != 0u && anchor_pa == gB.ubwcAnchor);
+     return (found == cur_active) && (!found || gB.ubwcComp == comp_desc);
+@@ -269,6 +280,8 @@ static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *outAbs) { *outAbs
+ static bool gVblankArmed = false;
+ static unsigned gVblankArmTrueCalls = 0, gVblankArmFalseCalls = 0, gStandbyWaitCalls = 0;
+ static unsigned gEventSeq = 0, gLastStandbySeq = 0, gFirstVblankArmTrueSeq = 0, gLastFcSeq = 0, gLastPresentSeq = 0;
++static unsigned gLastBlankFalseSeq = 0, gLastVsyncNotifySeq = 0, gLastPollLatchedSeq = 0;
++static uint64_t gLastVsyncTs = 0;
+ static uint64_t gHwVblankLastAbs = 0;
+ static bool gFcRequiresVblankArmed = false;
+ static uint64_t gFcMaxAgeUs = 33333ULL; // ~4 * 8.333 ms (matches QCOM_DPU9_VBLANK_STALE_NS)
+@@ -290,7 +303,10 @@ static void sheng_display_standby_wait_awake(void) {
+     ++gStandbyWaitCalls;
+     gLastStandbySeq = ++gEventSeq;
+ }
+-static void native_legacy_vsync_notify(void *, uint64_t, uint64_t, uint64_t) {}
++static void native_legacy_vsync_notify(void *, uint64_t ts, uint64_t, uint64_t) {
++    gLastVsyncNotifySeq = ++gEventSeq;
++    gLastVsyncTs = ts;
++}
+ static void native_legacy_vsync_observed(unsigned, unsigned) {}
+ static int PE_current_console(PE_Video *v) { *v = gVideo; return 0; }
+ static bool PE_parse_boot_argn(const char *, void *out, int len) {
+@@ -352,6 +368,7 @@ static bool mockPresentBg(void *, const native_dpu::LayerDesc *layers, uint32_t
+ }
+ static bool mockPollLatched(void *, uint64_t *outConfirmAbs) {
+     ++gB.pollLatchedCalls;
++    gLastPollLatchedSeq = ++gEventSeq;
+     if ((gB.ctlFlushReg & gB.pendingFlushMask) != 0u) return false;
+     ++gB.pollLatchedTrueCalls;
+     gB.pendingFlushMask = 0u;
+@@ -380,6 +397,9 @@ static void mockReserveScanout(void *, const native_dpu::SurfaceKey *, uint32_t
+ static bool mockBlank(void *, bool on) {
+     ++gB.blankCalls;
+     gB.lastBlank = on;
++    if (!on) {
++        gLastBlankFalseSeq = ++gEventSeq;
++    }
+     if (on) {
+         gB.pendingFlushMask = (1u << 17) | (1u << 6);
+         gB.ctlFlushReg = gB.pendingFlushMask;
+@@ -453,6 +473,7 @@ struct Display {
+         uint64_t lastPhysical;
+         uint64_t anchorPhysical;
+         native_dpu::UbwcInfo ubwc;
++        uint32_t ubwcGen;
+     };
+     static constexpr unsigned kDirectSlots = 4;
+     DirectSlot directSlots[kDirectSlots] = {};
+@@ -713,7 +734,7 @@ int main() {
+     auto reqBgOnly = makeMlReq(noSurfs, sRects, dRects, 0x80000000U, 0x80000000U, 0xff445566U);
+     assert(d.validateSwapMultiLayer(&reqBgOnly));
+     assert(d.kickOnceMultiLayer(&reqBgOnly));
+-    assert(d.latchRequest == &reqBgOnly && !gB.lastFastFlip && gB.lastBg == 0xff445566U);
++    assert(d.latchRequest == &reqBgOnly && gB.lastFastFlip && gB.lastBg == 0xff445566U);
+     gB.fc = 105; gB.ctlFlushReg = 0u; gNowUs += 1000;
+     d.latchTick();
+     assert(d.latchRequest == nullptr && state.curBackground == 0xff445566U);
+@@ -743,7 +764,7 @@ int main() {
+     d.latchTick();
+     assert(gB.shownKeys[0] == 0xb4000000ULL);
+ 
+-    /* 6c. Black blank swap: fills bootMapping with black and calls ops->blank(true) ONCE without a spurious boot flip! */
++    /* 6c. Black blank swap: hardware ops->blank(true) uses LM_BORDER_COLOR and skips the 10.4 MB uncached bootMapping fill! */
+     std::memset(bootFb.data(), 0xaa, bootFb.size());
+     const unsigned bootFlipsBeforeBlank = gBootFlipCalls;
+     const unsigned blankBefore = gB.blankCalls;
+@@ -755,7 +776,7 @@ int main() {
+     assert(d.directBoot && !d.hasBackendLayout);
+     uint32_t blankPx = 0;
+     std::memcpy(&blankPx, bootFb.data(), 4);
+-    assert(blankPx == 0xff000000U);
++    assert(blankPx == 0xaaaaaaaaU);
+ 
+     /* Wake from blank into a 0-layer solid-color backdrop -> calls blank(false), samples frameCounter, forces full program! */
+     auto reqSolidWake = makeMlReq(noSurfs, sRects, dRects, 0x80000000U, 0x80000000U, 0xff223344U);
+@@ -1312,7 +1333,10 @@ int main() {
+         OSObject *hvSurfsA[4] = {&sFull, nullptr, nullptr, nullptr};
+         OSObject *hvSurfsB[4] = {&sFullB, nullptr, nullptr, nullptr};
+ 
+-        // Part 1A: Genuine HW VBlank beats Stage-1 coarse wake -> 0 CoarseOvershoot, anchor stays locked, next frame stays Stage-1!
++        // Part 1A: When HW VBlank is NOT yet live (gHwVblankLastAbs == 0), falls back to Stage-1 coarse sleep;
++        //          when HW VBlank IRQ fires, notifies CARenderServer BEFORE latchTick(), locks vsyncPllAnchor to
++        //          exact HW TE timestamp (not delayed gNowUs!), and produces 0 CoarseOvershoot!
++        gHwVblankLastAbs = 0ULL;
+         gNowUs = v0Us + 2000ULL; // 2 ms into frame -> Stage-1 coarse sleep (latchCoarseWake == true)
+         auto reqHv1 = makeMlReq(hvSurfsA, sRects, dRects, 0x8000000fU, 0x8000000eU, 0xff000000U);
+         assert(d.validateSwapMultiLayer(&reqHv1));
+@@ -1322,7 +1346,11 @@ int main() {
+         assert(d.latchCoarseSleeps == 1u && d.latchFinePolls == 0u);
+         assert(state.pendingHasCounter && state.pendingStartCounter == 200u);
+ 
+-        // HW VBlank IRQ fires at v0 + 8333 us before coarse timer fires!
++        // HW VBlank IRQ fires at v0 + 8333 us (handled on workloop 20 us later at +8353 us)!
++        d.vsyncWantedFlag = true;
++        d.vsyncArmed = true;
++        gLastVsyncNotifySeq = gLastPollLatchedSeq = 0;
++        gLastVsyncTs = 0;
+         const unsigned cancelsBefore = d.latchTimerObj.cancelCalls;
+         gNowUs = v0Us + 8353ULL;
+         gHwVblankLastAbs = (v0Us + 8333ULL) * 24ULL;
+@@ -1334,13 +1362,19 @@ int main() {
+         assert(d.latchRequest == nullptr && !d.transferred);
+         assert(!d.latchCoarseWake);
+         assert(d.latchCoarseOvershoots == 0u && native_legacy_latch_stats[2] == 0u);
+-        assert(d.vsyncPllAnchor == gNowUs * 24ULL); // locked, NOT reset to 0!
+-        // Because !vsyncWanted() && !latchRequest, hwVblankTick() disarmed HW VBlank on idle.
+-        assert(!gVblankArmed);
++        // VSync notification MUST fire BEFORE latchTick() with exact HW TE timestamp, and
++        // delayed latchTick() MUST NOT overwrite vsyncPllAnchor away from gHwVblankLastAbs!
++        assert(gLastVsyncNotifySeq > 0u && gLastPollLatchedSeq > gLastVsyncNotifySeq);
++        assert(gLastVsyncTs == gHwVblankLastAbs);
++        assert(d.vsyncPllAnchor == gHwVblankLastAbs);
++        d.vsyncWantedFlag = false;
++        d.vsyncArmed = false;
++        gVblankArmed = false;
+ 
+         // Part 1B: Short idle gap (18.666 ms < 33.3 ms stale window) after hwVblankTick() disarmed VBlank:
+         //          kickOnceMultiLayer() MUST arm VBlank AFTER standby_wait_awake() and BEFORE frameCounter(),
+-        //          capturing pendingHasCounter==true on frame 1 of the burst AND still entering Stage-1 coarse sleep!
++        //          AND because HW TE VBlank is live (< 4 frames old), armLatchTimer(true) MUST arm the
++        //          >= 12 ms safety watchdog with ZERO 300/150 us coarse/fine timer polls!
+         gNowUs = gFcLastVblankUs + 16666ULL + 2000ULL; // 18.666 ms (< 33.333 ms stale), ~2 ms past v3 edge!
+         gLastStandbySeq = gFirstVblankArmTrueSeq = gLastFcSeq = gLastPresentSeq = 0;
+         const unsigned standbyBefore = gStandbyWaitCalls;
+@@ -1351,8 +1385,9 @@ int main() {
+         assert(gLastStandbySeq > 0u && gFirstVblankArmTrueSeq > gLastStandbySeq);
+         assert(gLastFcSeq > gFirstVblankArmTrueSeq && gLastPresentSeq > gLastFcSeq);
+         assert(state.pendingHasCounter && state.pendingStartCounter == 201u);
+-        // Because vsyncPllAnchor stayed locked (non-zero, <= 16 frames old), frame 1 uses Stage-1 coarse sleep!
+-        assert(d.latchCoarseWake && d.latchCoarseSleeps == 2u && d.latchFinePolls == 0u);
++        // Live HW TE watchdog mode: ZERO coarse sleeps and ZERO 150 us fine polls!
++        assert(!d.latchCoarseWake && d.latchCoarseSleeps == 1u && d.latchFinePolls == 0u);
++        assert(d.latchTimerObj.armed && d.latchTimerObj.lastDeadline >= gNowUs * 24ULL + 288000ULL);
+ 
+         // Verify premature CTL_FLUSH==0 before next TE does NOT call pollLatched() or wipe armedKeys!
+         const unsigned pollsBeforeBurst = gB.pollLatchedCalls;
+@@ -1360,22 +1395,19 @@ int main() {
+         d.latchTick();
+         assert(gB.pollLatchedCalls == pollsBeforeBurst);
+         assert(d.latchRequest == &reqBurst1 && gB.armedKeys[0] != 0u);
+-        // Re-arm Stage-1 coarse wake to test chained swap kicked synchronously inside hwVblankTick() -> latchTick()!
+-        d.latchCoarseWake = true;
++        // Test chained swap kicked synchronously inside hwVblankTick() -> latchTick()!
+         auto reqChained = makeMlReq(hvSurfsA, sRects, dRects, 0x00000001U, 0x00000000U, 0);
+         assert(d.validateSwapMultiLayer(&reqChained));
+         d.chainKickReq = &reqChained;
+-        gNowUs = gFcLastVblankUs + 25000ULL + 500ULL; // 500 us past TE -> chained flip has rem ~7.8 ms > 450 us!
++        gNowUs = gFcLastVblankUs + 25000ULL + 500ULL; // 500 us past TE
+         gHwVblankLastAbs = (gFcLastVblankUs + 25000ULL) * 24ULL;
+         gFcLastVblankUs += 25000ULL;
+         gB.fc = 202u;
+         gB.ctlFlushReg = 0u;
+         d.hwVblankTick();
+-        // reqBurst1 latched with 0 overshoots, and reqChained was kicked inside latchTick():
+-        // hwVblankTick() cleared latchCoarseWake BEFORE latchTick(), so reqChained's latchCoarseWake==true is preserved,
+-        // and hwVblankTick() sees latchRequest!=nullptr so VBlank stays armed!
+-        assert(d.latchCoarseOvershoots == 0u && d.vsyncPllAnchor != 0u);
+-        assert(d.latchRequest == &reqChained && d.latchCoarseWake);
++        // reqBurst1 latched with 0 overshoots, reqChained kicked in watchdog mode, VBlank stays armed!
++        assert(d.latchCoarseOvershoots == 0u && d.vsyncPllAnchor == gHwVblankLastAbs);
++        assert(d.latchRequest == &reqChained && !d.latchCoarseWake && d.latchTimerObj.armed);
+         assert(gVblankArmed);
+         // Complete reqChained on next HW VBlank -> disarms VBlank cleanly when idle.
+         gNowUs = gFcLastVblankUs + 8353ULL;
+@@ -1406,14 +1438,14 @@ int main() {
+         d.hwVblankTick();
+         assert(d.latchRequest == nullptr && !gVblankArmed && d.latchCoarseOvershoots == 0u);
+ 
+-        // Part 1D: Long idle gap (> 33.3 ms) -> VBlank armed, frameCounter returns 0 (stale) -> safe CTL_FLUSH fallback!
++        // Part 1D: Long idle gap (> 33.3 ms) -> HW TE stale -> falls back to CTL_FLUSH AND 2-stage timer;
++        //          genuine timer-only CoarseOvershoot STILL self-heals!
+         gNowUs = gFcLastVblankUs + 50000ULL;
+         auto reqLongIdle = makeMlReq(hvSurfsA, sRects, dRects, 0x8000000fU, 0x8000000eU, 0xff000000U);
+         assert(d.validateSwapMultiLayer(&reqLongIdle));
+         assert(d.kickOnceMultiLayer(&reqLongIdle));
+         assert(gVblankArmed);
+         assert(!state.pendingHasCounter && state.pendingStartCounter == 0u);
+-        // Also verify genuine timer-only CoarseOvershoot (direct latchTick() without hwVblankTick()) STILL self-heals!
+         d.latchCoarseWake = true;
+         d.vsyncPllAnchor = gNowUs * 24ULL;
+         gNowUs += 1000ULL;
+@@ -1423,6 +1455,54 @@ int main() {
+         assert(d.latchCoarseOvershoots == 1u && native_legacy_latch_stats[2] == 1u);
+         assert(d.vsyncPllAnchor == 0u);
+ 
++        // Part 1G: Verify HW blank skips uncached bootMapping fill, wake calls wait_awake BEFORE blank(false),
++        //          v2 fastFlip ignores background-only changes, and UBWC generation cache eliminates steady-state locks!
++        std::memset(d.bootMapping->va, 0x55, 64);
++        auto reqHwBlank = makeMlReq(hvNoSurfs, sRects, dRects, 0x8000000fU, 0x8000000fU, 0xff000000U);
++        assert(d.validateSwapMultiLayer(&reqHwBlank));
++        assert(d.kickOnceMultiLayer(&reqHwBlank));
++        assert(gB.lastBlank && d.directBoot);
++        assert(static_cast<const uint8_t *>(d.bootMapping->va)[0] == 0x55u);
++
++        gLastStandbySeq = gLastBlankFalseSeq = 0;
++        auto reqWake = makeMlReq(hvSurfsA, sRects, dRects, 0x8000000fU, 0x8000000eU, 0xff112233U);
++        assert(d.validateSwapMultiLayer(&reqWake));
++        assert(d.kickOnceMultiLayer(&reqWake));
++        assert(gLastStandbySeq > 0u && gLastBlankFalseSeq > gLastStandbySeq);
++        gB.ctlFlushReg = 0u; gNowUs += 1000ULL;
++        d.latchTick();
++
++        // Background-only change on v2 backend MUST use fastFlip == true!
++        auto reqBgChange = makeMlReq(hvSurfsB, sRects, dRects, 0x80000001U, 0x00000000U, 0xff445566U);
++        assert(d.validateSwapMultiLayer(&reqBgChange));
++        assert(d.kickOnceMultiLayer(&reqBgChange));
++        assert(gB.lastFastFlip && gB.lastBg == 0xff445566U);
++        gB.ctlFlushReg = 0u; gNowUs += 1000ULL;
++        d.latchTick();
++
++        // UBWC generation cache: 2nd steady-state frame takes ZERO UBWC queries/matches; gen bump re-queries!
++        gB.ubwcGen = 7u;
++        auto reqGen1 = makeMlReq(hvSurfsA, sRects, dRects, 0x00000001U, 0x00000000U, 0);
++        assert(d.validateSwapMultiLayer(&reqGen1));
++        assert(d.kickOnceMultiLayer(&reqGen1));
++        gB.ctlFlushReg = 0u; gNowUs += 1000ULL;
++        d.latchTick();
++        const unsigned qBefore = gB.ubwcQueryCalls, mBefore = gB.ubwcMatchCalls;
++        auto reqGen2 = makeMlReq(hvSurfsA, sRects, dRects, 0x00000001U, 0x00000000U, 0);
++        assert(d.validateSwapMultiLayer(&reqGen2));
++        assert(d.kickOnceMultiLayer(&reqGen2));
++        assert(gB.ubwcQueryCalls == qBefore && gB.ubwcMatchCalls == mBefore);
++        gB.ctlFlushReg = 0u; gNowUs += 1000ULL;
++        d.latchTick();
++        gB.ubwcGen = 8u;
++        auto reqGen3 = makeMlReq(hvSurfsA, sRects, dRects, 0x00000001U, 0x00000000U, 0);
++        assert(d.validateSwapMultiLayer(&reqGen3));
++        assert(d.kickOnceMultiLayer(&reqGen3));
++        assert(gB.ubwcQueryCalls > qBefore && gB.ubwcMatchCalls > mBefore);
++        gB.ctlFlushReg = 0u; gNowUs += 1000ULL;
++        d.latchTick();
++        gB.ubwcGen = 0u;
++
+         // Part 1E: flipLayers() failure cleans up armed VBlank when !vsyncWanted(), preserves VBlank when vsyncWanted()!
+         gVblankArmed = false;
+         d.vsyncWantedFlag = false;
+@@ -1529,7 +1609,7 @@ with tempfile.TemporaryDirectory(prefix='gop-multilayer-') as directory:
+     assert 'void clear_up_swap_queue_gated() override' in text, 'FAIL: missing macOS slot 471 clear_up_swap_queue_gated'
+     assert 'IOReturn getDigitalModeBlock(' in text, 'FAIL: missing macOS slot 333 getDigitalModeBlock'
+     assert 'd->mlClearAllSlotAnchors();' in text, 'FAIL: missing stop() mlClearAllSlotAnchors() cleanup'
+-    assert 'mlLookupSlotAnchor(surf,memory)' in text, 'FAIL: missing validateSwapMultiLayer() anchor cache lookup'
++    assert 'mlLookupSlotAnchorUbwc(surf,memory,' in text, 'FAIL: missing validateSwapMultiLayer() anchor cache lookup'
+     assert 'if(latchRequest){if(latchTimer)latchTimer->cancelTimeout();latchCoarseWake=false;latchTick();}' in text, \
+         'FAIL: missing hwVblankTick() latchCoarseWake=false before latchTick()'
+     subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
+diff --git a/Test/check-scaled-swap.py b/Test/check-scaled-swap.py
+index 23c174f..d6e9000 100644
+--- a/Test/check-scaled-swap.py
++++ b/Test/check-scaled-swap.py
+@@ -221,15 +221,19 @@ static uint64_t obsGet(unsigned) { return 0; }
+ static void obsInc(unsigned, uint64_t = 1) {}
+ static void obsSet(unsigned, uint64_t) {}
+ 
++static const NativeDpuBackendOps *gDpuBackendOps = nullptr;
++struct FakeLatchTimer { void cancelTimeout() {} };
+ struct Display {
+     uint32_t dispW = 3048, dispH = 2032;
+     IOMemoryMap *bootMapping = nullptr;
+     void *shadow = nullptr; uint64_t shadowBytes = 0; bool shadowValid = false;
+     bool primary = true, logicalPM = true, transferred = false, gpuBypass = false, gpuRetired = false;
+-    bool timedKickDeferred = false;
++    bool timedKickDeferred = false, backendActive = false, hasBackendLayout = false, latchCoarseWake = false;
+     bool directOn = true, directBoot = false, gopDirectPipeline = true, phase1 = false;
+     int shownSlot = 0, pendingSlot = -1, stagedSlot = -1;
+     uint32_t stagedStride = 0;
++    uint64_t vsyncPllAnchor = 0, lastConfirmedLatchUs = 0;
++    FakeLatchTimer *latchTimer = nullptr;
+     const OriginalLegacySwapRequest *validated[8] = {};
+     uint64_t validatedAt[8] = {};
+     const OriginalLegacySwapRequest *pendingReq = nullptr;
+@@ -253,6 +257,7 @@ struct Display {
+     unsigned handoffCalls = 0, flipCalls = 0, retireCalls = 0;
+ 
+     void getDisplayDimensions(uint32_t *w, uint32_t *h) const { *w = dispW; *h = dispH; }
++    void tryStageNextMultiLayer(const OriginalLegacySwapRequest *) {}
+     void handOffConsole() { ++handoffCalls; }
+     bool isValidated(const OriginalLegacySwapRequest *r) const {
+         for (auto *e : validated) if (e && e == r) return true;

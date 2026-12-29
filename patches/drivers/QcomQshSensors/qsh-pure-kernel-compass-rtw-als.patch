@@ -15,7 +15,7 @@ index 09cf887..c1ab730 100644
      s->wake_pulses++;
      return 1;
 diff --git a/FuxiSensorsHidLog.c b/FuxiSensorsHidLog.c
-index 1049d99..5ee0a97 100644
+index 1049d99..64be5f5 100644
 --- a/FuxiSensorsHidLog.c
 +++ b/FuxiSensorsHidLog.c
 @@ -33,6 +33,13 @@ static const uint8_t kProx[] = {
@@ -60,16 +60,21 @@ index 1049d99..5ee0a97 100644
  static void als_cache_store(uint32_t lux, uint32_t raw_adc)
  {
      const uint32_t s = __atomic_load_n(&gAlsCacheSeq, __ATOMIC_RELAXED) & ~1u;
-@@ -399,7 +413,7 @@ void fuxi_sensor_hid_feature(int kind, const uint8_t *r, uint32_t length)
+@@ -399,8 +413,11 @@ void fuxi_sensor_hid_feature(int kind, const uint8_t *r, uint32_t length)
      static unsigned logged;
      if (!r) return;
      if (length >= 9 && r[0] == 2) { r++; length--; }
 -    if (kind < 0 || (kind > FUXI_SENSOR_LIGHT && kind != FUXI_SENSOR_DEVMOTION) || length < 4) return;
+-    const uint32_t us = (uint32_t)r[0] | ((uint32_t)r[1] << 8) | ((uint32_t)r[2] << 16) | ((uint32_t)r[3] << 24);
 +    if (kind < 0 || (kind > FUXI_SENSOR_PRESSURE && kind != FUXI_SENSOR_DEVMOTION) || length < 4) return;
-     const uint32_t us = (uint32_t)r[0] | ((uint32_t)r[1] << 8) | ((uint32_t)r[2] << 16) | ((uint32_t)r[3] << 24);
++    uint32_t us = (uint32_t)r[0] | ((uint32_t)r[1] << 8) | ((uint32_t)r[2] << 16) | ((uint32_t)r[3] << 24);
++    /* iOS writes >= 60 s sentinels (e.g. 0x7fffffff us) to disable HID sensors; normalize to 0 (OFF)
++     * across accel, gyro, mag, light, prox, baro, and devmotion instead of clamping to 1 Hz HW streaming. */
++    if (us >= 60000000u) us = 0u;
      if (logged++ < 40) printf("[sensors] hid demand %s every %u us\n", kNames[kind], us);
      if (gDemand) gDemand((unsigned)kind, us);
-@@ -448,6 +462,10 @@ void fuxi_sensors_hid_dispatch_sample(unsigned kind, uint64_t timestamp, int32_t
+ }
+@@ -448,6 +465,10 @@ void fuxi_sensors_hid_dispatch_sample(unsigned kind, uint64_t timestamp, int32_t
              const uint32_t lux = v0 > 0 ? qcom_qsh_als_clamp_value((uint32_t)v0) : 0u;
              for (unsigned b = 0; b < 4; ++b) r[1 + b] = (uint8_t)(lux >> (8 * b));
              n = 5;
@@ -80,7 +85,15 @@ index 1049d99..5ee0a97 100644
          } else {
              const int32_t a[3] = {scaled(v0), scaled(v1), scaled(v2)};
              for (unsigned i = 0; i < 3; ++i)
-@@ -539,9 +557,13 @@ void fuxi_sensors_light(uint32_t out[2])
+@@ -526,6 +547,7 @@ void fuxi_sensors_hid_orientation_test(int state)
+ void fuxi_sensors_set_demand(unsigned kind, uint32_t interval_us)
+ {
+     if (kind >= FUXI_SENSOR_HID_KINDS) return;
++    if (interval_us >= 60000000u) interval_us = 0u;
+     if (gDemand) gDemand(kind, interval_us);
+ }
+ 
+@@ -539,9 +561,13 @@ void fuxi_sensors_light(uint32_t out[2])
  
  void fuxi_sensors_hid_dispatch_compass(uint64_t timestamp, const uint8_t report[88])
  {
@@ -96,6 +109,50 @@ index 1049d99..5ee0a97 100644
          sink(__atomic_load_n(&gSinkContext[FUXI_SENSOR_DEVMOTION], __ATOMIC_ACQUIRE), report, 88u);
      }
  }
+diff --git a/FuxiSensorsRpc.cpp b/FuxiSensorsRpc.cpp
+index e7b5944..e1ff3a1 100644
+--- a/FuxiSensorsRpc.cpp
++++ b/FuxiSensorsRpc.cpp
+@@ -21,10 +21,9 @@ extern "C" int vn_rdwr(enum uio_rw rw, struct vnode *vp, caddr_t base, int len,
+                        kauth_cred_t cred, int *aresid, proc_t p);
+ extern "C" {
+ #include "QcomGlink.h"
+-#include "QcomQrtr.h"
+ #include "SmmuBypass.h"
+ #include "SensorsRpc.h"
+-QcomQrtr *qcom_qsh_qrtr_get(void);
++int qcom_qsh_qrtr_find_service(uint32_t service, uint32_t *node, uint32_t *port, uint32_t *instance, uint32_t *generation);
+ QcomGlinkChannel *qcom_qsh_fastrpc_channel(void);
+ int qcom_qsh_fastrpc_send(QcomGlinkChannel *ch, const void *data, uint32_t length);
+ void qcom_qsh_fastrpc_set_rx(void (*fn)(void *, const uint8_t *, uint32_t));
+@@ -74,9 +73,14 @@ void receive(void *, const uint8_t *data, uint32_t length) {
+ int send(void *, const uint8_t *m, uint32_t n) { return qcom_qsh_fastrpc_send(qcom_qsh_fastrpc_channel(), m, n) ? -1 : 0; }
+ void waitFor(void *, uint32_t ms) {
+     if (__atomic_exchange_n(&gPending, 0u, __ATOMIC_SEQ_CST)) return;
+-    uint64_t deadline = 0;
+-    clock_interval_to_deadline(ms ? ms : 1u, kMillisecondScale, &deadline);
+-    assert_wait_deadline((event_t)&gPending, THREAD_UNINT, deadline);
++    if (ms == 0u) {
++        // Indefinite wait while idle / during sleep (no 1 Hz timer wakeup); woken by receive() or channel change.
++        assert_wait((event_t)&gPending, THREAD_UNINT);
++    } else {
++        uint64_t deadline = 0;
++        clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
++        assert_wait_deadline((event_t)&gPending, THREAD_UNINT, deadline);
++    }
+     if (__atomic_exchange_n(&gPending, 0u, __ATOMIC_SEQ_CST)) {
+         clear_wait(current_thread(), THREAD_AWAKENED);
+         return;
+@@ -169,8 +173,7 @@ void rpcThread(void *, wait_result_t) {
+         const uint64_t now = nowMs(nullptr);
+         if (!announced && now - lastCheck > 2000) {
+             lastCheck = now;
+-            QcomQrtr *q = qcom_qsh_qrtr_get();
+-            if (q && qcom_qrtr_find_remote(q, kSnsClientSvc) >= 0) {
++            if (qcom_qsh_qrtr_find_service(kSnsClientSvc, nullptr, nullptr, nullptr, nullptr)) {
+                 announced = true;
+                 IOLog("[sensors] SNS client service 0x190 is up (stage %d calls %u opens %u missing %u)\n",
+                       (int)gCore->status.stage, gCore->status.calls, gCore->status.opens, gCore->status.missing);
 diff --git a/QcomQshAlsHidCore.h b/QcomQshAlsHidCore.h
 index 952c7bc..438bd85 100644
 --- a/QcomQshAlsHidCore.h
@@ -347,7 +404,7 @@ index 0000000..958dc45
 +
 +#endif /* QCOM_QSH_COMPASS_CORE_H */
 diff --git a/QcomQshHidService.cpp b/QcomQshHidService.cpp
-index 2cc0cd2..31da43d 100644
+index 2cc0cd2..f45f562 100644
 --- a/QcomQshHidService.cpp
 +++ b/QcomQshHidService.cpp
 @@ -1,13 +1,15 @@
@@ -591,7 +648,7 @@ index 2cc0cd2..31da43d 100644
          return copyEvent(kIOHIDEventTypeAmbientLightSensor, nullptr, 0u);
      }
  
-@@ -437,6 +486,300 @@ public:
+@@ -437,6 +486,305 @@ public:
  
  OSDefineMetaClassAndStructors(QcomQshAlsHidService, IOHIDEventService)
  
@@ -636,6 +693,7 @@ index 2cc0cd2..31da43d 100644
 +    static void compassSink(uint64_t, const uint8_t report[QCOM_QSH_COMPASS_REPORT88_BYTES]) {
 +        if (!report) return;
 +        for (unsigned i = 0u; i < 3u; ++i) {
++            if (__atomic_load_n(&gQshCompassDemands[i], __ATOMIC_ACQUIRE) == 0u) continue;
 +            QcomQshCompassHidService *svc = __atomic_load_n(&gQshCompassServices[i], __ATOMIC_ACQUIRE);
 +            if (svc) svc->onCompassReport(report);
 +        }
@@ -879,11 +937,15 @@ index 2cc0cd2..31da43d 100644
 +
 +    void onCompassReport(const uint8_t report[QCOM_QSH_COMPASS_REPORT88_BYTES]) {
 +        if (!stateLock || !dispatchTimer) return;
++        bool active = false;
 +        IOLockLock(stateLock);
-+        memcpy(pendingReport, report, sizeof(pendingReport));
-+        pendingValid = true;
++        active = (reportingEnabled && powerEnabled && reportIntervalUs != 0u);
++        if (active) {
++            memcpy(pendingReport, report, sizeof(pendingReport));
++            pendingValid = true;
++        }
 +        IOLockUnlock(stateLock);
-+        dispatchTimer->setTimeoutUS(1);
++        if (active) dispatchTimer->setTimeoutUS(1);
 +    }
 +};
 +
@@ -892,7 +954,7 @@ index 2cc0cd2..31da43d 100644
  extern "C" IOService *qcom_qsh_sensor_device_allocate(int kind) {
      auto *dev = new QcomQshSensorDevice;
      if (dev) dev->selectKind(kind);
-@@ -446,3 +789,10 @@ extern "C" IOService *qcom_qsh_sensor_device_allocate(int kind) {
+@@ -446,3 +794,10 @@ extern "C" IOService *qcom_qsh_sensor_device_allocate(int kind) {
  extern "C" IOService *qcom_qsh_als_hid_allocate(void) {
      return new QcomQshAlsHidService;
  }
@@ -904,10 +966,23 @@ index 2cc0cd2..31da43d 100644
 +    return svc;
 +}
 diff --git a/SensorsCore.c b/SensorsCore.c
-index 914fec2..d92bccc 100644
+index 914fec2..768fb3e 100644
 --- a/SensorsCore.c
 +++ b/SensorsCore.c
-@@ -516,6 +516,7 @@ static void desired_ex(SnsCore *c, unsigned kind, int *want, uint32_t *rate, uin
+@@ -21,6 +21,7 @@ enum {
+     kListBit = 1u << PaganiSensorKinds,
+     kOrientIntervalUs = 40000,  /* the accelerometer's slowest rate while the orientation is computed: 25 Hz */
+     kMotionMinIntervalUs = 10000,    /* cap iOS motion sensor demand at 100 Hz to avoid 200 Hz flapping */
++    kDisableIntervalUs = 60000000u,  /* >= 60 s (e.g. iOS 0x7fffffff disable sentinel) disables sensor */
+     kCameraGyroDefaultIntervalUs = 2500, /* 400 Hz camera EIS gyro default */
+     kCameraGyroMinIntervalUs = 2000,     /* 500 Hz safety ceiling matching pick_rate() 500000 mHz cap */
+     kCameraGyroMaxIntervalUs = 1000000,  /* 1 Hz floor */
+@@ -512,10 +513,11 @@ static void desired_ex(SnsCore *c, unsigned kind, int *want, uint32_t *rate, uin
+ {
+     const SnsSensor *s = &c->sensor[kind];
+     const int described = s->attr_state == 2;
+-    uint32_t interval = s->demand_us;
++    uint32_t interval = s->demand_us >= kDisableIntervalUs ? 0u : s->demand_us;
      *want = SNS_OFF;
      *rate = 0;
      if (batch_us) *batch_us = 0;
@@ -915,7 +990,7 @@ index 914fec2..d92bccc 100644
      switch (kind) {
      case PaganiSensorAccel:
      case PaganiSensorGyro:
-@@ -543,7 +544,8 @@ static void desired_ex(SnsCore *c, unsigned kind, int *want, uint32_t *rate, uin
+@@ -543,15 +545,16 @@ static void desired_ex(SnsCore *c, unsigned kind, int *want, uint32_t *rate, uin
          }
          break;
      case PaganiSensorLight:
@@ -925,7 +1000,33 @@ index 914fec2..d92bccc 100644
          break;
      case PaganiSensorProximity:
          if (!c->cfg.prox_always && !s->demand_us) return;
-@@ -1212,6 +1214,15 @@ void sns_core_camera_gyro_demand(SnsCore *c, uint32_t interval_us, uint32_t batc
+         interval = 200000;
+         break;
+     case PaganiSensorRotv:
+-        if (!c->cfg.compass || c->rotv_bounce_phase != 0) return;
+-        interval = c->compass_demand_us;
++        if (!c->cfg.compass || c->cfg.compass_mode != SNS_COMPASS_MODE_ROTV || c->rotv_bounce_phase != 0) return;
++        interval = c->compass_demand_us >= kDisableIntervalUs ? 0u : c->compass_demand_us;
+         if (c->cfg.motion_hz) {
+             const uint32_t m_us = 1000000u / c->cfg.motion_hz ? 1000000u / c->cfg.motion_hz : 1;
+             if (!interval || m_us < interval) interval = m_us;
+@@ -1175,6 +1178,7 @@ void sns_core_receive(SnsCore *c, unsigned conn, uint32_t node, uint32_t port, c
+ void sns_core_demand(SnsCore *c, unsigned kind, uint32_t interval_us)
+ {
+     if (kind >= PaganiSensorKinds) return;
++    if (interval_us >= kDisableIntervalUs) interval_us = 0u;
+     SnsSensor *s = &c->sensor[kind];
+     if (s->demand_us == interval_us) {
+         if (kind == PaganiSensorProximity && interval_us && s->active && s->events && c->ops->sample) c->ops->sample(CTX, &s->last);
+@@ -1186,6 +1190,7 @@ void sns_core_demand(SnsCore *c, unsigned kind, uint32_t interval_us)
+ 
+ void sns_core_compass_demand(SnsCore *c, uint32_t interval_us)
+ {
++    if (interval_us >= kDisableIntervalUs) interval_us = 0u;
+     if (c->compass_demand_us == interval_us) return;
+     const uint32_t prev = c->compass_demand_us;
+     c->compass_demand_us = interval_us;
+@@ -1212,10 +1217,20 @@ void sns_core_camera_gyro_demand(SnsCore *c, uint32_t interval_us, uint32_t batc
      step(c);
  }
  
@@ -941,6 +1042,21 @@ index 914fec2..d92bccc 100644
  uint32_t sns_core_gyro_hid_interval_us(const SnsCore *c)
  {
      if (!c) return 0u;
+     uint32_t interval = c->sensor[PaganiSensorGyro].demand_us;
++    if (interval >= kDisableIntervalUs) interval = 0u;
+     if (interval && interval < kMotionMinIntervalUs) interval = kMotionMinIntervalUs;
+     if (c->cfg.motion_hz) {
+         const uint32_t m_us = 1000000u / c->cfg.motion_hz ? 1000000u / c->cfg.motion_hz : 1u;
+@@ -1340,7 +1355,8 @@ uint32_t sns_core_idle_ms(SnsCore *c)
+         }
+         if (c->rotv_bounce_phase == 2 && c->rotv_bounce_at > t) SOONER(c->rotv_bounce_at);
+         const SnsSensor *rotv = &c->sensor[PaganiSensorRotv];
+-        if (c->cfg.compass && c->cfg.mode >= 3 && rotv->found && !rotv->failed &&
++        if (c->cfg.compass && c->cfg.compass_mode == SNS_COMPASS_MODE_ROTV && c->cfg.mode >= 3 &&
++            rotv->found && !rotv->failed &&
+             rotv->attr_state >= 2 && rotv->active == SNS_OFF && c->rotv_bounce_phase == 0 &&
+             (c->compass_demand_us || c->cfg.motion_hz)) {
+             const uint64_t wait_until = (rotv->found_ms ? rotv->found_ms : c->discovery_started) + kRotvPrereqWaitMs;
 diff --git a/SensorsCore.h b/SensorsCore.h
 index cf7cd6e..cfcc141 100644
 --- a/SensorsCore.h
@@ -962,8 +1078,35 @@ index cf7cd6e..cfcc141 100644
  /* Effective HID-only gyro interval in us (excluding camera override); 0 when no HID/motion_hz client wants gyro HID. */
  uint32_t sns_core_gyro_hid_interval_us(const SnsCore *c);
  /* Returns 1 if a gyro sample at qtimer_ticks should be forwarded to iOS HID given camera vs HID rate arbitration. */
+diff --git a/SensorsRpc.c b/SensorsRpc.c
+index 8c88f41..e8b3b55 100644
+--- a/SensorsRpc.c
++++ b/SensorsRpc.c
+@@ -260,13 +260,18 @@ static int invoke(SsrCore *c, int kernel, uint32_t handle, uint32_t sc, const Ar
+             continue;
+         }
+         if (__atomic_load_n(&c->link_changes, __ATOMIC_ACQUIRE) != c->seen_changes) return InvokeLink;
+-        uint32_t ms = 1000;
++        uint32_t ms = 0;
+         const uint64_t waited = now(c) - since;
+         if (timeout_ms) {
+             if (waited >= timeout_ms) return InvokeTimeout;
+-            if (timeout_ms - waited < ms) ms = (uint32_t)(timeout_ms - waited);
+-        } else if (c->summary_due && waited >= kSummaryMs) {
+-            summary(c);
++            const uint64_t rem = timeout_ms - waited;
++            ms = rem > 1000u ? 1000u : (uint32_t)rem;
++        } else if (c->summary_due) {
++            if (waited >= kSummaryMs) {
++                summary(c);
++            } else {
++                ms = (uint32_t)(kSummaryMs - waited);
++            }
+         }
+         c->ops->wait(CTX, ms);
+     }
 diff --git a/fuxi_sensors.c b/fuxi_sensors.c
-index 5b50827..052246f 100644
+index 5b50827..31be4be 100644
 --- a/fuxi_sensors.c
 +++ b/fuxi_sensors.c
 @@ -41,6 +41,7 @@ extern int qcom_qsh_qrtr_find_service(uint32_t service, uint32_t *node, uint32_t
@@ -1099,6 +1242,17 @@ index 5b50827..052246f 100644
      gMode = mode;
      gRpcEnabled = (int)rpc;
      gMagPersistEnabled = (int)read_u32_cfg("fuxisensorsmagpersist", "fuxi,sensors-mag-persist", 1u);
+@@ -649,7 +703,9 @@ fuxi_sensors_start(void)
+     copy_sensor_type(gConfig.type[PaganiSensorProximity], "fuxisensorsprox", "fuxi,sensors-prox", "proximity");
+     copy_sensor_type(gConfig.type[PaganiSensorPressure], "fuxisensorspressure", "fuxi,sensors-pressure", "pressure");
+     if (compass) {
+-        copy_sensor_type(gConfig.type[PaganiSensorRotv], "fuxisensorsrotv", "fuxi,sensors-rotv", "akm_rotv");
++        if (gConfig.compass_mode == SNS_COMPASS_MODE_ROTV) {
++            copy_sensor_type(gConfig.type[PaganiSensorRotv], "fuxisensorsrotv", "fuxi,sensors-rotv", "akm_rotv");
++        }
+         copy_sensor_type(gConfig.type[PaganiSensorMagCal], "fuxisensorsmagcal", "fuxi,sensors-mag-cal", "mag_cal");
+     }
+     /* ADSP applies Xiaomi 13 bmi26x_0_platform.orient / ak0991x_0_platform.orient from pack.bin
 diff --git a/fuxi_sensors_hid.h b/fuxi_sensors_hid.h
 index 096077d..82b5f5a 100644
 --- a/fuxi_sensors_hid.h
@@ -1118,7 +1272,7 @@ index 096077d..82b5f5a 100644
  int qcom_qsh_proximity_state(void);          /* 1 = near, 0 = far */
  void qcom_qsh_proximity_set_state(int near);
 diff --git a/tests/test_qsh_sensors.c b/tests/test_qsh_sensors.c
-index 3b9a646..42d09b6 100644
+index 3b9a646..5b6ff53 100644
 --- a/tests/test_qsh_sensors.c
 +++ b/tests/test_qsh_sensors.c
 @@ -26,17 +26,20 @@
@@ -1214,10 +1368,17 @@ index 3b9a646..42d09b6 100644
      qcom_qsh_als_hid_filter_init(&f, 200000u);
      CHECK(qcom_qsh_als_hid_filter_accept(&f, 200u, 1000u, 0) == 1, "first ALS sample accepted");
      CHECK(qcom_qsh_als_hid_filter_accept(&f, 200u, 1050u, 0) == 0, "unchanged lux within interval suppressed");
-@@ -1375,6 +1409,169 @@ static void test_als_corebrightness_channels_hbm_and_wake_replay(void) {
+@@ -1375,6 +1409,219 @@ static void test_als_corebrightness_channels_hbm_and_wake_replay(void) {
      qcom_qsh_als_set_sample_sink(NULL);
  }
  
++static unsigned g_mock_demand_kind = 99u;
++static uint32_t g_mock_demand_us = 99u;
++static void mock_hid_demand_cb(unsigned kind, uint32_t us) {
++    g_mock_demand_kind = kind;
++    g_mock_demand_us = us;
++}
++
 +static void test_pure_kernel_compass_fusion_barometer_and_sleep(void) {
 +    /* 1. Bit-exact integer Q-format -> IEEE-754 f32 verification across edge cases. */
 +    static const struct { int64_t val; int frac; } kCases[] = {
@@ -1336,6 +1497,23 @@ index 3b9a646..42d09b6 100644
 +          "barometer 5-byte HID report packs Q16.16 kPa as 1e-4 kPa");
 +    fuxi_sensor_hid_set_sink(FUXI_SENSOR_PRESSURE, NULL, NULL);
 +
++    /* 3b. HID feature ReportInterval >= 60 s (e.g. iOS 0x7fffffff) zeroes demand for accel/gyro/mag/baro. */
++    fuxi_sensors_hid_setup(mock_hid_demand_cb);
++    static const uint8_t kDisableFeat[9] = {2u, 0xffu, 0xffu, 0xffu, 0x7fu, 0u, 0u, 0u, 0u};
++    static const uint8_t k20msFeat[9] = {2u, 0x20u, 0x4eu, 0x00u, 0x00u, 0u, 0u, 0u, 0u};
++    static const int kKinds[] = {FUXI_SENSOR_ACCEL, FUXI_SENSOR_GYRO, FUXI_SENSOR_MAG, FUXI_SENSOR_PRESSURE};
++    for (unsigned i = 0u; i < 4u; ++i) {
++        g_mock_demand_kind = 99u; g_mock_demand_us = 99u;
++        fuxi_sensor_hid_feature(kKinds[i], k20msFeat, sizeof k20msFeat);
++        CHECK(g_mock_demand_kind == (unsigned)kKinds[i] && g_mock_demand_us == 20000u,
++              "HID feature normal interval passes through for accel/gyro/mag/baro");
++        g_mock_demand_kind = 99u; g_mock_demand_us = 99u;
++        fuxi_sensor_hid_feature(kKinds[i], kDisableFeat, sizeof kDisableFeat);
++        CHECK(g_mock_demand_kind == (unsigned)kKinds[i] && g_mock_demand_us == 0u,
++              "HID feature 0x7fffffff sentinel zeroes demand to 0 for accel/gyro/mag/baro");
++    }
++    fuxi_sensors_hid_setup(NULL);
++
 +    /* 4. SnsCore sleep quiesce pauses streaming sensors and restores cleanly on wake,
 +     *    and PaganiSensorLight honors demand_us == 0 (OFF) vs > 0 (ON). */
 +    SnsCore *core = (SnsCore *)calloc(1, sizeof(SnsCore));
@@ -1370,9 +1548,35 @@ index 3b9a646..42d09b6 100644
 +    sns_core_demand(core, PaganiSensorGyro, 20000u);
 +    mock_hub_drain(&hub);
 +    CHECK(core->sensor[PaganiSensorGyro].active == SNS_STREAMING, "gyro streaming before sleep");
++    /* Verify >= 60 s disable sentinels (e.g. iOS 0x7fffffff us) disable gyro/mag/baro instead of clamping to 1 Hz. */
++    sns_core_demand(core, PaganiSensorGyro, 0x7fffffffu);
++    mock_hub_drain(&hub);
++    CHECK(core->sensor[PaganiSensorGyro].demand_us == 0u && core->sensor[PaganiSensorGyro].active == SNS_OFF,
++          "sns_core_demand(0x7fffffff) disables gyro instead of clamping to 1 Hz");
++    core->sensor[PaganiSensorPressure].found = 1;
++    core->sensor[PaganiSensorPressure].attr_state = 2;
++    core->sensor[PaganiSensorPressure].attrs.stream_type = SSC_STREAM_STREAMING;
++    sns_core_demand(core, PaganiSensorPressure, 60000000u);
++    sns_core_tick(core);
++    CHECK(core->sensor[PaganiSensorPressure].demand_us == 0u && core->sensor[PaganiSensorPressure].want == SNS_OFF,
++          "sns_core_demand(60000000) disables barometer");
++    /* Verify unused 50 Hz akm_rotv stays SNS_OFF in default SNS_COMPASS_MODE_FUSION. */
++    core->cfg.compass = 1;
++    core->cfg.compass_mode = SNS_COMPASS_MODE_FUSION;
++    core->sensor[PaganiSensorRotv].found = 1;
++    core->sensor[PaganiSensorRotv].attr_state = 2;
++    core->sensor[PaganiSensorRotv].attrs.stream_type = SSC_STREAM_STREAMING;
++    sns_core_compass_demand(core, 20000u);
++    sns_core_tick(core);
++    CHECK(core->sensor[PaganiSensorRotv].want == SNS_OFF,
++          "akm_rotv stays SNS_OFF in default SNS_COMPASS_MODE_FUSION");
++    sns_core_compass_demand(core, 0u);
++    sns_core_demand(core, PaganiSensorGyro, 20000u);
++    mock_hub_drain(&hub);
++    const uint32_t disables_before_sleep = hub.gyro_disable_count;
 +    sns_core_set_sleeping(core, 1);
 +    mock_hub_drain(&hub);
-+    CHECK(core->sensor[PaganiSensorGyro].active == SNS_OFF && hub.gyro_disable_count == 1u,
++    CHECK(core->sensor[PaganiSensorGyro].active == SNS_OFF && hub.gyro_disable_count == disables_before_sleep + 1u,
 +          "sns_core_set_sleeping(1) sends SSC_MSG_DISABLE_REQ and pauses sensor");
 +    sns_core_set_sleeping(core, 0);
 +    mock_hub_drain(&hub);
@@ -1384,7 +1588,7 @@ index 3b9a646..42d09b6 100644
  int main(void) {
      test_protobuf_and_qsh_position();
      test_ssc_qmi_and_events();
-@@ -1388,6 +1585,7 @@ int main(void) {
+@@ -1388,6 +1635,7 @@ int main(void) {
      test_gyro_ring_wraparound_window_and_sink();
      test_gyro_ring_torn_read_protection();
      test_sensors_core_camera_gyro_arbitration();

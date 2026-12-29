@@ -392,22 +392,33 @@ int awdlOutput(mbuf_t m) {
     // On iOS 27 awdl0 is a direct BSD ifnet (not IOEthernetInterface), so tap BPF outbound here.
     if (ifp) bpf_tap_out(ifp, DLT_EN10MB, m, nullptr, 0);
 #endif
-    uint8_t *flat = static_cast<uint8_t *>(IOMallocData(len));
-    if (!flat) {
-      err = ENOMEM;
+    // Zero-copy fast path for contiguous single-segment mbufs; fall back to linearize only when chained.
+    int rc = 0;
+    bool txAttempted = false;
+    if (mbuf_len(m) >= len && mbuf_data(m) != nullptr) {
+      rc = nw_wifi_awdl_tx(static_cast<const uint8_t *>(mbuf_data(m)), len);
+      txAttempted = true;
     } else {
-      if (mbuf_copydata(m, 0, len, flat) == 0) {
-        int rc = nw_wifi_awdl_tx(flat, len);
-        if (rc == 0) {
-          gAwdlTxCount++;
-          if (ifp) ifnet_stat_increment_out(ifp, 1, static_cast<uint32_t>(len), 0);
-          sheng_wifi_wake();
-          err = 0;
-        } else {
-          err = (rc == -22) ? EINVAL : ENOBUFS;
+      uint8_t *flat = static_cast<uint8_t *>(IOMallocData(len));
+      if (!flat) {
+        err = ENOMEM;
+      } else {
+        if (mbuf_copydata(m, 0, len, flat) == 0) {
+          rc = nw_wifi_awdl_tx(flat, len);
+          txAttempted = true;
         }
+        IOFreeData(flat, len);
       }
-      IOFreeData(flat, len);
+    }
+    if (txAttempted) {
+      if (rc == 0) {
+        gAwdlTxCount++;
+        if (ifp) ifnet_stat_increment_out(ifp, 1, static_cast<uint32_t>(len), 0);
+        sheng_wifi_wake();
+        err = 0;
+      } else {
+        err = (rc == -22) ? EINVAL : ENOBUFS;
+      }
     }
   }
   mbuf_freem(m);

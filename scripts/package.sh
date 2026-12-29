@@ -225,6 +225,27 @@ else:
     raise SystemExit(f'error: could not locate unique userdata anchor in {p}')
 PY
 
+# Apply board patches for UniXNU-built driver submodules (ShengUfs, ArmCpu) idempotently in both
+# device/drivers and UniXNU/drivers (since tree.py may resolve base modules like ArmCpu from $ROOT)
+# so git submodules stay clean in version control.
+for drv in ShengUfs ArmCpu; do
+  patch_dir="$DEVICE/patches/drivers/$drv"
+  [ -d "$patch_dir" ] || continue
+  for drv_dir in "$DEVICE/drivers/$drv" "$ROOT/drivers/$drv"; do
+    [ -d "$drv_dir" ] || continue
+    for p in "$patch_dir"/*.patch; do
+      [ -f "$p" ] || continue
+      if git -C "$drv_dir" apply --check --reverse "$p" >/dev/null 2>&1; then
+        echo "[fuxi-patch] $drv_dir/$(basename "$p") already applied"
+      else
+        git -C "$drv_dir" apply --check "$p"
+        git -C "$drv_dir" apply "$p"
+        echo "[fuxi-patch] applied $(basename "$p") to $drv_dir"
+      fi
+    done
+  done
+done
+
 python3 "$ROOT/unixnu" "${RELEASE_ARGS[@]}"
 
 WORK_DIR="$ROOT/out/fuxi/$OS_PROFILE/fuxi"

@@ -48,6 +48,17 @@ struct ShengQrtrWatcher {
 static struct ShengQrtrWatcher gWatchers[kMaxWatchers];
 static uint32_t gWatcherCount;
 static int gServerDirty;
+static uint32_t gTextGen = 0xffffffffu;
+
+struct PendingDelivery {
+    ShengQrtrReceive receive;
+    void *context;
+    uint32_t node;
+    uint32_t from;
+    const uint8_t *data;
+    uint32_t length;
+};
+static struct PendingDelivery gPendingDelivery;
 
 static void notifyWatchers(void)
 {
@@ -74,7 +85,16 @@ static void clientReceiveAdapter(void *context, QcomQrtr *q, uint32_t port, uint
     (void)q;
     (void)port;
     struct ShengQrtrPort *client = (struct ShengQrtrPort *)context;
-    if (client && client->receive) client->receive(client->context, node, from, data, length);
+    /* Snapshot callback/args under gQrtrLock; linkReceive invokes it AFTER unlocking so client
+     * callbacks calling sheng_qrtr_* APIs can never self-deadlock on non-recursive gQrtrLock. */
+    if (client && client->receive) {
+        gPendingDelivery.receive = client->receive;
+        gPendingDelivery.context = client->context;
+        gPendingDelivery.node = node;
+        gPendingDelivery.from = from;
+        gPendingDelivery.data = data;
+        gPendingDelivery.length = length;
+    }
 }
 
 static int send(void *context, const uint8_t *packet, uint32_t length)
@@ -102,18 +122,21 @@ static void counters(void)
     native_qrtr_stats[9] = (int32_t)gQrtr.remote_count;
     native_qrtr_stats[12] = (int32_t)gQrtr.rx_unrouted;
     if (gQrtr.hello_received && native_qrtr_stats[0] == 2) native_qrtr_stats[0] = 3;
-    unsigned at = 0;
-    char tmp[SHENG_QRTR_TEXT_BYTES];
-    const unsigned cap = sizeof tmp;
-    for (uint32_t i = 0; i < gQrtr.remote_count && at + 4 < cap; ++i) {
-        if (at) tmp[at++] = ' ';
-        hex(tmp, &at, cap, gQrtr.remote[i].service);
-        if (at + 1 < cap) tmp[at++] = ':';
-        hex(tmp, &at, cap, gQrtr.remote[i].instance);
+    if (gTextGen != gQrtr.remote_generation) {
+        gTextGen = gQrtr.remote_generation;
+        unsigned at = 0;
+        char tmp[SHENG_QRTR_TEXT_BYTES];
+        const unsigned cap = sizeof tmp;
+        for (uint32_t i = 0; i < gQrtr.remote_count && at + 4 < cap; ++i) {
+            if (at) tmp[at++] = ' ';
+            hex(tmp, &at, cap, gQrtr.remote[i].service);
+            if (at + 1 < cap) tmp[at++] = ':';
+            hex(tmp, &at, cap, gQrtr.remote[i].instance);
+        }
+        tmp[at] = 0;
+        for (unsigned i = 0; i <= at; ++i) native_qrtr_text[i] = tmp[i];
+        native_qrtr_text[SHENG_QRTR_TEXT_BYTES - 1u] = 0;
     }
-    tmp[at] = 0;
-    for (unsigned i = 0; i <= at; ++i) native_qrtr_text[i] = tmp[i];
-    native_qrtr_text[SHENG_QRTR_TEXT_BYTES - 1u] = 0;
 }
 
 static void locator(void *context, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t from, const uint8_t *data, uint32_t length)
@@ -162,12 +185,19 @@ static void linkState(void *context, int up)
 static void linkReceive(void *context, const uint8_t *data, uint32_t length)
 {
     (void)context;
+    struct PendingDelivery delivery = {0};
     lck_mtx_lock(&gQrtrLock);
     gServerDirty = 0;
+    gPendingDelivery.receive = NULL;
     qcom_qrtr_receive(&gQrtr, data, length);
+    delivery = gPendingDelivery;
+    gPendingDelivery.receive = NULL;
     counters();
     const int dirty = gServerDirty;
     lck_mtx_unlock(&gQrtrLock);
+    if (delivery.receive) {
+        delivery.receive(delivery.context, delivery.node, delivery.from, delivery.data, delivery.length);
+    }
     if (dirty) notifyWatchers();
 }
 
@@ -253,13 +283,3 @@ void sheng_qrtr_start(void)
     native_qrtr_stats[0] = gChannel ? 1 : -1;
     lck_mtx_unlock(&gQrtrLock);
 }
-
-/* Legacy compatibility getters for QcomQshSensors / AudioProbe; prefer lock-protected sheng_qrtr_* APIs. */
-const QcomQrtr *fuxi_qrtr(void) {return &gQrtr;}
-QcomQrtr *sheng_qrtr_get(void) { return &gQrtr; }
-QcomQrtr *qcom_qsh_qrtr_get(void) { return &gQrtr; }
-void sheng_qrtr_lookup(uint32_t service) { (void)service; }
-void sheng_qrtr_pd_query(const char *path) { (void)path; }
-void sheng_qrtr_dump_remote(void) {}
-typedef void (*ShengQrtrDiag)(uint32_t our_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length);
-int sheng_qrtr_diag_publish(ShengQrtrDiag cntl, ShengQrtrDiag data) { (void)cntl; (void)data; return 0; }

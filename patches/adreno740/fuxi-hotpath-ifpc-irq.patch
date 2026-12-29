@@ -1,0 +1,156 @@
+diff --git a/NativeAdrenoPublish.cpp b/NativeAdrenoPublish.cpp
+index 4c36bbf..627c05a 100644
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -378,13 +378,9 @@ static uint32_t wakeReadyWaitersLocked()
+     IOLockUnlock(g.wake_lock);
+     return woken;
+ }
+-void fencePass(bool periodic)
++static void fencePassLocked(bool periodic)
+ {
+-    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.submit || !g.wake_lock)return;
+-    /* Wake any armed GopFramebuffer direct-scanout fence watch immediately without waiting behind g.lock. */
+-    g.submit->checkDisplayWatchLockFree();
+     uint32_t woken=0;
+-    IOLockLock(g.lock);
+     waitRetireIdleLocked();
+     g.submit->setDeferSubmitAcquire(g.interrupts && g.wake_by_interrupt);
+     const NativeAdrenoPreemptStats before=g.submit->preemptStats();
+@@ -418,6 +414,14 @@ void fencePass(bool periodic)
+     native_adreno_fence_wake[7]=native_adreno_fence_wake[7]+(after.triggers-before.triggers)+(after.completed-before.completed);
+     IOLockUnlock(g.lock);
+ }
++void fencePass(bool periodic)
++{
++    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.submit || !g.wake_lock)return;
++    /* Wake any armed GopFramebuffer direct-scanout fence watch immediately without waiting behind g.lock. */
++    g.submit->checkDisplayWatchLockFree();
++    IOLockLock(g.lock);
++    fencePassLocked(periodic);
++}
+ void fenceCall(thread_call_param_t,thread_call_param_t) {fencePass(false);}
+ }
+ /* The board's GPU interrupt handler calls this with the RBBM_INT_0_STATUS word it read and cleared, in interrupt context. A fence the
+@@ -436,6 +440,30 @@ extern "C" void native_adreno_gpu_interrupt(uint32_t status)
+     g.interrupts=true;
+     (void)thread_call_enter(g.fence_call);
+ }
++/* Direct threaded GPU interrupt dispatch (invoked from GpuPowerProbe::gpuIrqWorker under IFPC):
++ * collapses the two-stage gpuIrqWorker -> g.fence_call thread_call handoff by running preemption
++ * completion and fence retirement inline when g.lock is uncontended, falling back to g.fence_call
++ * on contention so the IRQ worker never stalls behind clientClose(). */
++extern "C" void native_adreno_gpu_interrupt_thread(uint32_t status)
++{
++    native_adreno_fence_wake[0]=native_adreno_fence_wake[0]+1;
++    if(status&(1u<<20)) {
++        native_adreno_fence_wake[1]=native_adreno_fence_wake[1]+1;
++        if(__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) && g.submit)
++            g.submit->checkDisplayWatchLockFree();
++    }
++    if(!(status&((1u<<20)|(1u<<8))))return;
++    g.interrupts=true;
++    if(__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) && g.submit && g.wake_lock && g.lock && IOLockTryLock(g.lock)) {
++        if(status&(1u<<8)) {
++            (void)g.submit->preemptIrq();
++            if(g.submit->preemptDead())publishSharedStatus();
++        }
++        fencePassLocked(false);
++        return;
++    }
++    if(g.fence_call)(void)thread_call_enter(g.fence_call);
++}
+ /* GPU hangs (msm hangcheck, NativeAdrenoSubmit::hangCheck) and restarts: [0] hangs, [1] restarts, [2] failed restarts, [3] the last hung
+  * fence, [4] the last restart's IOReturn, [5] submissions replayed so far, [6] hangs with a guilty job, [7] hangs of the kernel's own VM. */
+ extern "C" {volatile uint32_t native_adreno_recovery[8];}
+diff --git a/NativeAdrenoRing.cpp b/NativeAdrenoRing.cpp
+index 94cc7c0..dc35a2b 100644
+--- a/NativeAdrenoRing.cpp
++++ b/NativeAdrenoRing.cpp
+@@ -98,7 +98,7 @@ static uint32_t ilog2(size_t value)
+ }
+ /* The last submissions as the CP will read them: [slot] fence, start index, end index, word count, then up to 112 ring words from the start. The board log
+  * prints them, so a fence the GPU never wrote can be compared with the packets that should have written it. */
+-extern "C" {volatile uint32_t native_adreno_ring_log[4][4+112];volatile uint32_t native_adreno_ring_log_count;}
++extern "C" {volatile uint32_t native_adreno_ring_log[4][4+112];volatile uint32_t native_adreno_ring_log_count;extern volatile uint32_t native_adreno_diag;}
+ /* GPU page table switches: [0] by the CP (CP_SMMU_TABLE_UPDATE in a framed prologue), [1] by the CPU while the GPU was idle, [2] process
+  * tables made, [3] process tables freed, [4] live process tables, [5] their peak, [6] the last failure (IOReturn), [7] its step. */
+ extern "C" {volatile uint32_t native_adreno_table_switches[8];}
+@@ -701,7 +701,7 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
+     if(status)return status;
+     /* Whole-ring publication is deliberate: a submission may wrap, and one
+      * clean of the owned pool is cheaper than a split range proof. */
+-    {
++    if(native_adreno_diag) {
+         const uint32_t slot=native_adreno_ring_log_count&3;
+         const uint32_t total=(end-next_)&mask;
+         volatile uint32_t *record=native_adreno_ring_log[slot];
+diff --git a/NativeAdrenoSubmit.cpp b/NativeAdrenoSubmit.cpp
+index 6f70b32..0f0f420 100644
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -1227,11 +1227,16 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
+         if(earlier.active && earlier.queue==queue) {index=earlier.ring;break;}
+     NativeAdrenoRing *const target=ring(index);
+     {
+-        const uint32_t slot=native_adreno_ib_log_count&3;uint32_t head[28]={};
+-        if(native_adreno_diag)(void)vm_->headWords(buffers[0].handle,buffers[0].iova,head,28);
++        const uint32_t slot=native_adreno_ib_log_count&3;
+         native_adreno_ib_log[slot][0]=target->lastSubmitted()+1;native_adreno_ib_log[slot][1]=(uint32_t)buffers[0].iova;
+         native_adreno_ib_log[slot][2]=(uint32_t)(buffers[0].iova>>32);native_adreno_ib_log[slot][3]=(uint32_t)buffers[0].bytes;
+-        for(unsigned i=0;i<28;++i)native_adreno_ib_log[slot][4+i]=head[i];
++        if(native_adreno_diag) {
++            uint32_t head[28]={};
++            (void)vm_->headWords(buffers[0].handle,buffers[0].iova,head,28);
++            for(unsigned i=0;i<28;++i)native_adreno_ib_log[slot][4+i]=head[i];
++        } else {
++            native_adreno_ib_log[slot][4]=0;
++        }
+         native_adreno_ib_log_count=native_adreno_ib_log_count+1;
+     }
+     lap(4);
+@@ -1386,20 +1391,33 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
+         uint32_t at[6]={},later[6]={},bv[5]={},bvLater[5]={};
+         if(stalled->progressState(at))for(unsigned k=0;k<6;++k)at[k]=~0u;
+         if(stalled->bvProgressState(bv))for(unsigned k=0;k<5;++k)bv[k]=~0u;
+-        IODelay(500);
+-        if(stalled->progressState(later))for(unsigned k=0;k<6;++k)later[k]=~0u;
+-        if(stalled->bvProgressState(bvLater))for(unsigned k=0;k<5;++k)bvLater[k]=~0u;
+         uint32_t moved=0;
+-        for(unsigned k=0;k<6;++k) {
+-            if(at[k]!=stall_begin_cp_[k])moved|=1;
+-            if(later[k]!=at[k])moved|=2;
+-            native_adreno_stall_kick[2+k]=stall_begin_cp_[k];native_adreno_stall_kick[8+k]=at[k];native_adreno_stall_kick[14+k]=later[k];
+-        }
++        for(unsigned k=0;k<6;++k) if(at[k]!=stall_begin_cp_[k])moved|=1;
+         /* The BV thread: with concurrent binning BR stands at a wait for BV (CP_BV_BR_COUNT_OPS, a BV timestamp) while the visibility
+          * pass runs, so BR's words alone would call a working GPU stopped and the stages below would act on it. */
+-        for(unsigned k=0;k<5;++k) {
+-            if(bv[k]!=stall_begin_bv_[k])moved|=4;
+-            if(bvLater[k]!=bv[k])moved|=8;
++        for(unsigned k=0;k<5;++k) if(bv[k]!=stall_begin_bv_[k])moved|=4;
++        if(!moved) {
++            /* Only pause to confirm a genuine freeze when neither BR nor BV moved over 50 ms.
++             * Yield cleanly instead of busy-spinning a CPU core for 500 us under g.lock. */
++            if(clock && clock->idle) {
++                (void)clock->idle(clock->cookie);
++            } else {
++#if defined(KERNEL)
++                IOSleep(1);
++#else
++                IODelay(50);
++#endif
++            }
++            if(stalled->progressState(later))for(unsigned k=0;k<6;++k)later[k]=~0u;
++            if(stalled->bvProgressState(bvLater))for(unsigned k=0;k<5;++k)bvLater[k]=~0u;
++            for(unsigned k=0;k<6;++k) if(later[k]!=at[k])moved|=2;
++            for(unsigned k=0;k<5;++k) if(bvLater[k]!=bv[k])moved|=8;
++        } else {
++            for(unsigned k=0;k<6;++k)later[k]=at[k];
++            for(unsigned k=0;k<5;++k)bvLater[k]=bv[k];
++        }
++        for(unsigned k=0;k<6;++k) {
++            native_adreno_stall_kick[2+k]=stall_begin_cp_[k];native_adreno_stall_kick[8+k]=at[k];native_adreno_stall_kick[14+k]=later[k];
+         }
+         const Job *const owner=find(next);
+         native_adreno_stall_kick[20]=moved;native_adreno_stall_kick[21]=0;

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "../ThermalLevel.h"
+#include "../ThermalPolicy.h"
 
 static void groups_set(int32_t groups[THERMAL_GROUPS], int32_t d0, int32_t d1, int32_t d2, int32_t gpu) {
   for (unsigned g = 0; g < THERMAL_GROUPS; ++g) groups[g] = THERMAL_NONE;
@@ -306,6 +307,55 @@ static void test_charger_lim_decoupled(void) {
   assert(ext.crossed[THERMAL_LEVEL_EXT_CHG] == 0u);
 }
 
+static void test_xo_progressive_and_overtemp_debounce(void) {
+  struct thermal_level_state s;
+  struct thermal_level_ext_state ext;
+  FuxiXoThermalState xo = {0u, 0u};
+  int32_t groups[THERMAL_GROUPS];
+  uint32_t samples = 0;
+  uint32_t ot_streak = 0u;
+  thermal_level_init(&s);
+  thermal_level_ext_init(&ext);
+  groups_set(groups, 45000, 48000, 50000, 44000);
+  groups[THERMAL_GROUP_CPUSS] = 46000;
+  groups[THERMAL_GROUP_OTHER] = 44000;
+  struct thermal_level_ext_input in = {36000, THERMAL_NONE, 1000000000ull};
+
+  /* Progressive xo-therm ramp smooths the 78 C 0->3 cliff: 70 C -> Moderate (1), 74 C -> Heavy (2), 78 C -> Trapping (3). */
+  const int32_t ramp_mc[] = {69000, 70000, 74000, 78000};
+  const unsigned expect_lvl[] = {THERMAL_LEVEL_NOMINAL, THERMAL_LEVEL_MODERATE, THERMAL_LEVEL_HEAVY, THERMAL_LEVEL_TRAPPING};
+  for (unsigned i = 0; i < 4u; ++i) {
+    in.now_ns += 500000000ull;
+    const unsigned base = thermal_level_step_multi(&s, &ext, groups, 1, ++samples, &in);
+    const unsigned xo_lvl = fuxi_thermal_xo_level_step(&xo, ramp_mc[i]);
+    const unsigned level = xo_lvl > base ? xo_lvl : base;
+    assert(level == expect_lvl[i]);
+    /* Only level 3+ raises IOPM warning; Moderate/Heavy remain quiet (0). */
+    assert(thermal_level_iopm_warning(level) == (level >= THERMAL_LEVEL_TRAPPING ? 100u : 0u));
+    assert(fuxi_thermal_overtemp_debounce(&ot_streak, level, FUXI_THERM_XO_CRIT_DEBOUNCE) == 0);
+  }
+
+  /* Transient >= 80 C spikes (1 or 2 samples) stay at Trapping (3) and NEVER trigger kIOPMOverTemp. */
+  assert(fuxi_thermal_xo_level_step(&xo, 80000) == THERMAL_LEVEL_TRAPPING);
+  assert(fuxi_thermal_xo_level_step(&xo, 81000) == THERMAL_LEVEL_TRAPPING);
+  assert(fuxi_thermal_xo_level_step(&xo, 79000) == THERMAL_LEVEL_TRAPPING);
+  assert(xo.crit_streak == 0u);
+
+  /* Sustained 3 consecutive samples >= 80 C enter Sleeping (4), and kIOPMOverTemp still requires 3 consecutive level 4 ticks. */
+  assert(fuxi_thermal_xo_level_step(&xo, 80000) == THERMAL_LEVEL_TRAPPING);
+  assert(fuxi_thermal_xo_level_step(&xo, 80000) == THERMAL_LEVEL_TRAPPING);
+  assert(fuxi_thermal_xo_level_step(&xo, 80000) == THERMAL_LEVEL_SLEEPING);
+  assert(thermal_level_iopm_warning(THERMAL_LEVEL_SLEEPING) == 110u);
+  assert(fuxi_thermal_overtemp_debounce(&ot_streak, THERMAL_LEVEL_SLEEPING, FUXI_THERM_XO_CRIT_DEBOUNCE) == 0);
+  assert(fuxi_thermal_overtemp_debounce(&ot_streak, THERMAL_LEVEL_SLEEPING, FUXI_THERM_XO_CRIT_DEBOUNCE) == 0);
+  assert(fuxi_thermal_overtemp_debounce(&ot_streak, THERMAL_LEVEL_SLEEPING, FUXI_THERM_XO_CRIT_DEBOUNCE) == 1);
+
+  /* Cooling below 70 C drops smoothly to Moderate (1), resetting overtemp streak; below 66 C returns to Nominal (0). */
+  assert(fuxi_thermal_xo_level_step(&xo, 69500) == THERMAL_LEVEL_MODERATE);
+  assert(fuxi_thermal_overtemp_debounce(&ot_streak, THERMAL_LEVEL_MODERATE, FUXI_THERM_XO_CRIT_DEBOUNCE) == 0 && ot_streak == 0u);
+  assert(fuxi_thermal_xo_level_step(&xo, 65500) == THERMAL_LEVEL_NOMINAL);
+}
+
 int main(void) {
   test_input();
   test_levels();
@@ -315,6 +365,7 @@ int main(void) {
   test_row();
   test_multi_micode();
   test_charger_lim_decoupled();
+  test_xo_progressive_and_overtemp_debounce();
   printf("thermallevel_host: ok\n");
   return 0;
 }

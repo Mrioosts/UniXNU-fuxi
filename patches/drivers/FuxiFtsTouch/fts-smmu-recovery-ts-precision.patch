@@ -1,0 +1,393 @@
+diff --git a/FuxiTapToWakeCore.h b/FuxiTapToWakeCore.h
+index 411032f..cc4000f 100644
+--- a/FuxiTapToWakeCore.h
++++ b/FuxiTapToWakeCore.h
+@@ -32,6 +32,7 @@ typedef struct {
+     uint8_t had_contacts_at_sleep;
+     uint8_t tap_active;
+     uint8_t tap_invalid;
++    uint8_t prox_near;
+     int32_t tap_down_x;
+     int32_t tap_down_y;
+     uint64_t tap_down_ns;
+@@ -39,6 +40,7 @@ typedef struct {
+     uint64_t last_wake_ns;
+     uint32_t wake_pulses;
+     uint32_t suppressed_reports;
++    uint32_t pocket_rejects;
+ } fuxi_ttw_state_t;
+ 
+ typedef enum {
+@@ -64,11 +66,18 @@ static inline void fuxi_ttw_init(fuxi_ttw_state_t *st, uint8_t enabled) {
+     st->enabled = enabled ? 1u : 0u;
+     st->asleep = 0u;
+     st->had_contacts_at_sleep = 0u;
++    st->prox_near = 0u;
+     fuxi_ttw_reset_candidate(st);
+     st->sleep_entered_ns = 0u;
+     st->last_wake_ns = 0u;
+     st->wake_pulses = 0u;
+     st->suppressed_reports = 0u;
++    st->pocket_rejects = 0u;
++}
++
++static inline void fuxi_ttw_set_proximity(fuxi_ttw_state_t *st, uint8_t near) {
++    if (!st) return;
++    st->prox_near = near ? 1u : 0u;
+ }
+ 
+ static inline void fuxi_ttw_on_display_power(fuxi_ttw_state_t *st, uint8_t on, uint64_t now_ns, uint32_t current_contacts) {
+@@ -125,6 +134,11 @@ static inline fuxi_ttw_action_t fuxi_ttw_on_touch_xy(fuxi_ttw_state_t *st,
+     // Single-finger rising edge (0 -> 1): start tracking candidate tap, NEVER wake on touch-down.
+     if (prev_contacts == 0u && new_contacts == 1u) {
+         fuxi_ttw_reset_candidate(st);
++        if (st->prox_near) {
++            st->tap_invalid = 1u;
++            st->pocket_rejects++;
++            return FUXI_TTW_SUPPRESS;
++        }
+         if (now_ns < st->sleep_entered_ns || (now_ns - st->sleep_entered_ns) < FUXI_TTW_GRACE_NS) {
+             st->tap_invalid = 1u;
+             return FUXI_TTW_SUPPRESS;
+@@ -172,6 +186,10 @@ static inline fuxi_ttw_action_t fuxi_ttw_on_touch_xy(fuxi_ttw_state_t *st,
+         (now_ns - st->last_wake_ns) < FUXI_TTW_DEBOUNCE_NS) {
+         return FUXI_TTW_SUPPRESS;
+     }
++    if (st->prox_near) {
++        st->pocket_rejects++;
++        return FUXI_TTW_SUPPRESS;
++    }
+     st->last_wake_ns = now_ns;
+     st->wake_pulses++;
+     return FUXI_TTW_WAKE;
+diff --git a/FuxiTouchProbe.cpp b/FuxiTouchProbe.cpp
+index 6860726..85a8fd7 100644
+--- a/FuxiTouchProbe.cpp
++++ b/FuxiTouchProbe.cpp
+@@ -10,6 +10,7 @@
+ #include <libkern/libkern.h>
+ #include <libkern/c++/OSSharedPtr.h>
+ #include <kern/thread.h>
++#include <kern/sched.h>
+ #include <kern/clock.h>
+ #include <mach/mach_time.h>
+ #include <mach/vm_param.h>
+@@ -28,10 +29,14 @@ extern "C" {
+ extern "C" void fuxi_hid_send_wake_pulse(void);
+ extern "C" void fuxi_cpufreq_wake(void);
+ extern "C" void fuxi_gpu_dcvs_wake(void);
++extern "C" int qcom_qsh_proximity_state(void);
++extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter,
++                                                      integer_t priority, thread_t *new_thread);
+ 
+-// NativeHidInput reads 12 slots and normalizes x from 0..30480 and y from 0..20320 to 0..32767.
++// Scale native FTM5 coordinates (10800 x 24000) directly to HID 0..32767 so zero vertical
++// resolution is lost to intermediate downscaling.
+ constexpr unsigned kPublishSlots = 12;
+-constexpr int kHidXMax = 30480, kHidYMax = 20320;
++constexpr int kHidXMax = 32767, kHidYMax = 32767;
+ 
+ extern "C" {
+ char native_touch_rows[4][120];
+@@ -43,6 +48,9 @@ volatile int native_touch_last_x = -1, native_touch_last_y = -1;
+ // Latest finger set for the HID digitizer source; sequence is odd while written.
+ volatile uint32_t native_touch_seq;
+ volatile uint32_t native_touch_count;
++volatile uint64_t native_touch_ts;
++volatile int native_touch_x_max = kHidXMax + 1;
++volatile int native_touch_y_max = kHidYMax + 1;
+ volatile int native_touch_xs[kPublishSlots], native_touch_ys[kPublishSlots], native_touch_ids[kPublishSlots];
+ // [0] 0 not armed, 1 armed, 2 attach failed, [1] interrupts, [2] spurious, [3] attach status
+ volatile uint32_t native_touch_irq_stats[4];
+@@ -138,8 +146,9 @@ struct Session {
+     unsigned level, div;
+     uint64_t actualHz;
+     uint32_t reads, drained, idleWakes, rearms, loggedEvents, keepalives;
+-    uint64_t lastPublishAbs, keepaliveIntervalAbs;
+-    uint8_t ditherPhase;
++    uint64_t lastFrameTs;
++    unsigned hidContactsDown;
++    unsigned spiHz;
+ };
+ 
+ int busXfer(void *ctx, const uint8_t *tx, uint8_t *rx, size_t len) {
+@@ -220,37 +229,34 @@ static void ttwUnlock(TtwLockState st) {
+     if (st.lock) IOSimpleLockUnlockEnableInterrupt(st.lock, st.irq);
+ }
+ 
+-void publish(Session &s, unsigned count, const fts_point *p, bool dither = false) {
++void publish(Session &s, unsigned count, const fts_point *p, uint64_t frameTs) {
++    if (!frameTs) frameTs = mach_absolute_time();
++    if (frameTs <= s.lastFrameTs) {
++        const uint64_t now = mach_absolute_time();
++        frameTs = now > s.lastFrameTs ? now : (s.lastFrameTs + 1ull);
++    }
++    s.lastFrameTs = frameTs;
++    s.hidContactsDown = count;
+     native_touch_seq = native_touch_seq + 1;
+     __asm__ volatile("dmb ish" ::: "memory");
+     native_touch_count = count;
++    native_touch_ts = frameTs;
+     for (unsigned i = 0; i < count && i < kPublishSlots; ++i) {
+         int x, y;
+         fts_map_point(&s.map, p[i].x, p[i].y, &x, &y);
+-        if (x >= kHidXMax) x = kHidXMax - 1;
+-        if (dither) x = (x + 1 < kHidXMax) ? (x + 1) : (x - 1);
++        if (x < 0) x = 0;
++        if (x > kHidXMax) x = kHidXMax;
++        if (y < 0) y = 0;
++        if (y > kHidYMax) y = kHidYMax;
+         native_touch_xs[i] = x;
+         native_touch_ys[i] = y;
+         native_touch_ids[i] = p[i].id + 1;
+     }
+     __asm__ volatile("dmb ish" ::: "memory");
+     native_touch_seq = native_touch_seq + 1;
+-    s.lastPublishAbs = mach_absolute_time();
+     if (void (*sink)(void *) = __atomic_load_n(&gTouchSink, __ATOMIC_ACQUIRE)) sink(gTouchSinkContext);
+ }
+ 
+-void maybeKeepalive(Session &s) {
+-    if (__atomic_load_n(&gTtw.asleep, __ATOMIC_ACQUIRE)) return;
+-    if (!native_touch_contacts || !s.keepaliveIntervalAbs) return;
+-    if (mach_absolute_time() - s.lastPublishAbs < s.keepaliveIntervalAbs) return;
+-    fts_point pts[FTS_SLOTS];
+-    const unsigned n = fts_touch_contacts(&s.core, pts, FTS_SLOTS);
+-    if (!n) return;
+-    s.ditherPhase ^= 1u;
+-    ++s.keepalives;
+-    publish(s, n, pts, s.ditherPhase != 0);
+-}
+-
+ bool snapshot(Session &s) {
+     mark(s, 1);
+     if (!mapRegion(FTB_GCC_BASE + 0x0000, 0x1000, s.gccLow) || !mapRegion(FTB_GCC_BASE + 0x18000, 0x1000, s.gccS4) ||
+@@ -411,12 +417,16 @@ bool prepareDma(Session &s) {
+     memset(virt, 0, 2 * kDmaBytes);
+     cacheRange(virt, 2 * kDmaBytes, 1);
+     if (!mapRegion(FTB_APPS_SMMU_BASE, FTB_APPS_SMMU_SIZE, s.smmu)) { fail(43, -12); return false; }
+-    struct smmu_io io = { reinterpret_cast<void *>(s.smmu.va), smmuRd, smmuWr };
+-    struct smmu_plan plan = smmu_plan_bypass(&io, FTB_QUP_SMMU_SID, s.dmaPhys, 2 * kDmaBytes);
+-    s.smmuSlot = static_cast<int>(plan.slot);
+-    s.smmuBank = static_cast<int>(plan.bank);
+-    if (plan.error) { s.smmuErr = 1; fail(43, -101); return false; }
+-    if (smmu_configure_bypass(&io, &plan, FTB_QUP_SMMU_SID)) { s.smmuErr = 2; fail(44, -102); return false; }
++    {
++        AppsSmmuLock smmuLock;
++        if (!smmuLock.ready()) { s.smmuErr = 3; fail(43, -16); return false; }
++        struct smmu_io io = { reinterpret_cast<void *>(s.smmu.va), smmuRd, smmuWr };
++        struct smmu_plan plan = smmu_plan_bypass(&io, FTB_QUP_SMMU_SID, s.dmaPhys, 2 * kDmaBytes);
++        s.smmuSlot = static_cast<int>(plan.slot);
++        s.smmuBank = static_cast<int>(plan.bank);
++        if (plan.error) { s.smmuErr = 1; fail(43, -101); return false; }
++        if (smmu_configure_bypass(&io, &plan, FTB_QUP_SMMU_SID)) { s.smmuErr = 2; fail(44, -102); return false; }
++    }
+     s.spi.use_dma = 1;
+     s.spi.dma.ctx = nullptr;
+     s.spi.dma.clean = dmaClean;
+@@ -432,6 +442,7 @@ bool prepareDma(Session &s) {
+ 
+ bool openBus(Session &s, unsigned hz) {
+     mark(s, 4);
++    s.spiHz = hz;
+     s.spi.poll_limit = 400000;
+     s.spi.poll_only = 2;
+     if (s.spi.info.fifo_disabled && !prepareDma(s)) return false;
+@@ -448,6 +459,16 @@ bool openBus(Session &s, unsigned hz) {
+     if (r) { fail(5, r); return false; }
+     return true;
+ }
++
++bool reinitSpiBus(Session &s) {
++    if (geni_spi_init(&s.spi)) return false;
++    struct ftb_clock_choice choice = {};
++    if (ftb_choose_clock(s.levelHz, FTB_DFS_LEVELS, s.spi.oversampling, s.spiHz ? s.spiHz : FTB_SPI_HZ, &choice))
++        return false;
++    if (geni_spi_set_clock(&s.spi, s.spiHz ? s.spiHz : FTB_SPI_HZ, static_cast<unsigned>(choice.sclk_hz), choice.level))
++        return false;
++    return geni_spi_setup(&s.spi, FTB_SPI_MODE, 0) == 0;
++}
+ }  // namespace
+ 
+ extern "C" void native_touch_set_sink(void (*sink)(void *), void *context) {
+@@ -456,10 +477,14 @@ extern "C" void native_touch_set_sink(void (*sink)(void *), void *context) {
+ }
+ 
+ static volatile uint32_t gTouchIrqEvents;
++static volatile uint64_t gTouchIrqTs;
++static volatile uint32_t gDisplayBlankRelease;
+ static volatile uint32_t *gTouchPin;
+ static void touchIrq(void *) {
+     if (!(gTouchPin[0xc / 4] & 1)) { native_touch_irq_stats[2] = native_touch_irq_stats[2] + 1; return; }
++    const uint64_t ts = mach_absolute_time();
+     gTouchPin[0xc / 4] = 0;
++    __atomic_store_n(&gTouchIrqTs, ts, __ATOMIC_RELEASE);
+     native_touch_irq_stats[1] = native_touch_irq_stats[1] + 1;
+     __atomic_fetch_add(&gTouchIrqEvents, 1, __ATOMIC_RELEASE);
+     thread_wakeup((event_t)&gTouchIrqEvents);
+@@ -488,11 +513,18 @@ static void report(const Session &s) {
+            native_touch_rows[0], native_touch_rows[1], native_touch_rows[2], native_touch_rows[3]);
+ }
+ 
+-static bool drain(Session &s) {
++static bool drain(Session &s, uint64_t irqTs) {
++    uint64_t prevUsedTs = 0;
+     for (unsigned round = 0; round < 8; ++round) {
++        uint64_t frameTs = (round == 0 && irqTs) ? irqTs : 0;
++        if (!frameTs) {
++            const uint64_t latestIrqTs = __atomic_load_n(&gTouchIrqTs, __ATOMIC_ACQUIRE);
++            frameTs = (latestIrqTs > prevUsedTs) ? latestIrqTs : mach_absolute_time();
++        }
++        prevUsedTs = frameTs;
+         unsigned count = 0;
+         native_touch_loop_step = 2;
+-        if (fts_read_events(&s.chip, s.events, &count)) { fail(11, FTS_ERR_BUS); return false; }
++        if (fts_read_events(&s.chip, s.events, &count)) { s.lastRc = FTS_ERR_BUS; return false; }
+         ++s.reads;
+         if (!count) return true;
+         s.drained += count;
+@@ -505,7 +537,6 @@ static bool drain(Session &s) {
+             native_touch_contacts = n;
+             if (n) { native_touch_last_x = pts[0].x; native_touch_last_y = pts[0].y; }
+             native_touch_frames = native_touch_frames + 1;
+-            s.ditherPhase = 0;
+             // Tap-to-Wake operates in native fuxi FTM5 coordinates [0, 10800) x [0, 24000).
+             int ttwX = 0, ttwY = 0;
+             if (n) {
+@@ -516,12 +547,14 @@ static bool drain(Session &s) {
+                 if (ttwY < 0) ttwY = 0;
+                 if (ttwY >= FUXI_TTW_Y_MAX) ttwY = FUXI_TTW_Y_MAX - 1;
+             }
++            const uint8_t proxNear = qcom_qsh_proximity_state() ? 1u : 0u;
+             const TtwLockState ttwState = ttwLock();
++            fuxi_ttw_set_proximity(&gTtw, proxNear);
+             const fuxi_ttw_action_t ttwAct = fuxi_ttw_on_touch_xy(&gTtw, prevContacts, n, ttwX, ttwY, ttwNowNs());
+             const uint32_t wakeCount = gTtw.wake_pulses;
+             ttwUnlock(ttwState);
+             if (ttwAct == FUXI_TTW_PASS_THROUGH) {
+-                publish(s, n, pts, false);
++                publish(s, n, pts, frameTs);
+             } else if (ttwAct == FUXI_TTW_WAKE) {
+                 printf("[fuxi-touch] tap-to-wake #%u at raw=(%d,%d)\n",
+                        wakeCount, native_touch_last_x, native_touch_last_y);
+@@ -605,27 +638,67 @@ static void touchThread(void *, wait_result_t) {
+         report(*s);
+         printf("[fuxi-touch] ready: irqArmed=%u dma=%d fifo_dis=%d smmu=%d/%d\n",
+                irqArmed ? 1u : 0u, s->spi.use_dma, s->spi.info.fifo_disabled, s->smmuSlot, s->smmuBank);
+-        nanoseconds_to_absolutetime(15000000ull, &s->keepaliveIntervalAbs);
+         uint32_t seen = gTouchIrqEvents;
+         unsigned tick = 0;
++        unsigned consecutiveErrors = 0;
+         for (;;) {
+             native_touch_loop_step = 1;
++            uint64_t irqTs = 0;
+             if (irqArmed) {
+-                const uint32_t waitMs = native_touch_contacts ? 16u : 500u;
++                const uint32_t waitMs = native_touch_contacts ? 250u : 500u;
+                 assert_wait_timeout((event_t)&gTouchIrqEvents, THREAD_UNINT, waitMs, kMillisecondScale);
+-                if (gTouchIrqEvents != seen || lineLow(*s)) clear_wait(current_thread(), THREAD_AWAKENED);
++                if (gTouchIrqEvents != seen || __atomic_load_n(&gDisplayBlankRelease, __ATOMIC_ACQUIRE) || lineLow(*s))
++                    clear_wait(current_thread(), THREAD_AWAKENED);
+                 else if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) ++s->idleWakes;
+-                seen = gTouchIrqEvents;
+-                if (!lineLow(*s)) {
+-                    maybeKeepalive(*s);
+-                    if ((++tick & 63) == 0) rows(*s);
+-                    continue;
+-                }
++                const uint32_t nowSeen = gTouchIrqEvents;
++                if (nowSeen != seen) irqTs = __atomic_load_n(&gTouchIrqTs, __ATOMIC_ACQUIRE);
++                seen = nowSeen;
+             } else {
+                 IOSleep(pollOnly ? 8 : 10);
+             }
+-            if (!drain(*s)) break;
+-            maybeKeepalive(*s);
++            if (__atomic_exchange_n(&gDisplayBlankRelease, 0u, __ATOMIC_ACQ_REL)) {
++                // Display blanked: emit synthetic finger-up report if any contacts are still down in HID
++                // so UIKit/backboardd never sees ghost touches across screen lock.
++                if (s->hidContactsDown != 0u) {
++                    publish(*s, 0, nullptr, mach_absolute_time());
++                }
++            }
++            if (irqArmed && !lineLow(*s)) {
++                if ((++tick & 63) == 0) rows(*s);
++                continue;
++            }
++            if (!drain(*s, irqTs)) {
++                // Never exit touchThread permanently on a transient SPI error: release any active contacts
++                // and recover FTM5 via fts_reset() + fts_start_sensing() with bounded exponential backoff.
++                ++consecutiveErrors;
++                ++s->rearms;
++                fts_touch_release_all(&s->core);
++                native_touch_contacts = 0;
++                if (s->hidContactsDown != 0u) {
++                    publish(*s, 0, nullptr, mach_absolute_time());
++                }
++                const unsigned shift = consecutiveErrors > 6u ? 6u : (consecutiveErrors - 1u);
++                uint32_t backoffMs = 50u << shift;
++                if (backoffMs > 2000u) backoffMs = 2000u;
++                if (consecutiveErrors <= 8u || (consecutiveErrors & 31u) == 0u) {
++                    printf("[fuxi-touch] transient SPI error #%u (rc=%d), resetting FTM5 after %u ms\n",
++                           consecutiveErrors, s->lastRc, backoffMs);
++                }
++                IOSleep(backoffMs);
++                if (consecutiveErrors >= 2u) (void)reinitSpiBus(*s);
++                s->resetRc = fts_reset(&s->chip);
++                if (!s->resetRc) {
++                    s->senseRc = fts_start_sensing(&s->chip);
++                }
++                rows(*s);
++                seen = gTouchIrqEvents;
++                continue;
++            }
++            if (consecutiveErrors) {
++                printf("[fuxi-touch] recovered after %u SPI error(s)\n", consecutiveErrors);
++                consecutiveErrors = 0;
++                s->lastRc = 0;
++            }
+             if ((++tick & 15) == 0) rows(*s);
+         }
+     } while (0);
+@@ -636,6 +709,10 @@ extern "C" void fuxi_touch_display_power(bool on) {
+     const TtwLockState ttwState = ttwLock();
+     fuxi_ttw_on_display_power(&gTtw, on ? 1u : 0u, ttwNowNs(), native_touch_contacts);
+     ttwUnlock(ttwState);
++    if (!on) {
++        __atomic_store_n(&gDisplayBlankRelease, 1u, __ATOMIC_RELEASE);
++        thread_wakeup((event_t)&gTouchIrqEvents);
++    }
+ }
+ 
+ extern "C" int fuxi_touch_sleep_should_wake(void) {
+@@ -653,6 +730,6 @@ extern "C" void native_touch_probe(void) {
+     (void)ttwEnsureLock();
+     native_touch_stage_req = stage;
+     thread_t thread = nullptr;
+-    if (kernel_thread_start(touchThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
++    if (kernel_thread_start_priority(touchThread, nullptr, MAXPRI_KERNEL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+     else native_touch_error = -12;
+ }
+diff --git a/tests/fuxi_ttw_host.c b/tests/fuxi_ttw_host.c
+index e96696c..1b18651 100644
+--- a/tests/fuxi_ttw_host.c
++++ b/tests/fuxi_ttw_host.c
+@@ -125,6 +125,18 @@ int main(void) {
+     assert(fuxi_ttw_on_touch_xy(&st, 1u, 0u, 0, 0, 3080000000ULL) == FUXI_TTW_SUPPRESS);
+     assert(st.wake_pulses == 0u);
+ 
++    // 14. Pocket/proximity guard rejects taps while proximity is near, then wakes once far.
++    fuxi_ttw_init(&st, 1u);
++    fuxi_ttw_on_display_power(&st, 0u, 1000000000ULL, 0u);
++    fuxi_ttw_set_proximity(&st, 1u);
++    assert(fuxi_ttw_on_touch_xy(&st, 0u, 1u, cx, cy, 2000000000ULL) == FUXI_TTW_SUPPRESS);
++    assert(fuxi_ttw_on_touch_xy(&st, 1u, 0u, 0, 0, 2060000000ULL) == FUXI_TTW_SUPPRESS);
++    assert(st.wake_pulses == 0u && st.pocket_rejects == 1u);
++    fuxi_ttw_set_proximity(&st, 0u);
++    assert(fuxi_ttw_on_touch_xy(&st, 0u, 1u, cx, cy, 2200000000ULL) == FUXI_TTW_SUPPRESS);
++    assert(fuxi_ttw_on_touch_xy(&st, 1u, 0u, 0, 0, 2260000000ULL) == FUXI_TTW_WAKE);
++    assert(st.wake_pulses == 1u);
++
+     printf("fuxi_ttw_host: PASS\n");
+     return 0;
+ }

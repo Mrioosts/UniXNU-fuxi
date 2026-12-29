@@ -1237,27 +1237,31 @@ bool publishPureKernelAudio() {
 }
 
 void serve() {
+    bool sleepQuiesced = false;
     for (;;) {
         const uint32_t seenWake = __atomic_load_n(&gAudio.wakeSeq, __ATOMIC_ACQUIRE);
         if (__atomic_load_n(&gAudio.sleepRequested, __ATOMIC_ACQUIRE)) {
-            IOLockLock(gAudio.lock);
-            gAudio.stopAsked = 0;
-            if (gAudio.running) stopOutput();
-            if (gAudio.capturing) stopInput();
-            if (qcom_fuxi_audio_get_voice_phase(&gAudio.rt) == VOICE_PHASE_IDLE &&
-                gAudio.amps.route != QCOM_CS35L41_ROUTE_OFF) {
-                (void)qcom_cs35l41_set_route(&gAudio.amps, QCOM_CS35L41_ROUTE_OFF);
+            if (!sleepQuiesced) {
+                IOLockLock(gAudio.lock);
+                gAudio.stopAsked = 0;
+                if (gAudio.running) stopOutput();
+                if (gAudio.capturing) stopInput();
+                if (qcom_fuxi_audio_get_voice_phase(&gAudio.rt) == VOICE_PHASE_IDLE &&
+                    gAudio.amps.route != QCOM_CS35L41_ROUTE_OFF) {
+                    (void)qcom_cs35l41_set_route(&gAudio.amps, QCOM_CS35L41_ROUTE_OFF);
+                }
+                IOSimpleLockLock(gAudio.ringLock);
+                gAudio.ringHead = 0;
+                gAudio.ringCount = 0;
+                IOSimpleLockUnlock(gAudio.ringLock);
+                IOLockUnlock(gAudio.lock);
+                sleepQuiesced = true;
             }
-            IOSimpleLockLock(gAudio.ringLock);
-            gAudio.ringHead = 0;
-            gAudio.ringCount = 0;
-            IOSimpleLockUnlock(gAudio.ringLock);
-            IOLockUnlock(gAudio.lock);
             const uint32_t seq = __atomic_load_n(&gAudio.sleepSeq, __ATOMIC_ACQUIRE);
             __atomic_store_n(&gAudio.sleepAcked, seq, __ATOMIC_RELEASE);
-            uint64_t deadline;
-            clock_interval_to_deadline(50u, kMillisecondScale, &deadline);
-            assert_wait_deadline((event_t)&gAudio.ringCount, THREAD_UNINT, deadline);
+            // Park indefinitely during system sleep (zero periodic timer wakeups);
+            // sheng_audio_sleep_resume() clears sleepRequested and calls wakeLoop().
+            assert_wait((event_t)&gAudio.ringCount, THREAD_UNINT);
             if (!__atomic_load_n(&gAudio.sleepRequested, __ATOMIC_ACQUIRE) ||
                 __atomic_load_n(&gAudio.wakeSeq, __ATOMIC_ACQUIRE) != seenWake) {
                 clear_wait(current_thread(), THREAD_AWAKENED);
@@ -1266,6 +1270,7 @@ void serve() {
             }
             continue;
         }
+        sleepQuiesced = false;
         if (gAudio.ioa2) {
             IOLockLock(gAudio.lock);
             const bool spk = __atomic_load_n(&gAudio.ioa2->speaker_running, __ATOMIC_ACQUIRE) != 0;

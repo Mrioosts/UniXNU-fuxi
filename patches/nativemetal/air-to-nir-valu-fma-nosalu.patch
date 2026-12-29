@@ -14,7 +14,7 @@ index dd5eaad..8ac9c49 100644
      for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
      put_u32(buf, req->global_addr_buffer_mask);
 diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-index 8f29c63..d119da5 100644
+index 8f29c63..067fcd0 100644
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 @@ -617,9 +617,17 @@ const char *nm_air_compiler_revision(void) {
@@ -22,7 +22,7 @@ index 8f29c63..d119da5 100644
          // + Mesa ir3 passes (dedup-preamble, fuse-reduce, opt-hoist-simplify-imul) never collide
          // with pre-merge disk caches.
 -        std::string tag = "air-to-nir-v123-tpcap" + std::to_string(fstpcap) +
-+        std::string tag = "air-to-nir-v124-valufma-tpcap" + std::to_string(fstpcap) +
++        std::string tag = "air-to-nir-v125-valufma-tpcap" + std::to_string(fstpcap) +
                            "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                            "w4i" + std::to_string(w128_w4i);
 +        const char *cs_nosalu_env = std::getenv("NM_AIR_CS_NOSALU");
@@ -36,7 +36,7 @@ index 8f29c63..d119da5 100644
          if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";
          if (env_off("NM_IR3_FUSE_REDUCE_CLUSTERS")) tag += "-nofusered";
          if (env_off("NM_IR3_OPT_IMUL_HOIST")) tag += "-noimulopt";
-@@ -2646,18 +2654,106 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+@@ -2646,18 +2654,158 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
          compiler->ir3_gfx != nullptr &&
          (entry->stage == nm::air::AirStage::Vertex || entry->stage == nm::air::AirStage::Fragment);
      bool use_cs_nosalu = false;
@@ -73,11 +73,15 @@ index 8f29c63..d119da5 100644
 +        if (!use_cs_nosalu) {
 +            // Adreno 740/750 SALU (r48..r55) cannot execute cat3 mad.f32 / mad.f16;
 +            // compute kernels with FMA loops (even 1 fma in a loop, e.g. tiled GEMM /
-+            // UniXNU-Bench fma_fp32) and ALU-heavy fragment shaders (raymarching /
-+            // fractal / PBR) thrash SALU with mul+add+(ss)+mov swaps instead of
-+            // issuing native vector mad.f32/mad.f16.
-+            const uint32_t fma_thr = is_compute ? 1u : 4u;
-+            const uint32_t alu_thr = is_compute ? 8u : 24u;
++            // UniXNU-Bench fma_fp32) and ALU-heavy compute/fragment shaders (unrolled FMA,
++            // raymarching, fractal, PBR) thrash SALU with mul+add+(ss)+mov swaps instead
++            // of issuing native vector mad.f32/mad.f16. Require higher straight-line
++            // thresholds for non-loop compute shaders so light UI/CSC/blur kernels with
++            // 1-2 incidental coordinate FMAs keep SALU for uniform address/constant math.
++            const uint32_t fma_thr = 4u;
++            const uint32_t alu_thr = is_compute ? 16u : 24u;
++            const uint32_t loop_fma_thr = is_compute ? 1u : 4u;
++            const uint32_t loop_alu_thr = is_compute ? 8u : 24u;
 +            const nm::air::AirFunction *efn = nullptr;
 +            for (const auto &fn : mod.functions) {
 +                if (!fn.is_declaration &&
@@ -111,23 +115,70 @@ index 8f29c63..d119da5 100644
 +                };
 +                uint32_t fma_ops = 0u;
 +                uint32_t alu_ops = 0u;
-+                std::vector<const nm::air::AirFunction *> work;
-+                std::unordered_set<const nm::air::AirFunction *> visited;
-+                work.push_back(efn);
-+                visited.insert(efn);
++                uint32_t loop_fma_ops = 0u;
++                uint32_t loop_alu_ops = 0u;
++                struct WorkItem {
++                    const nm::air::AirFunction *fn;
++                    bool in_loop;
++                    bool loop_only_revisit;
++                };
++                std::vector<WorkItem> work;
++                // Bit 0 = visited for flat counts, bit 1 = visited inside loop context.
++                std::unordered_map<const nm::air::AirFunction *, uint8_t> visited;
++                work.push_back({efn, false, false});
++                visited.emplace(efn, 1u);
 +                for (size_t wi = 0u; wi < work.size() && !use_cs_nosalu; ++wi) {
-+                    const nm::air::AirFunction *cur_fn = work[wi];
-+                    for (const auto &bb : cur_fn->blocks) {
-+                        for (const auto &ins : bb.insts) {
++                    const nm::air::AirFunction *cur_fn = work[wi].fn;
++                    const bool fn_in_loop = work[wi].in_loop;
++                    const bool count_flat = !work[wi].loop_only_revisit;
++                    const size_t nbb = cur_fn->blocks.size();
++                    std::vector<uint8_t> bb_in_loop(nbb, fn_in_loop ? 1u : 0u);
++                    if (!fn_in_loop && nbb > 0u) {
++                        auto mark_backedge = [&](size_t bi, uint32_t target) {
++                            if (target <= bi && target < nbb) {
++                                for (size_t k = target; k <= bi; ++k) {
++                                    bb_in_loop[k] = 1u;
++                                }
++                            }
++                        };
++                        for (size_t bi = 0u; bi < nbb; ++bi) {
++                            const auto &insts = cur_fn->blocks[bi].insts;
++                            if (insts.empty()) continue;
++                            const auto &term = insts.back();
++                            if (term.kind == nm::air::InstKind::Br) {
++                                mark_backedge(bi, term.br_true_bb);
++                                if (term.br_is_cond) {
++                                    mark_backedge(bi, term.br_false_bb);
++                                }
++                            } else if (term.kind == nm::air::InstKind::Switch) {
++                                mark_backedge(bi, term.br_false_bb);
++                                for (const auto &sc : term.sw_cases) {
++                                    mark_backedge(bi, sc.bb_idx);
++                                }
++                            }
++                        }
++                    }
++                    for (size_t bi = 0u; bi < nbb && !use_cs_nosalu; ++bi) {
++                        const bool in_loop = (bb_in_loop[bi] != 0u);
++                        for (const auto &ins : cur_fn->blocks[bi].insts) {
 +                            if (ins.kind == nm::air::InstKind::Call && ins.callee_val_id != 0u) {
 +                                const nm::air::AirFunction *cal = mod.lookup_function(ins.callee_val_id);
 +                                if (!cal) continue;
 +                                if (!cal->is_declaration) {
-+                                    if (visited.size() < 64u && visited.insert(cal).second) {
-+                                        work.push_back(cal);
++                                    auto it = visited.find(cal);
++                                    if (it == visited.end()) {
++                                        if (visited.size() < 64u) {
++                                            visited.emplace(cal, in_loop ? 3u : 1u);
++                                            work.push_back({cal, in_loop, false});
++                                        }
++                                    } else if (in_loop && (it->second & 2u) == 0u) {
++                                        it->second |= 2u;
++                                        work.push_back({cal, true, true});
 +                                    }
 +                                } else if (is_fp_fma_intrinsic(cal->name) && is_fp_type(ins.type_id)) {
-+                                    if (++fma_ops >= fma_thr) {
++                                    if (count_flat) ++fma_ops;
++                                    if (in_loop) ++loop_fma_ops;
++                                    if (fma_ops >= fma_thr || (in_loop && loop_fma_ops >= loop_fma_thr)) {
 +                                        use_cs_nosalu = true;
 +                                        break;
 +                                    }
@@ -137,13 +188,14 @@ index 8f29c63..d119da5 100644
 +                                       (ins.opcode == 0u /* FAdd */ ||
 +                                        ins.opcode == 1u /* FSub */ ||
 +                                        ins.opcode == 2u /* FMul */)) {
-+                                if (++alu_ops >= alu_thr) {
++                                if (count_flat) ++alu_ops;
++                                if (in_loop) ++loop_alu_ops;
++                                if (alu_ops >= alu_thr || (in_loop && loop_alu_ops >= loop_alu_thr)) {
 +                                    use_cs_nosalu = true;
 +                                    break;
 +                                }
 +                            }
 +                        }
-+                        if (use_cs_nosalu) break;
 +                    }
 +                }
 +            }

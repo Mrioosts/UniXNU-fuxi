@@ -1,10 +1,14 @@
 Strip DEVELOPMENT sanitizer and debug-tracking overhead from fuxi iOS 27 BCM2837
 so the kernel executes with RELEASE-parity hotpaths while keeping DEVELOPMENT
 boot-argument parsing, serial/panic diagnostics, SSH, and prelink compatibility
-(adopted from upstream UniXNU 4e9ef64):
+(adopted from upstream UniXNU 4e9ef64 and extended for fuxi):
 - Drop iokitstats/iotracking from IOKIT_DEV and LIBKERN_DEV.
-- Drop lock_stats/config_iotrace/config_memory_microstackshot from PERF_DBG_DEV.
-- Enable config_skip_precise_user_kernel_time and drop importance_trace in MACH_DEV.
+- Drop lock_stats/sched_hygiene_debug/config_debug_syscall_rejection/config_iotrace/
+  config_memory_microstackshot from PERF_DBG_DEV (keep zleaks for DEVELOPMENT
+  z_btlog ABI due to Apple's ZONE_ENABLE_LOGGING typo in zalloc_internal.h;
+  inactive unless -zl).
+- Enable config_skip_precise_user_kernel_time and drop config_io_accounting/
+  importance_trace/config_task_suspend_stats in MACH_DEV (MACH_RELEASE parity).
 - Drop ubsan_minimal from VM_DEV (paired with UBSAN_MINIMAL_RUNTIME=DEBUG).
 
 diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
@@ -29,7 +33,7 @@ diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
  #  PERF_DBG_BASE =  [ mach_kdp config_serial_kdp CPU_COUNTERS_BASE kperf PERF_EXTRAS_BASE ]
  #  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
 -#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEV config_memory_microstackshot ]
-+#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection PERF_EXTRAS_DEV ]
++#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace zleaks alternate_debugger PERF_EXTRAS_DEV ]
  #  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEBUG config_memory_microstackshot ]
  #  PERF_DBG_KASAN = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEV config_memory_microstackshot ]
  #if SOC_IS_VIRTUALIZED
@@ -38,7 +42,7 @@ diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
  #  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_library_validation config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_io_compression_stats phys_write_acct config_service_port_info PARAVIRT_BASE ]
  #  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
 -#  MACH_DEV =       [ MACH_BASE config_io_accounting importance_trace config_task_suspend_stats ]
-+#  MACH_DEV =       [ MACH_BASE config_skip_precise_user_kernel_time config_io_accounting config_task_suspend_stats ]
++#  MACH_DEV =       [ MACH_BASE config_skip_precise_user_kernel_time ]
  #  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug config_task_suspend_stats ]
  #  SCHED_BASE =     [ config_sched_timeshare_core config_sched_deferred_ast config_clutch config_sched_sfi config_taskwatch config_preadopt_tg ]
  #  SCHED_RELEASE =  [ SCHED_BASE ]

@@ -1,8 +1,8 @@
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 55a872d..7b68308 100644
+index 422c966..43aab08 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -43773,8 +43773,7 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -45447,8 +45447,7 @@ static inline Class nm_v2_device_superclass(void) {
              // back to PingPong multi-pass render encoders (~168 renderEnc/f and ~91 heapTex/f in
              // Weather / Liquid Glass); with Apple4=YES it uses explicit compute imageblock shaders
              // (`BlurStateCompute`, `backdrop_capture_compute_tile_lp{h,f}`, `variable_blur_*_compute`)
@@ -12,7 +12,7 @@ index 55a872d..7b68308 100644
              static const BOOL sWsApple4 = []() {
                  if (!nm_v2_is_window_server_proc()) return NO;
                  const char *dis = getenv("NM_V2_DISABLE_WS_APPLE4");
-@@ -43782,7 +43781,31 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -45456,7 +45455,84 @@ static inline Class nm_v2_device_superclass(void) {
                  if (access("/tmp/nm_disable_ws_apple4", F_OK) == 0) return NO;
                  return YES;
              }();
@@ -30,13 +30,66 @@ index 55a872d..7b68308 100644
 +                return (dis && dis[0] != '\0' && dis[0] != '0') ? YES : NO;
 +            }();
 +            if (!sDisableAppApple4) {
-+                void *bt[2] = {nullptr, nullptr};
-+                if (backtrace(bt, 2) >= 2 && bt[1]) {
++                // Fast path: 64-slot PC cache keyed on direct caller PC so hot supportsFamily:
++                // queries avoid per-call backtrace() + dladdr() overhead. Never cache Metal.framework
++                // or NativeAdrenoMetal trampoline PCs; walk up to 6 frames past trampolines instead.
++                static constexpr size_t kAppApple4CacheSize = 64u;
++                struct AppApple4CacheSlot {
++                    uintptr_t pc;
++                    uint8_t verdict; // 0=empty, 1=NO, 2=YES
++                };
++                static AppApple4CacheSlot sAppApple4Cache[kAppApple4CacheSize] = {};
++                static os_unfair_lock sAppApple4Lock = OS_UNFAIR_LOCK_INIT;
++                auto isTrampolineImage = [](const char *fn) -> BOOL {
++                    return (strstr(fn, "/Metal.framework/") != nullptr ||
++                            strstr(fn, "NativeAdrenoMetal") != nullptr) ? YES : NO;
++                };
++                auto isThirdPartyImage = [](const char *fn) -> BOOL {
++                    return (strncmp(fn, "/System/Library/", 16) != 0 &&
++                            strncmp(fn, "/usr/lib/", 9) != 0) ? YES : NO;
++                };
++                void *callerPc = __builtin_return_address(0);
++                const uintptr_t pcKey = (uintptr_t)callerPc;
++                if (pcKey != 0u) {
++                    const size_t idx = ((pcKey >> 2) ^ (pcKey >> 14)) & (kAppApple4CacheSize - 1u);
++                    os_unfair_lock_lock(&sAppApple4Lock);
++                    const AppApple4CacheSlot hit = sAppApple4Cache[idx];
++                    os_unfair_lock_unlock(&sAppApple4Lock);
++                    if (hit.pc == pcKey && hit.verdict != 0u) {
++                        return (hit.verdict == 2u) ? YES : NO;
++                    }
++                    Dl_info direct{};
++                    if (dladdr(callerPc, &direct) && direct.dli_fname &&
++                        !isTrampolineImage(direct.dli_fname)) {
++                        const BOOL verdict = isThirdPartyImage(direct.dli_fname);
++                        os_unfair_lock_lock(&sAppApple4Lock);
++                        sAppApple4Cache[idx] = AppApple4CacheSlot{
++                            pcKey, verdict ? (uint8_t)2u : (uint8_t)1u};
++                        os_unfair_lock_unlock(&sAppApple4Lock);
++                        return verdict;
++                    }
++                }
++                void *bt[6] = {};
++                const int n = backtrace(bt, 6);
++                for (int i = 1; i < n; ++i) {
++                    if (!bt[i]) continue;
++                    const uintptr_t fKey = (uintptr_t)bt[i];
++                    const size_t fIdx = ((fKey >> 2) ^ (fKey >> 14)) & (kAppApple4CacheSize - 1u);
++                    os_unfair_lock_lock(&sAppApple4Lock);
++                    const AppApple4CacheSlot fHit = sAppApple4Cache[fIdx];
++                    os_unfair_lock_unlock(&sAppApple4Lock);
++                    if (fHit.pc == fKey && fHit.verdict != 0u) {
++                        return (fHit.verdict == 2u) ? YES : NO;
++                    }
 +                    Dl_info caller{};
-+                    if (dladdr(bt[1], &caller) && caller.dli_fname &&
-+                        strncmp(caller.dli_fname, "/System/Library/", 16) != 0 &&
-+                        strncmp(caller.dli_fname, "/usr/lib/", 9) != 0) {
-+                        return YES;
++                    if (dladdr(bt[i], &caller) && caller.dli_fname) {
++                        if (isTrampolineImage(caller.dli_fname)) continue;
++                        const BOOL verdict = isThirdPartyImage(caller.dli_fname);
++                        os_unfair_lock_lock(&sAppApple4Lock);
++                        sAppApple4Cache[fIdx] = AppApple4CacheSlot{
++                            fKey, verdict ? (uint8_t)2u : (uint8_t)1u};
++                        os_unfair_lock_unlock(&sAppApple4Lock);
++                        return verdict;
 +                    }
 +                }
 +            }

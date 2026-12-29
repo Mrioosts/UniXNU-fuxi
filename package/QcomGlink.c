@@ -51,14 +51,85 @@ uint32_t qcom_glink_tx_avail(const QcomGlinkFifo *f)
     return avail < FULL_RESERVE + BLOCKED_RESERVE ? 0 : avail - FULL_RESERVE - BLOCKED_RESERVE;
 }
 
+/* Aligned 64-bit / 32-bit block copies on uncached Device-memory SMEM with head/tail byte handling.
+ * Every 64-bit volatile access is strictly 8-byte aligned and every 32-bit access is 4-byte aligned
+ * on the SMEM side so ARMv8 Device mappings never trigger alignment faults. */
+static void smem_read(uint8_t *dst, const volatile uint8_t *src, uint32_t count)
+{
+    while (count && ((uintptr_t)src & 7u)) {
+        if (((uintptr_t)src & 3u) == 0u && count >= 4u) {
+            const uint32_t w = *(const volatile uint32_t *)(const volatile void *)src;
+            __builtin_memcpy(dst, &w, sizeof w);
+            dst += 4; src += 4; count -= 4;
+        } else {
+            *dst++ = *src++;
+            --count;
+        }
+    }
+    while (count >= 8u) {
+        const uint64_t q = *(const volatile uint64_t *)(const volatile void *)src;
+        __builtin_memcpy(dst, &q, sizeof q);
+        dst += 8; src += 8; count -= 8;
+    }
+    if (count >= 4u) {
+        const uint32_t w = *(const volatile uint32_t *)(const volatile void *)src;
+        __builtin_memcpy(dst, &w, sizeof w);
+        dst += 4; src += 4; count -= 4;
+    }
+    while (count--) *dst++ = *src++;
+}
+
+static void smem_write(volatile uint8_t *dst, const uint8_t *src, uint32_t count)
+{
+    while (count && ((uintptr_t)dst & 7u)) {
+        if (((uintptr_t)dst & 3u) == 0u && count >= 4u) {
+            uint32_t w;
+            __builtin_memcpy(&w, src, sizeof w);
+            *(volatile uint32_t *)(volatile void *)dst = w;
+            dst += 4; src += 4; count -= 4;
+        } else {
+            *dst++ = *src++;
+            --count;
+        }
+    }
+    while (count >= 8u) {
+        uint64_t q;
+        __builtin_memcpy(&q, src, sizeof q);
+        *(volatile uint64_t *)(volatile void *)dst = q;
+        dst += 8; src += 8; count -= 8;
+    }
+    if (count >= 4u) {
+        uint32_t w;
+        __builtin_memcpy(&w, src, sizeof w);
+        *(volatile uint32_t *)(volatile void *)dst = w;
+        dst += 4; src += 4; count -= 4;
+    }
+    while (count--) *dst++ = *src++;
+}
+
+static uint32_t fifo_put(QcomGlinkFifo *f, uint32_t head, const uint8_t *src, uint32_t count)
+{
+    if (!count) return head;
+    const uint32_t first = count <= f->length - head ? count : f->length - head;
+    smem_write(f->data + head, src, first);
+    head += first;
+    if (head == f->length) head = 0;
+    if (count > first) {
+        const uint32_t rest = count - first;
+        smem_write(f->data, src + first, rest);
+        head = rest == f->length ? 0 : rest;
+    }
+    return head;
+}
+
 static void rx_peek(const QcomGlinkFifo *f, uint32_t offset, uint8_t *to, uint32_t count)
 {
+    if (!count) return;
     uint32_t at = *f->tail + offset;
     if (at >= f->length) at -= f->length;
-    for (uint32_t i = 0; i < count; ++i) {
-        to[i] = f->data[at];
-        if (++at == f->length) at = 0;
-    }
+    const uint32_t first = count <= f->length - at ? count : f->length - at;
+    smem_read(to, f->data + at, first);
+    if (count > first) smem_read(to + first, f->data, count - first);
 }
 
 static void rx_advance(QcomGlinkFifo *f, uint32_t count)
@@ -73,13 +144,14 @@ static void rx_advance(QcomGlinkFifo *f, uint32_t count)
 /* Writes header and payload as one message (zero-padded to 8 bytes); the caller checked the aligned room. */
 static void tx_write(QcomGlink *g, const uint8_t *header, uint32_t header_length, const uint8_t *data, uint32_t data_length)
 {
+    static const uint8_t zeros[8] = {0};
     QcomGlinkFifo *f = &g->tx;
     uint32_t head = *f->head;
     const uint32_t total = header_length + data_length;
     const uint32_t pad = align8(total) - total;
-    for (uint32_t i = 0; i < header_length; ++i) {f->data[head] = header[i]; if (++head == f->length) head = 0;}
-    for (uint32_t i = 0; i < data_length; ++i) {f->data[head] = data[i]; if (++head == f->length) head = 0;}
-    for (uint32_t i = 0; i < pad; ++i) {f->data[head] = 0; if (++head == f->length) head = 0;}
+    head = fifo_put(f, head, header, header_length);
+    head = fifo_put(f, head, data, data_length);
+    if (pad) head = fifo_put(f, head, zeros, pad);
     barrier();
     *f->head = head;
     write_barrier();

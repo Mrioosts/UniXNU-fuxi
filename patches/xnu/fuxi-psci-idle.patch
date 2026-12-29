@@ -9,7 +9,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  #include <kern/cpc.h>
  #include <kern/monotonic.h>
  #include <arm/cpu_data.h>
-@@ -107,6 +108,53 @@
+@@ -107,6 +108,78 @@
   * fires and resumes through arm_init_cpu's wake path, as the virtual platform's test_sleep_in_vm does.
   */
  void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
@@ -50,6 +50,31 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 +	if (cdp->rtclock_timer.deadline == EndOfAllTime) {
 +		return TRUE;
 +	}
++	/* Do not migrate imminent local timers to CPU 0 or pay PSCI power-down/resume latency
++	 * when the next deadline is within psci-idle-min-timer-us (default 3000 us); keep S3
++	 * quiesce migrating unconditionally so system sleep still powers down cleanly. */
++	if (!ml_is_quiescing()) {
++		static uint64_t min_migrate_ticks = 0;
++		static bool min_migrate_inited = false;
++		if (!os_atomic_load(&min_migrate_inited, acquire)) {
++			uint32_t min_us = 3000;
++			(void)PE_parse_boot_argn("psci-idle-min-timer-us", &min_us, sizeof(min_us));
++			uint64_t ticks = 0;
++			if (min_us > 0) {
++				nanoseconds_to_absolutetime((uint64_t)min_us * NSEC_PER_USEC, &ticks);
++			}
++			os_atomic_store(&min_migrate_ticks, ticks, relaxed);
++			os_atomic_store(&min_migrate_inited, true, release);
++		}
++		const uint64_t thresh = os_atomic_load(&min_migrate_ticks, relaxed);
++		if (thresh != 0) {
++			const uint64_t now = mach_absolute_time();
++			if (cdp->rtclock_timer.deadline <= now ||
++			    (cdp->rtclock_timer.deadline - now) < thresh) {
++				return FALSE;
++			}
++		}
++	}
 +	int moved = timer_queue_migrate(&cdp->rtclock_timer.queue, &BootCpuData.rtclock_timer.queue);
 +	if (moved > 0) {
 +		cdp->rtclock_timer.deadline = EndOfAllTime;
@@ -63,7 +88,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  extern void arm64_force_wfi_clock_gate(void);
  #if defined(APPLETYPHOON)
  // <rdar://problem/15827409>
-@@ -634,11 +682,22 @@
+@@ -634,11 +707,22 @@
  		typhoon_prepare_for_wfi();
  #endif
  		__builtin_arm_dsb(DSB_SY);
@@ -90,7 +115,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  
  #if defined(APPLETYPHOON)
  		// <rdar://problem/15827409> CPU1 Stuck in WFIWT Because of MMU Prefetch
-@@ -690,6 +749,10 @@
+@@ -690,6 +774,10 @@
  	/* Back from WFI, unlock OSLAR and EDLAR. */
  	if (from_reset) {
  		configure_coresight_registers(cpu_data_ptr);
@@ -101,7 +126,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  	}
  
  #if CONFIG_CPU_COUNTERS
-@@ -1149,6 +1212,10 @@
+@@ -1149,6 +1237,10 @@
  		mt_sleep();
  #endif /* CONFIG_CPU_COUNTERS */
  		if (arm64_platform_sleep_hook != NULL) {
@@ -112,7 +137,7 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  			arm64_platform_sleep_hook(TRUE);
  			arm_init_cpu(cpu_data_ptr, 0);
  		}
-@@ -1320,6 +1387,9 @@
+@@ -1320,6 +1412,9 @@
  	cpu_data_ptr->cpu_reset_handler = resume_idle_cpu_paddr;
  #endif
  	clean_dcache((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t), FALSE);

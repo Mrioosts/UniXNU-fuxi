@@ -496,8 +496,33 @@ void worker(void *,wait_result_t) {
             waitUntil(nullptr,nowNs(nullptr)+10000000ULL);
         }
     }
+    auto publishBtStats = [&]() {
+        struct qbt_stats stats; qbt_get_stats(bt.core, &stats);
+        native_bluetooth_stats[2] = bt.baud; native_bluetooth_stats[3] = stats.tx_bytes; native_bluetooth_stats[4] = stats.rx_bytes;
+        native_bluetooth_stats[5] = bt.geni.stats.interrupts; native_bluetooth_stats[6] = stats.timeouts; native_bluetooth_stats[7] = stats.clock_sleeps;
+        native_bluetooth_stats[8] = bt.domain.slot; native_bluetooth_stats[9] = bt.domain.bank;
+        native_bluetooth_stats[20] = (unsigned)bt.powered | ((unsigned)bt.gated << 1) | ((unsigned)bt.clocked << 2);
+        native_bluetooth_stats[21] = sheng_wcn_power_owners();
+        for (unsigned i = 0; i < 4; i++) native_bluetooth_stats[22 + i] = bt.geni.fault_irq[i];
+        native_bluetooth_stats[26] = stats.malformed; native_bluetooth_stats[27] = stats.unmatched_events;
+        native_bluetooth_stats[28] = bt.geni.stats.rx_dma; native_bluetooth_stats[29] = bt.geni.stats.tx_dma;
+        native_bluetooth_stats[15] = bt.geni.stats.line_errors; native_bluetooth_stats[16] = bt.geni.stats.dma_errors;
+        native_bluetooth_ibs[0] = stats.wake_ind; native_bluetooth_ibs[1] = stats.wake_ack; native_bluetooth_ibs[2] = stats.sleep_ind;
+        native_bluetooth_ibs[3] = stats.clock_reverts; native_bluetooth_ibs[4] = stats.tx_refused;
+        native_bluetooth_ibs[6] = bt.geni.stats.cancel_timeouts;
+        static_assert(QBT_DISCOVERY_COMMANDS == 5, "Update the discovery log ABI");
+        for (unsigned i = 0; i < QBT_DISCOVERY_COMMANDS; i++) {
+            native_bluetooth_discovery[i * 3] = stats.discovery.sent[i];
+            native_bluetooth_discovery[i * 3 + 1] = stats.discovery.replied[i];
+            native_bluetooth_discovery[i * 3 + 2] = stats.discovery.status[i];
+        }
+        native_bluetooth_discovery[15] = stats.discovery.inquiry_results;
+        native_bluetooth_discovery[16] = stats.discovery.le_reports;
+        native_bluetooth_discovery[17] = stats.discovery.le_extended_reports;
+    };
     e=powerOn();if(e)(void)powerOff();powerResult(true,e);
     uint64_t health=nowNs(nullptr)+1000000000ULL,closeAt=0;
+    bool statsFlushedIdle = false;
     for(;;) {
         if (__atomic_load_n(&bt.sleep_requested, __ATOMIC_ACQUIRE)) {
             sleepQuiesceOnWorker();
@@ -506,7 +531,7 @@ void worker(void *,wait_result_t) {
         }
         if (bt.sleep_quiesced) sleepResumeOnWorker();
         uint32_t command=__atomic_exchange_n(&bt.power_request,0u,__ATOMIC_ACQ_REL);
-        if(command){e=command==1?powerOn():powerOff();if(e && command==1)(void)powerOff();powerResult(command==1,e);}
+        if(command){e=command==1?powerOn():powerOff();if(e && command==1)(void)powerOff();powerResult(command==1,e);statsFlushedIdle=false;}
         if(bt.powered) {
             pump(nullptr);bool active=qbt_transport_active();
             if(active!=bt.service){qbt_set_service(bt.core,active);bt.service=active;closeAt=active?0:nowNs(nullptr)+500000000ULL;}
@@ -521,38 +546,29 @@ void worker(void *,wait_result_t) {
             struct qbt_info info;qbt_get_info(bt.core,&info);
             if(info.state==3 || bt.geni.state==QBT_GENI_FAILED || (closeAt && nowNs(nullptr)>=closeAt)) {
                 int error=info.state==3?info.error:bt.geni.error;
-                (void)powerOff();powerResult(false,error);closeAt=0;
+                (void)powerOff();powerResult(false,error);closeAt=0;statsFlushedIdle=false;
             }
         }
+        // Only run the 1 Hz health telemetry timer while BT is powered and actively awake (not IBS-gated);
+        // flush telemetry once before parking so BT-off / IBS-sleep incurs zero periodic CPU wakeups.
+        const bool activeHealth = bt.powered && !bt.gated;
         uint64_t t=nowNs(nullptr);
-        if(t>=health) {
-            struct qbt_stats stats;qbt_get_stats(bt.core,&stats);
-            native_bluetooth_stats[2]=bt.baud;native_bluetooth_stats[3]=stats.tx_bytes;native_bluetooth_stats[4]=stats.rx_bytes;
-            native_bluetooth_stats[5]=bt.geni.stats.interrupts;native_bluetooth_stats[6]=stats.timeouts;native_bluetooth_stats[7]=stats.clock_sleeps;
-            native_bluetooth_stats[8]=bt.domain.slot;native_bluetooth_stats[9]=bt.domain.bank;
-            native_bluetooth_stats[20]=(unsigned)bt.powered|((unsigned)bt.gated<<1)|((unsigned)bt.clocked<<2);
-            native_bluetooth_stats[21]=sheng_wcn_power_owners();
-            for(unsigned i=0;i<4;i++)native_bluetooth_stats[22+i]=bt.geni.fault_irq[i];
-            native_bluetooth_stats[26]=stats.malformed;native_bluetooth_stats[27]=stats.unmatched_events;
-            native_bluetooth_stats[28]=bt.geni.stats.rx_dma;native_bluetooth_stats[29]=bt.geni.stats.tx_dma;
-            native_bluetooth_stats[15]=bt.geni.stats.line_errors;native_bluetooth_stats[16]=bt.geni.stats.dma_errors;
-            native_bluetooth_ibs[0]=stats.wake_ind;native_bluetooth_ibs[1]=stats.wake_ack;native_bluetooth_ibs[2]=stats.sleep_ind;
-            native_bluetooth_ibs[3]=stats.clock_reverts;native_bluetooth_ibs[4]=stats.tx_refused;
-            native_bluetooth_ibs[6]=bt.geni.stats.cancel_timeouts;
-            static_assert(QBT_DISCOVERY_COMMANDS == 5, "Update the discovery log ABI");
-            for (unsigned i=0;i<QBT_DISCOVERY_COMMANDS;i++) {
-                native_bluetooth_discovery[i*3]=stats.discovery.sent[i];
-                native_bluetooth_discovery[i*3+1]=stats.discovery.replied[i];
-                native_bluetooth_discovery[i*3+2]=stats.discovery.status[i];
+        if(activeHealth) {
+            statsFlushedIdle = false;
+            if(t>=health) {
+                publishBtStats();
+                health=t+1000000000ULL;
             }
-            native_bluetooth_discovery[15]=stats.discovery.inquiry_results;
-            native_bluetooth_discovery[16]=stats.discovery.le_reports;
-            native_bluetooth_discovery[17]=stats.discovery.le_extended_reports;
+        } else if(!statsFlushedIdle) {
+            publishBtStats();
+            statsFlushedIdle = true;
             health=t+1000000000ULL;
         }
         uint64_t deadline=bt.powered?qbt_deadline(bt.core):UINT64_MAX;
-        uint64_t geni=bt.powered && !bt.gated?qbt_geni_deadline(&bt.geni):UINT64_MAX;
-        if(geni<deadline)deadline=geni;if(health<deadline)deadline=health;if(closeAt && closeAt<deadline)deadline=closeAt;
+        uint64_t geni=activeHealth?qbt_geni_deadline(&bt.geni):UINT64_MAX;
+        if(geni<deadline)deadline=geni;
+        if(activeHealth && health<deadline)deadline=health;
+        if(closeAt && closeAt<deadline)deadline=closeAt;
         if(!deadline){thread_yield_to_preemption();continue;}
         waitUntil(nullptr,deadline);
     }

@@ -315,9 +315,13 @@ def main():
         require(p.is_file(), f'missing required source {p} ({label})')
 
     patched_drivers = []
+    fts_dir = stage_patched_driver('FuxiFtsTouch', fts_dir, patched_drivers)
+    sheng_hid_dir = stage_patched_driver('ShengHidInput', sheng_hid_dir, patched_drivers)
+    geni_spi_dir = stage_patched_driver('QcomGeniSpi', geni_spi_dir, patched_drivers)
     dsi_dir = stage_patched_driver('QcomDsiDcsDisplay', dsi_dir, patched_drivers)
     ioa2_dir = stage_patched_driver('NativeIOA2Audio', ioa2_dir, patched_drivers)
     cs35_dir = stage_patched_driver('QcomCs35l41Audio', cs35_dir, patched_drivers)
+    haptics_dir = stage_patched_driver('QcomPmicHaptics', haptics_dir, patched_drivers)
     qsh_dir = stage_patched_driver('QcomQshSensors', qsh_dir, patched_drivers)
     cam_dir = stage_patched_driver('FuxiCamera', cam_dir, patched_drivers)
 
@@ -653,15 +657,17 @@ def main():
     ]
 
     # 12. Video (QcomIris: AV1/VP9/H.264/HEVC decode + H.264/HEVC encode + heap tables).
-    # Run build-qcom-iris.py on iris_dir first so fetch-sources.py / CI iris-deps cache stay in place,
-    # then stage QcomIris with board patches (kernel/VtHost.cpp, kernel/VtParavirt.cpp) symlinking deps/.
+    # Populate deps/ in iris_dir first so CI iris-deps cache stays in place, then stage QcomIris
+    # with board patches (src/IrisCore.c, kernel/IrisMedia.cpp, kernel/VtHost.cpp,
+    # kernel/VtParavirt.cpp, kernel/VtWire.h) symlinking deps/ so both C and C++ Iris objects build patched.
+    run([sys.executable, str(iris_dir / 'tools/fetch-sources.py')])
+    iris_staged = stage_patched_driver('QcomIris', iris_dir, patched_drivers)
     video_objects = [
         Path(line.split(' ', 1)[1])
         for line in run([sys.executable, str(DEVICE / 'scripts/build-qcom-iris.py'),
-                         str(iris_dir), str(OUT / 'qcom-iris'), '--tree', str(ROOT)], text=True).splitlines()
+                         str(iris_staged), str(OUT / 'qcom-iris'), '--tree', str(ROOT)], text=True).splitlines()
         if line.startswith('OBJ ')
     ]
-    iris_staged = stage_patched_driver('QcomIris', iris_dir, patched_drivers)
     for stem in ('Sm8550VideoCc', 'Sm8550AppsSmmu'):
         compile_from_record(c_rec, plat / (stem + '.c'), OUT / (stem + '.o'),
                             extra=['-I', plat, '-I', ROOT / 'kits/ArmSmmu4K'], is_cpp=False)

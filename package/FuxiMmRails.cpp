@@ -4,12 +4,13 @@
  * ONLY gates off MM1=0 and NEVER lowers mmcx.lvl or mxc.lvl because on SM8550
  * disp_cc_mdss_core_gdsc (DPU9 + DSI0) is supplied by pm_v6e_s1_level (mmcx.lvl / mxc.lvl).
  * Matches UniXNU-sheng/package/VideoProbe.cpp ("the votes are never lowered").
- * Serialized under AppsSmmuLock on TCS 2. */
+ * Refcount state is protected by a local IOLock; 128 KiB cmd-db lookup runs completely unlocked;
+ * APPS_RSC TCS 2/3/5 MMIO writes are serialized under dedicated fuxi_rpmh_tcs_lock. */
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceMemory.h>
 #include <sys/errno.h>
 #include <string.h>
-#include "AppsSmmuLock.h"
 #include "FuxiMmRails.h"
 extern "C" {
 #include "QcomRpmh.h"
@@ -21,7 +22,7 @@ constexpr uint64_t kRscSize = 0x10000ull;
 constexpr uint64_t kCmdDbBase = 0x81c60000ull;
 constexpr uint64_t kCmdDbSize = 0x20000ull;
 constexpr uint32_t kRscTcsOffset = 0xd00u;
-constexpr unsigned kOwnedTcs = 2u;       // Active TCS 2 shared under AppsSmmuLock with CpuFreq/Audio/SDX70
+constexpr unsigned kOwnedTcs = 2u;       // Active TCS 2 shared under fuxi_rpmh_tcs_lock with CpuFreq mem_bcm
 constexpr unsigned kSleepTcs = 3u;       // SM8550 APPS RSC DRV 2 SLEEP_TCS (TCS 3..4)
 constexpr unsigned kWakeTcs  = 5u;       // SM8550 APPS RSC DRV 2 WAKE_TCS (TCS 5..6)
 constexpr uint32_t kLevelNominal = 256u; // RPMH_REGULATOR_LEVEL_NOM
@@ -39,9 +40,35 @@ struct MmRailsCtx {
     uint32_t mxcAddr;
     uint32_t mxcNom;
     uint32_t mm1Addr;
-    bool initialized;
+    volatile uint32_t initialized;
     FuxiMmRailState state;
 } gMm;
+
+IOLock *gMmStateLock = nullptr;
+
+// Lock ordering: MmStateLock (outer, protects gMm.state / init publish) -> FuxiRpmhTcsLock (inner leaf lock).
+class MmStateLock {
+    IOLock *lock;
+public:
+    MmStateLock() : lock(__atomic_load_n(&gMmStateLock, __ATOMIC_ACQUIRE)) {
+        if (!lock) {
+            IOLock *cand = IOLockAlloc();
+            if (cand) {
+                if (__atomic_compare_exchange_n(&gMmStateLock, &lock, cand, false,
+                                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    lock = cand;
+                } else {
+                    IOLockFree(cand);
+                }
+            }
+        }
+        if (lock) IOLockLock(lock);
+    }
+    ~MmStateLock() { if (lock) IOLockUnlock(lock); }
+    bool ready() const { return lock != nullptr; }
+    MmStateLock(const MmStateLock &) = delete;
+    MmStateLock &operator=(const MmStateLock &) = delete;
+};
 
 void barrier() { __asm__ volatile("dsb sy" ::: "memory"); }
 uint32_t rd32(const MmWindow &w, uint32_t off) { return *reinterpret_cast<volatile uint32_t *>(w.va + off); }
@@ -63,38 +90,56 @@ void unmapWindow(MmWindow &w) {
     w = {};
 }
 
-bool ensureResourcesLocked() {
-    if (gMm.initialized) return true;
+// Perform the 128 KiB cmd-db copy, resource lookup, and RSC MMIO mapping completely OUTSIDE
+// fuxi_rpmh_tcs_lock and MmStateLock so no lock is ever held across bulk uncached MMIO reads.
+bool ensureResources() {
+    if (__atomic_load_n(&gMm.initialized, __ATOMIC_ACQUIRE) != 0u) return true;
     uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
     MmWindow dbw = {};
-    bool ok = db && mapWindow(dbw, kCmdDbBase, kCmdDbSize) &&
-              (gMm.rsc.va || mapWindow(gMm.rsc, kRscBase, kRscSize));
+    MmWindow rscTmp = {};
+    QcomRscLayout layout = {};
+    QcomRpmhResource mmcx = {}, mxc = {}, mm1 = {};
+    uint32_t mmcxLvl = 0u, mxcLvl = 0u;
+    bool ok = db && mapWindow(dbw, kCmdDbBase, kCmdDbSize) && mapWindow(rscTmp, kRscBase, kRscSize);
     if (ok) {
         for (uint32_t i = 0; i < kCmdDbSize; i += 4u) {
             const uint32_t word = rd32(dbw, i);
             memcpy(db + i, &word, sizeof(word));
         }
-        gMm.layout = qcom_rsc_layout(rd32(gMm.rsc, 0u));
-        QcomRpmhResource mmcx = {}, mxc = {}, mm1 = {};
-        uint32_t mmcxLvl = 0u, mxcLvl = 0u;
+        layout = qcom_rsc_layout(rd32(rscTmp, 0u));
         const bool haveMmcx = !qcom_cmd_db_find(db, kCmdDbSize, "mmcx.lvl", &mmcx) &&
                               !qcom_rpmh_level_index(&mmcx, kLevelNominal, &mmcxLvl);
         const bool haveMxc = !qcom_cmd_db_find(db, kCmdDbSize, "mxc.lvl", &mxc) &&
                              !qcom_rpmh_level_index(&mxc, kLevelNominal, &mxcLvl);
         const bool haveMm1 = !qcom_cmd_db_find(db, kCmdDbSize, "MM1", &mm1);
         ok = haveMmcx && haveMxc && haveMm1;
-        if (ok) {
+    }
+    unmapWindow(dbw);
+    if (db) IOFreeData(db, kCmdDbSize);
+    if (!ok) {
+        unmapWindow(rscTmp);
+        return false;
+    }
+    {
+        MmStateLock guard;
+        if (!guard.ready()) {
+            unmapWindow(rscTmp);
+            return false;
+        }
+        if (__atomic_load_n(&gMm.initialized, __ATOMIC_ACQUIRE) == 0u) {
+            gMm.rsc = rscTmp;
+            rscTmp = {};
+            gMm.layout = layout;
             gMm.mmcxAddr = mmcx.address;
             gMm.mmcxNom = mmcxLvl;
             gMm.mxcAddr = mxc.address;
             gMm.mxcNom = mxcLvl;
             gMm.mm1Addr = mm1.address;
-            gMm.initialized = true;
+            __atomic_store_n(&gMm.initialized, 1u, __ATOMIC_RELEASE);
         }
     }
-    unmapWindow(dbw);
-    if (db) IOFreeData(db, kCmdDbSize);
-    return ok;
+    unmapWindow(rscTmp);
+    return true;
 }
 
 bool waitTcsIdleLocked(unsigned tcs, unsigned maxUs) {
@@ -104,6 +149,16 @@ bool waitTcsIdleLocked(unsigned tcs, unsigned maxUs) {
         IODelay(10);
     }
     return qcom_rpmh_tcs_idle(rd32(gMm.rsc, statusOff));
+}
+
+bool tcsActiveCompleteLocked(unsigned count, uint32_t tcsBit, uint32_t statusOff) {
+    if ((rd32(gMm.rsc, kRscTcsOffset + gMm.layout.irq_status) & tcsBit) != 0u) return true;
+    if (!qcom_rpmh_tcs_idle(rd32(gMm.rsc, statusOff))) return false;
+    for (unsigned c = 0; c < count; ++c) {
+        const uint32_t cmdStatOff = kRscTcsOffset + qcom_rpmh_cmd_status_offset(&gMm.layout, kOwnedTcs, c);
+        if ((rd32(gMm.rsc, cmdStatOff) & QCOM_RPMH_CMD_STATUS_COMPL) == 0u) return false;
+    }
+    return true;
 }
 
 bool sendActiveBatchLocked(const uint32_t *addresses, const uint32_t *values, unsigned count) {
@@ -124,26 +179,20 @@ bool sendActiveBatchLocked(const uint32_t *addresses, const uint32_t *values, un
 
     const uint32_t statusOff = kRscTcsOffset + qcom_rpmh_tcs_status_offset(&gMm.layout, kOwnedTcs);
     bool done = false;
-    for (unsigned ms = 0; ms < 50u; ++ms) {
-        if ((rd32(gMm.rsc, kRscTcsOffset + gMm.layout.irq_status) & tcsBit) != 0u) {
+    // Fast spin (500 us) avoids a 1 ms sleep while holding fuxi_rpmh_tcs_lock for normal ~100 us RPMh acks.
+    for (unsigned spins = 0; spins < 50u; ++spins) {
+        if (tcsActiveCompleteLocked(count, tcsBit, statusOff)) {
             done = true;
             break;
         }
-        if (qcom_rpmh_tcs_idle(rd32(gMm.rsc, statusOff))) {
-            bool allCompl = true;
-            for (unsigned c = 0; c < count; ++c) {
-                const uint32_t cmdStatOff = kRscTcsOffset + qcom_rpmh_cmd_status_offset(&gMm.layout, kOwnedTcs, c);
-                if ((rd32(gMm.rsc, cmdStatOff) & QCOM_RPMH_CMD_STATUS_COMPL) == 0u) {
-                    allCompl = false;
-                    break;
-                }
-            }
-            if (allCompl) {
-                done = true;
-                break;
-            }
-        }
+        IODelay(10);
+    }
+    for (unsigned ms = 0; !done && ms < 50u; ++ms) {
         IOSleep(1);
+        if (tcsActiveCompleteLocked(count, tcsBit, statusOff)) {
+            done = true;
+            break;
+        }
     }
     const unsigned m = qcom_rpmh_finish(&gMm.layout, kOwnedTcs, writes, 24u);
     for (unsigned i = 0; i < m; ++i) wr32(gMm.rsc, kRscTcsOffset + writes[i].offset, writes[i].value);
@@ -166,17 +215,19 @@ bool programSleepWakeTcsLocked(unsigned tcs, const uint32_t *addresses, const ui
 
 extern "C" int fuxi_mm_rail_get(uint32_t client_bit) {
     if (!fuxi_mm_client_bit_valid(client_bit)) return -EINVAL;
-    AppsSmmuLock guard;
-    if (!guard.ready()) return -EBUSY;
+    const bool resOk = ensureResources();
+    MmStateLock stateGuard;
+    if (!stateGuard.ready()) return -EBUSY;
     const int plan = fuxi_mm_rail_plan_get(&gMm.state, client_bit);
     if (plan < 0) return -EINVAL;
     if (plan == 0) return 0;
-    bool ok = ensureResourcesLocked();
+    bool ok = resOk && (__atomic_load_n(&gMm.initialized, __ATOMIC_ACQUIRE) != 0u);
     if (ok) {
         // Batch mxc.lvl + mmcx.lvl + MM1 into a single atomic 3-command active RPMh transaction.
         const uint32_t addrs[3] = {gMm.mxcAddr, gMm.mmcxAddr, gMm.mm1Addr};
         const uint32_t vals[3]  = {gMm.mxcNom,  gMm.mmcxNom,  fuxi_mm_rail_bcm_cmd(1u)};
-        ok = sendActiveBatchLocked(addrs, vals, 3u);
+        FuxiRpmhTcsLock tcsGuard;
+        ok = tcsGuard.ready() && sendActiveBatchLocked(addrs, vals, 3u);
     }
     fuxi_mm_rail_commit_get(&gMm.state, client_bit, ok ? 1 : 0);
     return ok ? 0 : -EIO;
@@ -184,34 +235,40 @@ extern "C" int fuxi_mm_rail_get(uint32_t client_bit) {
 
 extern "C" void fuxi_mm_rail_put(uint32_t client_bit) {
     if (!fuxi_mm_client_bit_valid(client_bit)) return;
-    AppsSmmuLock guard;
-    if (!guard.ready()) return;
+    MmStateLock stateGuard;
+    if (!stateGuard.ready()) return;
     const int plan = fuxi_mm_rail_plan_put(&gMm.state, client_bit);
     if (plan < 0) return;
+    const bool init = (__atomic_load_n(&gMm.initialized, __ATOMIC_ACQUIRE) != 0u);
     if (plan == 0) {
         // If Camera idle collapse cleared MM1 while VideoProbe or another Camera ref still holds rails,
         // keep MM1 asserted.
-        if (client_bit == FUXI_MM_CLIENT_CAMERA && gMm.state.clients_mask != 0u && gMm.initialized) {
+        if (client_bit == FUXI_MM_CLIENT_CAMERA && gMm.state.clients_mask != 0u && init) {
             const uint32_t mm1On = fuxi_mm_rail_bcm_cmd(1u);
-            (void)sendActiveBatchLocked(&gMm.mm1Addr, &mm1On, 1u);
+            FuxiRpmhTcsLock tcsGuard;
+            if (tcsGuard.ready()) (void)sendActiveBatchLocked(&gMm.mm1Addr, &mm1On, 1u);
         }
         return;
     }
     bool ok = false;
-    if (gMm.initialized) {
+    if (init) {
         // NEVER send mmcx.lvl=0 or mxc.lvl=0 while awake: on SM8550 disp_cc_mdss_core_gdsc
         // (DPU9 + DSI0) is supplied by pm_v6e_s1_level (mmcx.lvl / mxc.lvl), so lowering them
         // collapses the live display. Only gate off MM1 while awake; SLEEP_SET handles panel-off sleep.
         const uint32_t mm1Off = fuxi_mm_rail_bcm_cmd(0u);
-        ok = sendActiveBatchLocked(&gMm.mm1Addr, &mm1Off, 1u);
+        FuxiRpmhTcsLock tcsGuard;
+        if (tcsGuard.ready()) ok = sendActiveBatchLocked(&gMm.mm1Addr, &mm1Off, 1u);
     }
     fuxi_mm_rail_commit_put(&gMm.state, client_bit, ok ? 1 : 0);
 }
 
 extern "C" int fuxi_mm_rails_program_sleep_wake(int panel_off) {
-    AppsSmmuLock guard;
-    if (!guard.ready()) return -EBUSY;
-    if (!ensureResourcesLocked()) return -EIO;
+    if (!ensureResources()) return -EIO;
+    MmStateLock stateGuard;
+    if (!stateGuard.ready()) return -EBUSY;
+    if (__atomic_load_n(&gMm.initialized, __ATOMIC_ACQUIRE) == 0u) return -EIO;
+    FuxiRpmhTcsLock tcsGuard;
+    if (!tcsGuard.ready()) return -EBUSY;
     if (!panel_off) {
         const bool okSleep = programSleepWakeTcsLocked(kSleepTcs, nullptr, nullptr, 0u);
         const bool okWake  = programSleepWakeTcsLocked(kWakeTcs, nullptr, nullptr, 0u);

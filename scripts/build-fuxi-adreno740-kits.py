@@ -88,7 +88,7 @@ for source in sources:
         '-DNATIVE_GPU_BUILD_ID=0x' + trace_id + 'ULL',
         '-I', str(staged),
         '-I', str(ROOT / 'build/adreno740/include'),
-        '-Oz',
+        '-O2',
         '-Wall', '-Wextra', '-Werror',
         '-Wno-unused-parameter', '-Wno-incompatible-sysroot', '-Wno-c99-designator',
         '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',

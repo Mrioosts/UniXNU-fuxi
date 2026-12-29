@@ -158,52 +158,6 @@ static inline int sheng_gpu_ifpc_build_pwrup(
     return 0;
 }
 
-/* Mainline Linux a6xx_gpu.c fenced_write(): writes a fenced GPU register (e.g. CP_RB_WPTR with
- * mask=BIT(0)) and polls GMU_AHB_FENCE_STATUS across two 1 ms windows (100 x 10 us each),
- * re-issuing the write whenever the drop bit is set while GMU wakes GX out of IFPC. */
-static inline int sheng_gpu_ifpc_fenced_write(
-    const struct sheng_gpu_ifpc_ops *ops,
-    void *cookie,
-    uint32_t reg,
-    uint32_t value,
-    uint32_t drop_mask,
-    uint32_t *retries_out)
-{
-    uint32_t retries = 0;
-    if (retries_out) *retries_out = 0;
-    if (!ops || !ops->write_gpu || !ops->read_gmu || !ops->barrier || !ops->delay_us || !drop_mask) return -1;
-
-    for (unsigned round = 0; round < 2u; ++round) {
-        if (ops->write_gpu(cookie, reg, value) != 0) {
-            if (retries_out) *retries_out = retries;
-            return -2;
-        }
-        ops->barrier(cookie);
-        for (unsigned poll = 0; poll < 100u; ++poll) {
-            uint32_t status = 0;
-            if (ops->read_gmu(cookie, SHENG_GMU_REG_AHB_FENCE_STATUS, &status) != 0) {
-                if (retries_out) *retries_out = retries;
-                return -2;
-            }
-            if ((status & drop_mask) == 0u) {
-                if (retries_out) *retries_out = retries;
-                return 0;
-            }
-            ++retries;
-            ops->delay_us(cookie, 10u);
-            if (poll + 1u < 100u) {
-                if (ops->write_gpu(cookie, reg, value) != 0) {
-                    if (retries_out) *retries_out = retries;
-                    return -2;
-                }
-                ops->barrier(cookie);
-            }
-        }
-    }
-    if (retries_out) *retries_out = retries;
-    return -3;
-}
-
 /* Mainline Linux a6xx_gpu.c irq_poll_fence(): after asserting GMU_GMU_PWR_COL_KEEPALIVE=1,
  * wait up to 500 us (1 us steps) for GMU_AO_AHB_FENCE_CTRL to read 0 before touching GX MMIO
  * (A740 GMU IFPC wake/unfence takes ~200-400 us). */
@@ -221,18 +175,20 @@ static inline int sheng_gpu_ifpc_irq_poll_fence(
     return -3;
 }
 
-/* Load-gated IFPC keepalive thresholds: pause IFPC (hold GMU KEEPALIVE) during active
- * 3D rendering so the 300 us GMU IFPC hysteresis does not collapse/restore GX between
- * back-to-back submits, and resume IFPC once completely idle at floor for >= 200 ms,
- * under sustained light compositor load (cur_level <= 2 && busy_pm < 80) for >= 500 ms,
+/* Load-gated IFPC pause/resume hysteresis: GMU hardware IFPC hysteresis is fixed at
+ * 0x1680 XO ticks (300 us), which folds GX between consecutive 120 Hz (8.33 ms) UI frames
+ * and stalls the next CP_RB_WPTR write 200-400 us under g.lock. Pause IFPC (hold refcounted
+ * ACK'd GMU_OOB_GPU_SET) on active 3D/touch rendering, OPP >= L3 (348 MHz), or busy >= 8%
+ * (80 pm, ~0.67 ms per 8.33 ms frame). Resume IFPC once completely quiet at floor for >= 250 ms,
+ * under sustained idle-compositor load (cur_level <= 2 && busy_pm < 40) for >= 1000 ms,
  * or immediately on panel_off. */
-#define SHENG_GPU_IFPC_PAUSE_LEVEL 5u
-#define SHENG_GPU_IFPC_PAUSE_BUSY_PM 250u
-#define SHENG_GPU_IFPC_RESUME_BUSY_PM 100u
-#define SHENG_GPU_IFPC_RESUME_QUIET_NS 200000000ull
+#define SHENG_GPU_IFPC_PAUSE_LEVEL 3u
+#define SHENG_GPU_IFPC_PAUSE_BUSY_PM 80u
+#define SHENG_GPU_IFPC_RESUME_BUSY_PM 40u
+#define SHENG_GPU_IFPC_RESUME_QUIET_NS 250000000ull
 #define SHENG_GPU_IFPC_LIGHT_MAX_LEVEL 2u
-#define SHENG_GPU_IFPC_LIGHT_BUSY_PM 80u
-#define SHENG_GPU_IFPC_RESUME_LIGHT_NS 500000000ull
+#define SHENG_GPU_IFPC_LIGHT_BUSY_PM 40u
+#define SHENG_GPU_IFPC_RESUME_LIGHT_NS 1000000000ull
 
 static inline int sheng_gpu_ifpc_should_pause_ex(
     unsigned cur_level,
@@ -262,41 +218,76 @@ static inline int sheng_gpu_ifpc_should_pause_ex(
     return 1;
 }
 
-static inline int sheng_gpu_ifpc_should_pause(
-    unsigned cur_level,
-    unsigned floor_level,
-    uint32_t busy_pm,
-    int active_render,
-    int panel_off,
-    uint64_t quiet_ns,
-    int currently_paused)
-{
-    return sheng_gpu_ifpc_should_pause_ex(
-        cur_level, floor_level, busy_pm, active_render, panel_off,
-        quiet_ns, 0ull, currently_paused);
-}
-
 /* Packed 32-bit IRQ-safe spinlock + refcount for SHENG_GMU_REG_KEEPALIVE (0x1f8c3).
  * Bit 31: spinlock bit (must always be acquired with local IRQs disabled).
  * Bits 0..30: active keepalive holder count.
  * All 0->1 and 1->0 writes to SHENG_GMU_REG_KEEPALIVE are strictly serialized under this lock
- * so hard IRQ (gpuIrq) and thread contexts (logFaultIrq, ringRead, ringWrite, ifpcResumeFromLoad)
- * cannot drop KEEPALIVE while another holder still relies on GX staying awake. */
+ * so hard IRQ and non-sleepable contexts cannot drop KEEPALIVE while another holder still relies
+ * on GX staying awake. */
 typedef struct sheng_gpu_ifpc_keepalive {
     uint32_t lock_and_ref;
 } sheng_gpu_ifpc_keepalive_t;
 
-/* Refcounted IFPC GMU_OOB_GPU_SET state (must be serialized under the caller's sleepable
- * mutex/IOLock for oob_refcount / oob_hw_held / load_paused_oob transitions).
- * active is updated with release/acquire atomics so fast paths can read it locklessly.
- * oob_hw_held records whether the current 0->1 transition actually asserted GMU_OOB_GPU_SET,
- * guaranteeing exact 1:1 clear even if active drops to 0 while holders remain active. */
+/* Packed 32-bit atomic GMU_OOB_GPU_SET refcount + hw_held state:
+ *   Bit 31 (SHENG_GPU_IFPC_OOB_HW_BIT): GMU_OOB_GPU_SET is asserted & ACK'd in hardware.
+ *   Bits 0..30 (SHENG_GPU_IFPC_OOB_REF_MASK): active OOB holder count.
+ * When HW_BIT is set and ref >= 1 (e.g. while ifpcPauseForLoad() holds OOB), thread-context
+ * acquire (N->N+1) and release (M->M-1 for M>=2) complete via a single lock-free atomic CAS
+ * without touching the sleepable IFPC mutex or repeating GMU OOB handshakes. Slow transitions
+ * (0->1, 1->0, or HW_BIT == 0) are serialized under the caller's sleepable mutex/IOLock. */
+#define SHENG_GPU_IFPC_OOB_HW_BIT 0x80000000u
+#define SHENG_GPU_IFPC_OOB_REF_MASK 0x7fffffffu
+
 typedef struct sheng_gpu_ifpc_state {
     uint32_t active;
-    uint32_t oob_refcount;
-    uint8_t oob_hw_held;
+    uint32_t oob_state;
     uint8_t load_paused_oob;
 } sheng_gpu_ifpc_state_t;
+
+static inline uint32_t sheng_gpu_ifpc_oob_refcount(const sheng_gpu_ifpc_state_t *st)
+{
+    if (!st) return 0u;
+    return __atomic_load_n(&st->oob_state, __ATOMIC_ACQUIRE) & SHENG_GPU_IFPC_OOB_REF_MASK;
+}
+
+static inline int sheng_gpu_ifpc_oob_hw_held(const sheng_gpu_ifpc_state_t *st)
+{
+    if (!st) return 0;
+    return (__atomic_load_n(&st->oob_state, __ATOMIC_ACQUIRE) & SHENG_GPU_IFPC_OOB_HW_BIT) != 0u ? 1 : 0;
+}
+
+/* Lock-free fast-path acquire when GMU_OOB_GPU_SET is already asserted & ACK'd (ref >= 1).
+ * Returns 1 if a reference was acquired lock-freely, 0 if caller must take the slow path. */
+static inline int sheng_gpu_ifpc_oob_try_acquire_fast(sheng_gpu_ifpc_state_t *st)
+{
+    if (!st) return 0;
+    uint32_t cur = __atomic_load_n(&st->oob_state, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if ((cur & SHENG_GPU_IFPC_OOB_HW_BIT) == 0u) return 0;
+        const uint32_t ref = cur & SHENG_GPU_IFPC_OOB_REF_MASK;
+        if (ref == 0u || ref >= SHENG_GPU_IFPC_OOB_REF_MASK) return 0;
+        if (__atomic_compare_exchange_n(
+                &st->oob_state, &cur, cur + 1u, 1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return 1;
+        }
+    }
+}
+
+/* Lock-free fast-path release when at least one other holder remains (ref >= 2).
+ * Returns 1 if the reference was released lock-freely, 0 if caller must take the slow path. */
+static inline int sheng_gpu_ifpc_oob_try_release_fast(sheng_gpu_ifpc_state_t *st)
+{
+    if (!st) return 0;
+    uint32_t cur = __atomic_load_n(&st->oob_state, __ATOMIC_ACQUIRE);
+    for (;;) {
+        const uint32_t ref = cur & SHENG_GPU_IFPC_OOB_REF_MASK;
+        if (ref <= 1u) return 0;
+        if (__atomic_compare_exchange_n(
+                &st->oob_state, &cur, cur - 1u, 1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return 1;
+        }
+    }
+}
 
 static inline int sheng_gpu_ifpc_gx_is_collapsed(uint32_t gx_status)
 {
@@ -307,7 +298,7 @@ static inline int sheng_gpu_ifpc_gx_is_collapsed(uint32_t gx_status)
  * (never held across the caller's critical section itself, allowing arbitrary nesting
  * across load-pause, preemption, SMMU/VM, threaded IRQ, and fenced MMIO).
  * On 0->1 failure, set_oob MUST leave OOB cleared (or clear_oob is called if provided)
- * and this helper returns -2 without incrementing oob_refcount. */
+ * and this helper returns -2 without incrementing the refcount. */
 static inline int sheng_gpu_ifpc_oob_acquire_locked(
     sheng_gpu_ifpc_state_t *st,
     int (*set_oob)(void *cookie),
@@ -317,25 +308,35 @@ static inline int sheng_gpu_ifpc_oob_acquire_locked(
 {
     if (did_take_ref) *did_take_ref = 0;
     if (!st || !set_oob) return -1;
-    const uint32_t cur_ref = __atomic_load_n(&st->oob_refcount, __ATOMIC_RELAXED);
+    uint32_t cur = __atomic_load_n(&st->oob_state, __ATOMIC_ACQUIRE);
+    const uint32_t cur_ref = cur & SHENG_GPU_IFPC_OOB_REF_MASK;
     if (__atomic_load_n(&st->active, __ATOMIC_ACQUIRE) == 0u && cur_ref == 0u) {
         return 0;
     }
-    if (cur_ref == UINT32_MAX) return -1;
-    if (st->oob_hw_held == 0u) {
+    if (cur_ref >= SHENG_GPU_IFPC_OOB_REF_MASK) return -1;
+    uint32_t set_hw_bit = 0u;
+    if ((cur & SHENG_GPU_IFPC_OOB_HW_BIT) == 0u) {
         if (set_oob(cookie) != 0) {
             if (clear_oob) clear_oob(cookie);
             return -2;
         }
-        st->oob_hw_held = 1u;
+        set_hw_bit = SHENG_GPU_IFPC_OOB_HW_BIT;
     }
-    __atomic_store_n(&st->oob_refcount, cur_ref + 1u, __ATOMIC_RELEASE);
-    if (did_take_ref) *did_take_ref = 1;
-    return 0;
+    cur = __atomic_load_n(&st->oob_state, __ATOMIC_ACQUIRE);
+    for (;;) {
+        const uint32_t ref = cur & SHENG_GPU_IFPC_OOB_REF_MASK;
+        if (ref >= SHENG_GPU_IFPC_OOB_REF_MASK) return -1;
+        const uint32_t next = (cur | set_hw_bit) + 1u;
+        if (__atomic_compare_exchange_n(
+                &st->oob_state, &cur, next, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (did_take_ref) *did_take_ref = 1;
+            return 0;
+        }
+    }
 }
 
 /* Paired acquire variant for boolean acquire()/void release() callbacks that cannot carry
- * a per-call did_take_ref token: always increments oob_refcount on success (even when
+ * a per-call did_take_ref token: always increments the refcount on success (even when
  * active == 0, without touching HW OOB while inactive), preventing refcount stealing if
  * active transitions 0->1 while a holder is inside its critical section. */
 static inline int sheng_gpu_ifpc_oob_acquire_paired_locked(
@@ -345,17 +346,27 @@ static inline int sheng_gpu_ifpc_oob_acquire_paired_locked(
     void *cookie)
 {
     if (!st || !set_oob) return -1;
-    const uint32_t cur_ref = __atomic_load_n(&st->oob_refcount, __ATOMIC_RELAXED);
-    if (cur_ref == UINT32_MAX) return -1;
-    if (__atomic_load_n(&st->active, __ATOMIC_ACQUIRE) != 0u && st->oob_hw_held == 0u) {
+    uint32_t cur = __atomic_load_n(&st->oob_state, __ATOMIC_ACQUIRE);
+    if ((cur & SHENG_GPU_IFPC_OOB_REF_MASK) >= SHENG_GPU_IFPC_OOB_REF_MASK) return -1;
+    uint32_t set_hw_bit = 0u;
+    if (__atomic_load_n(&st->active, __ATOMIC_ACQUIRE) != 0u &&
+        (cur & SHENG_GPU_IFPC_OOB_HW_BIT) == 0u) {
         if (set_oob(cookie) != 0) {
             if (clear_oob) clear_oob(cookie);
             return -2;
         }
-        st->oob_hw_held = 1u;
+        set_hw_bit = SHENG_GPU_IFPC_OOB_HW_BIT;
     }
-    __atomic_store_n(&st->oob_refcount, cur_ref + 1u, __ATOMIC_RELEASE);
-    return 0;
+    cur = __atomic_load_n(&st->oob_state, __ATOMIC_ACQUIRE);
+    for (;;) {
+        const uint32_t ref = cur & SHENG_GPU_IFPC_OOB_REF_MASK;
+        if (ref >= SHENG_GPU_IFPC_OOB_REF_MASK) return -1;
+        const uint32_t next = (cur | set_hw_bit) + 1u;
+        if (__atomic_compare_exchange_n(
+                &st->oob_state, &cur, next, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return 0;
+        }
+    }
 }
 
 static inline void sheng_gpu_ifpc_oob_release_locked(
@@ -364,13 +375,19 @@ static inline void sheng_gpu_ifpc_oob_release_locked(
     void *cookie)
 {
     if (!st) return;
-    const uint32_t cur_ref = __atomic_load_n(&st->oob_refcount, __ATOMIC_RELAXED);
-    if (cur_ref == 0u) return;
-    const uint32_t next_ref = cur_ref - 1u;
-    __atomic_store_n(&st->oob_refcount, next_ref, __ATOMIC_RELEASE);
-    if (next_ref == 0u && st->oob_hw_held != 0u) {
-        st->oob_hw_held = 0u;
-        if (clear_oob) clear_oob(cookie);
+    uint32_t cur = __atomic_load_n(&st->oob_state, __ATOMIC_ACQUIRE);
+    for (;;) {
+        const uint32_t ref = cur & SHENG_GPU_IFPC_OOB_REF_MASK;
+        if (ref == 0u) return;
+        const uint32_t next_ref = ref - 1u;
+        const uint32_t next = (next_ref == 0u) ? 0u : ((cur & SHENG_GPU_IFPC_OOB_HW_BIT) | next_ref);
+        if (__atomic_compare_exchange_n(
+                &st->oob_state, &cur, next, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (next_ref == 0u && (cur & SHENG_GPU_IFPC_OOB_HW_BIT) != 0u) {
+                if (clear_oob) clear_oob(cookie);
+            }
+            return;
+        }
     }
 }
 
@@ -509,29 +526,8 @@ static inline int sheng_gpu_ifpc_keepalive_clear_if_idle(
     return rc;
 }
 
-/* Verify GX is powered, clocked, unfenced, and clean for non-WPTR GX MMIO access:
- *   1) GMU_AO_AHB_FENCE_CTRL (0x23b10) polls to 0 within 100 us
- *   2) GMU_SPTPRAC_PWR_CLK_STATUS (0x1f8d0) bits [1:0] == 0 (GX GDSC + clock on)
- *   3) GMU_AHB_FENCE_STATUS (0x23b13) bits [1:0] == 0 (no dropped fence writes pending)
- * Returns 0 when safe for GX MMIO, <0 otherwise (never touches GX MMIO itself). */
-static inline int sheng_gpu_ifpc_gx_ready(
-    const struct sheng_gpu_ifpc_ops *ops,
-    void *cookie)
-{
-    if (!ops || !ops->read_gmu || !ops->delay_us) return -1;
-    const int fence_rc = sheng_gpu_ifpc_irq_poll_fence(ops, cookie);
-    if (fence_rc != 0) return fence_rc;
-    uint32_t gx = SHENG_GMU_GX_OFF_MASK;
-    if (ops->read_gmu(cookie, SHENG_GMU_REG_GX_STATUS, &gx) != 0) return -2;
-    if ((gx & SHENG_GMU_GX_OFF_MASK) != 0u) return -3;
-    uint32_t ahb = SHENG_GMU_AHB_FENCE_DROP_MASK;
-    if (ops->read_gmu(cookie, SHENG_GMU_REG_AHB_FENCE_STATUS, &ahb) != 0) return -2;
-    if ((ahb & SHENG_GMU_AHB_FENCE_DROP_MASK) != 0u) return -3;
-    return 0;
-}
-
 /* Verify LIVE GX power/clock and live AO AHB fence status (AO GMU registers only):
- *   1) GMU_AO_AHB_FENCE_CTRL (0x23b10) polls to 0 within 100 us (AHB currently unfenced)
+ *   1) GMU_AO_AHB_FENCE_CTRL (0x23b10) polls to 0 within 500 us (AHB currently unfenced)
  *   2) GMU_SPTPRAC_PWR_CLK_STATUS (0x1f8d0) bits [1:0] == 0 (GX GDSC + clock currently on)
  * Deliberately ignores sticky historical drop bits in GMU_AHB_FENCE_STATUS (0x23b13) so a
  * single prior dropped write (e.g. during preemption retry or cold boot) cannot permanently
@@ -579,10 +575,10 @@ static inline int sheng_gpu_ifpc_guarded_mmio(
 
 /* Shared IFPC-safe non-WPTR GX MMIO helper:
  *   - When thread-context OOB hooks (ops->oob_acquire / ops->oob_release) are supplied,
- *     ALWAYS acquire ACKed GMU_OOB_GPU_SET (and the caller's IFPC lock) BEFORE checking
- *     gx_live_ready() and BEFORE touching GX MMIO, matching Linux a6xx_gmu_set_oob(GMU_OOB_GPU_SET).
- *     Relying solely on no-ACK KEEPALIVE=1 + gx_live_ready() races GMU CM3 starting a GX collapse
- *     mid-read (GPU_NOC bus hang -> TZ Secure FIQ -> PS_HOLD hard reset).
+ *     ALWAYS acquire ACKed GMU_OOB_GPU_SET (and the caller's IFPC lock or lock-free fast-path)
+ *     BEFORE checking gx_live_ready() and BEFORE touching GX MMIO, matching Linux
+ *     a6xx_gmu_set_oob(GMU_OOB_GPU_SET). Because ACKed GMU_OOB_GPU_SET is strictly stronger than
+ *     KEEPALIVE, skip the redundant IRQ-disabling KEEPALIVE spinlock + MMIO pair when OOB is held.
  *   - When ops->oob_acquire == NULL (hard IRQ / non-sleepable context), hold refcounted KEEPALIVE
  *     and fail closed (ZERO raw GX MMIO access, *read_out = 0, returns <0) if GX is not live-ready. */
 static inline int sheng_gpu_ifpc_fenced_mmio(
@@ -608,9 +604,10 @@ static inline int sheng_gpu_ifpc_fenced_mmio(
         rc = ops->oob_acquire(cookie, &did_set_oob);
         if (rc != 0) return rc;
         oob_held = 1;
+    } else {
+        rc = sheng_gpu_ifpc_keepalive_acquire(ops, cookie, ka);
     }
 
-    rc = sheng_gpu_ifpc_keepalive_acquire(ops, cookie, ka);
     if (rc == 0) {
         rc = sheng_gpu_ifpc_gx_live_ready(ops->base, cookie);
         if (rc == 0) {
@@ -624,7 +621,9 @@ static inline int sheng_gpu_ifpc_fenced_mmio(
                 }
             }
         }
-        (void)sheng_gpu_ifpc_keepalive_release(ops, cookie, ka);
+        if (!oob_held) {
+            (void)sheng_gpu_ifpc_keepalive_release(ops, cookie, ka);
+        }
     }
     if (oob_held && ops->oob_release) ops->oob_release(cookie, did_set_oob);
     return rc;
@@ -808,17 +807,6 @@ static inline int sheng_gpu_ifpc_fenced_read(
     uint32_t *value_out)
 {
     return sheng_gpu_ifpc_fenced_mmio(ops, cookie, ka, 0, reg, 0u, value_out);
-}
-
-/* IFPC-safe non-WPTR GX register write (skips write and returns <0 on wake failure). */
-static inline int sheng_gpu_ifpc_fenced_reg_write(
-    const struct sheng_gpu_ifpc_guard_ops *ops,
-    void *cookie,
-    sheng_gpu_ifpc_keepalive_t *ka,
-    uint32_t reg,
-    uint32_t value)
-{
-    return sheng_gpu_ifpc_fenced_mmio(ops, cookie, ka, 1, reg, value, NULL);
 }
 
 /* Safety gate for gpuRestart() before touching GX registers or A740_RBBM_SW_RESET_CMD:

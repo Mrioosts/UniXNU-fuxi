@@ -1,0 +1,15 @@
+diff --git a/FuxiHapticsProbe.cpp b/FuxiHapticsProbe.cpp
+index ca1d01d..52ba5d1 100644
+--- a/FuxiHapticsProbe.cpp
++++ b/FuxiHapticsProbe.cpp
+@@ -95,8 +95,8 @@ int spmiWrite8(void *, fuxi_hap_block_t blk, uint8_t reg, uint8_t val) {
+ }
+ 
+ void spmiSleepUs(void *, uint32_t us) {
+-    if (us >= 2000u) IOSleep((us + 999u) / 1000u);
+-    else IODelay(us);
++    if (us >= 500u) IOSleep((us + 999u) / 1000u);
++    else if (us) IODelay(us);
+ }
+ 
+ int actuatorIsReady(void *) {

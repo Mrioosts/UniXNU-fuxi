@@ -1,16 +1,25 @@
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 732541a..b647543 100644
+index ceea8b9..1f5dfe8 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -14157,6 +14157,7 @@ struct NMV2SingleSampleResolveCopy {
+@@ -14909,6 +14909,8 @@ struct NMV2SingleSampleResolveCopy {
      uint32_t _depthClipClamp;
      BOOL _depthBiasDirty;
      BOOL _passOpenGLModeEnabled;
 +    BOOL _passYInvert;
++    uint32_t _colorStoreActions[8];
      BOOL _viewportTransformEnabled;
      BOOL _pipelineStateDirty;
      BOOL _depthStencilDirty;
-@@ -33711,9 +33712,27 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
+@@ -34714,6 +34716,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
+     for (int i = 0; i < 8; ++i) {
+         enc->_colorAttachments[i] = colorTextures[i];
+         enc->_resolveAttachments[i] = candidateResolveTextures[i];
++        enc->_colorStoreActions[i] = colorTextures[i] ? rp.colors[i].store_action : NM_STORE_ACTION_DONT_CARE;
+         if (colorTextures[i] && nm_v2_texture_gpu_rot_root(colorTextures[i])) {
+             const uint32_t sa = rp.colors[i].store_action;
+             if (sa == NM_STORE_ACTION_STORE ||
+@@ -34784,9 +34787,27 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
          } else {
              enc->_passOpenGLModeEnabled = NO;
          }
@@ -41,7 +50,23 @@ index 732541a..b647543 100644
          enc->_viewportScissorDirty = YES;
          enc->_depthBiasDirty = YES;
      } else {
-@@ -39594,9 +39613,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -40290,6 +40311,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported deferred color MTLStoreAction"];
+         return;
+     }
++    const uint32_t requestedMapped = mapped;
+     const BOOL wantsResolve =
+         (mapped == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+          mapped == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+@@ -40343,6 +40365,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+         [self _recordError:rc message:@"nm_v2_batch_set_color_store_action failed"];
+         return;
+     }
++    _colorStoreActions[colorAttachmentIndex] = requestedMapped;
+     if (NMV2Texture *cRotRoot = nm_v2_texture_gpu_rot_root(ctex)) {
+         if (mapped == NM_STORE_ACTION_STORE ||
+             mapped == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) {
+@@ -40717,9 +40740,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
          const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
          const MTLScissorRect &sc = _slots->scissors[(i < scCount) ? i : (scCount - 1u)];
          entries[i].origin_x = (float)vp.originX;
@@ -58,7 +83,7 @@ index 732541a..b647543 100644
          entries[i].znear = (float)vp.znear;
          entries[i].zfar = (float)vp.zfar;
          uint64_t sx = (uint64_t)sc.x;
-@@ -39614,6 +39638,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -40737,6 +40765,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                  const uint64_t maxH = (uint64_t)_renderHeight - sy;
                  if (sw > maxW) sw = maxW;
                  if (sh > maxH) sh = maxH;
@@ -68,7 +93,7 @@ index 732541a..b647543 100644
              }
          }
          entries[i].scissor_x = (uint32_t)sx;
-@@ -40225,12 +40252,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -41432,12 +41463,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
              if (_pipeline->_binningSdsSlab) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_binningSdsSlab);
              if (_pipeline->_binningVsShaderSlab) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_binningVsShaderSlab);
              bnd.cached_pso = _pipeline->_rustCachedPso;
@@ -85,7 +110,7 @@ index 732541a..b647543 100644
              const NmV2ResourceInfo vsPvt = _pipeline->_vsPvtMemBO ? _pipeline->_vsPvtMemBO->_res : NmV2ResourceInfo{};
              const NmV2ResourceInfo fsPvt = _pipeline->_fsPvtMemBO ? _pipeline->_fsPvtMemBO->_res : NmV2ResourceInfo{};
              bnd.pipe_desc = &pipeDesc;
-@@ -40303,7 +40332,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -41510,7 +41543,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
              bnd.fs_prefetch = &_pipeline->_fsPrefetch;
          }
          if (_depthBias != 0.0f || _depthSlopeScale != 0.0f || _depthClipClamp != 0u ||
@@ -94,7 +119,7 @@ index 732541a..b647543 100644
              needDepthBias = YES;
          }
      }
-@@ -40318,9 +40347,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -41525,9 +41558,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
              const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
              const MTLScissorRect &sc = _slots->scissors[(i < scCount) ? i : (scCount - 1u)];
              vpEntries[i].origin_x = (float)vp.originX;
@@ -111,7 +136,7 @@ index 732541a..b647543 100644
              vpEntries[i].znear = (float)vp.znear;
              vpEntries[i].zfar = (float)vp.zfar;
              uint64_t sx = (uint64_t)sc.x;
-@@ -40335,6 +40369,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -41542,6 +41580,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                      const uint64_t maxH = (uint64_t)_renderHeight - sy;
                      if (sw > maxW) sw = maxW;
                      if (sh > maxH) sh = maxH;
@@ -121,7 +146,7 @@ index 732541a..b647543 100644
                  }
              }
              vpEntries[i].scissor_x = (uint32_t)sx;
-@@ -40358,10 +40395,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -41565,10 +41606,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
      }
  
      if (needDepthBias) {
@@ -134,7 +159,7 @@ index 732541a..b647543 100644
          if (_depthBias != 0.0f || _depthSlopeScale != 0.0f) {
              dbFlags |= NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN;
          }
-@@ -42417,7 +42455,7 @@ regularIndexed:
+@@ -43826,7 +43868,7 @@ regularIndexed:
      _depthClipClamp = 0u;
      _viewportTransformEnabled = YES;
      _depthBiasDirty = YES;
@@ -143,7 +168,7 @@ index 732541a..b647543 100644
          _viewportScissorDirty = YES;
      }
      _pipelineStateDirty = NO;
-@@ -42552,14 +42590,102 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+@@ -43961,15 +44003,174 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
  }
  - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
  - (void)setColorResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level atIndex:(NSUInteger)index {
@@ -158,10 +183,30 @@ index 732541a..b647543 100644
 +    if (!texture) {
 +        _resolveAttachments[index] = nil;
 +        _gpuRotColorStoreMask &= ~(1u << (8u + (uint32_t)index));
++        BOOL clearedSingleSample = NO;
 +        for (uint32_t ri = 0u; ri < _singleSampleResolveCount; ++ri) {
 +            if (_singleSampleResolveCopies[ri].slot == (uint8_t)index) {
 +                _singleSampleResolveCopies[ri].dst = nil;
 +                _singleSampleResolveCopies[ri].active = NO;
++                clearedSingleSample = YES;
++            }
++        }
++        if (!clearedSingleSample && _colorAttachments[index]) {
++            const uint32_t curSa = _colorStoreActions[index];
++            if (curSa == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
++                curSa == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) {
++                const uint32_t downgradedSa =
++                    (curSa == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE)
++                        ? NM_STORE_ACTION_STORE
++                        : NM_STORE_ACTION_DONT_CARE;
++                if (![self _flushPendingIndexedDraws]) return;
++                const int32_t rc = nm_v2_batch_set_color_store_action(
++                    _cmdBuf->_batch, (uint32_t)index, downgradedSa, nullptr);
++                if (rc != NM_V2_OK) {
++                    [self _recordError:rc message:@"setColorResolveTexture(nil) metal-plan sync failed"];
++                    return;
++                }
++                _colorStoreActions[index] = downgradedSa;
 +            }
 +        }
 +        return;
@@ -215,6 +260,7 @@ index 732541a..b647543 100644
 +    if (rtex->_iosurface != nullptr || rtex->_iosurfaceRoot != nil || rtex->_iosurfaceShadowRoot != nil) {
 +        _cmdBuf->_hasExternalIosurfaceWrite = YES;
 +    }
++    const uint32_t curSa = _colorStoreActions[index];
 +    if (ctex) {
 +        const uint32_t cApiSamples = ctex->_desc.sampleCount ? (uint32_t)ctex->_desc.sampleCount : 1u;
 +        const uint32_t cHwSamples = nm_v2_tex_hw_sample_count(ctex);
@@ -223,6 +269,7 @@ index 732541a..b647543 100644
 +            for (uint32_t ri = 0u; ri < _singleSampleResolveCount; ++ri) {
 +                if (_singleSampleResolveCopies[ri].slot == (uint8_t)index) {
 +                    _singleSampleResolveCopies[ri].dst = rtex;
++                    _singleSampleResolveCopies[ri].active = YES;
 +                    updated = YES;
 +                    break;
 +                }
@@ -230,12 +277,61 @@ index 732541a..b647543 100644
 +            if (!updated && _singleSampleResolveCount < 10u) {
 +                _singleSampleResolveCopies[_singleSampleResolveCount++] = NMV2SingleSampleResolveCopy{
 +                    ctex, rtex, (uint32_t)ctex->_desc.width, (uint32_t)ctex->_desc.height,
-+                    1u, (uint8_t)index, 0u, NO
++                    1u, (uint8_t)index, 0u, YES
 +                };
 +            }
++            if (curSa == NM_STORE_ACTION_DONT_CARE) {
++                if (![self _flushPendingIndexedDraws]) return;
++                const int32_t rc = nm_v2_batch_set_color_store_action(
++                    _cmdBuf->_batch, (uint32_t)index, NM_STORE_ACTION_STORE, nullptr);
++                if (rc != NM_V2_OK) {
++                    [self _recordError:rc message:@"setColorResolveTexture: single-sample store sync failed"];
++                    return;
++                }
++                _colorStoreActions[index] = NM_STORE_ACTION_MULTISAMPLE_RESOLVE;
++            }
++        } else if (cHwSamples > 1u) {
++            // Sync HW MSAA resolve texture directly into Rust `metal-plan` so passes that set
++            // `resolveTexture` dynamically via SPI (with or without a follow-up `setColorStoreAction:`)
++            // always program the updated resolve target and write lease.
++            const uint32_t targetSa =
++                (curSa == NM_STORE_ACTION_STORE ||
++                 curSa == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE)
++                    ? NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE
++                    : NM_STORE_ACTION_MULTISAMPLE_RESOLVE;
++            NmV2RenderAttachmentDesc resolveDesc{};
++            resolveDesc.token_id = rtex->_res.token_id;
++            resolveDesc.token_generation = rtex->_res.token_generation;
++            resolveDesc.token_kind = rtex->_res.token_kind;
++            resolveDesc.token_flags = rtex->_res.token_flags;
++            resolveDesc.load_action = NM_LOAD_ACTION_DONT_CARE;
++            resolveDesc.store_action = NM_STORE_ACTION_STORE;
++
++            std::vector<NMV2CmdPhysAccess> acc;
++            nm_v2_append_texture_accesses(acc, rtex, YES);
++            if (targetSa == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) {
++                nm_v2_append_texture_accesses(acc, ctex, YES);
++            }
++            if (![_cmdBuf _recordCommandAccesses:acc allowSplit:NO outDidSplit:nullptr]) {
++                return;
++            }
++            if (![self _flushPendingIndexedDraws]) return;
++            const int32_t rc = nm_v2_batch_set_color_store_action(
++                _cmdBuf->_batch, (uint32_t)index, targetSa, &resolveDesc);
++            if (rc != NM_V2_OK) {
++                [self _recordError:rc message:@"setColorResolveTexture: metal-plan resolve sync failed"];
++                return;
++            }
++            _colorStoreActions[index] = targetSa;
 +        }
 +    }
-+}
++    if (NMV2Texture *rRotRoot = nm_v2_texture_gpu_rot_root(rtex)) {
++        __atomic_store_n(&rRotRoot->_gpuRotLogicalInitialized, YES, __ATOMIC_RELEASE);
++        _gpuRotColorStoreMask |= (1u << (8u + (uint32_t)index));
++    } else {
++        _gpuRotColorStoreMask &= ~(1u << (8u + (uint32_t)index));
+     }
+ }
 +- (void)setColorResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level yInvert:(BOOL)yInvert atIndex:(NSUInteger)index {
 +    const BOOL wantYInvert = yInvert ? YES : NO;
 +    if (wantYInvert != _passYInvert) {
@@ -245,15 +341,16 @@ index 732541a..b647543 100644
 +        if (_pipeline) {
 +            _pipelineStateDirty = YES;
 +        }
-     }
++    }
 +    [self setColorResolveTexture:texture slice:slice depthPlane:depthPlane level:level atIndex:index];
 +}
 +- (void)setColorResolveTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level yInvert:(BOOL)yInvert {
 +    [self setColorResolveTexture:texture slice:slice depthPlane:depthPlane level:level yInvert:yInvert atIndex:index];
- }
++}
  - (void)setDepthResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level {
      (void)texture; (void)slice; (void)depthPlane; (void)level;
-@@ -42998,14 +43124,19 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+ }
+@@ -44407,14 +44608,19 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
  }
  - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
  - (void)setColorResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level atIndex:(NSUInteger)index {

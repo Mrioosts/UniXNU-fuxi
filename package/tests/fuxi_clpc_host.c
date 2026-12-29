@@ -134,13 +134,19 @@ static void test_domain_advice(void)
     h.dom_tier[1] = FUXI_CLPC_TIER_BG;
     h.dom_tier[2] = FUXI_CLPC_TIER_IDLE;
 
-    /* BG-only domains get efficiency ceilings and turbo block. */
+    /* BG-only domains get efficiency ceilings and turbo block; IDLE (0) MUST NOT be capped as BG! */
     FuxiClpcDomainAdvice a0 = fuxi_clpc_domain_advice(0, &h, 0, 0, 0);
     FuxiClpcDomainAdvice a1 = fuxi_clpc_domain_advice(1, &h, 0, 0, 0);
     FuxiClpcDomainAdvice a2 = fuxi_clpc_domain_advice(2, &h, 0, 0, 0);
     CHECK(a0.max_pct == 65u && a0.block_turbo == 1u && a0.min_pct == 0u, "d0 BG cap 65%");
     CHECK(a1.max_pct == 55u && a1.block_turbo == 1u && a1.min_pct == 0u, "d1 BG cap 55%");
-    CHECK(a2.max_pct == 45u && a2.block_turbo == 1u && a2.min_pct == 0u, "d2 IDLE/BG cap 45%");
+    CHECK(a2.max_pct == 100u && a2.block_turbo == 0u && a2.min_pct == 0u, "d2 IDLE is NOT capped as BG");
+
+    /* Actual BG-only work on d2 gets the 45% BG cap and turbo block. */
+    h.dom_tier[2] = FUXI_CLPC_TIER_BG;
+    a2 = fuxi_clpc_domain_advice(2, &h, 0, 0, 0);
+    CHECK(a2.max_pct == 45u && a2.block_turbo == 1u && a2.min_pct == 0u, "d2 BG cap 45%");
+    h.dom_tier[2] = FUXI_CLPC_TIER_IDLE;
 
     /* Interactive thread on d1 immediately removes BG cap. */
     h.dom_tier[1] = FUXI_CLPC_TIER_INTERACTIVE;
@@ -315,6 +321,21 @@ static void test_user_client_modes_and_game_mode(void)
     /* sel 9 ContextualPowerMode. */
     CHECK(fuxi_clpc_user_handle_contextual(&st, 1ull, (1ull << 1), &out) == 0 && out == 1ull, "contextual on");
     CHECK(fuxi_clpc_user_handle_contextual(&st, 2ull, 0ull, &out) == -2, "contextual mode != 1 unsupported");
+
+    /* Client slot exhaustion returns -1 cleanly without touching standalone_* fields, and release frees slots. */
+    FuxiClpcUserState fullSt;
+    fuxi_clpc_user_init(&fullSt);
+    int slots[FUXI_CLPC_MAX_CLIENTS];
+    for (unsigned i = 0u; i < FUXI_CLPC_MAX_CLIENTS; ++i) {
+        slots[i] = fuxi_clpc_user_client_alloc(&fullSt);
+        CHECK(slots[i] == (int)i, "alloc fills all client slots");
+    }
+    CHECK(fuxi_clpc_user_client_alloc(&fullSt) == -1, "alloc returns -1 when table full");
+    CHECK(fuxi_clpc_user_handle_mode_ex(&fullSt, slots[0], FUXI_CLPC_MODE_GAME_MODE, (1ull << 1), aux0, &out) == 0,
+          "slot 0 claims Game Mode");
+    CHECK(fullSt.standalone_game_mode == 0u && fullSt.game_mode_count == 1u, "standalone_game_mode untouched");
+    CHECK(fuxi_clpc_user_client_release(&fullSt, slots[0]) == 1, "releasing slot 0 clears Game Mode");
+    CHECK(fullSt.game_mode_count == 0u && fuxi_clpc_user_client_alloc(&fullSt) == 0, "freed slot 0 reused");
 }
 
 static void test_power_budget_and_set_properties(void)

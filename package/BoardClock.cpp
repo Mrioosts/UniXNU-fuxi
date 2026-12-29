@@ -340,6 +340,7 @@ extern "C" int fuxi_board_clock_get_offset_us(int64_t *out) {
         const int64_t offUs = (int64_t)cell * 1000000LL;
         if (m & kUseStored) {
             gOffset = cell;
+            gBootAcceptedCell = cell;
             gSignedOffsetUs = offUs;
             gHasOffsetUs = true;
         }

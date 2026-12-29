@@ -167,6 +167,7 @@ int publishTable(void *, volatile uint64_t *page, size_t bytes) {cleanToPoc(page
 struct Video {
     Window vpu, gcc, videocc, smmu;
     IOLock *lock;
+    IOLock *mmuLock;
     struct qcom_iris_core core;
     struct qcom_iris_vpu_io vpuIo;
     struct sm8550_video_cc_io ccIo;
@@ -175,6 +176,7 @@ struct Video {
     struct qcom_iris_mmu mmu;
     TablePages tables;
     QcomIrisBuffer uc;
+    IOMemoryMap *ucMap;
     bool voted, ready, initSignalled, systemSleeping;
     IOSimpleLock *irqLock;
     unsigned irqDepth;
@@ -550,7 +552,9 @@ int mapPrepared(IOMemoryDescriptor *memory, uint64_t first, uint64_t end, uint32
         segments[n] = {pa, (take + 4095) & ~UINT64_C(4095)};
         at += take;
     }
+    if (v.mmuLock) IOLockLock(v.mmuLock);
     const int rc = qcom_iris_mmu_map(&v.mmu, segments, count, align, iova);
+    if (v.mmuLock) IOLockUnlock(v.mmuLock);
     IODeleteData(segments, struct qcom_iris_segment, count);
     return rc;
 }
@@ -586,7 +590,7 @@ int QcomIrisDeviceAllocate(uint64_t bytes, QcomIrisBuffer *b)
     const int rc = mapPrepared(memory, 0, bytes, 4096, &iova);
     if (rc) {refused(3, rc); memory->complete(); memory->release(); return rc;}
     *b = {memory, iova, 0, bytes, memory->getBytesNoCopy(), nullptr};
-    native_video_stats[17] = native_video_stats[17] + 1;
+    __atomic_fetch_add(&native_video_stats[17], 1, __ATOMIC_RELAXED);
     return 0;
 }
 
@@ -601,7 +605,7 @@ int QcomIrisDeviceMap(IOMemoryDescriptor *memory, uint64_t offset, uint64_t leng
     const int rc = mapPrepared(memory, first, end > memory->getLength() ? memory->getLength() : end, 4096, &iova);
     if (rc) {memory->complete(kIODirectionInOut); memory->release(); return rc;}
     *b = {memory, iova, first, end - first, nullptr, nullptr};
-    native_video_stats[17] = native_video_stats[17] + 1;
+    __atomic_fetch_add(&native_video_stats[17], 1, __ATOMIC_RELAXED);
     return 0;
 }
 
@@ -609,15 +613,18 @@ void QcomIrisDeviceRelease(QcomIrisBuffer *b)
 {
     if (!b || !b->memory) return;
     const uint64_t mappedBytes = (b->bytes + 4095) & ~UINT64_C(4095);
+    if (v.mmuLock) IOLockLock(v.mmuLock);
     const int unmapRc = qcom_iris_mmu_unmap(&v.mmu, b->iova, mappedBytes);
+    const uint32_t lastStatus = (unmapRc != 0) ? v.mmu.last_status : 0u;
+    if (v.mmuLock) IOLockUnlock(v.mmuLock);
     if (unmapRc != 0) {
         IOLog("[fuxi-video] mmu unmap failed rc=%d iova=%#x bytes=%llu (releasing descriptor to avoid pinned leak)\n",
               unmapRc, b->iova, (unsigned long long)mappedBytes);
-        native_video_stats[15] = (int32_t)v.mmu.last_status;
+        native_video_stats[15] = (int32_t)lastStatus;
     }
     b->memory->complete(kIODirectionInOut);
     b->memory->release();
-    native_video_stats[17] = native_video_stats[17] - 1;
+    __atomic_fetch_sub(&native_video_stats[17], 1, __ATOMIC_RELAXED);
     *b = {};
 }
 
@@ -657,8 +664,9 @@ bool start()
         !mapWindow(v.videocc, SM8550_VIDEO_CC_BASE, SM8550_VIDEO_CC_SIZE) || !mapWindow(v.smmu, SM8550_APPS_SMMU_BASE, SM8550_APPS_SMMU_SIZE))
         {fail(StMapped, -ENOMEM); return false;}
     v.lock = IOLockAlloc();
+    v.mmuLock = IOLockAlloc();
     v.irqLock = IOSimpleLockAlloc();
-    if (!v.lock || !v.irqLock) {fail(StMapped, -ENOMEM); return false;}
+    if (!v.lock || !v.mmuLock || !v.irqLock) {fail(StMapped, -ENOMEM); return false;}
     v.vpuIo = {nullptr, vpuRead, vpuWrite, delayUs};
     v.ccIo = {nullptr, ccRead, ccWrite, delayUs};
     native_video_stats[0] = StMapped;
@@ -688,17 +696,29 @@ bool start()
     native_video_stats[0] = StDomain;
 
     // The UC region: the queue table and queues, then the SFR, in one region of the size the firmware is told (1 MiB aligned).
+    // Per QcomIrisHfi.h, the CPU view MUST be Write-Combined or uncached (not Write-Back) so non-coherent VPU DMA sees
+    // HFI packets and index updates immediately with zero mismatched-attribute cache aliasing.
     const uint32_t region = qcom_iris_uc_region_size();
     {
-        IOBufferMemoryDescriptor *memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, (IOOptionBits)kIODirectionInOut,
+        IOBufferMemoryDescriptor *memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+            (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMapWriteCombineCache,
             region, ((UINT64_C(1) << v.mmu.arena.config.output_bits) - 1) & ~UINT64_C(4095));
         if (!memory || memory->prepare() != kIOReturnSuccess) {if (memory) memory->release(); fail(StQueues, -ENOMEM); return false;}
-        bzero(memory->getBytesNoCopy(), region);
-        cleanToPoc(memory->getBytesNoCopy(), region);
+        IOMemoryMap *ucMap = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+        if (!ucMap) ucMap = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
+        void *ucVa = ucMap ? reinterpret_cast<void *>(ucMap->getVirtualAddress()) : nullptr;
+        if (!ucVa) {if (ucMap) ucMap->release(); memory->complete(); memory->release(); fail(StQueues, -ENOMEM); return false;}
+        // Evict any stale WB-cacheable lines from the physical page allocator before zeroing via explicit 32-bit stores
+        // (avoiding DC ZVA on non-cacheable/device mappings).
+        cleanToPoc(ucVa, region);
+        volatile uint32_t *wp = static_cast<volatile uint32_t *>(ucVa);
+        for (size_t i = 0; i < region / sizeof(uint32_t); ++i) wp[i] = 0u;
+        barrier();
         uint32_t iova = 0;
         const int rc = mapPrepared(memory, 0, region, 1u << 20, &iova);
-        if (rc) {memory->complete(); memory->release(); fail(StQueues, rc); return false;}
-        v.uc = {memory, iova, 0, region, memory->getBytesNoCopy(), nullptr};
+        if (rc) {ucMap->release(); memory->complete(); memory->release(); fail(StQueues, rc); return false;}
+        v.ucMap = ucMap;
+        v.uc = {memory, iova, 0, region, ucVa, nullptr};
     }
     uint8_t *base = static_cast<uint8_t *>(v.uc.cpu);
     const struct qcom_iris_queues queues = {base, v.uc.iova};

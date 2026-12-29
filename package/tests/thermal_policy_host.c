@@ -60,19 +60,47 @@ static void test_cpu_thermal_caps(void)
     assert(mem_active == 0);
     assert(sheng_mem_bcm_effective_max_tier(&bcm_st, 1, 0, 0u, 0, 65000, mem_active, 0u, 2u) == 2u);
 
-    /* Stateful pmk8550_xo_therm hysteresis (MiCode kalama-thermal.dtsi: 78 C/8 C hyst & 80 C/10 C hyst). */
-    uint8_t xo_tier = 0u;
-    assert(fuxi_thermal_xo_update(&xo_tier, 77999) == 0u && xo_tier == 0u);
-    assert(fuxi_thermal_xo_update(&xo_tier, 78000) == 1u && xo_tier == 1u);
-    assert(fuxi_thermal_xo_update(&xo_tier, 70000) == 1u && xo_tier == 1u);
-    assert(fuxi_thermal_xo_update(&xo_tier, 69999) == 0u && xo_tier == 0u);
-    assert(fuxi_thermal_xo_update(&xo_tier, 78000) == 1u && xo_tier == 1u);
-    assert(fuxi_thermal_xo_update(&xo_tier, 80000) == 2u && xo_tier == 2u);
-    assert(fuxi_thermal_xo_update(&xo_tier, 75000) == 2u && xo_tier == 2u);
-    assert(fuxi_thermal_xo_update(&xo_tier, 70000) == 2u && xo_tier == 2u);
-    assert(fuxi_thermal_xo_update(&xo_tier, 69999) == 0u && xo_tier == 0u);
-    assert(fuxi_thermal_xo_update(&xo_tier, 80000) == 2u && xo_tier == 2u);
-    assert(fuxi_thermal_xo_update(&xo_tier, THERMAL_NONE) == 0u && xo_tier == 0u);
+    /* Progressive pmk8550_xo_therm thresholds (70/74/78 C smoothing 0->3 cliff) + 3-sample >= 80 C debounce. */
+    FuxiXoThermalState xo_st = {0u, 0u};
+    assert(fuxi_thermal_xo_level_step(&xo_st, 69999) == 0u && xo_st.level == 0u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, 70000) == 1u && xo_st.level == 1u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, 66000) == 1u && xo_st.level == 1u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, 65999) == 0u && xo_st.level == 0u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, 74000) == 2u && xo_st.level == 2u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, 70000) == 2u && xo_st.level == 2u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, 69999) == 1u && xo_st.level == 1u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, 78000) == 3u && xo_st.level == 3u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, 70000) == 3u && xo_st.level == 3u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, 69999) == 1u && xo_st.level == 1u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, 65999) == 0u && xo_st.level == 0u);
+    /* Single or double >= 80 C ADC spike stays at level 3 (Trapping) and does NOT trigger level 4 (Sleeping). */
+    assert(fuxi_thermal_xo_level_step(&xo_st, 80000) == 3u && xo_st.crit_streak == 1u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, 80500) == 3u && xo_st.crit_streak == 2u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, 79999) == 3u && xo_st.crit_streak == 0u);
+    /* 3 consecutive samples >= 80 C promote cleanly to level 4 and hold until < 70 C (10 C hyst). */
+    assert(fuxi_thermal_xo_level_step(&xo_st, 80000) == 3u && xo_st.crit_streak == 1u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, 80000) == 3u && xo_st.crit_streak == 2u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, 80000) == 4u && xo_st.level == 4u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, 75000) == 4u && xo_st.level == 4u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, 70000) == 4u && xo_st.level == 4u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, 69999) == 1u && xo_st.level == 1u && xo_st.crit_streak == 0u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, 65999) == 0u && xo_st.level == 0u);
+    /* THERMAL_NONE clears immediately even from level 4. */
+    assert(fuxi_thermal_xo_level_step(&xo_st, 80000) == 3u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, 80000) == 3u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, 80000) == 4u);
+    assert(fuxi_thermal_xo_level_step(&xo_st, THERMAL_NONE) == 0u && xo_st.level == 0u && xo_st.crit_streak == 0u);
+
+    /* kIOPMOverTemp debounce helper requires 3 consecutive level >= 4 evaluations. */
+    uint32_t ot_streak = 0u;
+    assert(fuxi_thermal_overtemp_debounce(&ot_streak, 4u, FUXI_THERM_XO_CRIT_DEBOUNCE) == 0 && ot_streak == 1u);
+    assert(fuxi_thermal_overtemp_debounce(&ot_streak, 4u, FUXI_THERM_XO_CRIT_DEBOUNCE) == 0 && ot_streak == 2u);
+    assert(fuxi_thermal_overtemp_debounce(&ot_streak, 3u, FUXI_THERM_XO_CRIT_DEBOUNCE) == 0 && ot_streak == 0u);
+    assert(fuxi_thermal_overtemp_debounce(&ot_streak, 4u, FUXI_THERM_XO_CRIT_DEBOUNCE) == 0 && ot_streak == 1u);
+    assert(fuxi_thermal_overtemp_debounce(&ot_streak, 4u, FUXI_THERM_XO_CRIT_DEBOUNCE) == 0 && ot_streak == 2u);
+    assert(fuxi_thermal_overtemp_debounce(&ot_streak, 4u, FUXI_THERM_XO_CRIT_DEBOUNCE) == 1 && ot_streak == 3u);
+    assert(fuxi_thermal_overtemp_debounce(&ot_streak, 4u, FUXI_THERM_XO_CRIT_DEBOUNCE) == 1 && ot_streak == 3u);
+    assert(fuxi_thermal_overtemp_debounce(&ot_streak, 3u, FUXI_THERM_XO_CRIT_DEBOUNCE) == 0 && ot_streak == 0u);
 
     /* E-cluster never drops below spinlock-safe gEFloorKHz even under TRAPPING (3) or SLEEPING (4). */
     assert(sheng_thermal_domain_cap_khz(0, 2016000, 768000, 108000, 108000, 3, 1, 1, 1) == 768000u);
@@ -207,122 +235,117 @@ static void test_gold_shed_policy(void)
     struct sheng_gold_shed_state st = {0};
 
     /* Disabled or not ready: never parks A710 cores. */
-    assert(sheng_gold_shed_update(&st, 0u, 1, 1, 950u, 1, 1, 4u, 0u, 16000000ull) == SHENG_CPU_MASK_ALL);
+    assert(sheng_gold_shed_update_ex(&st, 0u, 1, 1, 950u, 1, 1, 4u, 0u, 16000000ull, 0u, 0u) == SHENG_CPU_MASK_ALL);
     assert(st.active == 0u);
-    assert(sheng_gold_shed_update(&st, 1u, 0, 1, 950u, 1, 1, 4u, 0u, 16000000ull) == SHENG_CPU_MASK_ALL);
+    assert(sheng_gold_shed_update_ex(&st, 1u, 0, 1, 950u, 1, 1, 4u, 0u, 16000000ull, 0u, 0u) == SHENG_CPU_MASK_ALL);
     assert(st.active == 0u);
 
     /* Framing + low d2 busy (< 500) or <= 2 hot Gold cores unclipped: stays 0xFF. */
-    assert(sheng_gold_shed_update(&st, 1u, 1, 1, 499u, 1, 1, 4u, 0u, 16000000ull) == SHENG_CPU_MASK_ALL);
-    assert(sheng_gold_shed_update(&st, 1u, 1, 1, 950u, 0, 0, 2u, 0u, 16000000ull) == SHENG_CPU_MASK_ALL);
+    assert(sheng_gold_shed_update_ex(&st, 1u, 1, 1, 499u, 1, 1, 4u, 0u, 16000000ull, 0u, 0u) == SHENG_CPU_MASK_ALL);
+    assert(sheng_gold_shed_update_ex(&st, 1u, 1, 1, 950u, 0, 0, 2u, 0u, 16000000ull, 0u, 0u) == SHENG_CPU_MASK_ALL);
     assert(st.active == 0u);
 
     /* Mode 1 (R12 default, fixed Stage-1 0xBFu): enters Stage-1 (parks cpu6, 3 Gold + 1 Prime)
      * and NEVER escalates to 0x9Fu even under > 1.9 s sustained deep clipping! */
-    assert(sheng_gold_shed_update(&st, 1u, 1, 1, 900u, 0, 0, 3u, 0u, 16000000ull) == SHENG_CPU_MASK_SHED_A710_1);
+    assert(sheng_gold_shed_update_ex(&st, 1u, 1, 1, 900u, 0, 0, 3u, 0u, 16000000ull, 0u, 0u) == SHENG_CPU_MASK_SHED_A710_1);
     assert(st.active == 1u && st.hold_ns == 1000000000ull);
     for (int i = 0; i < 120; ++i) {
-        assert(sheng_gold_shed_update(&st, 1u, 1, 1, 950u, 1, 1, 3u, 0u, 16000000ull) == SHENG_CPU_MASK_SHED_A710_1);
+        assert(sheng_gold_shed_update_ex(&st, 1u, 1, 1, 950u, 1, 1, 3u, 0u, 16000000ull, 0u, 0u) == SHENG_CPU_MASK_SHED_A710_1);
         assert(st.active == 1u && st.stage2_clip_armed == 0u && st.stage2_clip_ns == 0ull);
     }
 
     /* Exit grace on default Mode 1: !framing decays 1.0 s hold smoothly; full 1.0 s decay restores 0xFFu. */
-    assert(sheng_gold_shed_update(&st, 1u, 1, 0, 100u, 0, 0, 0u, 0u, 600000000ull) == SHENG_CPU_MASK_SHED_A710_1);
+    assert(sheng_gold_shed_update_ex(&st, 1u, 1, 0, 100u, 0, 0, 0u, 0u, 600000000ull, 0u, 0u) == SHENG_CPU_MASK_SHED_A710_1);
     assert(st.active == 1u && st.hold_ns == 400000000ull);
-    assert(sheng_gold_shed_update(&st, 1u, 1, 0, 100u, 0, 0, 0u, 0u, 400000000ull) == SHENG_CPU_MASK_ALL);
+    assert(sheng_gold_shed_update_ex(&st, 1u, 1, 0, 100u, 0, 0, 0u, 0u, 400000000ull, 0u, 0u) == SHENG_CPU_MASK_ALL);
     assert(st.active == 0u && st.hold_ns == 0ull);
 
     /* Mode 3 (opt-in adaptive 0xBFu <-> 0x9Fu): enters Stage-1 (0xBFu), stays 0xBFu under mild clipping. */
-    assert(sheng_gold_shed_update(&st, 3u, 1, 1, 900u, 0, 0, 3u, 0u, 16000000ull) == SHENG_CPU_MASK_SHED_A710_1);
+    assert(sheng_gold_shed_update_ex(&st, 3u, 1, 1, 900u, 0, 0, 3u, 0u, 16000000ull, 0u, 0u) == SHENG_CPU_MASK_SHED_A710_1);
     assert(st.active == 1u && st.hold_ns == 1000000000ull);
     for (int i = 0; i < 200; ++i) {
-        assert(sheng_gold_shed_update(&st, 3u, 1, 1, 950u, 1, 0, 3u, 0u, 8000000ull) == SHENG_CPU_MASK_SHED_A710_1);
+        assert(sheng_gold_shed_update_ex(&st, 3u, 1, 1, 950u, 1, 0, 3u, 0u, 8000000ull, 0u, 0u) == SHENG_CPU_MASK_SHED_A710_1);
         assert(st.active == 1u);
     }
 
     /* Mode 3: Single deep-clip sample after a 900 ms late wake ONLY arms; does NOT escalate on 1 sample! */
-    assert(sheng_gold_shed_update(&st, 3u, 1, 1, 950u, 1, 1, 3u, 0u, 900000000ull) == SHENG_CPU_MASK_SHED_A710_1);
+    assert(sheng_gold_shed_update_ex(&st, 3u, 1, 1, 950u, 1, 1, 3u, 0u, 900000000ull, 0u, 0u) == SHENG_CPU_MASK_SHED_A710_1);
     assert(st.active == 1u && st.stage2_clip_armed == 1u && st.stage2_clip_ns == 0ull);
     /* Deep clipping (< 87% d2) for 799 ms stays Stage-1; crossing 800 ms escalates to last-resort Stage-2 (0x9Fu)! */
-    assert(sheng_gold_shed_update(&st, 3u, 1, 1, 950u, 1, 1, 3u, 0u, 799000000ull) == SHENG_CPU_MASK_SHED_A710_1);
+    assert(sheng_gold_shed_update_ex(&st, 3u, 1, 1, 950u, 1, 1, 3u, 0u, 799000000ull, 0u, 0u) == SHENG_CPU_MASK_SHED_A710_1);
     assert(st.active == 1u);
-    assert(sheng_gold_shed_update(&st, 3u, 1, 1, 950u, 1, 1, 3u, 0u, 1000000ull) == SHENG_CPU_MASK_SHED_A710_2);
+    assert(sheng_gold_shed_update_ex(&st, 3u, 1, 1, 950u, 1, 1, 3u, 0u, 1000000ull, 0u, 0u) == SHENG_CPU_MASK_SHED_A710_2);
     assert(st.active == 2u && st.stage2_clip_armed == 0u && st.stage2_hold_ns == 1500000000ull);
 
     /* Mode 3 Stage-2 refreshes 1.5 s hold ONLY on actual clipping, and ALWAYS relaxes cleanly to Stage-1 (0xBFu)
      * after 1.5 s unclipped! */
-    assert(sheng_gold_shed_update(&st, 3u, 1, 1, 950u, 1, 0, 2u, 0u, 500000000ull) == SHENG_CPU_MASK_SHED_A710_2);
+    assert(sheng_gold_shed_update_ex(&st, 3u, 1, 1, 950u, 1, 0, 2u, 0u, 500000000ull, 0u, 0u) == SHENG_CPU_MASK_SHED_A710_2);
     assert(st.stage2_hold_ns == 1500000000ull);
-    assert(sheng_gold_shed_update(&st, 3u, 1, 1, 950u, 0, 0, 2u, 0u, 1499999999ull) == SHENG_CPU_MASK_SHED_A710_2);
-    assert(sheng_gold_shed_update(&st, 3u, 1, 1, 950u, 0, 0, 2u, 0u, 1ull) == SHENG_CPU_MASK_SHED_A710_1);
+    assert(sheng_gold_shed_update_ex(&st, 3u, 1, 1, 950u, 0, 0, 2u, 0u, 1499999999ull, 0u, 0u) == SHENG_CPU_MASK_SHED_A710_2);
+    assert(sheng_gold_shed_update_ex(&st, 3u, 1, 1, 950u, 0, 0, 2u, 0u, 1ull, 0u, 0u) == SHENG_CPU_MASK_SHED_A710_1);
     assert(st.active == 1u && st.hold_ns == 1000000000ull);
 
     /* Mode 3 adaptive Stage-2 exit-grace decay: alternating d2_busy < 400 and >= 400 while unclipped
      * MUST keep decaying stage2_hold_ns and relax 0x9Fu -> 0xBFu at 1.5 s total without freezing,
      * while continuous 1.0 s exit grace still restores 0xFFu cleanly. */
-    assert(sheng_gold_shed_update(&st, 3u, 1, 1, 950u, 1, 1, 3u, 0u, 16000000ull) == SHENG_CPU_MASK_SHED_A710_1);
+    assert(sheng_gold_shed_update_ex(&st, 3u, 1, 1, 950u, 1, 1, 3u, 0u, 16000000ull, 0u, 0u) == SHENG_CPU_MASK_SHED_A710_1);
     assert(st.stage2_clip_armed == 1u);
-    assert(sheng_gold_shed_update(&st, 3u, 1, 1, 950u, 1, 1, 3u, 0u, 800000000ull) == SHENG_CPU_MASK_SHED_A710_2);
+    assert(sheng_gold_shed_update_ex(&st, 3u, 1, 1, 950u, 1, 1, 3u, 0u, 800000000ull, 0u, 0u) == SHENG_CPU_MASK_SHED_A710_2);
     assert(st.active == 2u && st.stage2_hold_ns == 1500000000ull && st.hold_ns == 1000000000ull);
     /* 800 ms at d2_busy=390 (< 400): both hold_ns (200 ms left) and stage2_hold_ns (700 ms left) decay. */
-    assert(sheng_gold_shed_update(&st, 3u, 1, 1, 390u, 0, 0, 2u, 0u, 800000000ull) == SHENG_CPU_MASK_SHED_A710_2);
+    assert(sheng_gold_shed_update_ex(&st, 3u, 1, 1, 390u, 0, 0, 2u, 0u, 800000000ull, 0u, 0u) == SHENG_CPU_MASK_SHED_A710_2);
     assert(st.active == 2u && st.hold_ns == 200000000ull && st.stage2_hold_ns == 700000000ull);
     /* 200 ms at d2_busy=450 unclipped: hold_ns refreshes to 1.0 s, stage2_hold_ns decays to 500 ms. */
-    assert(sheng_gold_shed_update(&st, 3u, 1, 1, 450u, 0, 0, 2u, 0u, 200000000ull) == SHENG_CPU_MASK_SHED_A710_2);
+    assert(sheng_gold_shed_update_ex(&st, 3u, 1, 1, 450u, 0, 0, 2u, 0u, 200000000ull, 0u, 0u) == SHENG_CPU_MASK_SHED_A710_2);
     assert(st.active == 2u && st.hold_ns == 1000000000ull && st.stage2_hold_ns == 500000000ull);
     /* 499 ms + 1 ms at d2_busy=390: reaches 1.5 s total unclipped -> relaxes cleanly 0x9Fu -> 0xBFu! */
-    assert(sheng_gold_shed_update(&st, 3u, 1, 1, 390u, 0, 0, 2u, 0u, 499000000ull) == SHENG_CPU_MASK_SHED_A710_2);
+    assert(sheng_gold_shed_update_ex(&st, 3u, 1, 1, 390u, 0, 0, 2u, 0u, 499000000ull, 0u, 0u) == SHENG_CPU_MASK_SHED_A710_2);
     assert(st.active == 2u && st.stage2_hold_ns == 1000000ull);
-    assert(sheng_gold_shed_update(&st, 3u, 1, 1, 390u, 0, 0, 2u, 0u, 1000000ull) == SHENG_CPU_MASK_SHED_A710_1);
+    assert(sheng_gold_shed_update_ex(&st, 3u, 1, 1, 390u, 0, 0, 2u, 0u, 1000000ull, 0u, 0u) == SHENG_CPU_MASK_SHED_A710_1);
     assert(st.active == 1u && st.stage2_hold_ns == 0ull && st.hold_ns == 500000000ull);
     /* Continuous 1.0 s !framing exit grace from fresh Stage-2 still restores 0xFFu directly at 1.0 s. */
-    assert(sheng_gold_shed_update(&st, 3u, 1, 1, 950u, 1, 1, 3u, 0u, 16000000ull) == SHENG_CPU_MASK_SHED_A710_1);
-    assert(sheng_gold_shed_update(&st, 3u, 1, 1, 950u, 1, 1, 3u, 0u, 800000000ull) == SHENG_CPU_MASK_SHED_A710_2);
+    assert(sheng_gold_shed_update_ex(&st, 3u, 1, 1, 950u, 1, 1, 3u, 0u, 16000000ull, 0u, 0u) == SHENG_CPU_MASK_SHED_A710_1);
+    assert(sheng_gold_shed_update_ex(&st, 3u, 1, 1, 950u, 1, 1, 3u, 0u, 800000000ull, 0u, 0u) == SHENG_CPU_MASK_SHED_A710_2);
     assert(st.active == 2u && st.stage2_hold_ns == 1500000000ull && st.hold_ns == 1000000000ull);
-    assert(sheng_gold_shed_update(&st, 3u, 1, 0, 100u, 0, 0, 0u, 0u, 600000000ull) == SHENG_CPU_MASK_SHED_A710_2);
+    assert(sheng_gold_shed_update_ex(&st, 3u, 1, 0, 100u, 0, 0, 0u, 0u, 600000000ull, 0u, 0u) == SHENG_CPU_MASK_SHED_A710_2);
     assert(st.active == 2u && st.hold_ns == 400000000ull && st.stage2_hold_ns == 900000000ull);
-    assert(sheng_gold_shed_update(&st, 3u, 1, 0, 100u, 0, 0, 0u, 0u, 400000000ull) == SHENG_CPU_MASK_ALL);
+    assert(sheng_gold_shed_update_ex(&st, 3u, 1, 0, 100u, 0, 0, 0u, 0u, 400000000ull, 0u, 0u) == SHENG_CPU_MASK_ALL);
     assert(st.active == 0u && st.hold_ns == 0ull && st.stage2_hold_ns == 0ull);
 
     /* Mode 2 (forced Stage-2 0x9Fu) + PR #171 TRAPPING (pressure >= 3) restores 0xFFu IMMEDIATELY. */
-    assert(sheng_gold_shed_update(&st, 2u, 1, 1, 750u, 1, 0, 1u, 0u, 16000000ull) == SHENG_CPU_MASK_SHED_A710_2);
+    assert(sheng_gold_shed_update_ex(&st, 2u, 1, 1, 750u, 1, 0, 1u, 0u, 16000000ull, 0u, 0u) == SHENG_CPU_MASK_SHED_A710_2);
     assert(st.active == 2u);
-    assert(sheng_gold_shed_update(&st, 2u, 1, 1, 950u, 1, 1, 4u, 3u, 8000000ull) == SHENG_CPU_MASK_ALL);
+    assert(sheng_gold_shed_update_ex(&st, 2u, 1, 1, 950u, 1, 1, 4u, 3u, 8000000ull, 0u, 0u) == SHENG_CPU_MASK_ALL);
     assert(st.active == 0u && st.stage2_clip_armed == 0u && st.hold_ns == 0ull && st.stage2_clip_ns == 0ull && st.stage2_hold_ns == 0ull);
 
     /* Mode 3 overflow-safety: armed deep-clip sample with UINT64_MAX dt_ns escalates cleanly without wraparound. */
-    assert(sheng_gold_shed_update(&st, 3u, 1, 1, 950u, 1, 1, 3u, 0u, 16000000ull) == SHENG_CPU_MASK_SHED_A710_1);
-    assert(sheng_gold_shed_update(&st, 3u, 1, 1, 950u, 1, 1, 3u, 0u, 16000000ull) == SHENG_CPU_MASK_SHED_A710_1);
+    assert(sheng_gold_shed_update_ex(&st, 3u, 1, 1, 950u, 1, 1, 3u, 0u, 16000000ull, 0u, 0u) == SHENG_CPU_MASK_SHED_A710_1);
+    assert(sheng_gold_shed_update_ex(&st, 3u, 1, 1, 950u, 1, 1, 3u, 0u, 16000000ull, 0u, 0u) == SHENG_CPU_MASK_SHED_A710_1);
     assert(st.stage2_clip_armed == 1u);
-    assert(sheng_gold_shed_update(&st, 3u, 1, 1, 950u, 1, 1, 3u, 0u, UINT64_MAX) == SHENG_CPU_MASK_SHED_A710_2);
+    assert(sheng_gold_shed_update_ex(&st, 3u, 1, 1, 950u, 1, 1, 3u, 0u, UINT64_MAX, 0u, 0u) == SHENG_CPU_MASK_SHED_A710_2);
     assert(st.active == 2u && st.stage2_clip_armed == 0u);
 }
 
 static void test_idle_framing_and_mem_tier(void)
 {
+    uint8_t hi_streak = 0u;
+    uint64_t hold_ns = 0ull;
     /* Exact fb51eee w108 idle 60 Hz compositor signature (d0=8%, d1=24%, d2=4%, framing=1, boost=0):
      * MUST NOT trigger heavy_framing or pin L3/LPDDR5X at Tier 2! */
     assert(sheng_cpufreq_heavy_framing(1, 0, 240u, 40u, 380u) == 0);
-    assert(sheng_cpufreq_mem_tier(1, 0, 0, 80u, 240u, 40u, 380u) == 0u);
+    assert(sheng_mem_bcm_want_tier_ex(&hi_streak, 1u, 0, 0, 240u, 40u, 380u, &hold_ns) == 0u);
 
-    /* Casual tap with light load -> Tier 1 (not Tier 2 max DDR/L3). */
+    /* Casual tap with light load -> heavy_framing stays 0. */
     assert(sheng_cpufreq_heavy_framing(1, 1, 120u, 40u, 250u) == 0);
-    assert(sheng_cpufreq_mem_tier(1, 0, 1, 80u, 120u, 40u, 250u) == 1u);
 
     /* Genuine active rendering / gaming (framing=1 + d2>=35% or d1>=40% or sum>=180%) -> heavy_framing=1 + Tier 2. */
     assert(sheng_cpufreq_heavy_framing(1, 0, 200u, 350u, 700u) == 1);
     assert(sheng_cpufreq_heavy_framing(1, 0, 400u, 100u, 800u) == 1);
     assert(sheng_cpufreq_heavy_framing(1, 0, 300u, 250u, 1800u) == 1);
-    assert(sheng_cpufreq_mem_tier(1, 1, 0, 200u, 350u, 400u, 1200u) == 2u);
-
-    /* Display off always relaxes memory/L3 to Tier 0. */
-    assert(sheng_cpufreq_mem_tier(0, 1, 1, 900u, 900u, 900u, 5000u) == 0u);
 
     /* Wave B1 debounced DDR/mem_bcm helper (wired in CpuFreqProbe.cpp):
      * single heavy desktop spike stays at Tier 1 with 240 ms down-hold; 2 consecutive heavy windows
      * promote to Tier 2; gaming/framing promotes immediately with 960 ms hold. */
-    uint8_t hi_streak = 0u;
-    uint64_t hold_ns = 0ull;
     assert(sheng_mem_bcm_want_tier_ex(&hi_streak, 1u, 0, 0, 750u, 100u, 900u, &hold_ns) == 1u);
     assert(hi_streak == 1u && hold_ns == 240000000ull);
     assert(sheng_mem_bcm_want_tier_ex(&hi_streak, 1u, 0, 0, 750u, 100u, 900u, &hold_ns) == 2u);

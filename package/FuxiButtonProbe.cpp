@@ -21,11 +21,12 @@ extern "C" {
 }
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+extern "C" int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
 extern "C" void fuxi_cpufreq_display_power(bool on);
 extern "C" void fuxi_gpu_display_power(bool on);
 extern "C" void fuxi_wifi_display_power(bool on);
-// [0] stage (1 mapped, 2 configured, 3 armed, -9 masked after an interrupt storm, other negatives: the step that failed), [1] interrupts, [2] reports, [3] pressed mask,
-// [4] power APID, [5] GPIO APID, [6] interrupts of other APIDs cleared, [7] PDC version, [8] last error, [9] spurious interrupts
+// [0] stage (1 mapped, 2 configured, 3 armed, other negatives: the step that failed), [1] interrupts, [2] reports, [3] pressed mask,
+// [4] power APID, [5] GPIO APID, [6] storm throttles / deferred ISR clears, [7] PDC version, [8] last error, [9] spurious/other interrupts
 extern "C" {volatile int32_t native_buttons_stats[10];}
 
 namespace {
@@ -47,9 +48,72 @@ volatile uint32_t gEvents;
 // Report bits of the buttons whose interrupt fired since the thread last looked (both edges), so a press released before the thread
 // runs is still reported (fuxi: the thread can be late under load; a level read alone lost short power presses).
 volatile uint32_t gEdges;
+// Bounded primary-ISR SPMI write state: if an SPMI write to LATCHED_CLR does not complete within kIsrSpmiPolls,
+// we mask ONLY that button APID's ACC_ENABLE and defer completion to buttonsThread (never 100,000-iteration spin in ISR).
+constexpr unsigned kIsrSpmiPolls = 64u;
+constexpr uint32_t kDeferPon = 1u << 0, kDeferGpio = 1u << 1;
+volatile uint32_t gDeferredMask;
+volatile uint32_t gDeferredPonBits;
+volatile uint32_t gDeferredGpioBits;
+// Time-windowed shared SPI 481 storm limiter: temporarily throttles the shared SPMI EE 0 line on a real
+// unhandled burst (> kBurstLimit within 10 ms) and automatically re-enables it in buttonsThread without
+// ever permanently masking PDC Pin 1 or killing power/volume buttons.
+constexpr uint32_t kBurstLimit = 128u;
+uint64_t gBurstWindowAbs;
+uint64_t gBurstStartAbs;
+uint32_t gBurstUnhandled;
+volatile uint32_t gIrqThrottled;
+uint32_t gPdcVersion;
 uint32_t gMissed;
 void (*volatile gSink)(void *, uint32_t);
 void *volatile gSinkContext;
+
+void setPdcPinEnabled(bool enable) {
+    if (!gPdc.va) return;
+    if (gPdcVersion >= 0x30200u) {
+        gPdc.va[(kPdcCfg + 4u * kPdcPin) / 4u] = enable ? ((1u << 3) | 4u) : 4u;
+    } else {
+        gPdc.va[(kPdcCfg + 4u * kPdcPin) / 4u] = 4u;
+        const uint32_t idx = (kPdcEnableBank + 4u * (kPdcPin / 32u)) / 4u;
+        const uint32_t bit = 1u << (kPdcPin % 32u);
+        if (enable) gPdc.va[idx] |= bit;
+        else gPdc.va[idx] &= ~bit;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+void setSharedSpiMasked(bool masked) {
+    if (&armcpu_spi_mask) {
+        (void)armcpu_spi_mask(32u + kSpi, masked);
+    } else {
+        setPdcPinEnabled(!masked);
+    }
+}
+
+int brWrite8Bounded(volatile uint32_t *chn, int apid, uint8_t byteAddr, uint8_t value, unsigned maxPolls) {
+    volatile uint32_t *ch = chn + (BR_CHNL_APID_STRIDE * static_cast<uint32_t>(apid)) / 4u;
+    ch[BR_WDATA0 / 4u] = value;
+    ch[BR_CMD / 4u] = br_cmd(BR_OP_EXT_WRITEL, byteAddr, 0);
+    for (unsigned n = 0; n < maxPolls; ++n) {
+        const uint32_t st = ch[BR_STATUS / 4u];
+        if (st & BR_STATUS_DONE) return (st & BR_STATUS_ERRORS) ? 2 : 0;
+    }
+    return 1;
+}
+
+void finishDeferredApid(int apid, uint32_t deferFlag, volatile uint32_t *pendingBitsVar) {
+    if (apid < 0 || !(__atomic_load_n(&gDeferredMask, __ATOMIC_ACQUIRE) & deferFlag)) return;
+    const uint8_t bits = static_cast<uint8_t>(__atomic_exchange_n(pendingBitsVar, 0u, __ATOMIC_ACQ_REL));
+    volatile uint32_t *ch = gChn.va + (BR_CHNL_APID_STRIDE * static_cast<uint32_t>(apid)) / 4u;
+    const int waitRc = br_wait(ch);
+    if (waitRc != 0 && bits) {
+        (void)br_write8(gChn.va, apid, kLatchedClr, bits);
+    }
+    if (bits) *apidReg(apid, kIrqClear) = bits;
+    __atomic_fetch_and(&gDeferredMask, ~deferFlag, __ATOMIC_RELEASE);
+    *apidReg(apid, kAccEnable) = 1u;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
 
 bool mapWindow(Window &w, uint64_t base, uint64_t size) {
     IODeviceMemory *memory = IODeviceMemory::withRange(base, size);
@@ -89,15 +153,23 @@ int armPeripheral(int apid, uint8_t bits) {
 
 // Primary interrupt context: inspect and acknowledge ONLY the owned button APIDs (PMK8550 PON and PM8550 GPIO 6)
 // and their specific button bits. Never clear or mask unrelated SPMI EE 0 peripherals (charger, battery, RTC, haptics).
-bool handleButtonApid(int apid, uint8_t bitMask, uint32_t *edgesOut) {
+bool handleButtonApid(int apid, uint8_t bitMask, uint32_t deferFlag, volatile uint32_t *pendingBitsVar, uint32_t *edgesOut) {
     if (apid < 0 || static_cast<uint32_t>(apid) >= gApids) return false;
+    if (__atomic_load_n(&gDeferredMask, __ATOMIC_ACQUIRE) & deferFlag) return false;
     const uint32_t word = static_cast<uint32_t>(apid) / 32u;
     const uint32_t bit = 1u << (static_cast<uint32_t>(apid) % 32u);
     if (!(gIntr.va[word] & bit)) return false;
     const uint32_t status = *apidReg(apid, kIrqStatus) & static_cast<uint32_t>(bitMask);
     if (!status) return false;
     *apidReg(apid, kIrqClear) = status;
-    br_write8(gChn.va, apid, kLatchedClr, static_cast<uint8_t>(status));
+    // Bounded short spin in primary ISR: if the SPMI write to LATCHED_CLR does not finish immediately,
+    // mask ONLY this button APID and let buttonsThread finish the transaction without blocking IRQs.
+    if (brWrite8Bounded(gChn.va, apid, kLatchedClr, static_cast<uint8_t>(status), kIsrSpmiPolls) != 0) {
+        *apidReg(apid, kAccEnable) = 0u;
+        __atomic_fetch_or(pendingBitsVar, status, __ATOMIC_RELEASE);
+        __atomic_fetch_or(&gDeferredMask, deferFlag, __ATOMIC_RELEASE);
+        native_buttons_stats[6] = native_buttons_stats[6] + 1;
+    }
     if (apid == gPon) {
         if (status & kPowerBit) *edgesOut |= kReportPower;
         if (status & kResinBit) *edgesOut |= kReportVolumeDown;
@@ -109,23 +181,33 @@ bool handleButtonApid(int apid, uint8_t bitMask, uint32_t *edgesOut) {
 
 void buttonsIrq(void *) {
     uint32_t edges = 0;
-    bool ours = handleButtonApid(gPon, kPowerBit | kResinBit, &edges);
-    if (handleButtonApid(gGpio, kGpioBit, &edges)) ours = true;
+    bool ours = handleButtonApid(gPon, kPowerBit | kResinBit, kDeferPon, &gDeferredPonBits, &edges);
+    if (handleButtonApid(gGpio, kGpioBit, kDeferGpio, &gDeferredGpioBits, &edges)) ours = true;
     if (edges) __atomic_fetch_or(&gEdges, edges, __ATOMIC_RELEASE);
     __asm__ volatile("dsb sy" ::: "memory");
-    // A line that keeps firing without one of our peripherals behind it would hold this core in the handler: after 1000 such interrupts
-    // in a row the PDC pin is masked, which drops the line, and stage -9 records it.
-    static uint32_t idle;
     if (!ours) {
         native_buttons_stats[9] = native_buttons_stats[9] + 1;
-        if (++idle >= 1000) {
-            gPdc.va[(kPdcCfg + 4 * kPdcPin) / 4] = 4u;
-            __asm__ volatile("dsb sy" ::: "memory");
-            native_buttons_stats[0] = -9;
+        // Time-windowed rate limiter for shared SPMI EE 0 SPI 481: occasional interrupts from other PMIC
+        // peripherals (haptics/charger/flash/RTC/ADC) never accumulate into a kill. Only a sustained burst
+        // (>= kBurstLimit unhandled IRQs within 10 ms) temporarily masks SPI 481 and wakes buttonsThread to
+        // back off briefly and re-arm, so power & volume buttons are NEVER permanently disabled.
+        const uint64_t now = mach_absolute_time();
+        if (!gBurstStartAbs || now - gBurstStartAbs > gBurstWindowAbs) {
+            gBurstStartAbs = now;
+            gBurstUnhandled = 1u;
+        } else if (++gBurstUnhandled >= kBurstLimit) {
+            gBurstUnhandled = 0u;
+            gBurstStartAbs = 0u;
+            setSharedSpiMasked(true);
+            native_buttons_stats[6] = native_buttons_stats[6] + 1;
+            __atomic_store_n(&gIrqThrottled, 1u, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&gEvents, 1u, __ATOMIC_RELEASE);
+            thread_wakeup((event_t)&gEvents);
         }
         return;
     }
-    idle = 0;
+    gBurstUnhandled = 0u;
+    gBurstStartAbs = 0u;
     native_buttons_stats[1] = native_buttons_stats[1] + 1;
     __atomic_fetch_add(&gEvents, 1, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&gEvents);
@@ -161,15 +243,10 @@ bool setup() {
     if (!rc && gGpio >= 0) rc = armPeripheral(gGpio, kGpioBit);
     if (rc) {fail(5, rc); return false;}
     // PDC pin 1: level high, enabled.
-    const uint32_t pdcVersion = gPdc.va[kPdcVersion / 4];
-    native_buttons_stats[7] = (int32_t)pdcVersion;
-    if (pdcVersion >= 0x30200) {
-        gPdc.va[(kPdcCfg + 4 * kPdcPin) / 4] = (1u << 3) | 4u;
-    } else {
-        gPdc.va[(kPdcCfg + 4 * kPdcPin) / 4] = 4u;
-        gPdc.va[(kPdcEnableBank + 4 * (kPdcPin / 32)) / 4] |= 1u << (kPdcPin % 32);
-    }
-    __asm__ volatile("dsb sy" ::: "memory");
+    gPdcVersion = gPdc.va[kPdcVersion / 4];
+    native_buttons_stats[7] = (int32_t)gPdcVersion;
+    nanoseconds_to_absolutetime(10000000ULL, &gBurstWindowAbs);
+    setPdcPinEnabled(true);
     native_buttons_stats[0] = 2;
     if (!armcpu_spi_attach) {fail(6, -78); return false;}
     // The probe runs before the interrupt controller driver has started (int-228: kIOReturnNotReady at 4 s), so wait for it, up to a minute.
@@ -198,7 +275,22 @@ void buttonsThread(void *, wait_result_t) {
     uint64_t lastPressNs[4] = {};
     uint64_t lastReleaseNs[4] = {};
     constexpr uint64_t kBounceGuardNs = 40000000ULL;    // 40 ms guard so release contact bounce does not synthesize a phantom missed click.
+    uint32_t throttleCount = 0;
+    uint32_t throttleTicksLeft = 0;
     for (;;) {
+        if (__atomic_load_n(&gDeferredMask, __ATOMIC_ACQUIRE)) {
+            finishDeferredApid(gPon, kDeferPon, &gDeferredPonBits);
+            finishDeferredApid(gGpio, kDeferGpio, &gDeferredGpioBits);
+        }
+        if (__atomic_exchange_n(&gIrqThrottled, 0u, __ATOMIC_ACQ_REL)) {
+            ++throttleCount;
+            // Back off 100..250 ms (polling pressed() every 50 ms during backoff) before re-arming SPI 481.
+            throttleTicksLeft = throttleCount <= 2u ? 2u : 5u;
+            if (throttleCount <= 4u || (throttleCount & 63u) == 0u) {
+                printf("[fuxi-buttons] shared SPMI EE0 burst #%u throttled (spurious=%d), re-arming in %u ms\n",
+                       throttleCount, native_buttons_stats[9], throttleTicksLeft * 50u);
+            }
+        }
         const uint64_t now = nowNs();
         const uint32_t mask = pressed();
         const uint32_t edges = __atomic_exchange_n(&gEdges, 0u, __ATOMIC_ACQUIRE);
@@ -258,9 +350,21 @@ void buttonsThread(void *, wait_result_t) {
             void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
             if (sink) {sink(gSinkContext, mask); native_buttons_stats[2] = native_buttons_stats[2] + 1;}
         }
+        if (throttleTicksLeft > 0u) {
+            IOSleep(50);
+            if (--throttleTicksLeft == 0u) {
+                setSharedSpiMasked(false);
+            }
+            seen = gEvents;
+            continue;
+        }
         assert_wait((event_t)&gEvents, THREAD_UNINT);
-        if (gEvents != seen) clear_wait(current_thread(), THREAD_AWAKENED);
-        else thread_block(THREAD_CONTINUE_NULL);
+        if (gEvents != seen || __atomic_load_n(&gDeferredMask, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&gIrqThrottled, __ATOMIC_ACQUIRE)) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+        } else {
+            thread_block(THREAD_CONTINUE_NULL);
+        }
         seen = gEvents;
     }
 }
@@ -285,7 +389,7 @@ extern "C" int fuxi_buttons_sleep_should_wake(void) {
             wake = 1;
         } else if (st) {
             *apidReg(gPon, kIrqClear) = st;
-            br_write8(gChn.va, gPon, kLatchedClr, static_cast<uint8_t>(st));
+            (void)brWrite8Bounded(gChn.va, gPon, kLatchedClr, static_cast<uint8_t>(st), 256u);
         }
     }
     if (gGpio >= 0 && static_cast<uint32_t>(gGpio) < gApids &&
@@ -293,7 +397,7 @@ extern "C" int fuxi_buttons_sleep_should_wake(void) {
         const uint32_t st = *apidReg(gGpio, kIrqStatus) & static_cast<uint32_t>(kGpioBit);
         if (st) {
             *apidReg(gGpio, kIrqClear) = st;
-            br_write8(gChn.va, gGpio, kLatchedClr, static_cast<uint8_t>(st));
+            (void)brWrite8Bounded(gChn.va, gGpio, kLatchedClr, static_cast<uint8_t>(st), 256u);
         }
     }
     __asm__ volatile("dsb sy" ::: "memory");

@@ -210,7 +210,8 @@ int main(void) {
         assert(m.gpu_reads == 1u);
         assert(m.oob_acquires == 1u && m.oob_releases == 1u);
         assert(m.oob_acquire_seq > 0u && m.oob_acquire_seq < m.gx_read_seq && m.gx_read_seq < m.oob_release_seq);
-        assert(m.keepalive == 0u && m.keepalive_ons == 1u && m.keepalive_offs == 1u);
+        /* ACK'd GMU_OOB_GPU_SET is strictly stronger than KEEPALIVE: zero redundant IRQ-disabling KA spinlock/MMIO. */
+        assert(m.keepalive == 0u && m.keepalive_ons == 0u && m.keepalive_offs == 0u);
         assert(sheng_gpu_ifpc_keepalive_refcount(&ka) == 0u);
     }
 
@@ -266,7 +267,9 @@ int main(void) {
         uint32_t out = 0x11111111u;
         assert(sheng_gpu_ifpc_fenced_read(&ro_ops, &m, &ka, 0x08a0u, &out) < 0);
         assert(out == 0u && m.gpu_reads == 0u && m.oob_acquires == 0u && m.ahb_clears == 0u);
-        assert(m.keepalive == 0u && sheng_gpu_ifpc_keepalive_refcount(&ka) == 0u);
+        /* Non-sleepable (oob_acquire=NULL) path MUST still acquire/release KEEPALIVE. */
+        assert(m.keepalive == 0u && m.keepalive_ons == 1u && m.keepalive_offs == 1u);
+        assert(sheng_gpu_ifpc_keepalive_refcount(&ka) == 0u);
     }
 
     /* 2c. A740 IFPC restore register list includes UCHE_CMDQ_CONFIG, CP_AHB_CNTL, CP_LPAC_PROTECT_CNTL. */
@@ -316,20 +319,21 @@ int main(void) {
         assert(res.gx_readable == 0 && res.keep_ifpc_active == 1);
     }
 
-    /* 5. Load-gated IFPC pause/resume hysteresis + light-compositor 500 ms resume + immediate panel_off resume. */
-    assert(sheng_gpu_ifpc_should_pause(5u, 1u, 100u, 0, 0, 0, 0) == 1);
-    assert(sheng_gpu_ifpc_should_pause(1u, 1u, 50u, 0, 0, 100000000ull, 1) == 1);
-    assert(sheng_gpu_ifpc_should_pause(1u, 1u, 50u, 0, 0, 200000000ull, 1) == 0);
-    assert(sheng_gpu_ifpc_should_pause(8u, 1u, 900u, 1, 1, 0, 1) == 0);
-    /* Sustained 1-2% busy 120 Hz compositor (quiet_ns == 0) resumes IFPC at light_ns >= 500 ms and stays resumed. */
-    assert(sheng_gpu_ifpc_should_pause_ex(1u, 1u, 20u, 0, 0, 0ull, 499000000ull, 1) == 1);
-    assert(sheng_gpu_ifpc_should_pause_ex(1u, 1u, 20u, 0, 0, 0ull, 500000000ull, 1) == 0);
-    assert(sheng_gpu_ifpc_should_pause_ex(2u, 1u, 79u, 0, 0, 0ull, 500000000ull, 1) == 0);
-    assert(sheng_gpu_ifpc_should_pause_ex(1u, 1u, 20u, 0, 0, 0ull, 500000000ull, 0) == 0);
-    /* Busy >= 80 pm, cur_level >= 3, or active_render == 1 must NOT resume via light_ns. */
-    assert(sheng_gpu_ifpc_should_pause_ex(1u, 1u, 80u, 0, 0, 0ull, 900000000ull, 1) == 1);
-    assert(sheng_gpu_ifpc_should_pause_ex(3u, 1u, 20u, 0, 0, 0ull, 900000000ull, 1) == 1);
-    assert(sheng_gpu_ifpc_should_pause_ex(1u, 1u, 20u, 1, 0, 0ull, 900000000ull, 1) == 1);
+    /* 5. Load-gated IFPC pause/resume hysteresis (120 Hz UI anti-ping-pong + idle wallpaper 1000 ms resume + panel_off). */
+    assert(sheng_gpu_ifpc_should_pause_ex(3u, 1u, 20u, 0, 0, 0ull, 0ull, 0) == 1);
+    assert(sheng_gpu_ifpc_should_pause_ex(1u, 1u, 80u, 0, 0, 0ull, 0ull, 0) == 1);
+    assert(sheng_gpu_ifpc_should_pause_ex(1u, 1u, 30u, 0, 0, 249000000ull, 0ull, 1) == 1);
+    assert(sheng_gpu_ifpc_should_pause_ex(1u, 1u, 30u, 0, 0, 250000000ull, 0ull, 1) == 0);
+    assert(sheng_gpu_ifpc_should_pause_ex(8u, 1u, 900u, 1, 1, 0ull, 0ull, 1) == 0);
+    /* Sustained 1-3% busy idle compositor (quiet_ns == 0) resumes IFPC at light_ns >= 1000 ms and stays resumed. */
+    assert(sheng_gpu_ifpc_should_pause_ex(1u, 1u, 20u, 0, 0, 0ull, 999000000ull, 1) == 1);
+    assert(sheng_gpu_ifpc_should_pause_ex(1u, 1u, 20u, 0, 0, 0ull, 1000000000ull, 1) == 0);
+    assert(sheng_gpu_ifpc_should_pause_ex(2u, 1u, 39u, 0, 0, 0ull, 1000000000ull, 1) == 0);
+    assert(sheng_gpu_ifpc_should_pause_ex(1u, 1u, 20u, 0, 0, 0ull, 1000000000ull, 0) == 0);
+    /* Active 120 Hz UI (>= 40 pm busy, cur_level >= 3, or active_render == 1) must NOT resume IFPC mid-scroll. */
+    assert(sheng_gpu_ifpc_should_pause_ex(1u, 1u, 40u, 0, 0, 0ull, 2000000000ull, 1) == 1);
+    assert(sheng_gpu_ifpc_should_pause_ex(3u, 1u, 20u, 0, 0, 0ull, 2000000000ull, 1) == 1);
+    assert(sheng_gpu_ifpc_should_pause_ex(1u, 1u, 20u, 1, 0, 0ull, 2000000000ull, 1) == 1);
 
     /* 6. irq_poll_fence waits up to 500 us (A740 GMU IFPC wake takes ~200-400 us). */
     {
@@ -533,22 +537,31 @@ int main(void) {
 
         /* Pause acquires ref 0->1 */
         int pause_ref = 0;
+        assert(sheng_gpu_ifpc_oob_try_acquire_fast(&st) == 0); /* HW OOB not yet held */
         assert(sheng_gpu_ifpc_oob_acquire_locked(&st, mock_hw_set_oob, mock_hw_clear_oob, &m, &pause_ref) == 0);
-        assert(pause_ref == 1 && st.oob_refcount == 1u && st.oob_hw_held == 1u);
+        assert(pause_ref == 1 && sheng_gpu_ifpc_oob_refcount(&st) == 1u && sheng_gpu_ifpc_oob_hw_held(&st) == 1);
         assert(m.hw_oob_sets == 1u && m.hw_oob_clears == 0u && m.hw_oob_on == 1);
         st.load_paused_oob = 1u;
+
+        /* Lock-free fast-path acquires 1->2 and releases 2->1 without HW OOB churn; 1->0 refuses fast release. */
+        assert(sheng_gpu_ifpc_oob_try_acquire_fast(&st) == 1);
+        assert(sheng_gpu_ifpc_oob_refcount(&st) == 2u && sheng_gpu_ifpc_oob_hw_held(&st) == 1);
+        assert(sheng_gpu_ifpc_oob_try_release_fast(&st) == 1);
+        assert(sheng_gpu_ifpc_oob_refcount(&st) == 1u && sheng_gpu_ifpc_oob_hw_held(&st) == 1);
+        assert(sheng_gpu_ifpc_oob_try_release_fast(&st) == 0); /* last holder must take locked slow path */
+        assert(m.hw_oob_sets == 1u && m.hw_oob_clears == 0u && m.hw_oob_on == 1);
 
         /* Nested fenced_read takes 1->2->1 without dropping HW OOB */
         uint32_t out = 0u;
         assert(sheng_gpu_ifpc_fenced_read(&ref_ops, &m, &ka, 0x08a0u, &out) == 0);
         assert(out == 0xaabbccddu && m.gpu_reads == 1u);
-        assert(st.oob_refcount == 1u && st.oob_hw_held == 1u);
+        assert(sheng_gpu_ifpc_oob_refcount(&st) == 1u && sheng_gpu_ifpc_oob_hw_held(&st) == 1);
         assert(m.hw_oob_sets == 1u && m.hw_oob_clears == 0u && m.hw_oob_on == 1);
 
         /* Resume drops 1->0 and clears HW OOB */
         st.load_paused_oob = 0u;
         sheng_gpu_ifpc_oob_release_locked(&st, mock_hw_clear_oob, &m);
-        assert(st.oob_refcount == 0u && st.oob_hw_held == 0u);
+        assert(sheng_gpu_ifpc_oob_refcount(&st) == 0u && sheng_gpu_ifpc_oob_hw_held(&st) == 0);
         assert(m.hw_oob_sets == 1u && m.hw_oob_clears == 1u && m.hw_oob_on == 0);
 
         /* Fail-closed when 0->1 OOB fails: clear_oob invoked, refcount=0, zero GX reads */
@@ -560,7 +573,7 @@ int main(void) {
         assert(sheng_gpu_ifpc_fenced_read(&ref_ops, &m, &ka, 0x08a0u, &out) < 0);
         assert(out == 0u && m.gpu_reads == 0u);
         assert(m.hw_oob_sets == 1u && m.hw_oob_clears == 1u && m.hw_oob_on == 0);
-        assert(st.oob_refcount == 0u && st.oob_hw_held == 0u);
+        assert(sheng_gpu_ifpc_oob_refcount(&st) == 0u && sheng_gpu_ifpc_oob_hw_held(&st) == 0);
 
         /* Dropping active 1->0 while a ref is held still clears HW OOB on final release */
         m.hw_oob_fail = 0;
@@ -569,39 +582,39 @@ int main(void) {
         int r1 = 0, r2 = 0;
         assert(sheng_gpu_ifpc_oob_acquire_locked(&st, mock_hw_set_oob, mock_hw_clear_oob, &m, &r1) == 0);
         assert(sheng_gpu_ifpc_oob_acquire_locked(&st, mock_hw_set_oob, mock_hw_clear_oob, &m, &r2) == 0);
-        assert(r1 == 1 && r2 == 1 && st.oob_refcount == 2u && m.hw_oob_sets == 1u);
+        assert(r1 == 1 && r2 == 1 && sheng_gpu_ifpc_oob_refcount(&st) == 2u && m.hw_oob_sets == 1u);
         st.active = 0u;
         sheng_gpu_ifpc_oob_release_locked(&st, mock_hw_clear_oob, &m);
-        assert(st.oob_refcount == 1u && m.hw_oob_clears == 0u && m.hw_oob_on == 1);
+        assert(sheng_gpu_ifpc_oob_refcount(&st) == 1u && m.hw_oob_clears == 0u && m.hw_oob_on == 1);
         sheng_gpu_ifpc_oob_release_locked(&st, mock_hw_clear_oob, &m);
-        assert(st.oob_refcount == 0u && st.oob_hw_held == 0u && m.hw_oob_clears == 1u && m.hw_oob_on == 0);
+        assert(sheng_gpu_ifpc_oob_refcount(&st) == 0u && sheng_gpu_ifpc_oob_hw_held(&st) == 0 && m.hw_oob_clears == 1u && m.hw_oob_on == 0);
 
         /* Releasing at 0 is a safe no-op */
         sheng_gpu_ifpc_oob_release_locked(&st, mock_hw_clear_oob, &m);
-        assert(st.oob_refcount == 0u && m.hw_oob_clears == 1u);
+        assert(sheng_gpu_ifpc_oob_refcount(&st) == 0u && m.hw_oob_clears == 1u);
 
         /* Inactive state with 0 refs is a no-op returning did_take_ref=0 */
         int r0 = 1;
         assert(sheng_gpu_ifpc_oob_acquire_locked(&st, mock_hw_set_oob, mock_hw_clear_oob, &m, &r0) == 0);
-        assert(r0 == 0 && st.oob_refcount == 0u && m.hw_oob_sets == 1u);
+        assert(r0 == 0 && sheng_gpu_ifpc_oob_refcount(&st) == 0u && m.hw_oob_sets == 1u);
 
-        /* Paired acquire while inactive increments refcount without HW OOB, and if active
-         * flips 0->1 while held, a second acquirer asserts HW OOB and neither steals the other's ref */
+        /* Paired acquire while inactive increments refcount without HW OOB, and fast acquire MUST refuse
+         * while HW_BIT == 0; if active flips 0->1 while held, a second acquirer asserts HW OOB cleanly. */
         m.hw_oob_sets = 0u;
         m.hw_oob_clears = 0u;
         m.hw_oob_on = 0;
         st.active = 0u;
-        st.oob_refcount = 0u;
-        st.oob_hw_held = 0u;
+        st.oob_state = 0u;
         assert(sheng_gpu_ifpc_oob_acquire_paired_locked(&st, mock_hw_set_oob, mock_hw_clear_oob, &m) == 0);
-        assert(st.oob_refcount == 1u && st.oob_hw_held == 0u && m.hw_oob_sets == 0u);
+        assert(sheng_gpu_ifpc_oob_refcount(&st) == 1u && sheng_gpu_ifpc_oob_hw_held(&st) == 0 && m.hw_oob_sets == 0u);
+        assert(sheng_gpu_ifpc_oob_try_acquire_fast(&st) == 0);
         st.active = 1u;
         assert(sheng_gpu_ifpc_oob_acquire_paired_locked(&st, mock_hw_set_oob, mock_hw_clear_oob, &m) == 0);
-        assert(st.oob_refcount == 2u && st.oob_hw_held == 1u && m.hw_oob_sets == 1u && m.hw_oob_on == 1);
+        assert(sheng_gpu_ifpc_oob_refcount(&st) == 2u && sheng_gpu_ifpc_oob_hw_held(&st) == 1 && m.hw_oob_sets == 1u && m.hw_oob_on == 1);
         sheng_gpu_ifpc_oob_release_locked(&st, mock_hw_clear_oob, &m);
-        assert(st.oob_refcount == 1u && st.oob_hw_held == 1u && m.hw_oob_clears == 0u && m.hw_oob_on == 1);
+        assert(sheng_gpu_ifpc_oob_refcount(&st) == 1u && sheng_gpu_ifpc_oob_hw_held(&st) == 1 && m.hw_oob_clears == 0u && m.hw_oob_on == 1);
         sheng_gpu_ifpc_oob_release_locked(&st, mock_hw_clear_oob, &m);
-        assert(st.oob_refcount == 0u && st.oob_hw_held == 0u && m.hw_oob_clears == 1u && m.hw_oob_on == 0);
+        assert(sheng_gpu_ifpc_oob_refcount(&st) == 0u && sheng_gpu_ifpc_oob_hw_held(&st) == 0 && m.hw_oob_clears == 1u && m.hw_oob_on == 0);
 
         g_ref_state = NULL;
         g_ref_mock = NULL;

@@ -1,7 +1,7 @@
 diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
-@@ -455,27 +455,37 @@ sheng_try_takeover_prime(
+@@ -466,30 +466,40 @@ sheng_try_takeover_prime(
  }
  #endif
  
@@ -9,16 +9,20 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
 +volatile uint32_t sheng_sched_low_power = 0;
 +
  static inline int
- sched_pick_idle_cpu(processor_set_t pset, uint64_t map, int last_chosen, bool use_next, thread_t thread)
+ sched_pick_idle_cpu(processor_set_t pset, uint64_t map, int last_chosen, bool use_next,
+-    thread_t thread __unused, uint32_t role, bool prime_reserved)
++    thread_t thread, uint32_t role, bool prime_reserved)
  {
+ 	if (map == 0) {
+ 		return -1;
+ 	}
  #if __AMP__
  	if (pset->pset_type == PSET_AMP_P && sheng_edge_prime_cpu >= 0 && sheng_edge_prime_cpu < 64) {
  		const uint64_t prime_bit = 1ULL << sheng_edge_prime_cpu;
- 		const uint32_t role = sheng_sched_thread_prime_role(thread);
--		const bool avoid_prime = (role == 0u) || sheng_prime_reserved_for_render(pset, thread, role);
+-		const bool avoid_prime = (role == 0u) || prime_reserved;
 +		const bool low_power = __atomic_load_n(&sheng_sched_low_power, __ATOMIC_RELAXED) != 0 &&
 +		    thread->sched_pri <= BASEPRI_DEFAULT;
-+		const bool avoid_prime = (role == 0u) || low_power || sheng_prime_reserved_for_render(pset, thread, role);
++		const bool avoid_prime = (role == 0u) || low_power || prime_reserved;
  		if (!avoid_prime) {
  			if ((map & prime_bit) != 0) {
  				return sheng_edge_prime_cpu;

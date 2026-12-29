@@ -1,12 +1,19 @@
 diff --git a/bsd/kern/appsync_trust.inc b/bsd/kern/appsync_trust.inc
 new file mode 100644
-index 0000000..bb89b9f
+index 0000000..c5d4e9a
 --- /dev/null
 +++ b/bsd/kern/appsync_trust.inc
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,354 @@
 +/* User applications acquire boot-lifetime trust when XNU loads their signature.
 + * Call only with the CDHash/hash type from cs_blob_init_validated, never user data.
-+ * The original AMFI and VM page-hash checks still run after this registration. */
++ * The original AMFI and VM page-hash checks still run after this registration.
++ *
++ * User-app modules are registered into a dedicated private TrustCacheRuntime_t
++ * and indexed in a dynamically-resized open-addressing hash table storing the
++ * genuine opaque TrustCacheQueryToken_t produced by AMFI, keeping system
++ * trust_cache_rt free of O(N) linked-list bloat while answering user-app
++ * queries in O(1) without mutating loaded TrustCache modules or assuming
++ * internal AMFI TrustCacheQueryToken_t layout. */
 +static bool
 +appsync_is_hex(char c)
 +{
@@ -107,6 +114,124 @@ index 0000000..bb89b9f
 +	return appsync_is_enabled() && appsync_user_code_path(path);
 +}
 +
++#if !CONFIG_SPTM && !PMAP_CS_PPL_MONITOR
++#define APPSYNC_HT_INIT_CAP 128u
++#define APPSYNC_HT_MAX_CAP  131072u
++#define APPSYNC_MAX_ENTRIES 65536u
++
++struct appsync_ht_slot {
++	bool occupied;
++	uint8_t cdhash[kTCEntryHashSize];
++	TrustCacheQueryToken_t token;
++};
++
++/* Private TrustCacheRuntime_t with extra zeroed tail padding for Darwin 26 AMFI layout safety. */
++static struct {
++	TrustCacheRuntime_t runtime;
++	uint64_t reserved[8];
++} appsync_tc_rt_storage;
++static struct {
++	TrustCacheMutableRuntime_t runtime;
++	uint64_t reserved[8];
++} appsync_tc_mut_rt_storage;
++static bool appsync_tc_rt_inited = false;
++
++static struct appsync_ht_slot *appsync_ht_slots = NULL;
++static uint32_t appsync_ht_cap = 0;
++static uint32_t appsync_ht_count = 0;
++
++static inline uint32_t
++appsync_cdhash_hash(const uint8_t cdhash[kTCEntryHashSize])
++{
++	uint64_t a = 0, b = 0;
++	memcpy(&a, cdhash, sizeof(a));
++	memcpy(&b, cdhash + sizeof(a), sizeof(b));
++	uint64_t h = a ^ (b * 0x9e3779b97f4a7c15ULL);
++	h ^= h >> 33;
++	h *= 0xff51afd7ed558ccdULL;
++	h ^= h >> 33;
++	return (uint32_t)h;
++}
++
++/* Caller holds trust_cache_rt_lock (shared or exclusive). */
++static bool
++appsync_ht_lookup_locked(const uint8_t cdhash[kTCEntryHashSize], TrustCacheQueryToken_t *token_out)
++{
++	if (appsync_ht_slots == NULL || appsync_ht_count == 0) {
++		return false;
++	}
++	const uint32_t mask = appsync_ht_cap - 1u;
++	uint32_t idx = appsync_cdhash_hash(cdhash) & mask;
++	for (uint32_t probe = 0; probe < appsync_ht_cap; probe++) {
++		const struct appsync_ht_slot *s = &appsync_ht_slots[idx];
++		if (!s->occupied) {
++			return false;
++		}
++		if (memcmp(s->cdhash, cdhash, kTCEntryHashSize) == 0) {
++			if (token_out != NULL) {
++				*token_out = s->token;
++			}
++			return true;
++		}
++		idx = (idx + 1u) & mask;
++	}
++	return false;
++}
++
++/* Caller holds trust_cache_rt_lock (shared or exclusive). */
++static bool
++appsync_query_locked(TCQueryType_t query_type, const uint8_t cdhash[kTCEntryHashSize],
++    TrustCacheQueryToken_t *query_token)
++{
++	if (query_type != kTCQueryTypeAll && query_type != kTCQueryTypeStatic) {
++		return false;
++	}
++	return appsync_ht_lookup_locked(cdhash, query_token);
++}
++
++/* Caller holds trust_cache_rt_lock exclusive; new_slots must be pre-allocated when growing. */
++static void
++appsync_ht_install_table_locked(struct appsync_ht_slot *new_slots, uint32_t new_cap,
++    struct appsync_ht_slot **old_slots_out, uint32_t *old_cap_out)
++{
++	const uint32_t new_mask = new_cap - 1u;
++	if (appsync_ht_slots != NULL) {
++		for (uint32_t i = 0; i < appsync_ht_cap; i++) {
++			if (!appsync_ht_slots[i].occupied) {
++				continue;
++			}
++			uint32_t idx = appsync_cdhash_hash(appsync_ht_slots[i].cdhash) & new_mask;
++			while (new_slots[idx].occupied) {
++				idx = (idx + 1u) & new_mask;
++			}
++			new_slots[idx] = appsync_ht_slots[i];
++		}
++	}
++	*old_slots_out = appsync_ht_slots;
++	*old_cap_out = appsync_ht_cap;
++	appsync_ht_slots = new_slots;
++	appsync_ht_cap = new_cap;
++}
++
++static void
++appsync_ht_put_locked(const uint8_t cdhash[kTCEntryHashSize], const TrustCacheQueryToken_t *token)
++{
++	const uint32_t mask = appsync_ht_cap - 1u;
++	uint32_t idx = appsync_cdhash_hash(cdhash) & mask;
++	while (appsync_ht_slots[idx].occupied) {
++		if (memcmp(appsync_ht_slots[idx].cdhash, cdhash, kTCEntryHashSize) == 0) {
++			appsync_ht_slots[idx].token = *token;
++			return;
++		}
++		idx = (idx + 1u) & mask;
++	}
++	appsync_ht_slots[idx].occupied = true;
++	memcpy(appsync_ht_slots[idx].cdhash, cdhash, kTCEntryHashSize);
++	appsync_ht_slots[idx].token = *token;
++	appsync_ht_count++;
++}
++#endif /* !CONFIG_SPTM && !PMAP_CS_PPL_MONITOR */
++
 +kern_return_t
 +appsync_trust_user_code(const char *path, const uint8_t cdhash[20], uint8_t hash_type)
 +{
@@ -119,7 +244,7 @@ index 0000000..bb89b9f
 +	if (!cdhash || hash_type < 1 || hash_type > 4 || !amfi || !trust_cache_rt) {
 +		return KERN_INVALID_ARGUMENT;
 +	}
-+	/* Query first to avoid allocating on repeated exec/mmap. Recheck under the
++	/* O(1) query first to avoid allocating on repeated exec/mmap. Recheck under the
 +	 * exclusive lock below so racing first mappings cannot insert duplicates. */
 +	TrustCacheQueryToken_t token = {0};
 +	if (xnu_query_trust_cache(kTCQueryTypeAll, cdhash, &token) == KERN_SUCCESS) {
@@ -142,30 +267,89 @@ index 0000000..bb89b9f
 +	memcpy(module->entries[0].CDHash, cdhash, 20);
 +	module->entries[0].hashType = hash_type;
 +
-+	static uint32_t user_modules;
++	struct appsync_ht_slot *new_slots = NULL;
++	uint32_t new_cap = 0;
++	struct appsync_ht_slot *old_slots = NULL;
++	uint32_t old_cap = 0;
++	bool linked = false;
 +	bool inserted = false;
 +	kern_return_t result = KERN_FAILURE;
-+	lck_rw_lock_exclusive(&trust_cache_rt_lock);
-+	TCReturn_t status = amfi->TrustCache.query(trust_cache_rt, kTCQueryTypeAll, cdhash, &token);
-+	if (status.error == kTCReturnSuccess) {
-+		result = KERN_SUCCESS;
-+	} else if (status.error == kTCReturnNotFound && user_modules < 65536) {
-+		status = amfi->TrustCache.loadModule(trust_cache_rt, kTCTypeEngineering,
++
++	for (;;) {
++		lck_rw_lock_exclusive(&trust_cache_rt_lock);
++		TCReturn_t status = amfi->TrustCache.query(trust_cache_rt, kTCQueryTypeAll, cdhash, &token);
++		if (status.error == kTCReturnSuccess || appsync_ht_lookup_locked(cdhash, &token)) {
++			result = KERN_SUCCESS;
++			lck_rw_unlock_exclusive(&trust_cache_rt_lock);
++			break;
++		}
++		if (status.error != kTCReturnNotFound) {
++			result = KERN_FAILURE;
++			lck_rw_unlock_exclusive(&trust_cache_rt_lock);
++			break;
++		}
++		if (appsync_ht_count >= APPSYNC_MAX_ENTRIES) {
++			result = KERN_RESOURCE_SHORTAGE;
++			lck_rw_unlock_exclusive(&trust_cache_rt_lock);
++			break;
++		}
++		if (appsync_ht_slots == NULL || (appsync_ht_count + 1u) * 2u > appsync_ht_cap) {
++			uint32_t want_cap = (appsync_ht_cap == 0) ? APPSYNC_HT_INIT_CAP : (appsync_ht_cap * 2u);
++			if (want_cap > APPSYNC_HT_MAX_CAP) {
++				result = KERN_RESOURCE_SHORTAGE;
++				lck_rw_unlock_exclusive(&trust_cache_rt_lock);
++				break;
++			}
++			if (new_slots == NULL || new_cap < want_cap) {
++				lck_rw_unlock_exclusive(&trust_cache_rt_lock);
++				if (new_slots != NULL) {
++					kfree_data(new_slots, (size_t)new_cap * sizeof(*new_slots));
++				}
++				new_cap = want_cap;
++				new_slots = kalloc_data((size_t)new_cap * sizeof(*new_slots), Z_WAITOK_ZERO);
++				if (new_slots == NULL) {
++					result = KERN_RESOURCE_SHORTAGE;
++					break;
++				}
++				continue;
++			}
++			appsync_ht_install_table_locked(new_slots, new_cap, &old_slots, &old_cap);
++			new_slots = NULL;
++			new_cap = 0;
++		}
++		if (!appsync_tc_rt_inited) {
++			trustCacheInitializeRuntime(
++			    &appsync_tc_rt_storage.runtime,
++			    &appsync_tc_mut_rt_storage.runtime,
++			    false, true, false, IMG4_RUNTIME_DEFAULT);
++			appsync_tc_rt_inited = true;
++		}
++		status = amfi->TrustCache.loadModule(&appsync_tc_rt_storage.runtime, kTCTypeEngineering,
 +		    cache, (uintptr_t)bytes, size);
 +		if (status.error == kTCReturnSuccess) {
-+			++user_modules;
-+			inserted = true;
-+			result = KERN_SUCCESS;
++			linked = true;
++			status = amfi->TrustCache.query(&appsync_tc_rt_storage.runtime, kTCQueryTypeAll, cdhash, &token);
++			if (status.error == kTCReturnSuccess) {
++				appsync_ht_put_locked(cdhash, &token);
++				inserted = true;
++				result = KERN_SUCCESS;
++			}
 +		}
-+	} else if (user_modules >= 65536) {
-+		result = KERN_RESOURCE_SHORTAGE;
++		lck_rw_unlock_exclusive(&trust_cache_rt_lock);
++		break;
 +	}
-+	lck_rw_unlock_exclusive(&trust_cache_rt_lock);
-+	/* The runtime owns successfully linked storage for the rest of this boot. */
-+	if (!inserted) {
++	if (old_slots != NULL) {
++		kfree_data(old_slots, (size_t)old_cap * sizeof(*old_slots));
++	}
++	if (new_slots != NULL) {
++		kfree_data(new_slots, (size_t)new_cap * sizeof(*new_slots));
++	}
++	/* The private runtime owns successfully linked storage for the rest of this boot. */
++	if (!linked) {
 +		kfree_data(bytes, size);
 +		kfree_type(TrustCache_t, cache);
-+	} else {
++	}
++	if (inserted) {
 +		printf("[appsync-trust] loaded user code %s\n", path);
 +	}
 +	if (result != KERN_SUCCESS) {
@@ -224,17 +408,33 @@ diff --git a/bsd/kern/kern_trustcache.c b/bsd/kern/kern_trustcache.c
 index 111a523..db3a6b4 100644
 --- a/bsd/kern/kern_trustcache.c
 +++ b/bsd/kern/kern_trustcache.c
-@@ -553,7 +553,8 @@ LCK_GRP_DECLARE(trust_cache_lck_grp, "trust_cache_lck_grp");
- decl_lck_rw_data(, trust_cache_rt_lock);
+@@ -750,6 +750,11 @@ xnu_load_legacy_trust_cache(
+ #endif /* XNU_HAS_LEGACY_TRUST_CACHE_LOADING */
+ }
  
- /* Immutable part of the runtime */
--SECURITY_READ_ONLY_LATE(TrustCacheRuntime_t) trust_cache_rt_storage;
-+/* Not read only: AMFI links a module loaded after lockdown (appsync_trust_user_code) into a list head stored here. */
-+TrustCacheRuntime_t trust_cache_rt_storage;
- SECURITY_READ_ONLY_LATE(TrustCacheRuntime_t*) trust_cache_rt = &trust_cache_rt_storage;
++#if !PMAP_CS_PPL_MONITOR
++static bool appsync_query_locked(TCQueryType_t query_type,
++    const uint8_t cdhash[kTCEntryHashSize], TrustCacheQueryToken_t *query_token);
++#endif
++
+ static kern_return_t
+ xnu_query_trust_cache(
+ 	TCQueryType_t query_type,
+@@ -776,6 +781,13 @@ xnu_query_trust_cache(
+ 		cdhash,
+ 		query_token);
  
- /* Mutable part of the runtime */
-@@ -810,6 +811,8 @@ xnu_check_trust_cache_runtime_for_uuid(
++#if !PMAP_CS_PPL_MONITOR
++	if (tc_ret.error == kTCReturnNotFound &&
++	    appsync_query_locked(query_type, cdhash, query_token)) {
++		tc_ret.error = kTCReturnSuccess;
++	}
++#endif
++
+ 	/* Unlock the runtime */
+ 	lck_rw_unlock_shared(&trust_cache_rt_lock);
+ 
+@@ -810,6 +822,8 @@ xnu_check_trust_cache_runtime_for_uuid(
  
  #endif /* CONFIG_SPTM */
  

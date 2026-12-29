@@ -69,7 +69,10 @@ enum {
     kLogChunkBlocks = 16u,      /* 64 KiB streaming buffer */
     kLogPanicChunkBlocks = 4u,  /* 16 KiB isolated panic streaming buffer */
     kLogRetryMs = 2000u,
-    kLogPeriodMs = 15000u,
+    kLogEarlyPeriodMs = 15000u, /* fast capture only during initial boot rounds */
+    kLogPeriodMs = 120000u,     /* 2 min steady-state poll interval (0 UFS writes when idle) */
+    kLogMinDeltaBytes = 32768u, /* require >=32 KiB new log bytes for routine periodic flush */
+    kLogMaxAgeSec = 600u,       /* or flush smaller dirty delta at most once per 10 min */
     kLogVersion = 2u,
 };
 
@@ -128,6 +131,8 @@ static uint32_t gEarlyBytes;
 static uint32_t gEarlyBufx;
 static uint32_t gEarlyWraps;
 static int gPanicTextFlushed;
+static uint64_t gLastFlushTicks;
+static uint64_t gTimerFreq;
 
 static uint8_t *gHdr;
 static uint8_t *gChunk;
@@ -257,13 +262,14 @@ static int boot_log_try_open(void) {
 
 static uint32_t boot_log_write_msgbuf_at(uint32_t base_rel, int32_t size, int32_t bufx,
                                          uint8_t *chunk_buf, uint32_t chunk_cap) {
+    const uint32_t uSize = (uint32_t)size;
     const uint32_t max_bytes = kLogMsgBlocks * kLogBlock;
-    const uint32_t total = ((uint32_t)size < max_bytes) ? (uint32_t)size : max_bytes;
+    const uint32_t total = (uSize < max_bytes) ? uSize : max_bytes;
     const char *ring = msgbufp->msg_bufc;
     uint32_t start = (uint32_t)bufx;
-    if ((uint32_t)size > max_bytes) {
+    if (uSize > max_bytes) {
         /* Keep the newest max_bytes ending at bufx. */
-        start = ((uint32_t)bufx + (uint32_t)size - max_bytes) % (uint32_t)size;
+        start = ((uint32_t)bufx + uSize - max_bytes) % uSize;
     }
 
     uint32_t written = 0u;
@@ -273,8 +279,12 @@ static uint32_t boot_log_write_msgbuf_at(uint32_t base_rel, int32_t size, int32_
         const uint32_t chunk_bytes = remain < chunk_cap ? remain : chunk_cap;
         const uint32_t chunk_blocks = (chunk_bytes + kLogBlock - 1u) / kLogBlock;
         const uint32_t padded = chunk_blocks * kLogBlock;
-        for (uint32_t i = 0; i < chunk_bytes; ++i) {
-            chunk_buf[i] = (uint8_t)ring[(start + written + i) % (uint32_t)size];
+        /* 2-piece linear memcpy (tail + wrap-around head) instead of per-byte modulo copy. */
+        const uint32_t pos = (start + written) % uSize;
+        const uint32_t first_part = (uSize - pos < chunk_bytes) ? (uSize - pos) : chunk_bytes;
+        memcpy(chunk_buf, ring + pos, first_part);
+        if (first_part < chunk_bytes) {
+            memcpy(chunk_buf + first_part, ring, chunk_bytes - first_part);
         }
         if (padded > chunk_bytes) {
             memset(chunk_buf + chunk_bytes, 0, padded - chunk_bytes);
@@ -413,6 +423,28 @@ static void boot_log_flush_round(int force) {
         return;
     }
 
+    uint32_t delta_bytes = 0u;
+    if (msg_dirty) {
+        if (gFlushedBufx < 0 || msg_size != gFlushedSize) {
+            delta_bytes = (uint32_t)msg_bufx;
+        } else if (msg_bufx >= gFlushedBufx) {
+            delta_bytes = (uint32_t)(msg_bufx - gFlushedBufx);
+        } else {
+            delta_bytes = (uint32_t)((msg_size - gFlushedBufx) + msg_bufx);
+        }
+    }
+    const uint64_t now_ticks = fuxi_log_ticks();
+    if (!force && !panic_dirty && boot_log_rounds >= 2u && gEarlySaved) {
+        const uint64_t freq = gTimerFreq ? gTimerFreq : 19200000ULL;
+        const uint64_t age_sec = (gLastFlushTicks && now_ticks >= gLastFlushTicks)
+            ? ((now_ticks - gLastFlushTicks) / freq) : 0ULL;
+        /* Avoid periodic 1 MiB UFS write + SYNCHRONIZE CACHE stalls on trickle runtime log output. */
+        if (delta_bytes < kLogMinDeltaBytes && age_sec < kLogMaxAgeSec) {
+            IOLockUnlock(gLogLock);
+            return;
+        }
+    }
+
     const uint32_t max_bytes = kLogMsgBlocks * kLogBlock;
     const uint32_t total = (msg_size > 0)
         ? (((uint32_t)msg_size < max_bytes) ? (uint32_t)msg_size : max_bytes)
@@ -423,14 +455,13 @@ static void boot_log_flush_round(int force) {
 
     if (msg_dirty) {
         if (gFlushedBufx >= 0 && msg_bufx < gFlushedBufx) wraps++;
-        /* Keep updating early snapshot at rel=256 until msgbuf nears wrap (>= 96 KiB) or wraps once. */
-        if (!gEarlySaved && gWindowBlocks >= (uint64_t)(kLogEarlyFirst + kLogMsgBlocks)) {
+        /* Save immutable early snapshot at rel=256 once when msgbuf reaches >=96 KiB, wraps, or on round 2. */
+        if (!gEarlySaved && gWindowBlocks >= (uint64_t)(kLogEarlyFirst + kLogMsgBlocks) &&
+            (wraps > 0u || (uint32_t)msg_bufx >= 96u * 1024u || boot_log_rounds >= 1u)) {
             gEarlyBytes = boot_log_write_msgbuf_at(kLogEarlyFirst, msg_size, msg_bufx, gChunk, gChunkBytes);
             gEarlyBufx = (uint32_t)msg_bufx;
             gEarlyWraps = wraps;
-            if (wraps > 0u || (uint32_t)msg_bufx >= 96u * 1024u) {
-                gEarlySaved = 1;
-            }
+            gEarlySaved = 1;
         }
         msg_bytes = boot_log_write_msgbuf_at(kLogMsgFirst, msg_size, msg_bufx, gChunk, gChunkBytes);
         data_ok = (msg_bytes == total);
@@ -444,6 +475,7 @@ static void boot_log_flush_round(int force) {
             gFlushedBufx = msg_bufx;
             gFlushedSize = msg_size;
         }
+        gLastFlushTicks = now_ticks;
         if (boot_progress_panic_text[0] != '\0') gPanicTextFlushed = 1;
         boot_log_rounds++;
         if (boot_log_rounds == 1u || boot_log_rounds == 3u) {
@@ -465,6 +497,7 @@ static void fuxi_boot_log_thread(void *arg, wait_result_t wr) {
     uint64_t freq = 0;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
     if (!freq) freq = 19200000ULL;
+    gTimerFreq = freq;
     const uint64_t startTicks = fuxi_log_ticks();
     int resetLogged = 0;
     int panicLogged = 0;
@@ -476,15 +509,19 @@ static void fuxi_boot_log_thread(void *arg, wait_result_t wr) {
             panicLogged = 1;
             printf("[fuxi-panic] %.2047s\n", boot_progress_panic_text);
         }
-        boot_log_flush_round(0);
-        if (boot_log_state == 2u) return;
-        if (!resetLogged && boot_log_rounds >= 1u && gResetProbeText[0]) {
+        if (boot_log_state != 2u) {
+            boot_log_flush_round(0);
+        }
+        const int autoresetActive = (gAutoresetSec > 0u && gResetWritable);
+        /* Do not kill autoreset when log=0 disables persistent UFS log flushing. */
+        if (boot_log_state == 2u && !autoresetActive) return;
+        if (!resetLogged && (boot_log_rounds >= 1u || boot_log_state == 2u) && gResetProbeText[0]) {
             resetLogged = 1;
             printf("[fuxi-reset] %s\n", gResetProbeText);
             if (gResetMarkText[0]) printf("[fuxi-reset] %s\n", gResetMarkText);
             if (gResetWdtText[0]) printf("[fuxi-reset] %s\n", gResetWdtText);
         }
-        if (gAutoresetSec > 0u && gResetWritable) {
+        if (autoresetActive) {
             const uint32_t now = (uint32_t)((fuxi_log_ticks() - startTicks) / freq);
             if (now >= gAutoresetSec && gAutoresetClean && !cleanTried) {
                 cleanTried = 1;
@@ -507,8 +544,10 @@ static void fuxi_boot_log_thread(void *arg, wait_result_t wr) {
                 }
             }
         }
-        if (gAutoresetSec > 0u || !__atomic_load_n(&gOpen, __ATOMIC_ACQUIRE)) {
+        if (autoresetActive || (boot_log_state != 2u && !__atomic_load_n(&gOpen, __ATOMIC_ACQUIRE))) {
             IOSleep(kLogRetryMs);
+        } else if (boot_log_rounds < 2u || !gEarlySaved) {
+            IOSleep(kLogEarlyPeriodMs);
         } else {
             IOSleep(kLogPeriodMs);
         }

@@ -1,8 +1,8 @@
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 7e0f3c5..706ed48 100644
+index cc42782..02be3ff 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -3933,13 +3933,14 @@ static inline uint8_t nm_v2_resolve_iosurface_rot_mode(NSUInteger rawRot,
+@@ -3937,13 +3937,14 @@ static inline uint8_t nm_v2_resolve_iosurface_rot_mode(NSUInteger rawRot,
                                                         size_t surfW, size_t surfH) {
      if (descW == 0 || descH == 0 || surfW == 0 || surfH == 0) return 0u;
      if (descW == surfH && descH == surfW && surfW != surfH) {
@@ -19,7 +19,7 @@ index 7e0f3c5..706ed48 100644
              if (rawRot == 3u || rawRot == 270u) return 3u;
          }
      }
-@@ -12388,10 +12389,14 @@ static void nm_v2_register_spi_protocols(void);
+@@ -12392,10 +12393,14 @@ static void nm_v2_register_spi_protocols(void);
      uint64_t _smallSliceOffset;
      uint64_t _smallSliceAllocSize;
      NMV2IoSurfaceRoot *_iosurfaceRoot; // Live refcounted direct IOSurface root BO holder
@@ -36,7 +36,7 @@ index 7e0f3c5..706ed48 100644
      uint32_t _diagGpuRotInitBlits;     // Count of inverse-rotation phys->logical init blits emitted for this wrapper
      NMV2IoSurfaceShadowRoot *_iosurfaceShadowRoot; // #510: non-nil when plane 0 is 64B-pitched shadow BO
      NMV2IoSurfaceShadowRoot *_plane1ShadowRoot;    // #510: non-nil when bi-planar plane 1 is shadow BO
-@@ -12514,6 +12519,12 @@ static void nm_v2_register_spi_protocols(void);
+@@ -12518,6 +12523,12 @@ static void nm_v2_register_spi_protocols(void);
                 outPlane1Res:(NmV2ResourceInfo *)outPlane1Res
                 outPhysRange:(NMV2PhysRange *)outPhysRange
                outBackingGen:(uint64_t *)outBackingGen;
@@ -49,7 +49,28 @@ index 7e0f3c5..706ed48 100644
  - (BOOL)_packA740DescriptorForMipLevel:(uint32_t)mipLevel outDwords:(uint32_t[16])outDwords;
  - (BOOL)_packA740DescriptorForMipLevel:(uint32_t)mipLevel
                      expectedBackingGen:(uint64_t)expectedGen
-@@ -14612,8 +14623,10 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -14406,6 +14417,8 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
+     std::vector<MTLCommandBufferHandler> _completedHandlers;
+     NSMutableArray<NMV2PendingPresent *> *_presentedDrawables;
+     NSMutableArray<NMV2Texture *> *_pendingGpuRotPresentTextures;
++    NSMutableArray<NMV2Texture *> *_pendingGpuRotDirtyTextures;
++    BOOL _hasPendingGpuRotDirty;
+     std::vector<uint32_t> _linearAnchorRefs;
+     NSMutableArray<NMV2PendingEventOp *> *_pendingEventWaits;
+     NSMutableArray<NMV2PendingEventOp *> *_pendingEventSignals;
+@@ -14541,6 +14554,11 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
+ - (NSMutableDictionary *)userDictionary;
+ - (void)configWithCommandBufferDescriptor:(MTLCommandBufferDescriptor *)descriptor;
+ - (BOOL)_sealCurrentBatchSegment;
++- (void)_recordGpuRotDirtyTexture:(NMV2Texture *)rotRoot;
++- (void)_clearGpuRotDirtyTexture:(NMV2Texture *)rotRoot;
++- (BOOL)_isGpuRotDirtyTexture:(NMV2Texture *)rotRoot;
++- (BOOL)_flushPendingGpuRotDirtyTexturesExcluding:(NMV2Texture * const *)excluded
++                                            count:(uint32_t)excludedCount;
+ - (void)_emitPendingGpuRotPresents;
+ - (BOOL)_recordCommandAccesses:(const std::vector<NMV2CmdPhysAccess> &)accesses
+                     allowSplit:(BOOL)allowSplit
+@@ -14616,8 +14634,10 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
  @interface NMV2BlitCommandEncoder : NMV2Object <MTLBlitCommandEncoder> {
  @public
      NMV2CommandBuffer *_cmdBuf;
@@ -60,7 +81,7 @@ index 7e0f3c5..706ed48 100644
  @end
  
  @interface NMV2DeclaredResourceEntry : NSObject {
-@@ -14728,6 +14741,8 @@ struct NMV2SingleSampleResolveCopy {
+@@ -14732,6 +14752,8 @@ struct NMV2SingleSampleResolveCopy {
      // operations per render pass (inspired by ios-on-switch-lmao RenderEncoder slimming).
      __unsafe_unretained NMV2Texture *_colorAttachments[8];
      __unsafe_unretained NMV2Texture *_resolveAttachments[8];
@@ -69,7 +90,7 @@ index 7e0f3c5..706ed48 100644
      __unsafe_unretained NMV2Texture *_depthAttachment;
      __unsafe_unretained NMV2Texture *_stencilAttachment;
      NMV2SingleSampleResolveCopy _singleSampleResolveCopies[10];
-@@ -14806,6 +14821,7 @@ struct NMV2SingleSampleResolveCopy {
+@@ -14810,6 +14832,7 @@ struct NMV2SingleSampleResolveCopy {
  @property(copy, nullable) NSString *label;
  - (BOOL)_flushPendingIndexedDraws;
  - (void)_flushViewportsAndScissors;
@@ -77,7 +98,7 @@ index 7e0f3c5..706ed48 100644
  - (void)_resetSubEncoderState;
  @end
  
-@@ -15152,6 +15168,13 @@ static inline NMV2Texture *nm_v2_texture_gpu_rot_root(__unsafe_unretained NMV2Te
+@@ -15156,6 +15179,14 @@ static inline NMV2Texture *nm_v2_texture_gpu_rot_root(__unsafe_unretained NMV2Te
      return nil;
  }
  
@@ -86,12 +107,13 @@ index 7e0f3c5..706ed48 100644
 +                                                 BOOL *outDidSplit = nullptr);
 +static BOOL nm_v2_flush_gpu_rot_logical_to_phys(NMV2CommandBuffer *cb,
 +                                                NMV2Texture *rotRoot,
-+                                                BOOL *outDidSplit = nullptr);
++                                                BOOL *outDidSplit = nullptr,
++                                                BOOL force = NO);
 +
  #if NM_V2_HAS_AIR_COMPILER
  static uint8_t nm_v2_query_ycbcr_matrix(IOSurfaceRef iosurface, size_t width, size_t height) {
      if (iosurface) {
-@@ -15511,12 +15534,24 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess>
+@@ -15515,12 +15546,24 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess>
      if (tex->_isBufferShadow) {
          nm_v2_sync_buffer_shadow_tex(tex);
      }
@@ -120,7 +142,7 @@ index 7e0f3c5..706ed48 100644
      }
      const BOOL syncDirect = isWrite && nm_v2_is_ws_linear_iosurface_write(tex);
      // Plane 0 (shadow OR direct)
-@@ -19667,18 +19702,44 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
+@@ -19671,18 +19714,44 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
                                         swizzle:swiz];
  }
  - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords {
@@ -170,7 +192,7 @@ index 7e0f3c5..706ed48 100644
      // Retry coherently if a concurrent backing swap advances _backingGen between snapshot
      // and verification; never return YES with a descriptor from a superseded backing generation.
      for (int attempt = 0; attempt < 4; ++attempt) {
-@@ -19686,12 +19747,16 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
+@@ -19690,12 +19759,16 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
          uint8_t swiz[4] = {};
          float minLod = 0.0f;
          uint64_t snapGen = 0ULL;
@@ -188,7 +210,7 @@ index 7e0f3c5..706ed48 100644
              if (_res.gpu_va == 0) return NO;
  #if NM_V2_HOST_TEST
              if (attempt == 0 && gNmV2TestBumpBackingGenOnceOnPack.exchange(false, std::memory_order_acq_rel)) {
-@@ -19701,15 +19766,46 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
+@@ -19705,15 +19778,46 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
                  gNmV2TestBumpBackingGenAfterPack.store(true, std::memory_order_release);
              }
  #endif
@@ -240,7 +262,7 @@ index 7e0f3c5..706ed48 100644
              } else {
                  p.gpu_va = (_layout == NM_LAYOUT_UBWC_4 && _ubwcFlagVa != 0ULL && _ubwcPixelVa != 0ULL)
                      ? _ubwcPixelVa
-@@ -19761,21 +19857,27 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
+@@ -19765,21 +19869,27 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
              return NO;
          }
          BOOL coherent = NO;
@@ -276,24 +298,123 @@ index 7e0f3c5..706ed48 100644
                  }
              }
          }
-@@ -30780,54 +30882,39 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -28298,6 +28408,15 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
+ }
+ - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
+     if (![event isKindOfClass:[NMV2Event class]] || !_batch) return;
++    BOOL alreadyCommitted = NO;
++    NMV2_LOCK(self) {
++        alreadyCommitted = (_status >= MTLCommandBufferStatusCommitted);
++    }
++    if (alreadyCommitted) return;
++    if (!_inRenderPass &&
++        ![self _flushPendingGpuRotDirtyTexturesExcluding:nullptr count:0u]) {
++        return;
++    }
+     BOOL hasPendingShadowWrite = NO;
+     NMV2_LOCK(self) {
+         if (_status >= MTLCommandBufferStatusCommitted) return;
+@@ -30777,62 +30896,143 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         }
+     }
+ }
++- (void)_recordGpuRotDirtyTexture:(NMV2Texture *)rotRoot {
++    if (!rotRoot) return;
++    NMV2_LOCK(self) {
++        if (!_pendingGpuRotDirtyTextures) {
++            _pendingGpuRotDirtyTextures = [[NSMutableArray alloc] initWithCapacity:4];
++        }
++        if ([_pendingGpuRotDirtyTextures indexOfObjectIdenticalTo:rotRoot] == NSNotFound) {
++            [_pendingGpuRotDirtyTextures addObject:rotRoot];
++        }
++        [_retainedObjects addObject:rotRoot];
++        __atomic_store_n(&_hasPendingGpuRotDirty, YES, __ATOMIC_RELEASE);
++    }
++}
++- (void)_clearGpuRotDirtyTexture:(NMV2Texture *)rotRoot {
++    if (!rotRoot || !__atomic_load_n(&_hasPendingGpuRotDirty, __ATOMIC_ACQUIRE)) return;
++    NMV2_LOCK(self) {
++        if (_pendingGpuRotDirtyTextures) {
++            const NSUInteger idx = [_pendingGpuRotDirtyTextures indexOfObjectIdenticalTo:rotRoot];
++            if (idx != NSNotFound) {
++                [_pendingGpuRotDirtyTextures removeObjectAtIndex:idx];
++            }
++            if (_pendingGpuRotDirtyTextures.count == 0u) {
++                __atomic_store_n(&_hasPendingGpuRotDirty, NO, __ATOMIC_RELEASE);
++            }
++        }
++    }
++}
++- (BOOL)_isGpuRotDirtyTexture:(NMV2Texture *)rotRoot {
++    if (!rotRoot || !__atomic_load_n(&_hasPendingGpuRotDirty, __ATOMIC_ACQUIRE)) return NO;
++    BOOL found = NO;
++    NMV2_LOCK(self) {
++        if (_pendingGpuRotDirtyTextures &&
++            [_pendingGpuRotDirtyTextures indexOfObjectIdenticalTo:rotRoot] != NSNotFound) {
++            found = YES;
++        }
++    }
++    return found;
++}
++- (BOOL)_flushPendingGpuRotDirtyTexturesExcluding:(NMV2Texture * const *)excluded
++                                            count:(uint32_t)excludedCount {
++    if (!__atomic_load_n(&_hasPendingGpuRotDirty, __ATOMIC_ACQUIRE)) return YES;
++    if (!_batch || _inRenderPass) return YES;
++    NSMutableArray<NMV2Texture *> *toFlush = nil;
++    NMV2_LOCK(self) {
++        if (_committedFlag || _pendingGpuRotDirtyTextures.count == 0u) {
++            __atomic_store_n(&_hasPendingGpuRotDirty, NO, __ATOMIC_RELEASE);
++            return YES;
++        }
++        for (NSInteger i = (NSInteger)_pendingGpuRotDirtyTextures.count - 1; i >= 0; --i) {
++            NMV2Texture *cand = _pendingGpuRotDirtyTextures[(NSUInteger)i];
++            BOOL skip = NO;
++            for (uint32_t ei = 0u; ei < excludedCount; ++ei) {
++                if (excluded[ei] == cand) {
++                    skip = YES;
++                    break;
++                }
++            }
++            if (!skip) {
++                if (!toFlush) {
++                    toFlush = [[NSMutableArray alloc] initWithCapacity:_pendingGpuRotDirtyTextures.count];
++                }
++                [toFlush addObject:cand];
++                [_pendingGpuRotDirtyTextures removeObjectAtIndex:(NSUInteger)i];
++            }
++        }
++        if (_pendingGpuRotDirtyTextures.count == 0u) {
++            __atomic_store_n(&_hasPendingGpuRotDirty, NO, __ATOMIC_RELEASE);
++        }
++    }
++    for (NMV2Texture *rotRoot in toFlush) {
++        if (!nm_v2_flush_gpu_rot_logical_to_phys(self, rotRoot, nullptr, YES)) {
++            return NO;
++        }
++    }
++    return YES;
++}
+ - (void)_emitPendingGpuRotPresents {
++    NSArray<NMV2Texture *> *dirtyTextures = nil;
+     NSArray<NMV2Texture *> *rotTextures = nil;
+     NMV2_LOCK(self) {
+-        if (_committedFlag || !_batch || _pendingGpuRotPresentTextures.count == 0) return;
++        if (_committedFlag || !_batch ||
++            (_pendingGpuRotDirtyTextures.count == 0 && _pendingGpuRotPresentTextures.count == 0)) {
++            return;
++        }
++        dirtyTextures = _pendingGpuRotDirtyTextures;
++        _pendingGpuRotDirtyTextures = nil;
++        __atomic_store_n(&_hasPendingGpuRotDirty, NO, __ATOMIC_RELEASE);
+         rotTextures = _pendingGpuRotPresentTextures;
          _pendingGpuRotPresentTextures = nil;
      }
-     for (NMV2Texture *nmTex in rotTextures) {
+-    for (NMV2Texture *nmTex in rotTextures) {
 -        if (!nmTex || nmTex->_res.token_id == 0 || nmTex->_gpuRotPhysView.token_id == 0 ||
 -            nmTex->_gpuRotMode == 0u) {
-+        if (!nmTex) continue;
-+        NmV2ResourceInfo logicalRes{};
-+        NmV2ResourceInfo physView{};
-+        NMV2PhysRange physRange{};
-+        uint8_t rotMode = 0u;
-+        NMV2_LOCK_RAW(nmTex->_purgeLock) {
-+            logicalRes = nmTex->_res;
-+            physView = nmTex->_gpuRotPhysView;
-+            physRange = nmTex->_gpuRotPhysRange;
-+            rotMode = nmTex->_gpuRotMode;
-+        }
-+        if (logicalRes.token_id == 0 || physView.token_id == 0 || rotMode == 0u) {
++    for (NMV2Texture *dirtyTex in dirtyTextures) {
++        if (!dirtyTex) continue;
++        if (rotTextures && [rotTextures indexOfObjectIdenticalTo:dirtyTex] != NSNotFound) {
              continue;
          }
 -        if (nmTex->_gpuRotLogicalInitialized) {
@@ -304,7 +425,10 @@ index 7e0f3c5..706ed48 100644
 -                if (![self _recordCommandAccesses:presentAcc allowSplit:!_inRenderPass outDidSplit:nullptr]) {
 -                    return;
 -                }
--            }
++        if (__atomic_load_n(&dirtyTex->_gpuRotLogicalInitialized, __ATOMIC_ACQUIRE)) {
++            if (!nm_v2_flush_gpu_rot_logical_to_phys(self, dirtyTex, nullptr, YES)) {
++                return;
+             }
 -            const int32_t rotRc = nm_v2_batch_blit_copy_texture_rotated(
 -                _batch,
 -                nmTex->_res.token_id,
@@ -324,9 +448,28 @@ index 7e0f3c5..706ed48 100644
 -                        _error = nm_make_error(rotRc, @"presentDrawable GPU A2D rotation blit failed");
 -                    }
 -                }
-+        if (__atomic_load_n(&nmTex->_gpuRotLogicalDirty, __ATOMIC_ACQUIRE) &&
++        }
++    }
++    for (NMV2Texture *nmTex in rotTextures) {
++        if (!nmTex) continue;
++        NmV2ResourceInfo logicalRes{};
++        NmV2ResourceInfo physView{};
++        NMV2PhysRange physRange{};
++        uint8_t rotMode = 0u;
++        NMV2_LOCK_RAW(nmTex->_purgeLock) {
++            logicalRes = nmTex->_res;
++            physView = nmTex->_gpuRotPhysView;
++            physRange = nmTex->_gpuRotPhysRange;
++            rotMode = nmTex->_gpuRotMode;
++        }
++        if (logicalRes.token_id == 0 || physView.token_id == 0 || rotMode == 0u) {
++            continue;
++        }
++        const BOOL dirtyInSelf =
++            (dirtyTextures && [dirtyTextures indexOfObjectIdenticalTo:nmTex] != NSNotFound);
++        if ((dirtyInSelf || __atomic_load_n(&nmTex->_gpuRotLogicalDirty, __ATOMIC_ACQUIRE)) &&
 +            __atomic_load_n(&nmTex->_gpuRotLogicalInitialized, __ATOMIC_ACQUIRE)) {
-+            if (!nm_v2_flush_gpu_rot_logical_to_phys(self, nmTex, nullptr)) {
++            if (!nm_v2_flush_gpu_rot_logical_to_phys(self, nmTex, nullptr, dirtyInSelf)) {
                  return;
              }
 -        } else if (nmTex->_gpuRotPhysRange.byteExtent > 0ULL) {
@@ -352,7 +495,7 @@ index 7e0f3c5..706ed48 100644
          if (rc != NM_V2_OK) {
              NMV2_LOCK(self) {
                  if (!_error) {
-@@ -31943,29 +32030,43 @@ static inline uint8_t nm_v2_inverse_rot_mode(uint8_t rotMode) {
+@@ -31948,29 +32148,43 @@ static inline uint8_t nm_v2_inverse_rot_mode(uint8_t rotMode) {
  // inverse-rotating the physical IOSurface backing (`rotRoot->_gpuRotPhysView`) once before
  // a partial-damage load, partial blit, or read. Prevents stale pooled-BO pixels from leaking
  // into un-redrawn regions and getting blitted rotated into the physical scanout surface.
@@ -407,7 +550,7 @@ index 7e0f3c5..706ed48 100644
              return NO;
          }
      }
-@@ -31973,14 +32074,14 @@ static BOOL nm_v2_init_gpu_rot_logical_from_phys(NMV2CommandBuffer *cb, NMV2Text
+@@ -31978,14 +32192,14 @@ static BOOL nm_v2_init_gpu_rot_logical_from_phys(NMV2CommandBuffer *cb, NMV2Text
      if (rc == NM_V2_OK) {
          rc = nm_v2_batch_blit_copy_texture_rotated(
              cb->_batch,
@@ -430,7 +573,7 @@ index 7e0f3c5..706ed48 100644
              physW,
              physH,
              invRotMode);
-@@ -31996,8 +32097,83 @@ static BOOL nm_v2_init_gpu_rot_logical_from_phys(NMV2CommandBuffer *cb, NMV2Text
+@@ -32001,8 +32215,83 @@ static BOOL nm_v2_init_gpu_rot_logical_from_phys(NMV2CommandBuffer *cb, NMV2Text
          }
          return NO;
      }
@@ -448,13 +591,14 @@ index 7e0f3c5..706ed48 100644
 +// Apple Silicon AGXMetalG18P) and display scanout observe up-to-date physical pixels.
 +static BOOL nm_v2_flush_gpu_rot_logical_to_phys(NMV2CommandBuffer *cb,
 +                                                NMV2Texture *rotRoot,
-+                                                BOOL *outDidSplit) {
++                                                BOOL *outDidSplit,
++                                                BOOL force) {
 +    if (outDidSplit) *outDidSplit = NO;
 +    if (!cb || !cb->_batch || cb->_inRenderPass || !rotRoot) {
 +        return YES;
 +    }
-+    if (!__atomic_load_n(&rotRoot->_gpuRotLogicalDirty, __ATOMIC_ACQUIRE) ||
-+        !__atomic_load_n(&rotRoot->_gpuRotLogicalInitialized, __ATOMIC_ACQUIRE)) {
++    if (!__atomic_load_n(&rotRoot->_gpuRotLogicalInitialized, __ATOMIC_ACQUIRE) ||
++        (!force && !__atomic_load_n(&rotRoot->_gpuRotLogicalDirty, __ATOMIC_ACQUIRE))) {
 +        return YES;
 +    }
 +    NmV2ResourceInfo physView{};
@@ -474,6 +618,7 @@ index 7e0f3c5..706ed48 100644
 +    const uint32_t logH = (uint32_t)rotRoot->_desc.height;
 +    if (logW == 0u || logH == 0u) {
 +        __atomic_store_n(&rotRoot->_gpuRotLogicalDirty, NO, __ATOMIC_RELEASE);
++        [cb _clearGpuRotDirtyTexture:rotRoot];
 +        return YES;
 +    }
 +    nm_v2_cb_retain_fast(cb, rotRoot);
@@ -485,25 +630,22 @@ index 7e0f3c5..706ed48 100644
 +            return NO;
 +        }
 +    }
-+    int32_t rc = nm_v2_batch_barrier(cb->_batch, 1u, 1u);
-+    if (rc == NM_V2_OK) {
-+        rc = nm_v2_batch_blit_copy_texture_rotated(
-+            cb->_batch,
-+            logicalRes.token_id,
-+            logicalRes.token_generation,
-+            logicalRes.token_kind,
-+            logicalRes.token_flags,
-+            physView.token_id,
-+            physView.token_generation,
-+            physView.token_kind,
-+            physView.token_flags,
-+            logW,
-+            logH,
-+            rotMode);
-+    }
-+    if (rc == NM_V2_OK) {
-+        rc = nm_v2_batch_barrier(cb->_batch, 1u, 1u);
-+    }
++    // `metal-plan` (`PlannedOp::BlitCopyTexture`) automatically emits scoped per-resource
++    // `emit_barrier_if_needed` hazards for both `logicalRes` (BLIT read) and `physView`
++    // (BLIT write), so manual full-GPU `nm_v2_batch_barrier(1, 1)` stalls are unnecessary.
++    const int32_t rc = nm_v2_batch_blit_copy_texture_rotated(
++        cb->_batch,
++        logicalRes.token_id,
++        logicalRes.token_generation,
++        logicalRes.token_kind,
++        logicalRes.token_flags,
++        physView.token_id,
++        physView.token_generation,
++        physView.token_kind,
++        physView.token_flags,
++        logW,
++        logH,
++        rotMode);
 +    if (rc != NM_V2_OK) {
 +        NMV2_LOCK(cb) {
 +            if (!cb->_error) {
@@ -513,14 +655,43 @@ index 7e0f3c5..706ed48 100644
 +        return NO;
 +    }
 +    __atomic_store_n(&rotRoot->_gpuRotLogicalDirty, NO, __ATOMIC_RELEASE);
++    [cb _clearGpuRotDirtyTexture:rotRoot];
      cb->_hasGpuCommands = YES;
      return YES;
  }
-@@ -34037,12 +34213,12 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
+@@ -34042,12 +34331,40 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
          hasVisDesc = YES;
      }
  
 -    NMV2Texture *gpuRotClearRoots[16] = {};
++    if (__atomic_load_n(&_hasPendingGpuRotDirty, __ATOMIC_ACQUIRE)) {
++        // Flush any dirty rotated textures that are NOT attachments of this render pass so
++        // shaders in this pass (direct or Tier-2 bindless) observe up-to-date physical pixels,
++        // while keeping repeated render passes to the same rotated drawable coalesced to one
++        // A2D blit at commit/present time.
++        NMV2Texture *passRotAtts[26] = {};
++        uint32_t passRotAttCount = 0u;
++        auto addPassRotAtt = [&](NMV2Texture *t) {
++            if (!t) return;
++            NMV2Texture *rr = nm_v2_texture_gpu_rot_root(t);
++            if (!rr || passRotAttCount >= 26u) return;
++            for (uint32_t k = 0u; k < passRotAttCount; ++k) {
++                if (passRotAtts[k] == rr) return;
++            }
++            passRotAtts[passRotAttCount++] = rr;
++        };
++        for (int i = 0; i < 8; ++i) {
++            addPassRotAtt(colorTextures[i]);
++            addPassRotAtt(resolveTextures[i]);
++            addPassRotAtt(candidateResolveTextures[i]);
++        }
++        addPassRotAtt(depth0Tex);
++        addPassRotAtt(stencil0Tex);
++        if (![self _flushPendingGpuRotDirtyTexturesExcluding:passRotAtts count:passRotAttCount]) {
++            return nil;
++        }
++    }
++
 +    NMV2Texture *gpuRotClearRoots[18] = {};
      uint32_t gpuRotClearCount = 0u;
      for (int i = 0; i < 8; ++i) {
@@ -531,7 +702,7 @@ index 7e0f3c5..706ed48 100644
                  const BOOL fullCover =
                      (rp.render_width >= (uint32_t)rotRoot->_desc.width &&
                       rp.render_height >= (uint32_t)rotRoot->_desc.height);
-@@ -34050,14 +34226,14 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
+@@ -34055,14 +34372,14 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                      if (!nm_v2_init_gpu_rot_logical_from_phys(self, rotRoot)) {
                          return nil;
                      }
@@ -548,7 +719,7 @@ index 7e0f3c5..706ed48 100644
                  const BOOL fullCover =
                      (rp.render_width >= (uint32_t)rotRoot->_desc.width &&
                       rp.render_height >= (uint32_t)rotRoot->_desc.height);
-@@ -34065,12 +34241,43 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
+@@ -34070,12 +34387,43 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                      if (!nm_v2_init_gpu_rot_logical_from_phys(self, rotRoot)) {
                          return nil;
                      }
@@ -593,7 +764,7 @@ index 7e0f3c5..706ed48 100644
  
      // #510 P1 #2/#4 + P5-8: Collect ALL render pass attachment accesses atomically and record via
      // `_recordCommandAccesses:allowSplit:YES` BEFORE beginning the render pass, sealing any
-@@ -34147,7 +34354,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
+@@ -34152,7 +34500,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
  
      for (uint32_t gi = 0u; gi < gpuRotClearCount; ++gi) {
          if (gpuRotClearRoots[gi]) {
@@ -602,7 +773,7 @@ index 7e0f3c5..706ed48 100644
          }
      }
      for (NSUInteger pi = 0; pi < passTextureCount; ++pi) {
-@@ -34181,14 +34388,37 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
+@@ -34186,14 +34534,37 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
          memset(enc->_slots->useMemo, 0, sizeof(enc->_slots->useMemo));
          enc->_slots->useMemoEpoch = 1u;
      }
@@ -640,7 +811,7 @@ index 7e0f3c5..706ed48 100644
      if ((depth0Tex && (depth0Tex->_iosurface != nullptr || depth0Tex->_iosurfaceRoot != nil || depth0Tex->_iosurfaceShadowRoot != nil)) ||
          (stencil0Tex && (stencil0Tex->_iosurface != nullptr || stencil0Tex->_iosurfaceRoot != nil || stencil0Tex->_iosurfaceShadowRoot != nil))) {
          _hasExternalIosurfaceWrite = YES;
-@@ -34565,7 +34795,28 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
+@@ -34570,7 +34941,28 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
                  toTexture:destinationTexture destinationSlice:0 destinationLevel:0
                 sliceCount:slices levelCount:levels];
  }
@@ -661,7 +832,7 @@ index 7e0f3c5..706ed48 100644
 +            if (rotRoot) {
 +                __atomic_store_n(&rotRoot->_gpuRotLogicalInitialized, YES, __ATOMIC_RELEASE);
 +                __atomic_store_n(&rotRoot->_gpuRotLogicalDirty, YES, __ATOMIC_RELEASE);
-+                (void)nm_v2_flush_gpu_rot_logical_to_phys(_cmdBuf, rotRoot, nullptr);
++                [_cmdBuf _recordGpuRotDirtyTexture:rotRoot];
 +            }
 +        }
 +        [_gpuRotDirtyDsts removeAllObjects];
@@ -670,7 +841,7 @@ index 7e0f3c5..706ed48 100644
  - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
      if (![buffer isKindOfClass:[NMV2Buffer class]] || !_cmdBuf || !_cmdBuf->_batch) return;
      NMV2Buffer *b = (NMV2Buffer *)buffer;
-@@ -34845,23 +35096,24 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+@@ -34850,23 +35242,24 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
          nm_v2_refresh_ycbcr_rgb_texture(s, _cmdBuf);
      }
      if (NMV2Texture *sRotRoot = nm_v2_texture_gpu_rot_root(s)) {
@@ -698,7 +869,7 @@ index 7e0f3c5..706ed48 100644
      }
      if (__builtin_expect(d->_wsUbwcCandidate && destinationLevel == 0u && destinationSlice == 0u, 0)) {
          NMV2Texture *baseTex = d;
-@@ -35723,17 +35975,18 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+@@ -35728,17 +36121,18 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
      }
      if (s->_res.token_id == 0 || d->_res.token_id == 0) return;
      if (NMV2Texture *dRotRoot = nm_v2_texture_gpu_rot_root(d)) {
@@ -719,7 +890,7 @@ index 7e0f3c5..706ed48 100644
      }
      if (d->_isImmutableGpuRo) {
          NMV2_LOCK(_cmdBuf) {
-@@ -36596,7 +36849,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
+@@ -36601,7 +36995,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
      }
      if (s->_res.token_id == 0 || d->_res.token_id == 0) return;
      if (NMV2Texture *sRotRoot = nm_v2_texture_gpu_rot_root(s)) {
@@ -728,7 +899,7 @@ index 7e0f3c5..706ed48 100644
              !nm_v2_init_gpu_rot_logical_from_phys(_cmdBuf, sRotRoot)) {
              return;
          }
-@@ -37788,12 +38041,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -37793,12 +38187,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
      if (__builtin_expect(t->_ycbcrSourceTex != nil, 0)) {
          nm_v2_refresh_ycbcr_rgb_texture(t, _cmdBuf);
      }
@@ -741,7 +912,7 @@ index 7e0f3c5..706ed48 100644
      if (_cmdBuf) {
          if (__builtin_expect(t->_wsUbwcCandidate && !t->_gpuReadOnly, 0)) {
              NMV2Texture *baseTex = t;
-@@ -37926,9 +38173,17 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -37931,9 +38319,17 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
              }
          } else if ([entry->_resource isKindOfClass:[NMV2Texture class]]) {
              NMV2Texture *t = (NMV2Texture *)entry->_resource;
@@ -762,18 +933,20 @@ index 7e0f3c5..706ed48 100644
              }
              if (t->_plane1Res.token_id != 0) {
                  pushItem(t->_plane1Res.token_id, t->_plane1Res.token_generation,
-@@ -38062,9 +38317,25 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -38067,9 +38463,27 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                                   b->_res.token_kind, b->_res.token_flags, isWrite);
      } else if ([resource isKindOfClass:[NMV2Texture class]]) {
          NMV2Texture *t = (NMV2Texture *)resource;
 +        NMV2Texture *rotRoot = nm_v2_texture_gpu_rot_root(t);
-+        if (rotRoot && !isWriteBool &&
-+            __atomic_load_n(&rotRoot->_gpuRotLogicalDirty, __ATOMIC_ACQUIRE)) {
-+            BOOL flushSplit = NO;
-+            if (!nm_v2_flush_gpu_rot_logical_to_phys(_cmdBuf, rotRoot, &flushSplit)) return;
-+            if (flushSplit) {
-+                [self _resetComputeBatchStateOnSplit];
-+                [self _replayDeclaredResourcesToCurrentBatch];
++        if (rotRoot && !isWriteBool) {
++            const BOOL selfDirty = [_cmdBuf _isGpuRotDirtyTexture:rotRoot];
++            if (selfDirty || __atomic_load_n(&rotRoot->_gpuRotLogicalDirty, __ATOMIC_ACQUIRE)) {
++                BOOL flushSplit = NO;
++                if (!nm_v2_flush_gpu_rot_logical_to_phys(_cmdBuf, rotRoot, &flushSplit, selfDirty)) return;
++                if (flushSplit) {
++                    [self _resetComputeBatchStateOnSplit];
++                    [self _replayDeclaredResourcesToCurrentBatch];
++                }
 +            }
 +        }
 +        NmV2ResourceInfo useRes{};
@@ -790,7 +963,7 @@ index 7e0f3c5..706ed48 100644
          if (rc != NM_V2_OK) {
              NMV2_LOCK(_cmdBuf) {
                  if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(rc, @"compute useResource texture failed");
-@@ -38414,18 +38685,53 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -38419,18 +38833,53 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
      if ((preActiveTexLo | preActiveTexHi) != 0ULL && _scratchCsTexSnaps.size() < 128u) {
          _scratchCsTexSnaps.resize(128u);
      }
@@ -849,7 +1022,7 @@ index 7e0f3c5..706ed48 100644
                  nm_v2_oslog_err("cs.packTexDesc FAIL slot=%u fmt=%u mtlFmt=%lu type=%lu %lux%lu stride=%lu va=0x%llx lay=%u",
                                  t, (unsigned)tex->_nmPixelFormat, (unsigned long)tex->_desc.pixelFormat,
                                  (unsigned long)tex->_desc.textureType,
-@@ -38439,22 +38745,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -38444,22 +38893,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                  }
                  return NO;
              }
@@ -872,7 +1045,7 @@ index 7e0f3c5..706ed48 100644
              sn.writable = texWritable;
              sn.valid = YES;
              nm_v2_append_texture_accesses(
-@@ -38534,6 +38824,65 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -38539,6 +38972,68 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
              }
          }
      }
@@ -890,9 +1063,12 @@ index 7e0f3c5..706ed48 100644
 +                    return NO;
 +                }
 +                addCsRotWrite(rotRoot);
-+            } else if (__atomic_load_n(&rotRoot->_gpuRotLogicalDirty, __ATOMIC_ACQUIRE)) {
-+                if (!nm_v2_flush_gpu_rot_logical_to_phys(_cmdBuf, rotRoot, &rotSplit)) {
-+                    return NO;
++            } else {
++                const BOOL selfDirty = [_cmdBuf _isGpuRotDirtyTexture:rotRoot];
++                if (selfDirty || __atomic_load_n(&rotRoot->_gpuRotLogicalDirty, __ATOMIC_ACQUIRE)) {
++                    if (!nm_v2_flush_gpu_rot_logical_to_phys(_cmdBuf, rotRoot, &rotSplit, selfDirty)) {
++                        return NO;
++                    }
 +                }
 +            }
 +            if (rotSplit) {
@@ -938,7 +1114,7 @@ index 7e0f3c5..706ed48 100644
      if (_pipeline->_imageblockSampleBytes) {
          const NSUInteger w = _imageblockWidth ?: threadsPerThreadgroup.width;
          const NSUInteger h = _imageblockHeight ?: threadsPerThreadgroup.height;
-@@ -39363,6 +39712,20 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -39368,6 +39863,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
          _lastDpVec4 = dpVec4;
          _hasLastDpWords = YES;
      }
@@ -946,20 +1122,13 @@ index 7e0f3c5..706ed48 100644
 +        if (rotRoot) {
 +            __atomic_store_n(&rotRoot->_gpuRotLogicalInitialized, YES, __ATOMIC_RELEASE);
 +            __atomic_store_n(&rotRoot->_gpuRotLogicalDirty, YES, __ATOMIC_RELEASE);
-+            BOOL postSplit = NO;
-+            if (!nm_v2_flush_gpu_rot_logical_to_phys(_cmdBuf, rotRoot, &postSplit)) {
-+                return;
-+            }
-+            if (postSplit) {
-+                [self _resetComputeBatchStateOnSplit];
-+                [self _replayDeclaredResourcesToCurrentBatch];
-+            }
++            [_cmdBuf _recordGpuRotDirtyTexture:rotRoot];
 +        }
 +    }
      if (nm_v2_prof_enabled() && _pipeline) {
          const char *fnName = (_pipeline->_function && _pipeline->_function->_name)
              ? _pipeline->_function->_name.UTF8String : "<unnamed>";
-@@ -39658,6 +40021,26 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -39663,6 +40165,26 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
          _cmdBuf->_batch, (uint32_t)colorAttachmentIndex, mapped, resolvePtr);
      if (rc != NM_V2_OK) {
          [self _recordError:rc message:@"nm_v2_batch_set_color_store_action failed"];
@@ -986,7 +1155,7 @@ index 7e0f3c5..706ed48 100644
      }
  }
  - (void)setColorStoreActionOptions:(MTLStoreActionOptions)storeActionOptions atIndex:(NSUInteger)colorAttachmentIndex {
-@@ -39705,6 +40088,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -39710,6 +40232,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
      const int32_t rc = nm_v2_batch_set_depth_store_action(_cmdBuf->_batch, mapped);
      if (rc != NM_V2_OK) {
          [self _recordError:rc message:@"nm_v2_batch_set_depth_store_action failed"];
@@ -1002,7 +1171,7 @@ index 7e0f3c5..706ed48 100644
      }
  }
  - (void)setDepthStoreActionOptions:(MTLStoreActionOptions)storeActionOptions { (void)storeActionOptions; }
-@@ -39750,6 +40142,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -39755,6 +40286,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
      const int32_t rc = nm_v2_batch_set_stencil_store_action(_cmdBuf->_batch, mapped);
      if (rc != NM_V2_OK) {
          [self _recordError:rc message:@"nm_v2_batch_set_stencil_store_action failed"];
@@ -1018,7 +1187,7 @@ index 7e0f3c5..706ed48 100644
      }
  }
  - (void)setStencilStoreActionOptions:(MTLStoreActionOptions)storeActionOptions { (void)storeActionOptions; }
-@@ -41255,6 +41656,20 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -41260,6 +41800,20 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                  __unsafe_unretained NMV2Texture *tex =
                      (texs && texs[t]) ? texs[t] : ((fallbackTexs && fallbackTexs[t]) ? fallbackTexs[t] : nil);
                  if (!tex) return YES;
@@ -1039,7 +1208,7 @@ index 7e0f3c5..706ed48 100644
                  const uint32_t tdSlot = texDescSlots ? (uint32_t)texDescSlots[t] : (uint32_t)(NM_A740_SLOT_TEXTURE_BASE + t);
                  uint32_t *dstDesc = slotPtr(tdSlot);
                  // Always take a coherent snapshot of descriptor, resource tokens, and physical
-@@ -41262,11 +41677,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -41267,11 +41821,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                  NmV2ResourceInfo snapRes{};
                  NmV2ResourceInfo snapPlane1{};
                  NMV2PhysRange snapPhys{};
@@ -1057,7 +1226,7 @@ index 7e0f3c5..706ed48 100644
                  if (packedOk) {
                      markWritten(tdSlot);
                  } else {
-@@ -41288,26 +41704,17 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -41293,26 +41848,17 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                                                                    bindlessSlot, t]];
                      return NO;
                  }
@@ -1088,7 +1257,7 @@ index 7e0f3c5..706ed48 100644
                  const uint8_t tw = texWritable ? 1u : 0u;
                  pushRef(snapRes, tw);
                  if (snapPlane1.token_id != 0) pushRef(snapPlane1, tw);
-@@ -42418,15 +42825,25 @@ regularIndexed:
+@@ -42423,15 +42969,25 @@ regularIndexed:
                  nm_v2_append_texture_accesses(_slots->scratchPhysAcc, t, isWriteBool);
                  if (![_cmdBuf _recordCommandAccesses:_slots->scratchPhysAcc allowSplit:NO outDidSplit:nullptr]) return;
              }
@@ -1116,35 +1285,35 @@ index 7e0f3c5..706ed48 100644
              if (t->_plane1Res.token_id != 0) {
                  const int32_t p1rc = nm_v2_batch_use_resource(
                      _cmdBuf->_batch, t->_plane1Res.token_id, t->_plane1Res.token_generation,
-@@ -43008,6 +43425,45 @@ regularIndexed:
+@@ -43013,6 +43569,45 @@ regularIndexed:
              }
          }
      }
 +    if (_cmdBuf && _cmdBuf->_batch && (_gpuRotColorStoreMask != 0u || _gpuRotShaderWriteRoots.count > 0u)) {
 +        const uint32_t mask = _gpuRotColorStoreMask;
 +        _gpuRotColorStoreMask = 0u;
-+        auto flushRotRoot = [&](NMV2Texture *rotRoot) {
++        auto markRotRootDirty = [&](NMV2Texture *rotRoot) {
 +            if (!rotRoot) return;
 +            __atomic_store_n(&rotRoot->_gpuRotLogicalInitialized, YES, __ATOMIC_RELEASE);
 +            __atomic_store_n(&rotRoot->_gpuRotLogicalDirty, YES, __ATOMIC_RELEASE);
-+            (void)nm_v2_flush_gpu_rot_logical_to_phys(_cmdBuf, rotRoot, nullptr);
++            [_cmdBuf _recordGpuRotDirtyTexture:rotRoot];
 +        };
 +        for (uint32_t i = 0u; i < 8u; ++i) {
 +            if ((mask & (1u << i)) != 0u && _colorAttachments[i]) {
-+                flushRotRoot(nm_v2_texture_gpu_rot_root(_colorAttachments[i]));
++                markRotRootDirty(nm_v2_texture_gpu_rot_root(_colorAttachments[i]));
 +            }
 +            if ((mask & (1u << (8u + i))) != 0u && _resolveAttachments[i]) {
-+                flushRotRoot(nm_v2_texture_gpu_rot_root(_resolveAttachments[i]));
++                markRotRootDirty(nm_v2_texture_gpu_rot_root(_resolveAttachments[i]));
 +            }
 +        }
 +        if ((mask & (1u << 16u)) != 0u && _depthAttachment) {
-+            flushRotRoot(nm_v2_texture_gpu_rot_root(_depthAttachment));
++            markRotRootDirty(nm_v2_texture_gpu_rot_root(_depthAttachment));
 +        }
 +        if ((mask & (1u << 17u)) != 0u && _stencilAttachment) {
-+            flushRotRoot(nm_v2_texture_gpu_rot_root(_stencilAttachment));
++            markRotRootDirty(nm_v2_texture_gpu_rot_root(_stencilAttachment));
 +        }
 +        for (NMV2Texture *rotRoot in _gpuRotShaderWriteRoots) {
-+            flushRotRoot(rotRoot);
++            markRotRootDirty(rotRoot);
 +        }
 +        [_gpuRotShaderWriteRoots removeAllObjects];
 +    }
@@ -1162,7 +1331,7 @@ index 7e0f3c5..706ed48 100644
  }
  
  - (void)_resetSubEncoderState {
-@@ -47617,8 +48073,12 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -47622,8 +48217,12 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                          nm_v2_inherit_iosurface_root_vmobj(p0PhysRange, root);
                          tex->_gpuRotPhysView = physView;
                          tex->_gpuRotPhysRange = p0PhysRange;
@@ -1176,7 +1345,7 @@ index 7e0f3c5..706ed48 100644
                          tex->_diagGpuRotInitBlits = 0u;
                          tex->_desc = [desc copy];
                          tex->_hwSampleCount = 1u;
-@@ -54380,8 +54840,8 @@ extern "C" BOOL nm_v2_host_test_texture_gpu_rot_stats(id<MTLTexture> tex,
+@@ -54385,8 +54984,8 @@ extern "C" BOOL nm_v2_host_test_texture_gpu_rot_stats(id<MTLTexture> tex,
      if (![(id)tex isKindOfClass:[NMV2Texture class]]) return NO;
      NMV2Texture *nt = (NMV2Texture *)tex;
      if (outRotMode) *outRotMode = nt->_gpuRotMode;

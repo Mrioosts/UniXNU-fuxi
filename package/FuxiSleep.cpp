@@ -38,6 +38,8 @@ extern "C" int fuxi_touch_sleep_should_wake(void) __attribute__((weak_import));
 extern "C" int fuxi_sensors_sleep_should_wake(void) __attribute__((weak_import));
 extern "C" void fuxi_hid_send_wake_pulse(void) __attribute__((weak_import));
 extern "C" volatile uint32_t fuxi_buttons_wake_pulses __attribute__((weak_import));
+extern "C" volatile uint32_t native_touch_frames __attribute__((weak_import));
+extern "C" volatile uint32_t native_touch_contacts __attribute__((weak_import));
 
 extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern "C" volatile int32_t native_backlight_stats[16] __attribute__((weak_import));
@@ -100,7 +102,9 @@ enum FuxiWakeSource {
 
 volatile int gWakeSource = FuxiWakeNone;
 volatile uint32_t gWakePulsesAtSleep = 0;
+volatile uint32_t gTouchFramesAtSleep = 0;
 volatile uint32_t gPanelWasOnBeforeSleep = 0;
+volatile uint32_t gTapToWakeEnabled = 1;
 IOMemoryMap *gPdcMap = nullptr;
 volatile uint32_t *gPdcVa = nullptr;
 uint32_t gPdcVersion = 0;
@@ -139,9 +143,7 @@ void fuxiTouchPdcIrq(void *) {
 }
 
 bool setupTouchPdcWake(void) {
-    unsigned ttwEnabled = 1;
-    (void)PE_parse_boot_argn("tap-to-wake", &ttwEnabled, sizeof ttwEnabled);
-    if (!ttwEnabled || !armcpu_spi_attach) return false;
+    if (!__atomic_load_n(&gTapToWakeEnabled, __ATOMIC_ACQUIRE) || !armcpu_spi_attach) return false;
     IODeviceMemory *memory = IODeviceMemory::withRange(kPdcBase, kPdcSize);
     gPdcMap = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
     if (memory) memory->release();
@@ -174,7 +176,10 @@ void fuxiSleepPrepare(void) {
     const uint32_t pulses = (&fuxi_buttons_wake_pulses)
         ? __atomic_load_n(&fuxi_buttons_wake_pulses, __ATOMIC_ACQUIRE) : 0u;
     __atomic_store_n(&gWakePulsesAtSleep, pulses, __ATOMIC_RELEASE);
-    if (gTouchPdcReady) setTouchPdcEnabled(true);
+    const uint32_t frames = (&native_touch_frames)
+        ? __atomic_load_n(&native_touch_frames, __ATOMIC_ACQUIRE) : 0u;
+    __atomic_store_n(&gTouchFramesAtSleep, frames, __ATOMIC_RELEASE);
+    if (gTouchPdcReady && __atomic_load_n(&gTapToWakeEnabled, __ATOMIC_ACQUIRE)) setTouchPdcEnabled(true);
     native_sleep_board_stats[1] = native_sleep_board_stats[1] + 1;
     sheng_sleep_stats[1] = sheng_sleep_stats[1] + 1;
 }
@@ -192,7 +197,8 @@ int fuxiSleepShouldWake(uint32_t intid) {
         return 0;
     }
     if (intid == kTouchWakeIntid || intid == kTouchPdcWakeIntid) {
-        if (&fuxi_touch_sleep_should_wake && fuxi_touch_sleep_should_wake()) {
+        if (__atomic_load_n(&gTapToWakeEnabled, __ATOMIC_ACQUIRE) != 0u &&
+            &fuxi_touch_sleep_should_wake && fuxi_touch_sleep_should_wake()) {
             __atomic_store_n(&gWakeSource, FuxiWakeTouch, __ATOMIC_RELEASE);
             native_sleep_board_stats[4] = native_sleep_board_stats[4] + 1;
             native_sleep_board_stats[6] = static_cast<int32_t>(intid);
@@ -232,7 +238,7 @@ void fuxiTickResume(void) {
     if (&boot_reset_watchdog_sleep_resume) boot_reset_watchdog_sleep_resume();
 }
 
-const struct armcpu_sleep_board kFuxiSleepBoard = {
+struct armcpu_sleep_board gFuxiSleepBoard = {
     .prepare = fuxiSleepPrepare,
     .should_wake = fuxiSleepShouldWake,
     .restore = fuxiSleepRestore,
@@ -328,12 +334,15 @@ IOReturn fuxiSleepWake(void *, void *, natural_t message, IOService *, void *, v
     case kIOMessageSystemHasPoweredOn: {
         const int wakeSource = __atomic_exchange_n(&gWakeSource, FuxiWakeNone, __ATOMIC_ACQ_REL);
         const uint32_t pulsesAtSleep = __atomic_load_n(&gWakePulsesAtSleep, __ATOMIC_ACQUIRE);
+        const uint32_t framesAtSleep = __atomic_load_n(&gTouchFramesAtSleep, __ATOMIC_ACQUIRE);
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         if (&fuxi_mm_rails_program_sleep_wake) (void)fuxi_mm_rails_program_sleep_wake(0);
-        // Full Wake (Power Button, Tap-to-Wake, Raise-to-Wake) turns the OLED back on.
-        // Dark Wake (wakeSource == FuxiWakeNone: timer / battery / alarm) MUST keep the display OFF
-        // so FuxiRaiseToWakeCore.display_on and FuxiTapToWakeCore.asleep are never corrupted.
-        if (wakeSource != FuxiWakeNone && &qcom_dsi_backlight_display_power)
+        // Full Wake for Power Button / Raise-to-Wake turns the OLED back on immediately.
+        // Dark Wake (wakeSource == FuxiWakeNone) MUST keep the display OFF so FuxiRaiseToWakeCore
+        // and FuxiTapToWakeCore.asleep are never corrupted.
+        // Touch Wake (FuxiWakeTouch) coordinates with FuxiTapToWakeCore below after drivers resume
+        // so pocket palms, bezel grips, swipes, and held fingers never bypass tap-to-wake validation.
+        if (wakeSource != FuxiWakeNone && wakeSource != FuxiWakeTouch && &qcom_dsi_backlight_display_power)
             qcom_dsi_backlight_display_power(true);
         fuxi_sensors_sleep_quiesce(0);
         if (&fuxi_modem_sleep_notify) fuxi_modem_sleep_notify(0);
@@ -344,9 +353,47 @@ IOReturn fuxiSleepWake(void *, void *, natural_t message, IOService *, void *, v
         if (&sheng_bt_sleep_resume) sheng_bt_sleep_resume();
         if (&sheng_audio_sleep_resume) sheng_audio_sleep_resume();
         sheng_sleep_stats[7] = sheng_sleep_stats[7] + 1;
-        if (root && wakeSource != FuxiWakeNone)
+
+        bool wakeDisplay = (wakeSource == FuxiWakePower || wakeSource == FuxiWakeRaise);
+        bool sendPulse = (wakeSource == FuxiWakeRaise);
+        if (wakeSource == FuxiWakeTouch && __atomic_load_n(&gTapToWakeEnabled, __ATOMIC_ACQUIRE) != 0u) {
+            // Give FuxiTouchProbe a brief window to drain the FTM5 FIFO through FuxiTapToWakeCore
+            // while FuxiTapToWakeCore.asleep is still 1.
+            for (unsigned waitMs = 0u; waitMs < 40u; waitMs += 10u) {
+                const uint32_t curPulses = (&fuxi_buttons_wake_pulses)
+                    ? __atomic_load_n(&fuxi_buttons_wake_pulses, __ATOMIC_ACQUIRE) : pulsesAtSleep;
+                const uint32_t curFrames = (&native_touch_frames)
+                    ? __atomic_load_n(&native_touch_frames, __ATOMIC_ACQUIRE) : framesAtSleep;
+                if (curPulses != pulsesAtSleep || curFrames != framesAtSleep) break;
+                IOSleep(10);
+            }
+            const uint32_t curPulses = (&fuxi_buttons_wake_pulses)
+                ? __atomic_load_n(&fuxi_buttons_wake_pulses, __ATOMIC_ACQUIRE) : pulsesAtSleep;
+            const uint32_t curFrames = (&native_touch_frames)
+                ? __atomic_load_n(&native_touch_frames, __ATOMIC_ACQUIRE) : framesAtSleep;
+            const uint32_t contacts = (&native_touch_contacts)
+                ? __atomic_load_n(&native_touch_contacts, __ATOMIC_ACQUIRE) : 0u;
+            const uint32_t deltaFrames = curFrames - framesAtSleep;
+            if (curPulses != pulsesAtSleep) {
+                // FuxiTapToWakeCore already validated a completed tap and emitted a wake pulse.
+                wakeDisplay = true;
+                sendPulse = false;
+            } else if (contacts == 0u && deltaFrames <= 1u) {
+                // Ultra-fast single tap completed inside FTM5 hardware FIFO while AP was resuming
+                // from PSCI power-collapse (enter+leave collapsed into <=1 drain batch); preserve wake.
+                wakeDisplay = true;
+                sendPulse = true;
+            }
+            // Otherwise: multi-finger/palm (contacts > 1), finger still down (contacts == 1 -> let
+            // FuxiTapToWakeCore evaluate the lift), or multi-frame gesture already rejected by
+            // FuxiTapToWakeCore (deltaFrames >= 2 && curPulses == pulsesAtSleep) -> keep OLED off.
+            if (wakeDisplay && &qcom_dsi_backlight_display_power) {
+                qcom_dsi_backlight_display_power(true);
+            }
+        }
+        if (root && wakeDisplay)
             root->requestUserActive(root, wakeReasonName(wakeSource));
-        if ((wakeSource == FuxiWakeTouch || wakeSource == FuxiWakeRaise) && &fuxi_hid_send_wake_pulse) {
+        if (sendPulse && &fuxi_hid_send_wake_pulse) {
             const uint32_t curPulses = (&fuxi_buttons_wake_pulses)
                 ? __atomic_load_n(&fuxi_buttons_wake_pulses, __ATOMIC_ACQUIRE) : 0u;
             if (curPulses == pulsesAtSleep) {
@@ -363,10 +410,16 @@ IOReturn fuxiSleepWake(void *, void *, natural_t message, IOService *, void *, v
 
 void fuxiSleepThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "fuxi-sleep");
+    unsigned ttwEnabled = 1;
+    (void)PE_parse_boot_argn("tap-to-wake", &ttwEnabled, sizeof ttwEnabled);
+    __atomic_store_n(&gTapToWakeEnabled, ttwEnabled != 0u ? 1u : 0u, __ATOMIC_RELEASE);
     const bool pdcTouchOk = setupTouchPdcWake();
+    gFuxiSleepBoard.wake_spi_count = ttwEnabled != 0u
+        ? (sizeof(kFuxiWakeSpis) / sizeof(kFuxiWakeSpis[0]))
+        : 1u;
     int rc = -1;
     for (unsigned tries = 0; tries <= 240; ++tries) {
-        rc = armcpu_sleep_register(&kFuxiSleepBoard);
+        rc = armcpu_sleep_register(&gFuxiSleepBoard);
         if (rc == 0) break;
         IOSleep(250);
     }

@@ -47,9 +47,9 @@
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <string.h>
-#include "AppsSmmuLock.h"
 #include "CpuFreqSnapshot.h"
 #include "FuxiClpcCore.h"
+#include "FuxiMmRails.h"
 #include "QcomRpmh.h"
 #include "ShengPowerPolicy.h"
 #include "ThermalProbe.h"
@@ -76,6 +76,9 @@ struct native_cpufreq_rec {uint64_t abs; uint16_t vote_mhz[3], state_mhz[3], bus
 struct native_cpufreq_rec *native_cpufreq_ring;
 volatile uint32_t native_cpufreq_count;
 volatile uint32_t sheng_bright_save = 0u;
+// Lock-free bright-screen UI/touch/render activity hint read by ArmCpu::psciIdleEnter to prevent
+// rapid Gold/Prime 0x40000004 power-down cycling during active UI/touch/animations.
+volatile uint32_t fuxi_cpufreq_ui_active = 0u;
 extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_import));
 uint32_t native_adreno_submit_count(void) __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
@@ -83,7 +86,6 @@ extern volatile int32_t native_keyboard_hid_stats[6] __attribute__((weak_import)
 extern volatile uint32_t native_thermal_info[9] __attribute__((weak_import));
 extern volatile uint32_t native_thermal_over[3] __attribute__((weak_import));
 extern volatile int32_t native_thermal_now[8] __attribute__((weak_import));
-extern volatile uint32_t native_thermal_lmh[3][8] __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t native_external_display_active __attribute__((weak_import));
@@ -122,7 +124,7 @@ constexpr uint64_t kL3Base = 0x17d90000;
 constexpr uint64_t kWindowSize = 0x1000;
 constexpr uint64_t kRscBase = 0x17a20000ULL, kRscSize = 0x10000ULL;
 constexpr uint32_t kRscTcsOffset = 0xd00u;
-constexpr unsigned kRscSharedTcs = 2u; // Shared with AudioProbe/VideoProbe via AppsSmmuLock
+constexpr unsigned kRscSharedTcs = 2u; // Shared with FuxiMmRails via dedicated fuxi_rpmh_tcs_lock
 constexpr uint64_t kCmdDbBase = 0x81c60000ULL, kCmdDbSize = 0x20000ULL;
 constexpr uint32_t kRegEnable = 0x0, kRegDomainState = 0x20, kRegDcvsCtrl = 0xb0, kRegFreqLut = 0x100, kRegIntrClr = 0x308, kRegPerfState = 0x320;
 constexpr uint32_t kIntrClrLmh = 1u << 2; // qcom-cpufreq-hw GT_IRQ_STATUS = BIT(2)
@@ -347,17 +349,14 @@ struct MemBcmState {
     QcomRscLayout layout;
     BcmInfo mc0, sh0, acv;
     bool ready;
-    bool inFlight;
-    unsigned inFlightCmds;
-    uint64_t inFlightStartNs;
     uint32_t timeouts;
-    uint32_t pendingTier, pendingMc0, pendingSh0, pendingAcv;
     uint32_t tier, mc0Vote, sh0Vote, acvVote, sends;
     // For the mem_bcm line: the tier the load last asked for, the cap it met, the windows in which the cap won, and the votes that
     // did not complete in time or could not be sent.
     uint32_t wantTier, capTier, clamps, fails;
 };
 MemBcmState gMemBcm;
+IOLock *gRpmhTcsLock = nullptr;
 
 // Published independently of the diagnostic ring. Only the sampler touches EPSS; readers copy under gLock.
 struct DomainSnapshot {
@@ -581,8 +580,8 @@ void initMemBcm() {
     if (!gMemBcm.rscMap) return;
     gMemBcm.rscVa = static_cast<uintptr_t>(gMemBcm.rscMap->getVirtualAddress());
     gMemBcm.layout = qcom_rsc_layout(rd32(gMemBcm.rscVa, 0));
-    if (sm8550_apps_smmu_lock && sm8550_apps_smmu_unlock) {
-        AppsSmmuLock tcsInitOwner;
+    {
+        FuxiRpmhTcsLock tcsInitOwner;
         if (tcsInitOwner.ready()) {
             wr32(gMemBcm.rscVa, kRscTcsOffset, rd32(gMemBcm.rscVa, kRscTcsOffset) & ~(1u << kRscSharedTcs));
         }
@@ -590,27 +589,30 @@ void initMemBcm() {
     gMemBcm.ready = true;
 }
 
+bool waitMemBcmTcsIdleLocked(unsigned maxUs) {
+    const uint32_t statusOff = kRscTcsOffset + qcom_rpmh_tcs_status_offset(&gMemBcm.layout, kRscSharedTcs);
+    for (unsigned elapsed = 0; elapsed < maxUs; elapsed += 10u) {
+        if (qcom_rpmh_tcs_idle(rd32(gMemBcm.rscVa, statusOff))) return true;
+        IODelay(10);
+    }
+    return qcom_rpmh_tcs_idle(rd32(gMemBcm.rscVa, statusOff));
+}
+
 // Shared TCS 2 does not enable RSC_DRV_IRQ_ENABLE bit 2 (AdspProbe's SPI 5 handler only services TCS 1;
 // enabling bit 2 would trigger an unhandled level-IRQ storm on CPU 0). Confirm completion via either
 // irq_status (if enabled) or the per-TCS hardware status (CONTROLLER_IDLE bit 0) plus CMD_STATUS_COMPL
 // (BIT(16) at cmd_data + 4, matching Linux drivers/soc/qcom/rpmh-rsc.c) for every enabled command slot.
-bool memBcmTcsComplete(unsigned cmdCount) {
+bool memBcmTcsCompleteLocked(unsigned cmdCount) {
+    if (!cmdCount) return false;
     const uint32_t tcsBit = 1u << kRscSharedTcs;
     if (rd32(gMemBcm.rscVa, kRscTcsOffset + gMemBcm.layout.irq_status) & tcsBit) return true;
-    const uint32_t base = gMemBcm.layout.tcs_stride * kRscSharedTcs;
-    if (!(rd32(gMemBcm.rscVa, kRscTcsOffset + base + gMemBcm.layout.status) & 1u)) return false;
-    const uint32_t cmdStatusOff = gMemBcm.layout.cmd_data + 4u;
+    const uint32_t statusOff = kRscTcsOffset + qcom_rpmh_tcs_status_offset(&gMemBcm.layout, kRscSharedTcs);
+    if (!qcom_rpmh_tcs_idle(rd32(gMemBcm.rscVa, statusOff))) return false;
     for (unsigned c = 0; c < cmdCount; ++c) {
-        const uint32_t cmdBase = base + gMemBcm.layout.cmd_stride * c;
-        if (!(rd32(gMemBcm.rscVa, kRscTcsOffset + cmdBase + cmdStatusOff) & (1u << 16))) return false;
+        const uint32_t cmdStatOff = kRscTcsOffset + qcom_rpmh_cmd_status_offset(&gMemBcm.layout, kRscSharedTcs, c);
+        if ((rd32(gMemBcm.rscVa, cmdStatOff) & QCOM_RPMH_CMD_STATUS_COMPL) == 0u) return false;
     }
-    return cmdCount > 0;
-}
-
-uint64_t bcmNowNs() {
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    return ns;
+    return true;
 }
 
 uint32_t readHidActivity() {
@@ -628,41 +630,12 @@ uint32_t readHidActivity() {
     return count;
 }
 
-void reclaimMemBcmInFlight(bool forceTimeout = false) {
-    if (!gMemBcm.ready || !gMemBcm.rscVa || !gMemBcm.inFlight) return;
-    // The governor retains the lock until completion; never reacquire here.
-    const bool completed = memBcmTcsComplete(gMemBcm.inFlightCmds);
-    if (!completed) {
-        const uint64_t elapsed = bcmNowNs() - gMemBcm.inFlightStartNs;
-        if (!forceTimeout && elapsed < 200000000ull) return;
-        // Never leak sm8550_apps_smmu_lock forever if TCS completion IRQ/status never latches.
-        ++gMemBcm.timeouts;
-        ++gMemBcm.fails;
-        printf("[fuxi-cpufreq] memBcm TCS %s after %llu ms (to=%u), releasing AppsSmmuLock\n",
-               forceTimeout ? "sleep abort" : "timeout",
-               (unsigned long long)(elapsed / 1000000ull), gMemBcm.timeouts);
-    }
-    QcomRpmhWrite writes[16];
-    const unsigned m = qcom_rpmh_finish(&gMemBcm.layout, kRscSharedTcs, writes, 16);
-    for (unsigned i = 0; i < m; ++i) wr32(gMemBcm.rscVa, kRscTcsOffset + writes[i].offset, writes[i].value);
-    if (completed) {
-        gMemBcm.tier = gMemBcm.pendingTier;
-        gMemBcm.mc0Vote = gMemBcm.pendingMc0;
-        gMemBcm.sh0Vote = gMemBcm.pendingSh0;
-        gMemBcm.acvVote = gMemBcm.pendingAcv;
-        ++gMemBcm.sends;
-    }
-    gMemBcm.inFlight = false;
-    gMemBcm.inFlightCmds = 0;
-    gMemBcm.inFlightStartNs = 0;
-    sm8550_apps_smmu_unlock();
-}
-
+// Synchronous TCS 2 RPMh BCM vote serialized under dedicated fuxi_rpmh_tcs_lock.
+// The non-transferable RAII guard guarantees fuxi_rpmh_tcs_lock is ALWAYS acquired and released
+// on the exact same thread (eliminating the previous cross-thread IOLockUnlock panic when IOPM
+// sleep quiesce raced with governorThread).
 bool sendMemBcmTier(uint32_t tier) {
     if (!gMemBcm.ready || !gMemBcm.rscVa || tier > 2) return false;
-    if (!sm8550_apps_smmu_lock || !sm8550_apps_smmu_unlock) return false;
-    reclaimMemBcmInFlight();
-    if (gMemBcm.inFlight) return false;
     // SM8550 4-channel LPDDR5X-8400 aggregate peak (~67.2 GB/s); with real cmd-db unit=4,200,000 B/s,
     // 68,800,000 kB/s maps to 0x3fff (16383, max DDR/LLCC OPP) and 34,400,000 kB/s to ~8191 (mid).
     // ACV is SM8550 fixed perfmode BCM (BIT(3) = 8 per pinned a6xx_catalog.c / ShengGmuVotesSource.h).
@@ -707,33 +680,46 @@ bool sendMemBcmTier(uint32_t tier) {
             vals[j] = encodeBcmCmd(voteX[j], voteY[j], commit);
         }
     }
-    AppsSmmuLock tcsOwner;
+    FuxiRpmhTcsLock tcsOwner;
     if (!tcsOwner.ready()) return false;
-    wr32(gMemBcm.rscVa, kRscTcsOffset, rd32(gMemBcm.rscVa, kRscTcsOffset) & ~(1u << kRscSharedTcs));
+    const uint32_t tcsBit = 1u << kRscSharedTcs;
+    const uint32_t irqEn = rd32(gMemBcm.rscVa, kRscTcsOffset);
+    if (irqEn & tcsBit) wr32(gMemBcm.rscVa, kRscTcsOffset, irqEn & ~tcsBit);
+    if (!waitMemBcmTcsIdleLocked(10000u)) return false;
+
     QcomRpmhWrite writes[24];
     const unsigned n = qcom_rpmh_active_request(&gMemBcm.layout, kRscSharedTcs, addrs, vals, count, writes, 24);
     if (!n) return false;
     for (unsigned i = 0; i < n; ++i) wr32(gMemBcm.rscVa, kRscTcsOffset + writes[i].offset, writes[i].value);
-    gMemBcm.inFlight = true;
-    gMemBcm.inFlightCmds = count;
-    gMemBcm.inFlightStartNs = bcmNowNs();
-    gMemBcm.pendingTier = tier;
-    gMemBcm.pendingMc0 = mc0Vote;
-    gMemBcm.pendingSh0 = sh0Vote;
-    gMemBcm.pendingAcv = acvVote;
-    // This governor thread keeps ownership even when hardware completion is delayed.
-    tcsOwner.transfer();
-    bool done = memBcmTcsComplete(count);
-    for (unsigned spins = 0; !done && spins < 50; ++spins) {
+    // Allow the RSC trigger write to drop CONTROLLER_IDLE and clear stale CMD_STATUS_COMPL
+    // from the previous transaction before polling completion (fixes zero-delay polling race).
+    IODelay(10);
+
+    bool done = false;
+    for (unsigned spins = 0; spins < 50u; ++spins) {
+        if (memBcmTcsCompleteLocked(count)) { done = true; break; }
         IODelay(10);
-        done = memBcmTcsComplete(count);
     }
-    for (unsigned tries = 0; !done && tries < 10; ++tries) {
+    for (unsigned ms = 0; !done && ms < 50u; ++ms) {
         IOSleep(1);
-        done = memBcmTcsComplete(count);
+        if (memBcmTcsCompleteLocked(count)) { done = true; break; }
     }
-    if (!done) return false;
-    reclaimMemBcmInFlight();
+    if (!done) {
+        IODelay(10);
+        done = memBcmTcsCompleteLocked(count);
+    }
+    const unsigned m = qcom_rpmh_finish(&gMemBcm.layout, kRscSharedTcs, writes, 24);
+    for (unsigned i = 0; i < m; ++i) wr32(gMemBcm.rscVa, kRscTcsOffset + writes[i].offset, writes[i].value);
+    if (!done) {
+        ++gMemBcm.timeouts;
+        printf("[fuxi-cpufreq] memBcm TCS %u timeout (to=%u)\n", kRscSharedTcs, gMemBcm.timeouts);
+        return false;
+    }
+    gMemBcm.tier = tier;
+    gMemBcm.mc0Vote = mc0Vote;
+    gMemBcm.sh0Vote = sh0Vote;
+    gMemBcm.acvVote = acvVote;
+    ++gMemBcm.sends;
     return true;
 }
 
@@ -944,23 +930,8 @@ void quiesceForSleep() {
     IOLockUnlock(gLock);
     if (gMemBcm.ready) {
         lockMemBcm();
-        reclaimMemBcmInFlight(false);
-        for (unsigned tries = 0; gMemBcm.inFlight && tries < 100; ++tries) {
-            IOSleep(1);
-            reclaimMemBcmInFlight(false);
-        }
-        if (gMemBcm.inFlight) {
-            reclaimMemBcmInFlight(true);
-        }
-        if (!gMemBcm.inFlight && gMemBcm.tier != 0) {
-            (void)applyMemBcmTier(0);
-            for (unsigned tries = 0; gMemBcm.inFlight && tries < 100; ++tries) {
-                IOSleep(1);
-                reclaimMemBcmInFlight(false);
-            }
-            if (gMemBcm.inFlight) {
-                reclaimMemBcmInFlight(true);
-            }
+        if (gMemBcm.tier != 0u) {
+            (void)applyMemBcmTier(0u);
         }
         unlockMemBcm();
         IOLockLock(gLock);
@@ -1051,11 +1022,8 @@ void governorThread(void *, wait_result_t) {
                 memBcmHiStreak = 0u;
                 __atomic_store_n(&gGovActive, 0u, __ATOMIC_RELEASE);
                 __atomic_store_n(&gGovBoostActive, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&fuxi_cpufreq_ui_active, 0u, __ATOMIC_RELEASE);
                 wasSleeping = true;
-            } else if (gMemBcm.ready && gMemBcm.inFlight) {
-                lockMemBcm();
-                reclaimMemBcmInFlight();
-                unlockMemBcm();
             }
             IOSleep(50);
             continue;
@@ -1096,13 +1064,17 @@ void governorThread(void *, wait_result_t) {
         }
         const sheng_cpufreq_policy prePolicy = currentPolicy();
         const bool prePanelOff = readPanelOff() != 0;
-        const uint16_t idleSleepMs = (!active && brightQuiet && prePolicy.poll_idle_ms < 32u)
-            ? 32u : prePolicy.poll_idle_ms;
-        const uint32_t sleepMs = active ? prePolicy.poll_active_ms : idleSleepMs;
+        // Keep bright-screen idle polling at poll_idle_ms (16 ms) rather than doubling to 32 ms
+        // so non-touch 120 Hz animations wake promptly instead of waiting 7-8 frames at floor OPP.
+        const uint32_t sleepMs = active ? prePolicy.poll_active_ms : prePolicy.poll_idle_ms;
         const bool wantHidWake = !prePanelOff && !active && prePolicy.hid_boost_mode != SHENG_CPUFREQ_HID_NONE && boostAbs != 0ull;
+        const bool wantFrameWake = !prePanelOff && !active && prePolicy.allow_framing && frameAbs != 0ull &&
+                                   (&native_adreno_submit_count || &native_adreno_method_stats);
         assert_wait_timeout((event_t)&gGovWakeSeq, THREAD_UNINT, sleepMs, kMillisecondScale);
         __atomic_store_n(&gGovSleeping, 1u, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&gGovWakeSeq, __ATOMIC_ACQUIRE) != seenWake || (wantHidWake && readHidActivity() != hidCount)) {
+        if (__atomic_load_n(&gGovWakeSeq, __ATOMIC_ACQUIRE) != seenWake ||
+            (wantHidWake && readHidActivity() != hidCount) ||
+            (wantFrameWake && gpuSubmitCount() != submits)) {
             clear_wait(current_thread(), THREAD_AWAKENED);
         } else {
             thread_block(THREAD_CONTINUE_NULL);
@@ -1143,11 +1115,16 @@ void governorThread(void *, wait_result_t) {
         }
         if (frameAbs && (&native_adreno_submit_count || &native_adreno_method_stats)) {
             const uint32_t now = gpuSubmitCount();
-            if (now != submits) {
+            const uint32_t deltaSubmits = now - submits;
+            if (deltaSubmits != 0u) {
                 uint64_t nowNs = 0;
                 absolutetime_to_nanoseconds(t, &nowNs);
                 submits = now;
-                if (policy.allow_framing && haveSubmit && nowNs >= lastSubmitNs && (nowNs - lastSubmitNs) <= 64000000ull) {
+                // Arm framing immediately if >= 2 GPU submits landed inside this single window
+                // (e.g. a 120 Hz animation starting during idle sleep) or within 64 ms of the prior submit.
+                const bool multiSubmitWindow = (deltaSubmits >= 2u);
+                const bool recentSubmit = haveSubmit && nowNs >= lastSubmitNs && (nowNs - lastSubmitNs) <= 64000000ull;
+                if (policy.allow_framing && (multiSubmitWindow || recentSubmit)) {
                     if (t >= frameEnd) native_cpufreq_frame[0] = native_cpufreq_frame[0] + 1;
                     frameEnd = t + frameAbs;
                 }
@@ -1199,6 +1176,15 @@ void governorThread(void *, wait_result_t) {
             if (afterNs > thermNowNs) thermNowNs = afterNs;
         }
         const bool tsnapFresh = tsnapHave && sheng_thermal_snapshot_fresh(tsnap.sample_count, tsnap.sample_ns, thermNowNs, 2000000000ull);
+        if (tsnapHave) {
+            // Unconditionally clear latched EPSS LMh interrupt bits whenever ThermalProbe reports
+            // them pending so lmh_pending[2] never stays permanently stuck when turbo is masked.
+            for (unsigned ld = 0; ld < 3; ++ld) {
+                if (tsnap.lmh_pending[ld] == 1u && gDomain[ld].va && (rd32(gDomain[ld].va, kRegEnable) & 1u)) {
+                    wr32(gDomain[ld].va, kRegIntrClr, kIntrClrLmh);
+                }
+            }
+        }
         if (tsnapFresh) {
             lastValidTsnap = tsnap;
             haveLastValidTsnap = true;
@@ -1307,7 +1293,11 @@ void governorThread(void *, wait_result_t) {
             const uint32_t stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
             unsigned want = effMax;
             if (busy[d] < 700) {
-                const uint64_t need = (uint64_t)curKHz * busy[d] * 150 / 100000;
+                // Target ~50% utilization (2.0x) on bright-screen Auto/HiP so 50..69.9% busy
+                // workloads upscale cleanly out of 307/499/595 MHz instead of stalling in a
+                // <66.7% dead-zone; keep conservative 1.5x scaling when panel-off or in LPM.
+                const uint64_t busyScale = (!panelOff && powerMode != SHENG_PM_LOW_POWER) ? 200ull : 150ull;
+                const uint64_t need = (uint64_t)curKHz * busy[d] * busyScale / 100000ull;
                 want = 0;
                 while (want < effMax && l.khz[want] < need) ++want;
                 /* R11: modest 1017.6 MHz lift on unclipped GC/Sound bursts (strictly bounded by framing cap below). */
@@ -1378,14 +1368,15 @@ void governorThread(void *, wait_result_t) {
             if (clpcAdv.min_pct > 0u) {
                 while (want < effMax && (uint64_t)l.khz[want] * 100ull < (uint64_t)l.khz[effMax] * clpcAdv.min_pct) ++want;
             }
-            bool clpcCapUrgent = false;
+            unsigned urgentCapIdx = l.count;
             if (clpcAdv.max_pct < 100u) {
                 const uint64_t clpcCapKHz = ((uint64_t)l.khz[nonTurboMax] * clpcAdv.max_pct) / 100ull;
                 const unsigned minSafe = sheng_cpufreq_min_safe_index(l.khz, l.count, d, effEFloorKHz);
-                if (want > nonTurboMax) want = nonTurboMax;
-                while (want > minSafe && l.khz[want] > clpcCapKHz) --want;
-                if ((cpuBudgetMw > 0u || clpcSustained) && curKHz > clpcCapKHz) {
-                    clpcCapUrgent = true;
+                unsigned clpcCapIdx = nonTurboMax;
+                while (clpcCapIdx > minSafe && l.khz[clpcCapIdx] > clpcCapKHz) --clpcCapIdx;
+                if (want > clpcCapIdx) want = clpcCapIdx;
+                if ((cpuBudgetMw > 0u || clpcSustained) && clpcCapIdx < urgentCapIdx) {
+                    urgentCapIdx = clpcCapIdx;
                 }
             }
             if (want > effMax) want = effMax;
@@ -1406,28 +1397,34 @@ void governorThread(void *, wait_result_t) {
             const uint64_t boostBusyMin = (!gThermalLegacy && d == 2) ? 750ull : 900ull;
             if (boostAllowed && busy[d] >= boostBusyMin)
                 want = l.count;
+            if (!(cur[d] == l.count && boostAllowed) && effMax < urgentCapIdx) {
+                urgentCapIdx = effMax;
+            }
             // Monotonic active thermal ceiling applied AFTER boostAllowed (verified via fresh snapshot).
-            bool thermalUrgent = false;
+            // Each urgent cap lowers urgentCapIdx so frequency clamps strictly to the ceiling without
+            // slamming below it to a transient low `want` (preserving downHoldNs below the cap).
             if (capSnap) {
                 if (gThermalLegacy) {
                     const uint32_t pct = thermalCapPercent(capSnap->cpu_mc[d], capSnap->over_any != 0);
                     if (pct < 100u) {
                         const uint64_t capKHz = (uint64_t)l.khz[nonTurboMax] * pct / 100ull;
                         const unsigned minSafe = sheng_cpufreq_min_safe_index(l.khz, l.count, d, effEFloorKHz);
-                        if (want > nonTurboMax) want = nonTurboMax;
-                        while (want > minSafe && l.khz[want] > capKHz) --want;
+                        unsigned capIdx = nonTurboMax;
+                        while (capIdx > minSafe && l.khz[capIdx] > capKHz) --capIdx;
+                        if (want > capIdx) want = capIdx;
                     }
                 } else {
                     const uint32_t capKHz = sheng_thermal_domain_cap_khz(
                         d, l.khz[nonTurboMax], effEFloorKHz, capSnap->cpu_mc[d], pHotMc,
                         effPressure, pLmhActive ? 1 : 0, gEShedEnabled ? 1 : 0, gMemThermalActive);
                     if (capKHz < l.khz[nonTurboMax]) {
-                        if (want > nonTurboMax) want = nonTurboMax;
-                        while (want > 0 && l.khz[want] > capKHz) --want;
+                        unsigned capIdx = nonTurboMax;
+                        while (capIdx > 0 && l.khz[capIdx] > capKHz) --capIdx;
                         if (d == 0 && effEFloorKHz && l.khz[nonTurboMax] >= 1500000) {
-                            while (want + 1 < l.count && l.khz[want] < effEFloorKHz) ++want;
+                            while (capIdx + 1 < l.count && l.khz[capIdx] < effEFloorKHz) ++capIdx;
                         }
-                        if (effPressure >= 3u) thermalUrgent = true;
+                        if (want > capIdx) want = capIdx;
+                        if (effPressure >= 3u && capIdx < urgentCapIdx) urgentCapIdx = capIdx;
                     }
                 }
             }
@@ -1436,12 +1433,12 @@ void governorThread(void *, wait_result_t) {
                     l.khz[nonTurboMax], effEFloorKHz, 1, renderFraming ? 1 : 0,
                     d1EffD2Busy, d2Clipped ? 1 : 0, d2SevereClip ? 1 : 0, pLmhActive ? 1 : 0, goldShedSt.active);
                 if (d0Cap < l.khz[nonTurboMax]) {
-                    const uint32_t prevWant = want;
-                    if (want > nonTurboMax) want = nonTurboMax;
-                    while (want > 0 && l.khz[want] > d0Cap && (!effEFloorKHz || l.khz[want - 1] >= effEFloorKHz)) --want;
-                    if ((want < prevWant || (want < cur[d] && curKHz > d0Cap)) &&
-                        (d2Clipped || d2SevereClip || pLmhActive))
-                        thermalUrgent = true;
+                    unsigned capIdx = nonTurboMax;
+                    while (capIdx > 0 && l.khz[capIdx] > d0Cap && (!effEFloorKHz || l.khz[capIdx - 1] >= effEFloorKHz)) --capIdx;
+                    if (want > capIdx) want = capIdx;
+                    if ((d2Clipped || d2SevereClip || pLmhActive) && capIdx < urgentCapIdx) {
+                        urgentCapIdx = capIdx;
+                    }
                 }
             }
             if (d == 1 && !gThermalLegacy && gD1LmhCapKHz) {
@@ -1450,10 +1447,10 @@ void governorThread(void *, wait_result_t) {
                     d1EffD2Busy, d2Clipped ? 1 : 0, d1HotCores, pHotMc, goldShedSt.active);
                 if (d1Cap < l.khz[nonTurboMax]) {
                     const uint32_t d1Floor = (goldShedSt.active >= 1u && d2Clipped) ? 2054400u : 2188800u;
-                    const uint32_t prevWant = want;
-                    if (want > nonTurboMax) want = nonTurboMax;
-                    while (want > 0 && l.khz[want] > d1Cap && l.khz[want - 1] >= d1Floor) --want;
-                    if (want < prevWant || (want < cur[d] && curKHz > d1Cap)) thermalUrgent = true;
+                    unsigned capIdx = nonTurboMax;
+                    while (capIdx > 0 && l.khz[capIdx] > d1Cap && l.khz[capIdx - 1] >= d1Floor) --capIdx;
+                    if (want > capIdx) want = capIdx;
+                    if (capIdx < urgentCapIdx) urgentCapIdx = capIdx;
                 }
             }
             if (gameKneeActive && d > 0u) {
@@ -1461,20 +1458,20 @@ void governorThread(void *, wait_result_t) {
                 const uint32_t gkCap = sheng_game_knee_cap_khz(
                     d, l.khz[nonTurboMax], domMc, pHotMc, gGameKneeEnabled ? 1 : 0, 1);
                 if (gkCap < l.khz[nonTurboMax]) {
-                    const uint32_t prevWant = want;
-                    if (want > nonTurboMax) want = nonTurboMax;
-                    while (want > 0 && l.khz[want] > gkCap) --want;
-                    if (want < prevWant || (want < cur[d] && curKHz > gkCap)) thermalUrgent = true;
+                    unsigned capIdx = nonTurboMax;
+                    while (capIdx > 0 && l.khz[capIdx] > gkCap) --capIdx;
+                    if (want > capIdx) want = capIdx;
+                    if (capIdx < urgentCapIdx) urgentCapIdx = capIdx;
                 }
             }
             if (antiLmhActive && d > 0u) {
                 const uint32_t antiCap = sheng_anti_lmh_cap_khz(
                     d, l.khz[nonTurboMax], pHotMc, gAntiLmhEnabled ? 1 : 0, 1, gpuBusyPm);
                 if (antiCap < l.khz[nonTurboMax]) {
-                    const uint32_t prevWant = want;
-                    if (want > nonTurboMax) want = nonTurboMax;
-                    while (want > 0 && l.khz[want] > antiCap) --want;
-                    if (want < prevWant || (want < cur[d] && curKHz > antiCap)) thermalUrgent = true;
+                    unsigned capIdx = nonTurboMax;
+                    while (capIdx > 0 && l.khz[capIdx] > antiCap) --capIdx;
+                    if (want > capIdx) want = capIdx;
+                    if (capIdx < urgentCapIdx) urgentCapIdx = capIdx;
                 }
             }
             if (want > cur[d]) {
@@ -1482,11 +1479,11 @@ void governorThread(void *, wait_result_t) {
             } else if (want < cur[d]) {
                 downNs[d] += ns;
                 const uint64_t downHoldNs = (!gThermalLegacy && heavyFraming && d == 2) ? 160000000ull : 64000000ull;
-                const bool forceDrop = (cur[d] == l.count && !boostAllowed) ||
-                                       thermalUrgent || clpcCapUrgent ||
-                                       (cur[d] > effMax && !(cur[d] == l.count && boostAllowed));
-                if (forceDrop || downNs[d] >= downHoldNs) {
+                if (downNs[d] >= downHoldNs) {
                     cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
+                } else if (cur[d] > urgentCapIdx) {
+                    const unsigned target = want > urgentCapIdx ? want : urgentCapIdx;
+                    cur[d] = target; setLevel(d, target); ++changes[d];
                 }
             } else {
                 downNs[d] = 0;
@@ -1604,54 +1601,59 @@ void governorThread(void *, wait_result_t) {
                                 panelOff ? 1 : 0, schedReady ? 1 : 0);
         }
         active = heavyFraming || boost || anyClpcUrgentLift || (!panelOff && (busy[1] >= 350 || busy[2] >= 350));
+        const bool uiActive = !panelOff && (boost || heavyFraming || anyClpcUrgentLift ||
+            (clpcHint.active != 0u && clpcHint.render_wi_active != 0u));
         __atomic_store_n(&gGovActive, active ? 1u : 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gGovBoostActive, boost ? 1u : 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&fuxi_cpufreq_ui_active, uiActive ? 1u : 0u, __ATOMIC_RELEASE);
         if (gMemBcm.ready) {
             lockMemBcm();
-            reclaimMemBcmInFlight();
-            memTier = gMemBcm.tier;
-            uint64_t memDownHoldNs = 240000000ull;
-            uint32_t wantTier = 0u;
-            if (panelOff) {
-                memBcmHiStreak = 0u;
-            } else {
-                wantTier = sheng_mem_bcm_want_tier_ex(
-                    &memBcmHiStreak, brightSave, heavyFraming ? 1 : 0, activeGpuLoad ? 1 : 0,
-                    busy[1], busy[2], sumBusyPm, &memDownHoldNs);
-                if (wantTier == 0u && (boost || busy[0] >= 500u)) wantTier = 1u;
-            }
-            uint32_t maxMemTier = gMemBcmGameCapEnabled
-                ? sheng_mem_bcm_effective_max_tier(
-                      &memBcmCapSt, !gThermalLegacy ? 1 : 0, renderFraming ? 1 : 0, gpuBusyPm,
-                      (gGameKneeEnabled && gameKneeActive) ? 1 : 0, pHotMc, gMemThermalActive,
-                      effPressure, policy.mem_bcm_max_tier)
-                : sheng_game_knee_mem_bcm_max_tier(
-                      (!gThermalLegacy && gGameKneeEnabled) ? 1 : 0, gameKneeActive ? 1 : 0,
-                      policy.mem_bcm_max_tier);
-            if (cpuBudgetMw > 0u && cpuBudgetMw < 3000u) {
-                maxMemTier = 0u;
-            } else if ((cpuBudgetMw > 0u && cpuBudgetMw < 6000u) || clpcSustained) {
-                if (maxMemTier > 1u) maxMemTier = 1u;
-            }
-            // MiCode kalama-thermal.dtsi ddr0-config (90 C / 5 C hyst -> &ddr_cdev): cap DDR tier unconditionally.
-            if (gMemThermalActive && maxMemTier > 1u) maxMemTier = 1u;
-            gMemBcm.wantTier = wantTier;
-            gMemBcm.capTier = maxMemTier;
-            if (wantTier > maxMemTier) {
-                wantTier = maxMemTier;
-                ++gMemBcm.clamps;
-            }
-            if (wantTier > memTier) {
-                memDownNs = 0;
-                if (applyMemBcmTier(wantTier)) memTier = wantTier;
-            } else if (wantTier < memTier) {
-                memDownNs += ns;
-                if (memTier > maxMemTier || memDownNs >= memDownHoldNs) {
-                    if (applyMemBcmTier(wantTier)) { memTier = wantTier; memDownNs = 0; }
+            const bool sleepEntered = (&sheng_system_sleeping != nullptr &&
+                __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u);
+            if (!sleepEntered) {
+                memTier = gMemBcm.tier;
+                uint64_t memDownHoldNs = 240000000ull;
+                uint32_t wantTier = 0u;
+                if (panelOff) {
+                    memBcmHiStreak = 0u;
+                } else {
+                    wantTier = sheng_mem_bcm_want_tier_ex(
+                        &memBcmHiStreak, brightSave, heavyFraming ? 1 : 0, activeGpuLoad ? 1 : 0,
+                        busy[1], busy[2], sumBusyPm, &memDownHoldNs);
+                    if (wantTier == 0u && (boost || busy[0] >= 500u)) wantTier = 1u;
                 }
-            } else {
-                memDownNs = 0;
-                if (gMemBcm.inFlight) reclaimMemBcmInFlight();
+                uint32_t maxMemTier = gMemBcmGameCapEnabled
+                    ? sheng_mem_bcm_effective_max_tier(
+                          &memBcmCapSt, !gThermalLegacy ? 1 : 0, renderFraming ? 1 : 0, gpuBusyPm,
+                          (gGameKneeEnabled && gameKneeActive) ? 1 : 0, pHotMc, gMemThermalActive,
+                          effPressure, policy.mem_bcm_max_tier)
+                    : sheng_game_knee_mem_bcm_max_tier(
+                          (!gThermalLegacy && gGameKneeEnabled) ? 1 : 0, gameKneeActive ? 1 : 0,
+                          policy.mem_bcm_max_tier);
+                if (cpuBudgetMw > 0u && cpuBudgetMw < 3000u) {
+                    maxMemTier = 0u;
+                } else if ((cpuBudgetMw > 0u && cpuBudgetMw < 6000u) || clpcSustained) {
+                    if (maxMemTier > 1u) maxMemTier = 1u;
+                }
+                // MiCode kalama-thermal.dtsi ddr0-config (90 C / 5 C hyst -> &ddr_cdev): cap DDR tier unconditionally.
+                if (gMemThermalActive && maxMemTier > 1u) maxMemTier = 1u;
+                gMemBcm.wantTier = wantTier;
+                gMemBcm.capTier = maxMemTier;
+                if (wantTier > maxMemTier) {
+                    wantTier = maxMemTier;
+                    ++gMemBcm.clamps;
+                }
+                if (wantTier > memTier) {
+                    memDownNs = 0;
+                    if (applyMemBcmTier(wantTier)) memTier = wantTier;
+                } else if (wantTier < memTier) {
+                    memDownNs += ns;
+                    if (memTier > maxMemTier || memDownNs >= memDownHoldNs) {
+                        if (applyMemBcmTier(wantTier)) { memTier = wantTier; memDownNs = 0; }
+                    }
+                } else {
+                    memDownNs = 0;
+                }
             }
             unlockMemBcm();
         }
@@ -1674,6 +1676,27 @@ void governorThread(void *, wait_result_t) {
         }
     }
 }
+}
+
+extern "C" bool fuxi_rpmh_tcs_lock(void) {
+    IOLock *lock = __atomic_load_n(&gRpmhTcsLock, __ATOMIC_ACQUIRE);
+    if (!lock) {
+        IOLock *candidate = IOLockAlloc();
+        if (!candidate) return false;
+        if (__atomic_compare_exchange_n(&gRpmhTcsLock, &lock, candidate, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            lock = candidate;
+        } else {
+            IOLockFree(candidate);
+        }
+    }
+    IOLockLock(lock);
+    return true;
+}
+
+extern "C" void fuxi_rpmh_tcs_unlock(void) {
+    IOLock *lock = __atomic_load_n(&gRpmhTcsLock, __ATOMIC_ACQUIRE);
+    if (lock) IOLockUnlock(lock);
 }
 
 extern "C" size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity) {
@@ -1796,6 +1819,9 @@ extern "C" void fuxi_cpufreq_display_power(bool on) {
 }
 
 extern "C" void fuxi_cpufreq_wake(void) {
+    if (!readPanelOff()) {
+        __atomic_store_n(&fuxi_cpufreq_ui_active, 1u, __ATOMIC_RELEASE);
+    }
     const bool isActive = __atomic_load_n(&gGovActive, __ATOMIC_ACQUIRE) != 0u;
     const bool isBoosted = __atomic_load_n(&gGovBoostActive, __ATOMIC_ACQUIRE) != 0u;
     const uint32_t nowHid = readHidActivity();

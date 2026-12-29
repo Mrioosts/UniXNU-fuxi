@@ -190,9 +190,61 @@ uint32_t sheng_battmgr_enable_request(uint8_t out[SHENG_BATTMGR_ENABLE_BYTES])
     return SHENG_BATTMGR_ENABLE_BYTES;
 }
 
+static int field_unneeded_offline(const ShengBattmgr *b, unsigned field)
+{
+    const int usb_off = ((b->valid >> BmUsbOnline) & 1u) != 0 && b->value[BmUsbOnline] == 0;
+    const int wls_off = ((b->valid >> BmWlsOnline) & 1u) != 0 && b->value[BmWlsOnline] == 0;
+    const int ext_off = usb_off && wls_off;
+    switch (field) {
+    case BmUsbVoltage:
+        if (!usb_off) return 0;
+        /* Keep one final VBUS read after disconnect if the previous reading was >= 0.5V so
+         * vbusCollapsed transition detection in ShengBattery still triggers cleanly. */
+        if (((b->valid >> BmUsbVoltage) & 1u) != 0 && b->value[BmUsbVoltage] >= 500000) return 0;
+        return 1;
+    case BmUsbType:
+    case BmUsbCurrent:
+    case BmUsbAdapter:
+    case BmUsbLimit:
+    case BmUsbMax:
+    case BmPdVerified:
+        return usb_off;
+    case BmWlsVoltage:
+    case BmWlsCurrent:
+    case BmWlsMax:
+        return wls_off;
+    case BmSmartChg:
+        if (!ext_off) return 0;
+        if (b->suspend_verify_pending || b->charge_suspended_by_us || b->smart_chg_applied_pct ||
+            b->charge_limit_pct || b->suspend_wanted >= 0) return 0;
+        return 1;
+    case BmTimeToFull:
+    case BmChargeType:
+    case BmThermalLevel:
+    case BmChargeCurrent:
+    case BmRealType:
+    case BmPowerMax:
+    case BmInputSuspend:
+        return ext_off;
+    default:
+        return 0;
+    }
+}
+
 static void skip_to_wanted(ShengBattmgr *b)
 {
-    while (b->cursor < BmFields && kFields[b->cursor].slow && !b->slow_due) b->cursor++;
+    while (b->cursor < BmFields) {
+        if (kFields[b->cursor].slow && !b->slow_due) {
+            b->cursor++;
+            continue;
+        }
+        if (field_unneeded_offline(b, b->cursor)) {
+            b->valid &= ~(UINT64_C(1) << b->cursor);
+            b->cursor++;
+            continue;
+        }
+        break;
+    }
 }
 
 static void advance(ShengBattmgr *b)
@@ -881,6 +933,20 @@ int sheng_battmgr_adapter_nominal_mv(int raw_mv)
     return (int)((((int64_t)raw_mv + 250) / 500) * 500);
 }
 
+static int quantize_adapter_ma(int ma)
+{
+    if (ma <= 0) return 0;
+    const int q = ((ma + 50) / 100) * 100;
+    return q > 0 ? q : 100;
+}
+
+static int quantize_adapter_watts(int watts)
+{
+    if (watts <= 0) return 0;
+    if (watts <= 10) return watts;
+    return ((watts + 1) / 2) * 2;
+}
+
 int sheng_battmgr_should_notify_status(const ShengBatteryStatusKey *prev,
                                        const ShengBatteryStatusKey *cur,
                                        int has_prev,
@@ -899,13 +965,13 @@ int sheng_battmgr_should_notify_status(const ShengBatteryStatusKey *prev,
         prev->critical != cur->critical ||
         prev->health_good != cur->health_good ||
         prev->adapter_family != cur->adapter_family ||
-        prev->adapter_watts != cur->adapter_watts ||
+        quantize_adapter_watts(prev->adapter_watts) != quantize_adapter_watts(cur->adapter_watts) ||
         prev->adapter_nom_mv != cur->adapter_nom_mv ||
-        prev->adapter_ma != cur->adapter_ma ||
+        quantize_adapter_ma(prev->adapter_ma) != quantize_adapter_ma(cur->adapter_ma) ||
         prev->ac_pending_drop != cur->ac_pending_drop) {
         return 1;
     }
-    if (now_ms >= last_notify_ms && now_ms - last_notify_ms >= heartbeat_ms) {
+    if (heartbeat_ms > 0u && now_ms >= last_notify_ms && now_ms - last_notify_ms >= heartbeat_ms) {
         return 1;
     }
     return 0;

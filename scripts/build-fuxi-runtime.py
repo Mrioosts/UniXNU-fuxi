@@ -212,25 +212,151 @@ def sign_launchd_cache(path, pagesize=16384):
 
 def _find_native_metal_dir(device: Path) -> Path | None:
     nm_raw = os.environ.get('UNIXNU_NATIVEMETAL_DIR') or os.environ.get('NATIVE_METAL_DIR')
-    for cand in (
+    cands = (
         Path(nm_raw) if nm_raw else None,
         device.parent / 'NativeMetal',
         ROOT / 'drivers/NativeMetal',
         unixnu_checkout_root() / 'drivers/NativeMetal',
-    ):
+        device / 'drivers/NativeMetal',
+    )
+    for cand in cands:
+        if cand and (cand / 'objc').is_dir():
+            return cand
+    for cand in cands:
         if cand and cand.is_dir():
             return cand
     return None
 
 
+def _patch_touched_files(patches: list[Path]) -> set[str]:
+    touched: set[str] = set()
+    for p in patches:
+        for line in p.read_text(encoding='utf-8', errors='replace').splitlines():
+            if line.startswith('+++ b/'):
+                rel = line[6:].split('\t', 1)[0].strip()
+                if rel and rel != '/dev/null':
+                    touched.add(rel)
+    return touched
+
+
+def _ensure_native_metal_patches(nm_dir: Path, device: Path) -> None:
+    """Apply patches/nativemetal/*.patch to nm_dir idempotently.
+
+    Handles both unpatched local checkouts and pre-patched CI checkouts (including
+    overlapping hunks across stacked patches in NativeAdrenoMetalV2.mm).
+    """
+    patch_dir = device / 'patches/nativemetal'
+    patches = sorted(patch_dir.glob('*.patch')) if patch_dir.is_dir() else []
+    if not patches:
+        return
+
+    use_git = shutil.which('git') is not None and (nm_dir / '.git').exists()
+
+    def _can_reverse_single(target_dir: Path, patch_path: Path) -> bool:
+        if use_git and target_dir == nm_dir:
+            r = subprocess.run(
+                ['git', 'apply', '--check', '--reverse', str(patch_path)],
+                cwd=target_dir, capture_output=True, text=True,
+            )
+            return r.returncode == 0
+        r = subprocess.run(
+            ['patch', '--dry-run', '-R', '-f', '-F', '0', '-p1', '-i', str(patch_path)],
+            cwd=target_dir, capture_output=True, text=True,
+        )
+        return r.returncode == 0
+
+    # Find the longest already-applied prefix by first checking whether patches[k-1]
+    # cleanly reverses against nm_dir, and then verifying the entire stacked prefix
+    # patches[k-1..0] reverses in sequence on a scratch copy of only the touched files
+    # (necessary because stacked patches can share/overlap hunks in the same file).
+    applied_prefix = 0
+    touched = _patch_touched_files(patches)
+    if touched and all((nm_dir / rel).is_file() for rel in touched):
+        for k in range(len(patches), 0, -1):
+            if not _can_reverse_single(nm_dir, patches[k - 1]):
+                continue
+            with tempfile.TemporaryDirectory(prefix='fuxi-nm-revchk-') as td:
+                tmp = Path(td)
+                for rel in touched:
+                    dst = tmp / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(nm_dir / rel, dst)
+                ok = True
+                for p in reversed(patches[:k]):
+                    r = subprocess.run(
+                        ['patch', '-R', '-f', '-F', '0', '-p1', '-i', str(p)],
+                        cwd=tmp, capture_output=True, text=True,
+                    )
+                    if r.returncode != 0:
+                        ok = False
+                        break
+                if ok:
+                    applied_prefix = k
+                    break
+
+    if applied_prefix == len(patches):
+        print(f'  native-metal: all {len(patches)} device patches already applied in {nm_dir}')
+        return
+
+    applied_now = 0
+    skipped = applied_prefix
+    for p in patches[applied_prefix:]:
+        if use_git:
+            rev = subprocess.run(
+                ['git', 'apply', '--check', '--reverse', str(p)],
+                cwd=nm_dir, capture_output=True, text=True,
+            )
+            if rev.returncode == 0:
+                skipped += 1
+                continue
+            fwd = subprocess.run(
+                ['git', 'apply', '--check', str(p)],
+                cwd=nm_dir, capture_output=True, text=True,
+            )
+            if fwd.returncode != 0:
+                raise SystemExit(
+                    f'Failed to apply NativeMetal patch {p.name} to {nm_dir}:\n'
+                    f'{(fwd.stdout + fwd.stderr).strip()}'
+                )
+            run('git', 'apply', p, cwd=nm_dir)
+            applied_now += 1
+        else:
+            rev = subprocess.run(
+                ['patch', '--dry-run', '-R', '-f', '-F', '0', '-p1', '-i', str(p)],
+                cwd=nm_dir, capture_output=True, text=True,
+            )
+            if rev.returncode == 0:
+                skipped += 1
+                continue
+            fwd = subprocess.run(
+                ['patch', '--dry-run', '-f', '-F', '0', '-p1', '-i', str(p)],
+                cwd=nm_dir, capture_output=True, text=True,
+            )
+            if fwd.returncode != 0:
+                raise SystemExit(
+                    f'Failed to apply NativeMetal patch {p.name} to {nm_dir}:\n'
+                    f'{(fwd.stdout + fwd.stderr).strip()}'
+                )
+            run('patch', '-f', '-F', '0', '-p1', '-i', p, cwd=nm_dir)
+            applied_now += 1
+    print(
+        f'  native-metal: applied {applied_now} device patch(es), '
+        f'skipped {skipped} already-applied in {nm_dir}'
+    )
+
+
 def build_native_metal(target, pagesize, device, os_root=None):
     out_dir = ROOT / f'build/native-metal-plugin-{target}'
     bundle = out_dir / 'NativeAdrenoMetal.bundle'
+    nm_dir = _find_native_metal_dir(device)
     args = [
         '--target', target,
         '--out', bundle,
         '--pagesize', str(pagesize),
     ]
+    if nm_dir is not None:
+        _ensure_native_metal_patches(nm_dir, device)
+        args += ['--source', nm_dir]
     ios_air_cache = os.environ.get('UNIXNU_IOS_AIR_CACHE', '1') == '1'
     if ios_air_cache and os_root is not None:
         args += ['--ios-air-cache', '--os-root', os_root]
@@ -243,7 +369,8 @@ def build_native_metal(target, pagesize, device, os_root=None):
         None,
     )
     if air_cache_dir is not None and any(air_cache_dir.rglob('*.nmir3')):
-        nm_dir = _find_native_metal_dir(device)
+        if nm_dir is None:
+            nm_dir = _find_native_metal_dir(device)
         pack_tool = nm_dir / 'cpp/air-to-nir/tools/pack_air_cache.py' if nm_dir else None
         if not pack_tool or not pack_tool.is_file():
             raise SystemExit(f'Missing NativeMetal pack_air_cache.py (nm_dir={nm_dir})')
@@ -548,6 +675,7 @@ def _runtime_fingerprint(request: dict, device: Path, tree: Path, pagesize: int,
         device / 'scripts/stage-cmcapture-v57.py',
         device / 'package/fuxi-logdump.m',
         device / 'package/fuxi-sh.m',
+        device / 'patches/nativemetal',
         device / 'drivers/AppleAuthStore',
         device / 'drivers/QcomSdx70Baseband/userspace',
         device / 'drivers/QcomSdx70Baseband/commcenter',

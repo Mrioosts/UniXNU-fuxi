@@ -194,40 +194,6 @@ static const char kTouchDigitizerPersonalityXml[] =
     "<key>DigitizerCollectionDispatch</key><true/>"
     "</dict></array>";
 
-static void digitizerPairGuard(void *context, wait_result_t) {
-    IORegistryEntry *device = static_cast<IORegistryEntry *>(context);
-    if (!device) return;
-    constexpr unsigned kFastWindowMs = 10000u;
-    constexpr unsigned kMaxMs = 60000u;
-    constexpr unsigned kPostRegHoldMs = 5000u;
-    unsigned postRegMs = 0u;
-    bool registeredSeen = false;
-    for (unsigned ms = 0; ms < kMaxMs;) {
-        const unsigned stepMs = (ms < kFastWindowMs) ? 2u : 25u;
-        if (IORegistryEntry *driver = findEventDriver(device, 4)) {
-            if (device->getProperty("Built-In") && !hasDigitizerPair(driver)) {
-                publishDigitizer(driver);
-                printf("[fuxi-hid] digitizer usage pair (0x0d,4) published on %s at +%u ms\n",
-                       driver->getMetaClass()->getClassName(), ms);
-            }
-            IOService *service = OSDynamicCast(IOService, driver);
-            if (service && (service->getState() & kIOServiceRegisteredState) &&
-                (!device->getProperty("Built-In") || hasDigitizerPair(driver))) {
-                registeredSeen = true;
-                postRegMs += stepMs;
-                if (postRegMs >= kPostRegHoldMs) {
-                    break;
-                }
-            } else if (registeredSeen) {
-                postRegMs = 0u;
-            }
-        }
-        IOSleep(stepMs);
-        ms += stepMs;
-    }
-    device->release();
-}
-
 __attribute__((noinline)) void native_hid_live_checkpoint(IOService *device) {
     size_t used = 0;
     native_hid_input_registry[0] = 0;
@@ -375,12 +341,10 @@ void native_hid_input_probe(void) {
                         touchStarted = touchAttached && touch->start(resource);
                         if (touchStarted) {
                             started = true;
-                            touch->retain();
-                            thread_t guard = nullptr;
-                            if (kernel_thread_start(digitizerPairGuard, touch, &guard) == KERN_SUCCESS)
-                                thread_deallocate(guard);
-                            else
-                                touch->release();
+                            // Static XML personality + NativeHidInput's matching notification publish
+                            // the (0x0d, 4) digitizer usage pair without boot-time polling; run one
+                            // immediate checkpoint in case IOHIDEventDriver attached synchronously.
+                            native_hid_live_checkpoint(touch);
                             touch->release();
                         } else if (touch) {
                             native_hid_input_observed(7, kIOReturnError);
@@ -410,12 +374,7 @@ void native_hid_input_probe(void) {
                         } else {
                             started = true;
                             if (!touchStarted) {
-                                device->retain();
-                                thread_t guard = nullptr;
-                                if (kernel_thread_start(digitizerPairGuard, device, &guard) == KERN_SUCCESS)
-                                    thread_deallocate(guard);
-                                else
-                                    device->release();
+                                native_hid_live_checkpoint(device);
                             }
                             device->release();
                         }

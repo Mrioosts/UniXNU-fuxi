@@ -13,7 +13,9 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <limits.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach-o/dyld.h>
 #include <math.h>
 #include <poll.h>
 #include <pwd.h>
@@ -117,6 +119,7 @@ static volatile sig_atomic_t gStreamError = 0;
 static int gLastStatus = 0;
 static int gShouldExit = 0;
 static int gExitCode = 0;
+static char gSelfPath[PATH_MAX] = {0};
 
 static void onSignal(int sig) {
     gStopSig = sig;
@@ -124,7 +127,33 @@ static void onSignal(int sig) {
 }
 
 static bool plausiblePtr(uint64_t p) {
-    return p >= 0x100000000ULL && p < 0x1000000000ULL;
+    // Reject NULL, low integers, and non-canonical addresses; callers must still
+    // probe readability via vm_read_overwrite() because 24 MHz uptime ticks at
+    // 3..48 min fall inside [4 GiB, 64 GiB).
+    return p >= 0x100000000ULL && p < 0x0000800000000000ULL;
+}
+
+static bool safeReadablePathPtr(uint64_t p) {
+    if (!plausiblePtr(p)) return false;
+    // Read within the current 4 KiB page via vm_read_overwrite so an unmapped
+    // integer/timestamp never triggers SIGSEGV.
+    vm_size_t pageRem = (vm_size_t)(4096ULL - (p & 4095ULL));
+    vm_size_t probeLen = pageRem < 32 ? pageRem : 32;
+    if (probeLen < 2) probeLen = 2;
+    char probe[32];
+    vm_size_t outSize = 0;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)p, probeLen,
+                          (vm_address_t)probe, &outSize) != KERN_SUCCESS || outSize < 2) {
+        return false;
+    }
+    if (probe[0] != '/') return false;
+    if ((unsigned char)probe[1] < 0x21 || (unsigned char)probe[1] >= 0x7f) return false;
+    for (vm_size_t i = 1; i < outSize; ++i) {
+        unsigned char c = (unsigned char)probe[i];
+        if (c == '\0') return true;
+        if (c < 0x20 || c >= 0x7f) return false;
+    }
+    return true;
 }
 
 static const char *streamImagePath(const fx_stream_entry *e, size_t *messageOffset) {
@@ -132,7 +161,7 @@ static const char *streamImagePath(const fx_stream_entry *e, size_t *messageOffs
     for (unsigned i = 0; i < 4; ++i) {
         uint64_t p = 0;
         memcpy(&p, (const uint8_t *)e + offsets[i], 8);
-        if (plausiblePtr(p) && *(const char *)(uintptr_t)p == '/') {
+        if (safeReadablePathPtr(p)) {
             *messageOffset = offsets[i] + 24;
             return (const char *)(uintptr_t)p;
         }
@@ -587,6 +616,44 @@ static int cmdPs(int argc, char **argv) {
 // ---------------------------------------------------------------------------
 // Builtin: sysctl
 // ---------------------------------------------------------------------------
+#ifndef CTLTYPE
+#define CTLTYPE        0xf
+#define CTLTYPE_INT    2
+#define CTLTYPE_STRING 3
+#define CTLTYPE_QUAD   4
+#define CTLTYPE_OPAQUE 5
+#endif
+static bool sysctlQueryOidFmt(const char *key, uint32_t *kindOut, char *fmtOut, size_t fmtCap) {
+    int q[2] = {0, 3}; // CTL_SYSCTL_NAME2OID
+    int oid[CTL_MAXNAME];
+    size_t oidLen = sizeof(oid);
+    if (sysctl(q, 2, oid, &oidLen, (void *)key, strlen(key)) != 0 ||
+        oidLen < sizeof(int) || (oidLen % sizeof(int)) != 0) {
+        return false;
+    }
+    unsigned n = (unsigned)(oidLen / sizeof(int));
+    if (n > CTL_MAXNAME) return false;
+    int fq[CTL_MAXNAME + 2];
+    fq[0] = 0;
+    fq[1] = 4; // CTL_SYSCTL_OIDFMT
+    memcpy(fq + 2, oid, oidLen);
+    unsigned char fbuf[64] = {0};
+    size_t fsz = sizeof(fbuf);
+    if (sysctl(fq, n + 2, fbuf, &fsz, NULL, 0) != 0 || fsz < sizeof(uint32_t)) {
+        return false;
+    }
+    uint32_t kind = 0;
+    memcpy(&kind, fbuf, sizeof(kind));
+    if (kindOut) *kindOut = kind & CTLTYPE;
+    if (fmtOut && fmtCap > 0) {
+        size_t slen = fsz > sizeof(uint32_t) ? fsz - sizeof(uint32_t) : 0;
+        if (slen >= fmtCap) slen = fmtCap - 1;
+        if (slen > 0) memcpy(fmtOut, fbuf + sizeof(uint32_t), slen);
+        fmtOut[slen] = '\0';
+    }
+    return true;
+}
+
 static int cmdSysctl(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: sysctl <key...>\n");
@@ -615,26 +682,50 @@ static int cmdSysctl(int argc, char **argv) {
             rc = 1;
             continue;
         }
-        bool isPrintableStr = (got >= 1 && buf[got - 1] == '\0');
-        if (isPrintableStr) {
-            for (size_t k = 0; k + 1 < got; ++k) {
-                unsigned char c = buf[k];
-                if (c < 0x20 && c != '\n' && c != '\t' && c != '\r') {
-                    isPrintableStr = false;
-                    break;
+        uint32_t kind = 0;
+        char fmt[32] = {0};
+        bool haveKind = sysctlQueryOidFmt(key, &kind, fmt, sizeof(fmt));
+        bool isUnsigned = haveKind && (strchr(fmt, 'U') != NULL);
+        bool isString = false;
+        if (haveKind) {
+            isString = (kind == CTLTYPE_STRING || fmt[0] == 'A');
+        } else {
+            // Heuristic fallback when oidfmt is unavailable: never misclassify 4-byte or 8-byte
+            // integers as strings (e.g. 0x00414243) and require strict printable ASCII.
+            isString = (got >= 1 && got != 4 && got != 8 && buf[got - 1] == '\0');
+            if (isString) {
+                for (size_t k = 0; k + 1 < got; ++k) {
+                    unsigned char c = buf[k];
+                    if ((c < 0x20 && c != '\n' && c != '\t' && c != '\r') || c >= 0x7f) {
+                        isString = false;
+                        break;
+                    }
                 }
             }
         }
-        if (isPrintableStr) {
+        if (isString) {
+            buf[got] = '\0';
             printf("%s: %s\n", key, (const char *)buf);
-        } else if (got == 4) {
-            int32_t v = 0;
-            memcpy(&v, buf, 4);
-            printf("%s: %d (0x%08x)\n", key, v, (uint32_t)v);
-        } else if (got == 8) {
-            int64_t v = 0;
-            memcpy(&v, buf, 8);
-            printf("%s: %lld (0x%016llx)\n", key, (long long)v, (unsigned long long)v);
+        } else if (got == 4 && (!haveKind || kind == CTLTYPE_INT || kind == CTLTYPE_OPAQUE)) {
+            if (isUnsigned) {
+                uint32_t v = 0;
+                memcpy(&v, buf, 4);
+                printf("%s: %u (0x%08x)\n", key, v, v);
+            } else {
+                int32_t v = 0;
+                memcpy(&v, buf, 4);
+                printf("%s: %d (0x%08x)\n", key, v, (uint32_t)v);
+            }
+        } else if (got == 8 && (!haveKind || kind == CTLTYPE_QUAD || kind == CTLTYPE_INT || kind == CTLTYPE_OPAQUE)) {
+            if (isUnsigned) {
+                uint64_t v = 0;
+                memcpy(&v, buf, 8);
+                printf("%s: %llu (0x%016llx)\n", key, (unsigned long long)v, (unsigned long long)v);
+            } else {
+                int64_t v = 0;
+                memcpy(&v, buf, 8);
+                printf("%s: %lld (0x%016llx)\n", key, (long long)v, (unsigned long long)v);
+            }
         } else {
             printf("%s: [%zu bytes]", key, got);
             size_t show = got < 64 ? got : 64;
@@ -650,6 +741,73 @@ static int cmdSysctl(int argc, char **argv) {
 // ---------------------------------------------------------------------------
 // Builtin: ioreg
 // ---------------------------------------------------------------------------
+// Format NSData without Foundation's 24-byte -[NSData description] truncation so
+// DeviceTree properties (compatible, model, serial-number, etc.) always print in full.
+static NSString *formatIoregData(NSData *data) {
+    NSUInteger len = data.length;
+    if (len == 0) return @"<>";
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    // Detect standard DeviceTree NUL-terminated ASCII string or NUL-separated string list.
+    bool isStrList = (len >= 2 && bytes[len - 1] == 0);
+    bool hasNonNul = false;
+    bool prevWasNul = true;
+    for (NSUInteger i = 0; isStrList && i < len; ++i) {
+        uint8_t c = bytes[i];
+        if (c == 0) {
+            if (prevWasNul) {
+                isStrList = false;
+                break;
+            }
+            prevWasNul = true;
+        } else if (c >= 0x20 && c < 0x7f) {
+            hasNonNul = true;
+            prevWasNul = false;
+        } else {
+            isStrList = false;
+            break;
+        }
+    }
+    if (isStrList && hasNonNul) {
+        NSMutableString *out = [NSMutableString stringWithString:@"<"];
+        NSUInteger i = 0;
+        bool first = true;
+        while (i < len) {
+            NSUInteger start = i;
+            while (i < len && bytes[i] != 0) ++i;
+            if (i > start) {
+                if (!first) [out appendString:@","];
+                NSString *seg = [[NSString alloc] initWithBytes:bytes + start
+                                                         length:i - start
+                                                       encoding:NSASCIIStringEncoding];
+                [out appendFormat:@"\"%@\"", seg ?: @""];
+                first = false;
+            }
+            ++i;
+        }
+        [out appendString:@">"];
+        return out;
+    }
+    static const char kHex[] = "0123456789abcdef";
+    NSUInteger maxBytes = len < 4096 ? len : 4096;
+    NSMutableString *hex = [NSMutableString stringWithCapacity:maxBytes * 2 + 6];
+    [hex appendString:@"<"];
+    for (NSUInteger i = 0; i < maxBytes; ++i) {
+        char pair[3] = { kHex[bytes[i] >> 4], kHex[bytes[i] & 0x0f], '\0' };
+        [hex appendFormat:@"%s", pair];
+    }
+    if (len > maxBytes) [hex appendString:@"..."];
+    [hex appendString:@">"];
+    return hex;
+}
+
+static NSString *formatIoregValue(id v) {
+    if ([v isKindOfClass:[NSData class]]) {
+        return formatIoregData((NSData *)v);
+    }
+    NSString *desc = [NSString stringWithFormat:@"%@", v];
+    return [desc stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+}
+
 static void ioregWalk(const fx_iokit_api *io, fx_io_registry_entry_t entry, const char *plane,
                       const char *filter, bool showProps, int depth) {
     if (depth > 32 || ferror(stdout)) return;
@@ -672,10 +830,9 @@ static void ioregWalk(const fx_iokit_api *io, fx_io_registry_entry_t entry, cons
                     NSDictionary *dict = CFBridgingRelease(props);
                     for (id k in [[dict allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
                         id v = dict[k];
-                        NSString *desc = [NSString stringWithFormat:@"%@", v];
-                        desc = [desc stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
-                        if ((!filter || !*filter) && desc.length > 512) {
-                            desc = [[desc substringToIndex:509] stringByAppendingString:@"..."];
+                        NSString *desc = formatIoregValue(v);
+                        if ((!filter || !*filter) && desc.length > 2048) {
+                            desc = [[desc substringToIndex:2045] stringByAppendingString:@"..."];
                         } else if (desc.length > 8192) {
                             desc = [[desc substringToIndex:8189] stringByAppendingString:@"..."];
                         }
@@ -1554,6 +1711,13 @@ static void freeTokens(Token *toks, size_t count) {
     free(toks);
 }
 
+static void writeStderrSafe(const char *s) {
+    if (!s) return;
+    size_t n = 0;
+    while (s[n]) ++n;
+    if (n > 0) (void)write(STDERR_FILENO, s, n);
+}
+
 static int runSimple(Token *toks, size_t start, size_t end, bool inSubprocess) {
     char *argv[256];
     int argc = 0;
@@ -1604,16 +1768,22 @@ static int runSimple(Token *toks, size_t start, size_t end, bool inSubprocess) {
     } else {
         if (inSubprocess) {
             execvp(argv[0], argv);
-            fprintf(stderr, "fuxi-sh: %s: %s\n", argv[0], strerror(errno));
+            writeStderrSafe("fuxi-sh: exec failed: ");
+            writeStderrSafe(argv[0]);
+            writeStderrSafe("\n");
             _exit(127);
         }
+        fflush(stdout);
+        fflush(stderr);
         pid_t pid = fork();
         if (pid < 0) {
             fprintf(stderr, "fuxi-sh: fork failed: %s\n", strerror(errno));
             rc = 1;
         } else if (pid == 0) {
             execvp(argv[0], argv);
-            fprintf(stderr, "fuxi-sh: %s: %s\n", argv[0], strerror(errno));
+            writeStderrSafe("fuxi-sh: exec failed: ");
+            writeStderrSafe(argv[0]);
+            writeStderrSafe("\n");
             _exit(127);
         } else {
             int status = 0;
@@ -1643,35 +1813,86 @@ static int runPipeline(Token *toks, size_t start, size_t end) {
     }
     if (nsegs == 1) return runSimple(toks, segStarts[0], segEnds[0], false);
 
+    // Prepare every pipeline stage BEFORE fork() and re-exec fuxi-sh (--exec-builtin) for builtins
+    // so forked children execute ONLY async-signal-safe syscalls (never ObjC/CF/Foundation after fork()).
+    fflush(stdout);
+    fflush(stderr);
     int prevRead = -1;
     pid_t pids[32];
+    int spawned = 0;
     for (int k = 0; k < nsegs; ++k) {
+        char *argv[256];
+        char *execArgv[259];
+        int argc = 0;
+        const char *redirOut = NULL, *redirIn = NULL;
+        bool append = false;
+        for (size_t i = segStarts[k]; i < segEnds[k]; ++i) {
+            if ((toks[i].kind == TOK_REDIR_OUT || toks[i].kind == TOK_REDIR_APP) && i + 1 < segEnds[k] && toks[i + 1].kind == TOK_WORD) {
+                redirOut = toks[i + 1].text;
+                append = (toks[i].kind == TOK_REDIR_APP);
+                i++;
+            } else if (toks[i].kind == TOK_REDIR_IN && i + 1 < segEnds[k] && toks[i + 1].kind == TOK_WORD) {
+                redirIn = toks[i + 1].text;
+                i++;
+            } else if (toks[i].kind == TOK_WORD && argc < 255) {
+                argv[argc++] = toks[i].text;
+            }
+        }
+        argv[argc] = NULL;
+        bool useSelfExec = false;
+        if (argc > 0 && findBuiltin(argv[0]) != NULL && gSelfPath[0] != '\0') {
+            execArgv[0] = gSelfPath;
+            execArgv[1] = (char *)"--exec-builtin";
+            for (int j = 0; j < argc; ++j) execArgv[j + 2] = argv[j];
+            execArgv[argc + 2] = NULL;
+            useSelfExec = true;
+        }
+
         int pfd[2] = {-1, -1};
         if (k + 1 < nsegs && pipe(pfd) != 0) {
             if (prevRead >= 0) close(prevRead);
-            return 1;
+            break;
         }
         pid_t pid = fork();
         if (pid < 0) {
             if (prevRead >= 0) close(prevRead);
             if (pfd[0] >= 0) { close(pfd[0]); close(pfd[1]); }
-            return 1;
+            break;
         }
         if (pid == 0) {
             if (prevRead >= 0) { dup2(prevRead, STDIN_FILENO); close(prevRead); }
             if (pfd[1] >= 0) { dup2(pfd[1], STDOUT_FILENO); close(pfd[0]); close(pfd[1]); }
-            int rc = runSimple(toks, segStarts[k], segEnds[k], true);
-            fflush(stdout);
-            fflush(stderr);
-            _exit(rc);
+            if (redirIn) {
+                int fd = open(redirIn, O_RDONLY);
+                if (fd < 0) { writeStderrSafe("fuxi-sh: open failed\n"); _exit(1); }
+                dup2(fd, STDIN_FILENO);
+                close(fd);
+            }
+            if (redirOut) {
+                int flags = O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC);
+                int fd = open(redirOut, flags, 0644);
+                if (fd < 0) { writeStderrSafe("fuxi-sh: open failed\n"); _exit(1); }
+                dup2(fd, STDOUT_FILENO);
+                close(fd);
+            }
+            if (argc == 0) _exit(0);
+            if (useSelfExec) {
+                execv(gSelfPath, execArgv);
+            } else {
+                execvp(argv[0], argv);
+            }
+            writeStderrSafe("fuxi-sh: exec failed: ");
+            writeStderrSafe(argv[0]);
+            writeStderrSafe("\n");
+            _exit(127);
         }
-        pids[k] = pid;
+        pids[spawned++] = pid;
         if (prevRead >= 0) close(prevRead);
         if (pfd[1] >= 0) close(pfd[1]);
         prevRead = pfd[0];
     }
-    int lastRc = 0;
-    for (int k = 0; k < nsegs; ++k) {
+    int lastRc = (spawned == nsegs) ? 0 : 1;
+    for (int k = 0; k < spawned; ++k) {
         int status = 0;
         while (waitpid(pids[k], &status, 0) < 0 && errno == EINTR) {}
         if (k + 1 == nsegs) {
@@ -1711,8 +1932,24 @@ static int evalLine(const char *line) {
 
 int main(int argc, char **argv) {
     @autoreleasepool {
+        uint32_t selfSize = sizeof(gSelfPath);
+        if (_NSGetExecutablePath(gSelfPath, &selfSize) != 0) {
+            strlcpy(gSelfPath, (argc > 0 && argv[0] && argv[0][0] == '/') ? argv[0] : "/usr/libexec/fuxi-sh",
+                    sizeof(gSelfPath));
+        }
         if (!getenv("PATH")) {
             setenv("PATH", "/usr/libexec:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
+        }
+        if (argc >= 3 && strcmp(argv[1], "--exec-builtin") == 0) {
+            builtin_fn fn = findBuiltin(argv[2]);
+            if (!fn) {
+                fprintf(stderr, "fuxi-sh: unknown builtin: %s\n", argv[2]);
+                return 127;
+            }
+            int rc = fn(argc - 2, argv + 2);
+            fflush(stdout);
+            fflush(stderr);
+            return rc;
         }
         if (argc >= 3 && strcmp(argv[1], "-c") == 0) {
             return evalLine(argv[2]);

@@ -261,6 +261,8 @@ def check_patches():
             rel = p.relative_to(drv_root)
             if len(rel.parts) == 2:
                 sub_dir = DEVICE / 'drivers' / rel.parts[0]
+                if not sub_dir.is_dir():
+                    sub_dir = DEFAULT_UNIXNU / 'drivers' / rel.parts[0]
             elif p.name == 'ath12k-awdl-dp4-coex.patch':
                 sub_dir = DEVICE / 'drivers/Ath12kWifi'
             else:

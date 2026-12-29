@@ -103,7 +103,7 @@ enum {
     FUXI_CLPC_BUDGET_MAX_MW        = 100000u, /* 100 W upper bound for explicit mW targets */
     FUXI_CLPC_BUDGET_UNLIMITED_MW  = 0xffffffffu,
 
-    FUXI_CLPC_MAX_CLIENTS          = 32u,
+    FUXI_CLPC_MAX_CLIENTS          = 64u,
 
     FUXI_CLPC_PM_AUTO              = 0u,
     FUXI_CLPC_PM_LOW_POWER         = 1u,
@@ -324,8 +324,10 @@ static inline FuxiClpcDomainAdvice fuxi_clpc_domain_advice(
     if (budget_no_turbo) out.block_turbo = 1u;
 
     /* 1. BG/Utility-only domain ceiling: prevent background indexing/sync daemons from slamming
-     *    SM8550 A510/A715/X3 to max OPP when zero NORMAL/INTERACTIVE work ran on that cluster. */
-    if (h->bg_cap_enabled && tier <= FUXI_CLPC_TIER_BG &&
+     *    SM8550 A510/A715/X3 to max OPP when only BG/Utility work ran on that cluster.
+     *    IDLE (0) MUST NOT match: an idle cluster (e.g. Prime X3 between frames) must remain
+     *    uncapped for non-touch system animations rather than getting pinned at 45%. */
+    if (h->bg_cap_enabled && tier == FUXI_CLPC_TIER_BG &&
         !boost && !h->game_mode && !active_gpu_load &&
         !(h->wi_enabled && h->render_wi_active && (h->wi_overruns > 0u || h->wi_util_pm >= 650u))) {
         static const uint8_t kBgCapPct[FUXI_CLPC_DOMAINS] = {65u, 55u, 45u};

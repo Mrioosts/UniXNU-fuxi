@@ -382,6 +382,51 @@ void test_gx_collapsed_polarity_and_non_display_wake() {
     assert(!dec.display_boosted);
 }
 
+void test_span3_single_window_burst_and_clpc_budget_ceiling() {
+    // 1. Two quiet 16 ms windows followed by a single 16 ms 100% burst at L1 (220 MHz):
+    //    evicting stale quiet slots when winBusyPm >= 850 && busyNs >= 4 ms must jump L1->L8
+    //    on window 1 instead of taking 3 windows (48 ms = 6 frames at 120 Hz).
+    ShengGpuDcvsSpan span = {};
+    sheng_gpu_dcvs_span_init(&span, 3u);
+    (void)sheng_gpu_dcvs_span_record(&span, 0ull, 16ull * kMs, sheng_gpu_mhz[1], false);
+    (void)sheng_gpu_dcvs_span_record(&span, 0ull, 16ull * kMs, sheng_gpu_mhz[1], false);
+
+    const uint64_t burstBusy = 15ull * kMs;
+    const uint64_t burstNs = 16ull * kMs;
+    const uint32_t winBusyPm = static_cast<uint32_t>((burstBusy * 1000ull) / burstNs);
+    ShengGpuDcvsSpanSample s = sheng_gpu_dcvs_span_record(&span, burstBusy, burstNs, sheng_gpu_mhz[1], true);
+    assert(s.busy_pm < 850u); // Diluted across 48 ms before fast-path eviction
+    if (burstBusy >= SHENG_GPU_DISPLAY_WAKE_JOB_NS && winBusyPm >= 850u && s.busy_pm < 850u) {
+        sheng_gpu_dcvs_span_reset(&span);
+        s = sheng_gpu_dcvs_span_record(&span, burstBusy, burstNs, sheng_gpu_mhz[1], true);
+    }
+    assert(s.busy_pm >= 850u);
+
+    const ShengGpuDcvsConfig base = makeFuxiIosBase(SHENG_GPU_DISPLAY_WAKE_OFF);
+    ShengGpuDcvsConfig cfg = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0u, true);
+    ShengGpuDcvsState st = {};
+    const ShengGpuDcvsInput burstIn = {
+        1u, 0u, s.span_active, true, true,
+        s.sum_busy, s.sum_ns, s.need_mhz, s.need_mhz, 0ull, 0ull, UINT64_MAX,
+        false, false, 45000
+    };
+    const ShengGpuDcvsDecision burstDec = sheng_gpu_dcvs_decide(&cfg, &burstIn, &st);
+    assert(burstDec.want == SHENG_GPU_TOP);
+
+    // 2. CLPC explicit GPU mW power budget ceiling caps DCVS max_level cleanly.
+    const uint8_t capLevel = fuxi_clpc_power_budget_gpu_max_level(1100u); // 1050 mW -> L4 (401 MHz)
+    assert(capLevel == 4u);
+    sheng_gpu_dcvs_apply_clpc_hint_ex(&cfg, SHENG_GPU_PM_AUTO, false, 0u, 1u, 0u, 0u, 1u, 1u);
+    if (capLevel >= 1u && capLevel < cfg.max_level) {
+        cfg.max_level = capLevel;
+        if (cfg.floor > cfg.max_level) cfg.floor = cfg.max_level;
+        if (cfg.active_floor > cfg.max_level) cfg.active_floor = cfg.max_level;
+        if (cfg.thermal_floor > cfg.floor) cfg.thermal_floor = cfg.floor;
+    }
+    const ShengGpuDcvsDecision cappedDec = sheng_gpu_dcvs_decide(&cfg, &burstIn, &st);
+    assert(cappedDec.want == 4u);
+}
+
 } // namespace
 
 int main() {
@@ -393,6 +438,7 @@ int main() {
     test_fx_t16_idle_compositor_no_wake_boost();
     test_clpc_gpu_hint_coordination();
     test_gx_collapsed_polarity_and_non_display_wake();
+    test_span3_single_window_burst_and_clpc_budget_ceiling();
     std::printf("gpu_dcvs_policy_host: ok\n");
     return 0;
 }

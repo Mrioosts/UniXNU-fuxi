@@ -32,6 +32,7 @@ extern "C" {
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
 #include "ShengAdsp.h"
+#include "ShengScm.h"
 int sheng_fw_open(const char *path, void **handle, uint64_t *size);
 void sheng_qrtr_start(void);
 int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length);
@@ -114,6 +115,9 @@ struct ShengAdspChannel {
     QcomGlinkChannel *glink;
     Message *queue;  // kQueue slots
     uint32_t head, count;
+    uint32_t head_retries;
+    uint64_t head_again_since;
+    uint32_t dropped;
 };
 namespace {
 ShengAdspChannel gClients[kClients];
@@ -365,9 +369,12 @@ int vote(uint32_t lcx, uint32_t lmx) {
 struct ScmResult {int64_t x0; uint64_t x1;};
 ScmResult scm(uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c) {
     ScmResult result = {-1, 0};
+    const uint64_t baseFn = qcom_scm_fn(QCOM_SCM_SVC_PIL, command);
+    const bool yielding = sheng_scm_yielding(baseFn) != 0;
     for (unsigned busy = 0; busy < 20; ++busy) {
-        uint64_t function = qcom_scm_fn(QCOM_SCM_SVC_PIL, command), session = 0;
+        uint64_t function = baseFn, session = 0;
         unsigned resumes = 0;
+        if (yielding) sheng_scm_lock();
         for (;;) {
             register uint64_t x0 __asm__("x0") = function, x1 __asm__("x1") = arginfo, x2 __asm__("x2") = a, x3 __asm__("x3") = b,
                               x4 __asm__("x4") = c, x5 __asm__("x5") = 0, x6 __asm__("x6") = session, x7 __asm__("x7") = 0;
@@ -378,6 +385,7 @@ ScmResult scm(uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64
             function = QCOM_SCM_INTERRUPTED;  // resume the interrupted call in its session
             session = x6;
         }
+        if (yielding) sheng_scm_unlock();
         if (result.x0 != QCOM_SCM_V2_EBUSY) break;
         IOSleep(30);
     }
@@ -584,6 +592,8 @@ void noteChannel(const ShengAdspChannel &c, int rc, uint32_t length) {
     native_adsp_audio[6] = largest;
 }
 void pumpSends() {
+    constexpr uint32_t kMaxAgainRetries = 10u;
+    constexpr uint64_t kMaxAgainNs = 5000000000ULL;  // 5 s bounded retry window for transient QcomGlinkAgain
     // Prioritize audio GPR (adsp_apps) ahead of high-rate sensor FastRPC traffic so audio
     // packets are never queued behind 120-150 msg/s sensor bursts.
     for (unsigned pass = 0; pass < 2u; ++pass) {
@@ -600,7 +610,33 @@ void pumpSends() {
                 // Only this thread takes messages off the queue, so m stays valid while the lock is dropped for the send.
                 const int rc = qcom_glink_send(&gGlink, c.glink, m->data, m->length);
                 noteChannel(c, rc, m->length);
-                if (rc != QcomGlinkOk) break;
+                if (rc == QcomGlinkOk) {
+                    c.head_retries = 0;
+                    c.head_again_since = 0;
+                    IOLockLock(gClientLock);
+                    c.head = (c.head + 1) % kQueue;
+                    c.count--;
+                    IOLockUnlock(gClientLock);
+                    continue;
+                }
+                if (rc == QcomGlinkNotOpen) break;
+                bool dropHead = (rc != QcomGlinkAgain);  // Permanent error (TooBig, Argument, Corrupt) drops immediately
+                if (rc == QcomGlinkAgain) {
+                    const uint64_t now = mach_absolute_time();
+                    if (c.head_retries == 0) c.head_again_since = now;
+                    c.head_retries++;
+                    uint64_t elapsedNs = 0;
+                    if (now > c.head_again_since) absolutetime_to_nanoseconds(now - c.head_again_since, &elapsedNs);
+                    if (c.head_retries >= kMaxAgainRetries && elapsedNs >= kMaxAgainNs) dropHead = true;
+                }
+                if (!dropHead) break;
+                c.dropped++;
+                if (c.dropped <= 8u || (c.dropped & 63u) == 0u) {
+                    printf("[fuxi-adsp] dropping stuck tx ch=%s len=%u rc=%d retries=%u dropped=%u\n",
+                           c.name, m->length, rc, c.head_retries, c.dropped);
+                }
+                c.head_retries = 0;
+                c.head_again_since = 0;
                 IOLockLock(gClientLock);
                 c.head = (c.head + 1) % kQueue;
                 c.count--;
@@ -844,7 +880,16 @@ void adspThread(void *, wait_result_t) {
     // a send waits for an intent or FIFO room (then it looks again every second).
     for (;;) {
         bool pending = false;
-        for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
+        if (!gGlink.broken) {
+            IOLockLock(gClientLock);
+            for (unsigned i = 0; i < gClientCount; ++i) {
+                if (gClients[i].count != 0 && gClients[i].glink && gClients[i].glink->up) {
+                    pending = true;
+                    break;
+                }
+            }
+            IOLockUnlock(gClientLock);
+        }
         service(waitEvents(pending ? 1000 : 3600u * 1000u) | (pending ? kEvSend : 0));
     }
 }

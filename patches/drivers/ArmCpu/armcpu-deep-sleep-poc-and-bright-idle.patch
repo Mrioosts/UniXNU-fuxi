@@ -1,0 +1,199 @@
+diff --git a/ArmCpu.cpp b/ArmCpu.cpp
+index 943bcbf..1264944 100644
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -76,6 +76,8 @@ extern "C" void (*arm64_platform_idle_resume_hook) (cpu_id_t cpu_id) __attribute
+ extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+ extern "C" volatile uint32_t native_external_display_active __attribute__((weak_import));
+ extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
++extern "C" volatile uint32_t native_touch_contacts __attribute__((weak_import));
++extern "C" volatile uint32_t fuxi_cpufreq_ui_active __attribute__((weak_import));
+ extern "C" bool sheng_sched_has_active_gpu_render (void) __attribute__((weak_import));
+ extern "C" void ml_arm_sleep (void) __attribute__ ((noreturn));
+ extern "C" boolean_t ml_is_quiescing (void);
+@@ -1196,11 +1198,18 @@ boolean_t ArmCpu::psciIdleEnter (cpu_id_t cpu, boolean_t noLocalTimer, boolean_t
+   const bool panelOff = (&native_legacy_panel_off != nullptr &&
+                          __atomic_load_n (&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) && !extDisplayOn;
+   const bool activeGpu = (&sheng_sched_has_active_gpu_render != nullptr && sheng_sched_has_active_gpu_render ());
++  const bool touchActive = (&native_touch_contacts != nullptr &&
++                            __atomic_load_n (&native_touch_contacts, __ATOMIC_RELAXED) != 0);
++  const bool uiActive = touchActive ||
++                        (&fuxi_cpufreq_ui_active != nullptr &&
++                         __atomic_load_n (&fuxi_cpufreq_ui_active, __ATOMIC_RELAXED) != 0);
++  const bool isPCore = (gCoreClusterType[id] == static_cast<uint8_t> (CLUSTER_TYPE_P));
+   const uint32_t parkedMask = __atomic_load_n (&gPsciParkedMask, __ATOMIC_ACQUIRE);
+   const bool debugSync = debuggerRendezvous ();
+ 
+-  if (!armcpu_psci_should_enter_v3 (&pc, mode, id, self->secondary ? 1 : 0, ready ? 1 : 0, sleeping ? 1 : 0,
+-                                    panelOff ? 1 : 0, activeGpu ? 1 : 0, parkedMask, debugSync ? 1 : 0)) {
++  if (!armcpu_psci_should_enter_v4 (&pc, mode, id, self->secondary ? 1 : 0, ready ? 1 : 0, sleeping ? 1 : 0,
++                                    panelOff ? 1 : 0, activeGpu ? 1 : 0, parkedMask, debugSync ? 1 : 0,
++                                    isPCore ? 1 : 0, uiActive ? 1 : 0)) {
+     if (debugSync) {
+       if (mode != ARMCPU_PSCI_MODE_OFF && self->secondary) { pc.dbg_skips = pc.dbg_skips + 1; }
+       return FALSE;
+@@ -1209,7 +1218,7 @@ boolean_t ArmCpu::psciIdleEnter (cpu_id_t cpu, boolean_t noLocalTimer, boolean_t
+         (mode != ARMCPU_PSCI_MODE_CANARY || id == ARMCPU_PSCI_CANARY_CPU) &&
+         (mode != ARMCPU_PSCI_MODE_PARKED || (parkedMask & (1U << id)) != 0);
+     if (mode != 0 && eligibleCore && ready && !sleeping &&
+-        (panelOff || (mode == ARMCPU_PSCI_MODE_ADAPTIVE && !activeGpu))) {
++        (panelOff || (mode == ARMCPU_PSCI_MODE_ADAPTIVE && !activeGpu && !uiActive))) {
+       pc.skip_short = pc.skip_short + 1;
+     }
+     return FALSE;
+@@ -1706,6 +1715,9 @@ static void sleepBootWait (void)
+       __atomic_store_n (&gSleepDeepPending, 1U, __ATOMIC_RELEASE);
+       armcpu_sleep_deep[ArmcpuDeepAttempts] = armcpu_sleep_deep[ArmcpuDeepAttempts] + 1;
+       cleanToMemory (gSleepDeep, sizeof (*gSleepDeep));
++      cleanToMemory (&gSleepDeep, sizeof (gSleepDeep));
++      cleanToMemory (const_cast<const struct armcpu_sleep_board *const *> (&gSleepBoard), sizeof (gSleepBoard));
++      cleanToMemory (const_cast<void (*const *) (void)> (&gSleepTickResume), sizeof (gSleepTickResume));
+       cleanToMemory (const_cast<const uint32_t *> (&gSleepDeepPending), sizeof (gSleepDeepPending));
+       cleanToMemory (const_cast<const uint32_t *> (armcpu_sleep_deep), sizeof (armcpu_sleep_deep));
+       const int64_t rc = psciCall (gSleepHvc, ARMCPU_PSCI_FN_CPU_SUSPEND, deepState, gSleepResetEntry, 0);
+diff --git a/ArmCpuPsciIdle.h b/ArmCpuPsciIdle.h
+index 9690a37..4cdb5ac 100644
+--- a/ArmCpuPsciIdle.h
++++ b/ArmCpuPsciIdle.h
+@@ -26,11 +26,15 @@
+ #define ARMCPU_PSCI_MAX_SLOTS      16u
+ 
+ // Safety and residency thresholds matching SM8550 DT min-residency-us (6700..8136 us).
+-#define ARMCPU_PSCI_BRIGHT_MIN_US     8000u
+-#define ARMCPU_PSCI_BRIGHT_STREAK     2u
+-#define ARMCPU_PSCI_PANEL_OFF_SHORT_US 1000u
+-#define ARMCPU_PSCI_PANEL_OFF_BACKOFF 3u
+-#define ARMCPU_PSCI_MAX_CONSEC_ERRORS 16u
++#define ARMCPU_PSCI_BRIGHT_MIN_US       8000u
++#define ARMCPU_PSCI_BRIGHT_STREAK       2u
++// Bright-screen Gold/Prime P-core residency guard: exceeds 60 Hz (16.7 ms) and 30 Hz (33.3 ms)
++// UI/video frame intervals so P-cores never cold-boot 60x/s and thrash L1/L2 caches while awake.
++#define ARMCPU_PSCI_BRIGHT_PCORE_MIN_US 40000u
++#define ARMCPU_PSCI_BRIGHT_PCORE_STREAK 3u
++#define ARMCPU_PSCI_PANEL_OFF_SHORT_US  1000u
++#define ARMCPU_PSCI_PANEL_OFF_BACKOFF   3u
++#define ARMCPU_PSCI_MAX_CONSEC_ERRORS   16u
+ 
+ // XNU's debugger rendezvous (osfmk/arm/model_dep.c DebuggerXCallEnter, run by every stackshot and panic) sets mp_kdp_trap, sends
+ // an IPI to each core it counts as running, and only then opens its ack window: debug_ack_timeout, 240000 counter ticks (12.5 ms
+@@ -64,6 +68,7 @@ struct armcpu_psci_core {
+     uint32_t dbg_timeouts;
+     uint32_t dbg_skips;
+     uint32_t dbg_wait_most;
++    uint32_t pcore_long_streak;
+ } __attribute__((aligned(128)));
+ 
+ static inline void armcpu_psci_record_exit(struct armcpu_psci_core *c, uint64_t idle_us)
+@@ -79,6 +84,11 @@ static inline void armcpu_psci_record_exit(struct armcpu_psci_core *c, uint64_t
+         c->long_streak = 0u;
+         c->short_streak = 0u;
+     }
++    if (idle_us >= ARMCPU_PSCI_BRIGHT_PCORE_MIN_US) {
++        if (c->pcore_long_streak < 64u) c->pcore_long_streak = c->pcore_long_streak + 1u;
++    } else {
++        c->pcore_long_streak = 0u;
++    }
+ }
+ 
+ static inline int armcpu_psci_should_enter_ex(
+@@ -133,6 +143,40 @@ static inline int armcpu_psci_should_enter_v3(
+     return armcpu_psci_should_enter_ex(
+         c, mode, cpu_id, is_secondary, ready, sleeping, panel_off, active_gpu_render, parked_mask);
+ }
++
++// Bright-screen UI/touch and Gold/Prime P-core residency policy:
++// suppresses bright-screen power-down during active touch/UI/render bursts (ui_active != 0)
++// and requires >= 40 ms x 3 residency for P-cores on bright screen so 30/60/120 Hz UI/video
++// does not cold-boot Gold/Prime cores and thrash L1/L2 caches, while keeping panel-off and
++// truly idle bright-screen power savings intact.
++static inline int armcpu_psci_should_enter_v4(
++    const struct armcpu_psci_core *c,
++    uint32_t mode,
++    uint32_t cpu_id,
++    int is_secondary,
++    int ready,
++    int sleeping,
++    int panel_off,
++    int active_gpu_render,
++    uint32_t parked_mask,
++    int debugger_sync,
++    int is_pcore,
++    int ui_active)
++{
++    if (!armcpu_psci_should_enter_v3(
++            c, mode, cpu_id, is_secondary, ready, sleeping, panel_off, active_gpu_render, parked_mask, debugger_sync)) {
++        return 0;
++    }
++    if (!panel_off && mode == ARMCPU_PSCI_MODE_ADAPTIVE) {
++        if (ui_active) {
++            return 0;
++        }
++        if (is_pcore && c->pcore_long_streak < ARMCPU_PSCI_BRIGHT_PCORE_STREAK) {
++            return 0;
++        }
++    }
++    return 1;
++}
+ static inline int armcpu_psci_should_enter(
+     const struct armcpu_psci_core *c,
+     uint32_t mode,
+diff --git a/tests/armcpu_psci_idle_host.c b/tests/armcpu_psci_idle_host.c
+index 59032bc..ccc1c1c 100644
+--- a/tests/armcpu_psci_idle_host.c
++++ b/tests/armcpu_psci_idle_host.c
+@@ -403,6 +403,47 @@ static void test_16cpu_slots(void)
+     }
+ }
+ 
++static void test_bright_pcore_and_ui_guard(void)
++{
++    struct armcpu_psci_core c;
++    memset(&c, 0, sizeof c);
++
++    // 60 Hz (15 ms idle) and 30 Hz (32 ms idle) UI/video cycles MUST NOT power-collapse bright-screen P-cores.
++    for (unsigned i = 0; i < 10u; ++i) {
++        armcpu_psci_record_exit(&c, 15000u);
++        CHECK(c.long_streak >= 1u && c.pcore_long_streak == 0u);
++        CHECK(armcpu_psci_should_enter_v4(&c, ARMCPU_PSCI_MODE_ADAPTIVE, 4u, 1, 1, 0, 0, 0, 0u, 0, 1, 0) == 0);
++    }
++    for (unsigned i = 0; i < 5u; ++i) {
++        armcpu_psci_record_exit(&c, 32000u);
++        CHECK(c.pcore_long_streak == 0u);
++        CHECK(armcpu_psci_should_enter_v4(&c, ARMCPU_PSCI_MODE_ADAPTIVE, 7u, 1, 1, 0, 0, 0, 0u, 0, 1, 0) == 0);
++    }
++
++    // E-cores (is_pcore == 0) still enter bright-screen adaptive idle after >= 8 ms x 2 when UI is quiet.
++    CHECK(armcpu_psci_should_enter_v4(&c, ARMCPU_PSCI_MODE_ADAPTIVE, 1u, 1, 1, 0, 0, 0, 0u, 0, 0, 0) == 1);
++    // Active touch / UI boost (ui_active == 1) suppresses bright-screen power-down on both E and P cores.
++    CHECK(armcpu_psci_should_enter_v4(&c, ARMCPU_PSCI_MODE_ADAPTIVE, 1u, 1, 1, 0, 0, 0, 0u, 0, 0, 1) == 0);
++
++    // Truly idle bright-screen P-core (>= 40 ms x 3 consecutive idles) enters power-down to save power.
++    armcpu_psci_record_exit(&c, 40000u);
++    CHECK(c.pcore_long_streak == 1u);
++    CHECK(armcpu_psci_should_enter_v4(&c, ARMCPU_PSCI_MODE_ADAPTIVE, 7u, 1, 1, 0, 0, 0, 0u, 0, 1, 0) == 0);
++    armcpu_psci_record_exit(&c, 45000u);
++    CHECK(c.pcore_long_streak == 2u);
++    CHECK(armcpu_psci_should_enter_v4(&c, ARMCPU_PSCI_MODE_ADAPTIVE, 7u, 1, 1, 0, 0, 0, 0u, 0, 1, 0) == 0);
++    armcpu_psci_record_exit(&c, 50000u);
++    CHECK(c.pcore_long_streak == 3u);
++    CHECK(armcpu_psci_should_enter_v4(&c, ARMCPU_PSCI_MODE_ADAPTIVE, 7u, 1, 1, 0, 0, 0, 0u, 0, 1, 0) == 1);
++    // Even with pcore_long_streak >= 3, active touch / UI boost suppresses bright-screen power-down.
++    CHECK(armcpu_psci_should_enter_v4(&c, ARMCPU_PSCI_MODE_ADAPTIVE, 7u, 1, 1, 0, 0, 0, 0u, 0, 1, 1) == 0);
++
++    // Panel-off (screen off / S3) ignores bright-screen UI/P-core guards so standby savings stay maximal.
++    armcpu_psci_record_exit(&c, 2000u);
++    CHECK(c.pcore_long_streak == 0u);
++    CHECK(armcpu_psci_should_enter_v4(&c, ARMCPU_PSCI_MODE_ADAPTIVE, 7u, 1, 1, 0, 1, 0, 0u, 0, 1, 1) == 1);
++}
++
+ int main(void)
+ {
+     test_gates_and_modes();
+@@ -414,6 +455,7 @@ int main(void)
+     test_debug_wake();
+     test_rendezvous_with_parked_cores();
+     test_16cpu_slots();
++    test_bright_pcore_and_ui_guard();
+     printf("armcpu_psci_idle_host: %u checks PASS\n", g_checks);
+     return 0;
+ }

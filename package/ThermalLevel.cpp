@@ -34,6 +34,7 @@
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include "ThermalLevel.h"
+#include "ThermalPolicy.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" {
@@ -44,7 +45,8 @@ extern volatile int32_t native_battery_stats[16];
 // Weak default (0) so static kernel linking succeeds when no sleep-state publisher is linked;
 // overridden automatically by a strong definition (e.g. ShengSleep.cpp) when present.
 volatile uint32_t sheng_system_sleeping __attribute__((weak)) = 0;
-// Weak default (0) overridden by ThermalProbe.cpp's stateful pmk8550_xo_therm tier (0/1/2).
+// Weak defaults overridden by ThermalProbe.cpp's pmk8550_xo_therm reading and tier.
+volatile int32_t native_fuxi_xo_mc __attribute__((weak)) = THERMAL_NONE;
 volatile uint32_t native_fuxi_xo_tier __attribute__((weak)) = 0;
 void sheng_thermal_sample(void);
 int proc_selfpid(void);
@@ -66,11 +68,13 @@ IOLock *gLockPub;
 thermal_level_state gLevel;
 thermal_level_ext_state gExt;
 thermal_level_use gUse;
+FuxiXoThermalState gXoState;
 uint64_t gLastAbs, gMinIntervalAbs;
 constexpr uint64_t kIopmClearHoldNs = 10ull * NSEC_PER_SEC;
 int32_t gIopmNotifiedVal = -1;
 bool gIopmClearPending = false;
 uint64_t gIopmClearSinceNs = 0;
+uint32_t gOverTempStreak = 0;
 volatile uint32_t gOverTempSent = 0;
 
 void notifyThermalRootDomain(unsigned level) {
@@ -81,6 +85,7 @@ void notifyThermalRootDomain(unsigned level) {
     absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
 
     bool shouldNotify = false;
+    bool overTempDebounced = false;
     uint32_t notifyVal = 0;
     int32_t prevVal = -1;
     IOLockLock(gLock);
@@ -110,6 +115,7 @@ void notifyThermalRootDomain(unsigned level) {
         notifyVal = effectiveVal;
         gIopmNotifiedVal = static_cast<int32_t>(effectiveVal);
     }
+    overTempDebounced = (fuxi_thermal_overtemp_debounce(&gOverTempStreak, level, FUXI_THERM_XO_CRIT_DEBOUNCE) != 0);
     IOLockUnlock(gLock);
 
     if (shouldNotify) {
@@ -125,12 +131,13 @@ void notifyThermalRootDomain(unsigned level) {
             IOLockUnlock(gLock);
         }
     }
-    if (level == THERMAL_LEVEL_SLEEPING) {
+    if (overTempDebounced) {
         if (__atomic_exchange_n(&gOverTempSent, 1u, __ATOMIC_ACQ_REL) == 0u) {
-            IOLog("sheng thermal: sustained critical overtemp, requesting kIOPMOverTemp\n");
+            IOLog("sheng thermal: sustained critical overtemp (debounced %u samples), requesting kIOPMOverTemp\n",
+                  static_cast<unsigned>(FUXI_THERM_XO_CRIT_DEBOUNCE));
             root->receivePowerNotification(kIOPMOverTemp);
         }
-    } else {
+    } else if (level < THERMAL_LEVEL_SLEEPING) {
         __atomic_store_n(&gOverTempSent, 0u, __ATOMIC_RELEASE);
     }
 }
@@ -157,8 +164,24 @@ unsigned currentLevel() {
     extIn.batt_mc = thermal_level_batt_mc_from_stats(battStage, battFlags, battTemp);
     // MiCode parity: BATT_CHG_CTRL_LIM (native_charger_stats[10]) throttles charging current only
     // via ShengChargeThermal.h; do not feed it into OSThermalPressureLevel.
-    const uint32_t xoTier = __atomic_load_n(&native_fuxi_xo_tier, __ATOMIC_ACQUIRE);
-    const unsigned level = thermal_level_step_multi_xo(&gLevel, &gExt, groups, sampled, samples, &extIn, xoTier);
+    // Smooth pmk8550_xo_therm progressively (70 C -> 1, 74 C -> 2, 78 C -> 3, 3x >= 80 C -> 4)
+    // so board warming ramps cleanly instead of jumping 0 -> 3 at 78 C or sleeping on a single ADC glitch.
+    const uint8_t prevLevel = gLevel.level;
+    const uint32_t prevChanges = gLevel.changes;
+    const unsigned base = thermal_level_step_multi(&gLevel, &gExt, groups, sampled, samples, &extIn);
+    const int32_t xoMc = __atomic_load_n(&native_fuxi_xo_mc, __ATOMIC_ACQUIRE);
+    unsigned xoLevel = 0u;
+    if (xoMc != THERMAL_NONE) {
+        xoLevel = fuxi_thermal_xo_level_step(&gXoState, xoMc);
+    } else {
+        (void)fuxi_thermal_xo_level_step(&gXoState, THERMAL_NONE);
+        const uint32_t xoTier = __atomic_load_n(&native_fuxi_xo_tier, __ATOMIC_ACQUIRE);
+        xoLevel = thermal_level_apply_xo_tier(0u, xoTier);
+    }
+    const unsigned level = xoLevel > base ? xoLevel : base;
+    gLevel.level = static_cast<uint8_t>(level);
+    if (level > gLevel.highest) gLevel.highest = static_cast<uint8_t>(level);
+    gLevel.changes = prevChanges + (level != prevLevel ? 1u : 0u);
     __atomic_store_n(&sheng_thermal_pressure_level, level, __ATOMIC_RELEASE);
     return level;
 }
@@ -311,9 +334,11 @@ extern "C" void sheng_thermal_level_probe(void) {
 #endif
     thermal_level_init(&gLevel);
     thermal_level_ext_init(&gExt);
+    gXoState = {0u, 0u};
     gIopmNotifiedVal = -1;
     gIopmClearPending = false;
     gIopmClearSinceNs = 0;
+    gOverTempStreak = 0u;
     __atomic_store_n(&gOverTempSent, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&sheng_thermal_pressure_level, THERMAL_LEVEL_NOMINAL, __ATOMIC_RELEASE);
     // Without readings there is nothing to say: the level stays unwritten, as without this file.

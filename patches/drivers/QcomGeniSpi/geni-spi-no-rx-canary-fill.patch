@@ -1,0 +1,13 @@
+diff --git a/GeniSpi.c b/GeniSpi.c
+index 8749a8d..5f30324 100644
+--- a/GeniSpi.c
++++ b/GeniSpi.c
+@@ -230,8 +230,6 @@ static int transfer_dma(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size
+         wr(s, SE_SPI_TX_TRANS_LEN, (uint32_t)len);
+     }
+     if (rx) {
+-        volatile uint8_t *rv0 = d->rx_virt;
+-        for (size_t i = 0; i < len; i++) rv0[i] = 0x5a;   // canary: bytes the engine never wrote stay recognisable
+         if (d->clean_inval) d->clean_inval(d->ctx, d->rx_virt, len);
+         cmd |= GENI_M_CMD_RX_ONLY;
+         wr(s, SE_SPI_RX_TRANS_LEN, (uint32_t)len);

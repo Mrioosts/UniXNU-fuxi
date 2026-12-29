@@ -17,10 +17,15 @@
 /* Official MiCode Xiaomi 13 (fuxi, kalama-thermal.dtsi / sm8550.dtsi) thermal ceilings (millidegrees C). */
 enum {
     FUXI_THERM_BOOST_MAX_MC      = 95000,  /* SM8550 cpu-*-step / turbo ceiling (matches UniXNU-sheng) */
-    FUXI_THERM_XO_WARN_MC        = 78000,  /* pmk8550_xo_therm passive throttle (hyst 8 C -> clears < 70 C) */
+    FUXI_THERM_XO_MOD_MC         = 70000,  /* pmk8550_xo_therm progressive Moderate (level 1, hyst 4 C -> clears < 66 C) */
+    FUXI_THERM_XO_MOD_HYST_MC    = 4000,
+    FUXI_THERM_XO_HEAVY_MC       = 74000,  /* pmk8550_xo_therm progressive Heavy (level 2, hyst 4 C -> clears < 70 C) */
+    FUXI_THERM_XO_HEAVY_HYST_MC  = 4000,
+    FUXI_THERM_XO_WARN_MC        = 78000,  /* pmk8550_xo_therm passive throttle (level 3, hyst 8 C -> clears < 70 C) */
     FUXI_THERM_XO_WARN_HYST_MC   = 8000,
-    FUXI_THERM_XO_CRIT_MC        = 80000,  /* pmk8550_xo_therm critical hotplug/clamp (hyst 10 C -> clears < 70 C) */
+    FUXI_THERM_XO_CRIT_MC        = 80000,  /* pmk8550_xo_therm critical hotplug/clamp (level 4, hyst 10 C -> clears < 70 C) */
     FUXI_THERM_XO_CRIT_HYST_MC   = 10000,
+    FUXI_THERM_XO_CRIT_DEBOUNCE  = 3u,     /* consecutive samples >= 80 C required before level 4 / kIOPMOverTemp */
     FUXI_THERM_DDR_TRIP_MC       = 90000,  /* kalama-thermal.dtsi ddr0-config trip (hyst 5 C -> clears < 85 C) */
     FUXI_THERM_DDR_CLEAR_MC      = 85000,
     FUXI_THERM_GPU_CRIT_MC       = 95000,  /* kalama-thermal.dtsi gpuss-0..7 (hyst 5 C; enforced by GpuDcvsPolicy.h) */
@@ -57,32 +62,78 @@ static inline void sheng_thermal_mem_update(int *active, int32_t mem_mc)
     }
 }
 
-/* Update stateful pmk8550_xo_therm hysteresis tier (MiCode kalama-thermal.dtsi xo-therm):
- *   tier 0: nominal
- *   tier 1: passive (trip 78 C, hyst 8 C -> clears < 70 C; maps to pressure >= 3 / APC1 + msm_gpu clamp)
- *   tier 2: critical (trip 80 C, hyst 10 C -> clears < 70 C; maps to pressure >= 4 / APC1 hotplug clamp)
+/* Stateful progressive pmk8550_xo_therm pressure level (0..4) with hysteresis and 3-sample
+ * debounce before critical level 4 (>= 80 C):
+ *   level 0: nominal  (< 70 C rising, clears < 66 C)
+ *   level 1: moderate (70 C / 4 C hyst -> clears < 66 C; smooths 0 -> 3 cliff before 78 C)
+ *   level 2: heavy    (74 C / 4 C hyst -> clears < 70 C; smooths 0 -> 3 cliff before 78 C)
+ *   level 3: trapping (78 C / 8 C hyst -> clears < 70 C; MiCode APC1 + msm_gpu clamp)
+ *   level 4: sleeping (>= 80 C for FUXI_THERM_XO_CRIT_DEBOUNCE consecutive samples, 10 C hyst -> clears < 70 C)
  * An unreadable sensor (THERMAL_NONE) clears immediately so sleep/fault cannot hold a stale latch. */
-static inline uint32_t fuxi_thermal_xo_update(uint8_t *tier, int32_t xo_mc)
+typedef struct {
+    uint8_t level;
+    uint8_t crit_streak;
+} FuxiXoThermalState;
+
+static inline uint32_t fuxi_thermal_xo_level_step(FuxiXoThermalState *st, int32_t xo_mc)
 {
-    if (!tier) return 0u;
+    if (!st) return 0u;
     if (xo_mc == THERMAL_NONE) {
-        *tier = 0u;
+        st->level = 0u;
+        st->crit_streak = 0u;
         return 0u;
     }
-    const int32_t crit_thr = (*tier >= 2u)
-        ? (FUXI_THERM_XO_CRIT_MC - FUXI_THERM_XO_CRIT_HYST_MC)
-        : FUXI_THERM_XO_CRIT_MC;
-    const int32_t warn_thr = (*tier >= 1u)
+    if (st->level >= 4u) {
+        if (xo_mc >= (FUXI_THERM_XO_CRIT_MC - FUXI_THERM_XO_CRIT_HYST_MC)) {
+            return 4u;
+        }
+        st->crit_streak = 0u;
+    } else if (xo_mc >= FUXI_THERM_XO_CRIT_MC) {
+        if (st->crit_streak < FUXI_THERM_XO_CRIT_DEBOUNCE) {
+            st->crit_streak++;
+        }
+        if (st->crit_streak >= FUXI_THERM_XO_CRIT_DEBOUNCE) {
+            st->level = 4u;
+            return 4u;
+        }
+    } else {
+        st->crit_streak = 0u;
+    }
+
+    const int32_t trap_thr = (st->level >= 3u)
         ? (FUXI_THERM_XO_WARN_MC - FUXI_THERM_XO_WARN_HYST_MC)
         : FUXI_THERM_XO_WARN_MC;
-    if (xo_mc >= crit_thr) {
-        *tier = 2u;
-    } else if (xo_mc >= warn_thr) {
-        *tier = 1u;
+    const int32_t heavy_thr = (st->level >= 2u)
+        ? (FUXI_THERM_XO_HEAVY_MC - FUXI_THERM_XO_HEAVY_HYST_MC)
+        : FUXI_THERM_XO_HEAVY_MC;
+    const int32_t mod_thr = (st->level >= 1u)
+        ? (FUXI_THERM_XO_MOD_MC - FUXI_THERM_XO_MOD_HYST_MC)
+        : FUXI_THERM_XO_MOD_MC;
+
+    if (xo_mc >= trap_thr) {
+        st->level = 3u;
+    } else if (xo_mc >= heavy_thr) {
+        st->level = 2u;
+    } else if (xo_mc >= mod_thr) {
+        st->level = 1u;
     } else {
-        *tier = 0u;
+        st->level = 0u;
     }
-    return *tier;
+    return st->level;
+}
+
+/* Debounce emergency kIOPMOverTemp notifications: requires `required` consecutive level >= 4
+ * evaluations before returning 1, resetting immediately on any lower level. */
+static inline int fuxi_thermal_overtemp_debounce(uint32_t *streak, unsigned level, uint32_t required)
+{
+    if (!streak) return 0;
+    if (required == 0u) required = 1u;
+    if (level >= 4u) {
+        if (*streak < required) *streak = *streak + 1u;
+        return (*streak >= required) ? 1 : 0;
+    }
+    *streak = 0u;
+    return 0;
 }
 
 /* Distinguish genuine heavy rendering from light 60/120 Hz compositor/spinner redraws. */
@@ -97,22 +148,6 @@ static inline int sheng_cpufreq_heavy_framing(
     if (d2_busy_pm >= 350u || d1_busy_pm >= 400u || sum_busy_pm >= 1800u) return 1;
     if (boost && (d2_busy_pm >= 150u || d1_busy_pm >= 200u)) return 1;
     return 0;
-}
-
-/* Decide shared L3 + LPDDR5X/ACV memory BCM tier (0=min, 1=mid, 2=max). */
-static inline uint32_t sheng_cpufreq_mem_tier(
-    int display_on,
-    int heavy_framing,
-    int boost,
-    uint32_t d0_busy_pm,
-    uint32_t d1_busy_pm,
-    uint32_t d2_busy_pm,
-    uint32_t sum_busy_pm)
-{
-    if (!display_on) return 0u;
-    if (heavy_framing || d2_busy_pm >= 550u || d1_busy_pm >= 550u || sum_busy_pm >= 3000u) return 2u;
-    if (boost || d2_busy_pm >= 250u || d1_busy_pm >= 300u || d0_busy_pm >= 500u || sum_busy_pm >= 1500u) return 1u;
-    return 0u;
 }
 
 /* Domain-aware active thermal cap (% of non-turbo max), aligned with SM8550 silicon / MiCode kalama-thermal.dtsi
@@ -379,45 +414,6 @@ typedef struct {
     uint64_t hot_since_ms;
 } ShengBatteryThermalBypass;
 
-static inline uint32_t sheng_battery_thermal_bypass_step(
-    ShengBatteryThermalBypass *st,
-    int enabled,
-    uint32_t user_limit_pct,
-    int external_connected,
-    int soc_pct,
-    int32_t max_soc_mc,
-    int32_t batt_temp_mc,
-    uint64_t now_ms)
-{
-    if (!st) return user_limit_pct;
-    if (user_limit_pct != 0u) {
-        st->active = 0u; st->hot_pending = 0u; st->hot_since_ms = 0u;
-        return user_limit_pct;
-    }
-    if (!enabled || !external_connected || soc_pct < 0 || max_soc_mc == THERMAL_NONE) {
-        st->active = 0u; st->hot_pending = 0u; st->hot_since_ms = 0u;
-        return 0u;
-    }
-    if (!st->active) {
-        const int batt_hot = (batt_temp_mc == THERMAL_NONE) || (batt_temp_mc >= 40000);
-        if (soc_pct >= 60 && max_soc_mc >= 80000 && batt_hot) {
-            if (!st->hot_pending) {
-                st->hot_pending = 1u;
-                st->hot_since_ms = now_ms;
-            } else if (now_ms >= st->hot_since_ms && now_ms - st->hot_since_ms >= 30000u) {
-                st->active = 1u;
-                st->hot_pending = 0u;
-            }
-        } else {
-            st->hot_pending = 0u; st->hot_since_ms = 0u;
-        }
-    } else if (soc_pct < 58 || max_soc_mc < 70000 ||
-               (batt_temp_mc != THERMAL_NONE && batt_temp_mc < 36000)) {
-        st->active = 0u; st->hot_pending = 0u; st->hot_since_ms = 0u;
-    }
-    return st->active ? 60u : 0u;
-}
-
 static inline uint32_t sheng_battery_thermal_bypass_step_v2(
     ShengBatteryThermalBypass *st,
     int enabled,
@@ -465,28 +461,6 @@ static inline uint32_t sheng_battery_thermal_bypass_step_v2(
         }
     }
     return st->active ? 60u : 0u;
-}
-
-static inline uint32_t sheng_battery_thermal_bypass_update(
-    uint8_t *active,
-    int enabled,
-    uint32_t user_limit_pct,
-    int external_connected,
-    int soc_pct,
-    int32_t max_soc_mc)
-{
-    if (!active) return user_limit_pct;
-    if (user_limit_pct != 0u) { *active = 0u; return user_limit_pct; }
-    if (!enabled || !external_connected || soc_pct < 0 || max_soc_mc == THERMAL_NONE) {
-        *active = 0u;
-        return 0u;
-    }
-    if (!*active) {
-        if (soc_pct >= 60 && max_soc_mc >= 80000) *active = 1u;
-    } else if (soc_pct < 58 || max_soc_mc < 70000) {
-        *active = 0u;
-    }
-    return *active ? 60u : 0u;
 }
 
 static inline uint32_t sheng_d0_framing_cap_khz(
@@ -669,23 +643,6 @@ static inline uint32_t sheng_gold_shed_update_ex(
     }
     st->active = 0u; st->hold_ns = 0ull; st->stage2_hold_ns = 0ull;
     return SHENG_CPU_MASK_ALL;
-}
-
-static inline uint32_t sheng_gold_shed_update(
-    struct sheng_gold_shed_state *st,
-    unsigned shed_mode,
-    int ready,
-    int framing,
-    uint32_t d2_busy_pm,
-    int d2_clipped,
-    int d2_stage2_clip,
-    unsigned d1_hot_cores,
-    uint32_t pressure_level,
-    uint64_t dt_ns)
-{
-    return sheng_gold_shed_update_ex(st, shed_mode, ready, framing, d2_busy_pm,
-                                     d2_clipped, d2_stage2_clip, d1_hot_cores,
-                                     pressure_level, dt_ns, 0u, 0u);
 }
 
 /* GPU DCVS thermal policy (MiCode gpuss-0..7 95 C / 5 C hyst + xo-therm pressure_level >= 3)
