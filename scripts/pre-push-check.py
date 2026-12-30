@@ -87,8 +87,8 @@ def check_configs():
         raise CheckFailure('board.toml kernel_args must not force vsync-fixed=0 (must use locked vsync-fixed=1)')
 
     fixups = board['payload'].get('text_fixups', [])
-    if len(fixups) > 32:
-        raise CheckFailure(f'board.toml text_fixups has {len(fixups)} entries (XNU CS_TEXT_FIXUP_MAX is 32)')
+    if len(fixups) > 64:
+        raise CheckFailure(f'board.toml text_fixups has {len(fixups)} entries (fuxi XNU CS_TEXT_FIXUP_MAX is 64)')
     fixup_re = re.compile(r'^[A-Za-z0-9._-]+,[0-9a-fA-F]+,([0-9a-fA-F]{8,32}),([0-9a-fA-F]{8,32})$')
     for fx in fixups:
         m = fixup_re.fullmatch(fx)
@@ -157,6 +157,14 @@ def check_configs():
         raise CheckFailure('patches/xnu/series must include fuxi-jetpack-cache-sandbox.patch for AppStore/Music JetPackCache read access')
     if 'fuxi-cmcapture-v57-overlay.patch' not in series_text.splitlines():
         raise CheckFailure('patches/xnu/series must include fuxi-cmcapture-v57-overlay.patch for V57 CMCapture hardware-capability overlay')
+    if 'fuxi-text-fixup-max-64.patch' not in series_text.splitlines():
+        raise CheckFailure('patches/xnu/series must include fuxi-text-fixup-max-64.patch to raise CS_TEXT_FIXUP_MAX to 64')
+    tf_patch = (DEVICE / 'patches/xnu/fuxi-text-fixup-max-64.patch').read_text()
+    if '#define CS_TEXT_FIXUP_MAX 64' not in tf_patch:
+        raise CheckFailure('fuxi-text-fixup-max-64.patch must define CS_TEXT_FIXUP_MAX 64')
+    source_storage = (DEVICE / 'package/SourceStorage.cpp').read_text()
+    if 'kIOBSDNameKey' not in source_storage:
+        raise CheckFailure('package/SourceStorage.cpp wait_for_disk_media() must wait for kIOBSDNameKey so NativeRamBlock claims disk0')
     fw_tools = rt.get('firmware_tools', [])
     if 'scripts/stage-camera-firmware.py' not in fw_tools:
         raise CheckFailure('board.toml [payload.runtime].firmware_tools must include scripts/stage-camera-firmware.py')
@@ -184,6 +192,13 @@ def check_configs():
             raise CheckFailure(f'BootWatchdogPolicy.c missing built-in switch: {required_builtin}')
     if 'com.apple.centaurid' not in joined_policy:
         raise CheckFailure('BootWatchdogPolicy.c always_disabled_jobs must disable hardware-absent com.apple.centaurid')
+    lite_block = re.search(r'lite_jobs\[\][^=]*=\s*(.*?);', watchdog_policy, re.S)
+    lite_joined = re.sub(r'"\s*"', '', lite_block.group(1)) if lite_block else ''
+    for keep_on in ('com.apple.siriactionsd', 'com.apple.duetexpertd'):
+        if keep_on in lite_joined:
+            raise CheckFailure(f'BootWatchdogPolicy.c lite_jobs must not disable {keep_on} (needed by Control Center / PosterBoard)')
+        if f'"{keep_on}"' not in watchdog_policy:
+            raise CheckFailure(f'BootWatchdogPolicy.c is_board_managed_job must clear stale disabled.plist entries for {keep_on}')
     boot_log = (DEVICE / 'package/BootLog.c').read_text()
     if 'FXUFSLOG' not in boot_log or 'native_ufs_log_open' not in boot_log:
         raise CheckFailure('BootLog.c must implement persistent FXUFSLOG via native_ufs_log_open/write/sync')

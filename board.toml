@@ -226,9 +226,20 @@ text_fixups = [
   # placing the 36.67 pt Dynamic Island pill at 14.00..50.67 pt (phys 38.4..139.1 px), leaving
   # the top crescent of Xiaomi 13's physical punch-hole camera (~28..93 px, center ~61 px) exposed.
   # Patch to `fmov d8, #6.5` (0x1e635008) so the pill sits at 6.50..43.17 pt (phys 17.8..118.5 px),
-  # covering the camera cleanly with 10-15 px top black margin, 17.8 px bezel gap, automatic
-  # status-bar alignment via cutoutLayoutGuide, and concentric 17.5 pt expanded corners.
+  # covering the camera cleanly with 10-15 px top black margin, 17.8 px bezel gap, and concentric
+  # 17.5 pt expanded corners.
   "dyld_shared_cache_arm64e.09,799a31c,08cd41fd,0850631e",
+  # V57AP (24A446) SystemStatusUI & UIKitCore DynamicSplit status-bar vertical alignment:
+  # STUIStatusBarVisualProvider_DynamicSplit (0x2243868bc -> 0x22438697c) and
+  # _UIStatusBarVisualProvider_DynamicSplit (0x185ac4174 -> 0x185ac41f8) read cutout.origin.y
+  # from [screen _exclusionArea].rect (14.0 pt on V57AP), leaving the clock and signal/Wi-Fi/battery
+  # regions centered at 32.33 pt (7.5 pt below the shifted 6.50..43.17 pt Dynamic Island center of
+  # 24.83 pt). Patch `fdiv d10, d8, d0` -> `fmov d10, #6.5` (0x1e63500a) and `fdiv d9, d9, d0` ->
+  # `fmov d9, #6.5` (0x1e635009) so cutoutLayoutGuide, mainRegionsLayoutGuide, and left/right status
+  # bar regions align dead-center at y=24.83 pt (leaving 53.67 pt bar height and 62 pt app safe area
+  # untouched, with 33+ px corner clearance at x>=45.7 px / y>=52.4 px on Xiaomi 13's 1080x2400 screen).
+  "dyld_shared_cache_arm64e.36,3f8697c,0a19601e,0a50631e",
+  "dyld_shared_cache_arm64e.01,56c41f8,2919601e,0950631e",
 ]
 # Static switches (owner-staged-apps, owner-dataprotect, uefi-watchdog, log, timebase-user,
 # boot-payload-release, thermal, thermal-ms, board-clock, cpufreq-boost, cpufreq-boost-max-c,

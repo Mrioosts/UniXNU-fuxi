@@ -13,6 +13,7 @@
 //      UfsRootDiagnostics on failure.
 
 #include <IOKit/IOService.h>
+#include <IOKit/IOBSD.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
@@ -84,8 +85,11 @@ bool mark_internal_storage(IOService *device)
 	return ok;
 }
 
-bool wait_for_disk_media(IOService *disk, unsigned timeout_ms)
+bool wait_for_disk_media(IOService *disk, unsigned timeout_ms, char *bsd_name, size_t bsd_cap)
 {
+	if (bsd_name && bsd_cap) {
+		bsd_name[0] = '\0';
+	}
 	for (unsigned waited = 0; waited < timeout_ms; waited += 10) {
 		OSDictionary *matching = IOService::serviceMatching("IOMedia");
 		OSIterator *iter = matching ? IOService::getMatchingServices(matching) : nullptr;
@@ -97,9 +101,19 @@ bool wait_for_disk_media(IOService *disk, unsigned timeout_ms)
 				if (!media || media->getProperty("Whole") != kOSBooleanTrue) {
 					continue;
 				}
+				// Wait until IOMediaBSDClient has actually assigned "BSD Name" (disk0),
+				// not merely until the whole-disk IOMedia appears; otherwise NativeUfs
+				// windows can win the asynchronous BSD-matching race and steal disk0.
+				OSString *bsd = OSDynamicCast(OSString, media->getProperty(kIOBSDNameKey));
+				if (!bsd || !bsd->getLength()) {
+					continue;
+				}
 				unsigned depth = 0;
 				for (IOService *p = media; p && depth++ < 16; p = p->getProvider()) {
 					if (p == disk) {
+						if (bsd_name && bsd_cap) {
+							strlcpy(bsd_name, bsd->getCStringNoCopy(), bsd_cap);
+						}
 						found = true;
 						break;
 					}
@@ -139,10 +153,13 @@ void start_data_disk(IOService *provider)
 	if (step) {
 		panic("SourceStorage: Data disk %s failed", step);
 	}
-	// Let NativeRamBlock's whole-disk IOMedia register before UFS windows so the
-	// persistent Data disk claims disk0 (libMobileGestalt reads TotalDiskCapacity from disk0).
-	const bool ready = wait_for_disk_media(disk, 500);
-	printf("SourceStorage: Data disk started (media=%d)\n", ready ? 1 : 0);
+	// Let NativeRamBlock's whole-disk IOMedia finish IOMediaBSDClient matching before UFS
+	// windows start so the persistent 119 GiB Data disk claims disk0 (libMobileGestalt reads
+	// TotalDiskCapacity from disk0; if Native SystemOS Media wins disk0, Settings shows 6 GB).
+	char bsd_name[32] = {};
+	const bool ready = wait_for_disk_media(disk, 2000, bsd_name, sizeof(bsd_name));
+	printf("SourceStorage: Data disk started (media=%d bsd=%s)\n",
+	    ready ? 1 : 0, bsd_name[0] ? bsd_name : "-");
 }
 
 }  // namespace

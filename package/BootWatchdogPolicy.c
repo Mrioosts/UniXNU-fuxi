@@ -34,9 +34,12 @@ static const char policy_tail[] __attribute__((section("__DATA_CONST,__const")))
 // CRITICAL: Never disable com.apple.CommCenter, com.apple.identityservicesd, com.apple.locationd,
 // com.apple.passd, com.apple.apsd, com.apple.cameracaptured, com.apple.PerfPowerServices,
 // com.apple.cloudd, com.apple.cloudphotod, com.apple.bird, com.apple.cdpd, com.apple.akd,
-// com.apple.accountsd, com.apple.appleaccountd, com.apple.SecureBackupDaemon, or
-// com.apple.ProtectedCloudKeySyncing — fuxi has active pure-kernel camera, SDX70 CommCenter,
-// GNSS locationd, AppleAuthStore auth/iCloud/APNS, and native battery/thermal reporting.
+// com.apple.accountsd, com.apple.appleaccountd, com.apple.SecureBackupDaemon,
+// com.apple.ProtectedCloudKeySyncing, com.apple.siriactionsd, or com.apple.duetexpertd —
+// fuxi has active pure-kernel camera, SDX70 CommCenter, GNSS locationd, AppleAuthStore auth/iCloud/APNS,
+// native battery/thermal reporting, Control Center WidgetKit controls (INAppIntent -> VCVoiceShortcutClient
+// sync XPC to com.apple.siri.VoiceShortcuts.xpc hosted by siriactionsd; disabling it makes every Control
+// Center widget extension hit WidgetKit/ControlAction.swift fatalError), and PosterBoard gallery (duetexpertd).
 // Always-disabled daemons whose Apple hardware (SEP FairPlay / GF2, U2/Rose UWB, macOS FSKit,
 // Apple Always-On Sensor, MagSafe/Centauri NFC) does not exist on SM8550 Xiaomi 13, plus
 // com.apple.ReportMemoryException (kept here rather than built-in disable-jobs= so passing a
@@ -56,8 +59,8 @@ static const char lite_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
     "com.apple.softwareupdateservicesd,com.apple.ndoagent,com.apple.biomesyncd,"
     "com.apple.eyereliefd,"
     "com.apple.mobile.obliteration,com.apple.coreduetd,com.apple.perfpowermetricd,"
-    "com.apple.siriinferenced,com.apple.siriknowledged,com.apple.siriactionsd,"
-    "com.apple.duetexpertd,com.apple.modelcatalogd,com.apple.coresymbolicationd,"
+    "com.apple.siriinferenced,com.apple.siriknowledged,"
+    "com.apple.modelcatalogd,com.apple.coresymbolicationd,"
     "com.apple.pfd";
 
 // Always-on board switches (pexpert/gen/bootargs.c reads these after the bootloader command line,
@@ -68,7 +71,7 @@ static const char lite_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
 // platform-sleep=1 (SM8550 Idle Sleep + clean full wake), armcpu-edge=1, armcpu-psci-idle=2,
 // board-clock=1 (PMK8550 monotonic RTC + in-memory wall offset without trusting or clobbering
 // Android HyperOS's dual-boot SDAM2 0xbc cell), cpufreq-boost-max-c=90 (aligned with ThermalPolicy
-// 85/90/95 C envelope), and lite=1 (disables 18 background analytics/indexing daemons). On iOS,
+// 85/90/95 C envelope), and lite=1 (disables 16 background analytics/indexing daemons). On iOS,
 // ThermalLevel runs full in-kernel multi-source pressure fusion automatically (state=2) without
 // exposing macOS's 1-key AppleSMCSensorDispatcher stub to iOS thermalmonitord; macOS-only
 // gop-timed-present=1, thermal-level=1, and board-clock=7 stay gated to XNU_TARGET_OS_OSX.
@@ -208,7 +211,9 @@ static int key_equals_lit(const char *key, size_t klen, const char *lit) {
 static int is_board_managed_job(const char *key, size_t klen) {
     if (key_equals_lit(key, klen, "com.apple.watchdogd") ||
         key_equals_lit(key, klen, "com.apple.CommCenter") ||
-        key_equals_lit(key, klen, "com.apple.iconservices.iconservicesagent")) {
+        key_equals_lit(key, klen, "com.apple.iconservices.iconservicesagent") ||
+        key_equals_lit(key, klen, "com.apple.siriactionsd") ||
+        key_equals_lit(key, klen, "com.apple.duetexpertd")) {
         return 1;
     }
     return job_in_list(always_disabled_jobs, key, klen) ||

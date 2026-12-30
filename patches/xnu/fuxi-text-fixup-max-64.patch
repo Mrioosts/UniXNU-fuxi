@@ -1,0 +1,20 @@
+Raise CS_TEXT_FIXUP_MAX from 32 to 64 in bsd/kern/ubc_subr.c.
+
+Applied after upstream UniXNU patches/xnu/native-text-fixup.patch so fuxi's
+V57AP iOS 27 text_fixups table (currently 34 entries across QuartzCore,
+UIKitCore, SystemStatusUI, SpringBoardUIServices, VirtualAudio, dasd,
+WeatherUI, CMCapture, nearbyd, sharingd, and HeadphoneProxService) fits
+cleanly without dropping entries at boot.
+
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -6050,7 +6050,7 @@
+  * the original bytes match, so a different file or build is left alone.
+  */
+ #include <pexpert/device_tree.h>
+-#define CS_TEXT_FIXUP_MAX 32
++#define CS_TEXT_FIXUP_MAX 64
+ #define CS_TEXT_FIXUP_BYTES 16
+ struct cs_text_fixup {
+ 	char            name[64];
