@@ -144,6 +144,14 @@ static void test_cpu_thermal_caps(void)
 
     /* Panel-off park mode OFF preserves all 8 cores (0xFFu). */
     assert(sheng_cpufreq_panel_off_rec_mask(SHENG_CPUFREQ_PANEL_PARK_OFF, 1u, SHENG_CPUFREQ_PANEL_PARK_HOLD_NS, 0, 1) == SHENG_CPU_MASK_ALL);
+
+    /* Dual-loop chassis skin/battery CPU ceiling: zero impact when cool (level 0), progressive caps at 1/2/3+. */
+    assert(sheng_thermal_skin_cap_pct(0u, 0u) == 100u);
+    assert(sheng_thermal_skin_cap_pct(1u, 0u) == 100u);
+    assert(sheng_thermal_skin_cap_pct(2u, 0u) == 100u);
+    assert(sheng_thermal_skin_cap_pct(0u, 1u) == 90u && sheng_thermal_skin_cap_pct(1u, 1u) == 85u && sheng_thermal_skin_cap_pct(2u, 1u) == 80u);
+    assert(sheng_thermal_skin_cap_pct(0u, 2u) == 78u && sheng_thermal_skin_cap_pct(1u, 2u) == 70u && sheng_thermal_skin_cap_pct(2u, 2u) == 65u);
+    assert(sheng_thermal_skin_cap_pct(0u, 3u) == 0u  && sheng_thermal_skin_cap_pct(1u, 3u) == 60u && sheng_thermal_skin_cap_pct(2u, 3u) == 55u);
 }
 
 static void test_gpu_thermal_and_dcvs(void)
@@ -363,11 +371,31 @@ static void test_idle_framing_and_mem_tier(void)
 
     /* Casual tap with light load -> heavy_framing stays 0. */
     assert(sheng_cpufreq_heavy_framing(1, 1, 120u, 40u, 250u) == 0);
+    assert(sheng_cpufreq_heavy_framing(1, 1, 290u, 240u, 600u) == 0);
+    assert(sheng_cpufreq_heavy_framing(1, 1, 300u, 100u, 600u) == 1);
+    assert(sheng_cpufreq_heavy_framing(1, 1, 100u, 250u, 600u) == 1);
 
-    /* Genuine active rendering / gaming (framing=1 + d2>=35% or d1>=40% or sum>=180%) -> heavy_framing=1 + Tier 2. */
-    assert(sheng_cpufreq_heavy_framing(1, 0, 200u, 350u, 700u) == 1);
-    assert(sheng_cpufreq_heavy_framing(1, 0, 400u, 100u, 800u) == 1);
-    assert(sheng_cpufreq_heavy_framing(1, 0, 300u, 250u, 1800u) == 1);
+    /* Video playback signature (framing=1, boost=0, d1=480, d2=350, sum=1850) MUST NOT trigger heavy_framing! */
+    assert(sheng_cpufreq_heavy_framing(1, 0, 480u, 350u, 1850u) == 0);
+    assert(sheng_cpufreq_heavy_framing(1, 0, 699u, 699u, 2199u) == 0);
+
+    /* Genuine active heavy rendering / gaming (d2>=70% or d1>=70% or sum>=220%) -> heavy_framing=1 + Tier 2. */
+    assert(sheng_cpufreq_heavy_framing(1, 0, 200u, 700u, 1200u) == 1);
+    assert(sheng_cpufreq_heavy_framing(1, 0, 700u, 100u, 1200u) == 1);
+    assert(sheng_cpufreq_heavy_framing(1, 0, 400u, 400u, 2200u) == 1);
+
+    /* Bright-screen P-domain quiet floor requires >= 300 pm busy (allows light 20-29% video/UI to release VDD_APC1). */
+    assert(sheng_cpufreq_use_p_quiet_floor(1u, 1u, 0, 0, 0, 250ull, 0ull) == 0);
+    assert(sheng_cpufreq_use_p_quiet_floor(1u, 1u, 0, 0, 0, 300ull, 0ull) == 1);
+
+    /* Bright-screen adaptive L3 scaling: steps through 0 / 1/3 / 2/3 / top instead of pinning top at 5% GPU busy. */
+    assert(sheng_cpufreq_l3_target_index_ex(10u, SHENG_CPUFREQ_L3_MAX, 100u, 0, 0, 20u, 1, 1) == 0u);
+    assert(sheng_cpufreq_l3_target_index_ex(10u, SHENG_CPUFREQ_L3_MAX, 300u, 0, 0, 100u, 1, 0) == 3u);
+    assert(sheng_cpufreq_l3_target_index_ex(10u, SHENG_CPUFREQ_L3_MAX, 500u, 0, 0, 150u, 1, 0) == 6u);
+    assert(sheng_cpufreq_l3_target_index_ex(10u, SHENG_CPUFREQ_L3_MAX, 700u, 0, 0, 50u, 1, 0) == 9u);
+    assert(sheng_cpufreq_l3_target_index_ex(10u, SHENG_CPUFREQ_L3_MAX, 200u, 0, 0, 250u, 1, 0) == 9u);
+    assert(sheng_cpufreq_l3_target_index_ex(10u, SHENG_CPUFREQ_L3_MAX, 100u, 1, 0, 0u, 1, 1) == 9u);
+    assert(sheng_cpufreq_l3_target_index_ex(10u, SHENG_CPUFREQ_L3_MAX, 100u, 0, 1, 0u, 1, 1) == 9u);
 
     /* Wave B1 debounced DDR/mem_bcm helper (wired in CpuFreqProbe.cpp):
      * single heavy desktop spike stays at Tier 1 with 240 ms down-hold; 2 consecutive heavy windows

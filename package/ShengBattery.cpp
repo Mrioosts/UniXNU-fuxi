@@ -147,6 +147,7 @@ class AppleSmartBattery : public IOPMPowerSource {
     struct sheng_adc5_dev adc5Dev = {};
     struct sheng_adc5_board_therms lastBoardTherms = {};
     ShengChargeThermal chargeThermal = {};
+    int32_t idleSkinMc = -999999;
     IOTimerEventSource *chargeThermalTimer = nullptr;
     uint64_t lastCtMs = 0;
     uint32_t adc5FaultTotal = 0, ctTicks = 0, chargeThermalPeriodMs = 0, xoFailStreak = 0;
@@ -422,8 +423,9 @@ class AppleSmartBattery : public IOPMPowerSource {
         flags |= ((uint32_t)chargeThermal.applied_level & 0xfu) << 12;
         flags |= ((uint32_t)adc5ProbeCode & 0xfu) << 16;
         flags |= (lastBoardTherms.valid_mask & 0x3ffu) << 20;
-        native_charge_thermal_stats[0] = (int32_t)flags;
-        native_charge_thermal_stats[1] = chargeThermal.has_virtual ? chargeThermal.virtual_mc : -999999;
+        const int32_t vskinOut = chargeThermal.has_virtual ? chargeThermal.virtual_mc : idleSkinMc;
+        __atomic_store_n(&native_charge_thermal_stats[1], vskinOut, __ATOMIC_RELEASE);
+        __atomic_store_n(&native_charge_thermal_stats[0], (int32_t)flags, __ATOMIC_RELEASE);
         native_charge_thermal_stats[2] = (lastBoardTherms.valid_mask & SHENG_ADC5_BIT_QUIET) ? lastBoardTherms.quiet_mc : -999999;
         native_charge_thermal_stats[3] = (lastBoardTherms.valid_mask & FUXI_ADC5_BIT_XO) ? lastBoardTherms.xo_mc : -999999;
         native_charge_thermal_stats[4] = (lastBoardTherms.valid_mask & SHENG_ADC5_BIT_WIFI) ? lastBoardTherms.wifi_mc : -999999;
@@ -445,6 +447,7 @@ class AppleSmartBattery : public IOPMPowerSource {
 
     void clearXoTherm() {
         xoFailStreak = 0u;
+        idleSkinMc = -999999;
         if (&native_fuxi_xo_mc)
             __atomic_store_n(&native_fuxi_xo_mc, THERMAL_NONE, __ATOMIC_RELEASE);
     }
@@ -527,7 +530,8 @@ class AppleSmartBattery : public IOPMPowerSource {
         }
         const bool xoWarm = (lastBoardTherms.valid_mask & FUXI_ADC5_BIT_XO) != 0u &&
                             lastBoardTherms.xo_mc >= 60000;
-        return xoWarm ? kXoBattWarmPollMs : kXoBattPollMs;
+        const bool skinWarm = (idleSkinMc != -999999 && idleSkinMc >= 40000);
+        return (xoWarm || skinWarm) ? kXoBattWarmPollMs : kXoBattPollMs;
     }
 
     void pollBatteryXoTherm() {
@@ -536,13 +540,55 @@ class AppleSmartBattery : public IOPMPowerSource {
             clearXoTherm();
             return;
         }
+        Adc5DelayCtx batchDelay = {0u, 0u};
         int32_t xoMc = 0;
-        if (readOneAdc5(FUXI_ADC5_XO_SID, FUXI_ADC5_XO_CH, &xoMc) == 0) {
+        int rc = readOneAdc5(FUXI_ADC5_XO_SID, FUXI_ADC5_XO_CH, &xoMc, &batchDelay);
+        if (rc == 0) {
             recordXoThermReading(xoMc);
         } else {
             adc5FaultTotal++;
             recordXoThermFailure();
+            if (rc == -60) return;
         }
+        const bool panelOff = (&native_legacy_panel_off &&
+                               __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);
+        if (panelOff) {
+            idleSkinMc = -999999;
+            return;
+        }
+        struct SkinChan { uint8_t sid, ch; uint32_t bit; int32_t *dst; };
+        SkinChan skinChans[4] = {
+            { FUXI_ADC5_MSM_SID,  FUXI_ADC5_MSM_CH,  SHENG_ADC5_BIT_QUIET, &lastBoardTherms.quiet_mc },
+            { FUXI_ADC5_WLAN_SID, FUXI_ADC5_WLAN_CH, SHENG_ADC5_BIT_CPU,   &lastBoardTherms.cpu_mc },
+            { FUXI_ADC5_WIFI_SID, FUXI_ADC5_WIFI_CH, SHENG_ADC5_BIT_WIFI,  &lastBoardTherms.wifi_mc },
+            { FUXI_ADC5_CHG0_SID, FUXI_ADC5_CHG0_CH, SHENG_ADC5_BIT_CHG0,  &lastBoardTherms.charger0_mc },
+        };
+        for (unsigned i = 0; i < 4u; ++i) {
+            int32_t mc = 0;
+            rc = readOneAdc5(skinChans[i].sid, skinChans[i].ch, &mc, &batchDelay);
+            if (rc == 0) {
+                *skinChans[i].dst = mc;
+                lastBoardTherms.valid_mask |= skinChans[i].bit;
+            } else {
+                adc5FaultTotal++;
+                lastBoardTherms.valid_mask &= ~skinChans[i].bit;
+                if (rc == -60) break;
+            }
+        }
+        ShengBatterySnapshot snap = {};
+        sheng_battmgr_snapshot(&bm, &snap);
+        ShengCtInput skinIn = {};
+        skinIn.battery_mc = snap.temperature_valid ? (int32_t)snap.temperature * 10 : SHENG_CT_TEMP_NONE;
+        if ((lastBoardTherms.valid_mask & SHENG_ADC5_MASK_VIRTUAL) == SHENG_ADC5_MASK_VIRTUAL) {
+            skinIn.quiet_mc = lastBoardTherms.quiet_mc;
+            skinIn.cpu_mc = lastBoardTherms.cpu_mc;
+            skinIn.wifi_mc = lastBoardTherms.wifi_mc;
+            skinIn.charger0_mc = lastBoardTherms.charger0_mc;
+            skinIn.board_valid = 1u;
+        }
+        uint8_t fb = 0u;
+        const int32_t rawSkin = sheng_ct_virtual_raw_mc(&skinIn, &fb);
+        idleSkinMc = (rawSkin != SHENG_CT_TEMP_NONE) ? rawSkin : -999999;
     }
 
     bool chargeThermalShouldRunPid(bool externalConnected) const {

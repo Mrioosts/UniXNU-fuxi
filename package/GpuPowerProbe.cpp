@@ -3194,6 +3194,7 @@ extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t native_external_display_active __attribute__((weak_import));
 extern volatile uint32_t sheng_thermal_pressure_level __attribute__((weak_import));
+extern volatile uint32_t sheng_thermal_skin_level __attribute__((weak_import));
 bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) __attribute__((weak_import));
 void sheng_gpu_note_display_wait(void);
 }
@@ -3627,6 +3628,9 @@ void gpuDcvsThread(void *, wait_result_t) {
             &cfg, powerMode, panelOff, thermLevel,
             clpcGpu.game_mode, clpcGpu.sustained_mode, clpcGpu.contextual_lpm,
             clpcGpu.dps_active, clpcGpu.wi_deadline_pressure);
+        const uint32_t skinLevel = (&sheng_thermal_skin_level != nullptr)
+            ? __atomic_load_n(&sheng_thermal_skin_level, __ATOMIC_ACQUIRE) : 0u;
+        sheng_gpu_dcvs_apply_skin_thermal(&cfg, skinLevel);
         // Apply CLPC explicit mW GPU power budget ceiling (exported via fuxi_clpc_gpu_hint).
         if (clpcGpu.gpu_budget_max_level >= 1u && clpcGpu.gpu_budget_max_level < cfg.max_level) {
             cfg.max_level = clpcGpu.gpu_budget_max_level;
@@ -3708,11 +3712,12 @@ void gpuDcvsThread(void *, wait_result_t) {
         }
         {
             const uint32_t gpuBusyNowPm = sumNs ? (uint32_t)(sumBusy * 1000ull / sumNs) : 0u;
-            // Hold IFPC across active touch/scroll gestures and active rendering >= 4% busy so
-            // 120 Hz UI frames never ping-pong GX collapse on GMU's 300 us IFPC hysteresis,
-            // while still resuming IFPC during 1-2% idle wallpaper or static screen.
+            // Hold IFPC across active touch/scroll gestures, Game Mode (>= 10% busy), and heavy
+            // 3D rendering (>= 28% busy) so 120 Hz UI/games never ping-pong GX collapse on GMU's
+            // 300 us IFPC hysteresis, while resuming IFPC during video playback and light UI.
             const bool ifpcActiveRender = (!panelOff && (t < touchEnd)) ||
-                (activeGpuRender && gpuBusyNowPm >= SHENG_GPU_IFPC_LIGHT_BUSY_PM);
+                (clpcGpu.game_mode != 0u && gpuBusyNowPm >= 100u) ||
+                (activeGpuRender && gpuBusyNowPm >= SHENG_GPU_IFPC_PAUSE_BUSY_PM);
             if (!panelOff && !ifpcActiveRender && cur <= SHENG_GPU_IFPC_LIGHT_MAX_LEVEL &&
                 gpuBusyNowPm < SHENG_GPU_IFPC_LIGHT_BUSY_PM) {
                 if (lightNs < SHENG_GPU_IFPC_RESUME_LIGHT_NS) lightNs += ns;

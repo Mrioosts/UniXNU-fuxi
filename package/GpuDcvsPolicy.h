@@ -24,10 +24,10 @@ enum {
  * a single sample >= 50 ms already covers a full devfreq evaluation window. */
 #define SHENG_GPU_POLL_WINDOW_NS 50000000ull
 /* Minimum GPU demand required before display_wake / wake_active boosts above idle floor:
- * prevents 0-3% busy background compositor/poster flips (e.g. ~1.5 ms @ 220 MHz) from
- * jumping to L7/L8 while preserving instant boost on genuine load or touch/scroll bursts. */
-#define SHENG_GPU_DISPLAY_WAKE_BUSY_PM 80u
-#define SHENG_GPU_DISPLAY_WAKE_JOB_NS 4000000ull
+ * prevents 0-18% busy background compositor/video playback flips from slamming Adreno 740 to
+ * the 4.5 W L8 OPP while preserving instant boost on genuine 3D load or touch/scroll bursts. */
+#define SHENG_GPU_DISPLAY_WAKE_BUSY_PM 200u
+#define SHENG_GPU_DISPLAY_WAKE_JOB_NS 8000000ull
 
 #ifdef __APPLE__
 #define SHENG_GPU_RO_CONST __attribute__((section("__DATA_CONST,__const")))
@@ -340,6 +340,43 @@ static inline void sheng_gpu_dcvs_apply_bright_save(
     if (cfg->thermal_floor > cfg->floor) cfg->thermal_floor = cfg->floor;
 }
 
+/* Chassis virtual skin / battery thermal ceiling (native V57AP dual-loop parity):
+ *   skin_level 0 (< 42 C): no-op (full L8 = 680 MHz for cool benchmarks/games)
+ *   skin_level 1 (>= 42 C): disable display_wake, cap max_level <= L6 (550 MHz)
+ *   skin_level 2 (>= 45 C): disable boost, floor=L1, active_floor<=L2, max_level <= L4 (401 MHz)
+ *   skin_level 3 (>= 48 C): disable boost, floor=L1, active_floor=L1, max_level <= L2 (295 MHz)
+ *   skin_level >= 4:        max_level = L1 (220 MHz) */
+static inline void sheng_gpu_dcvs_apply_skin_thermal(
+    ShengGpuDcvsConfig *cfg,
+    uint32_t skin_level)
+{
+    if (!cfg || skin_level == 0u) return;
+    cfg->display_wake = false;
+    if (skin_level == 1u) {
+        if (cfg->max_level > 6u) cfg->max_level = 6u;
+    } else if (skin_level == 2u) {
+        cfg->allow_boost = false;
+        cfg->floor = 1u;
+        if (cfg->active_floor > 2u) cfg->active_floor = 2u;
+        if (cfg->max_level > 4u) cfg->max_level = 4u;
+    } else if (skin_level == 3u) {
+        cfg->allow_boost = false;
+        cfg->floor = 1u;
+        cfg->active_floor = 1u;
+        if (cfg->max_level > 2u) cfg->max_level = 2u;
+    } else {
+        cfg->allow_boost = false;
+        cfg->floor = 1u;
+        cfg->active_floor = 1u;
+        cfg->max_level = 1u;
+    }
+    if (cfg->max_level < cfg->floor) cfg->max_level = cfg->floor;
+    if (cfg->active_floor < cfg->floor) cfg->active_floor = cfg->floor;
+    if (cfg->active_floor > cfg->max_level) cfg->active_floor = cfg->max_level;
+    if (cfg->thermal_floor < 1u) cfg->thermal_floor = 1u;
+    if (cfg->thermal_floor > cfg->floor) cfg->thermal_floor = cfg->floor;
+}
+
 /* Native AppleCLPC -> AGX GPU policy coordination (V57AP AppleT8150CLPC parity):
  *   - Sustained Execution Mode: cap max_level to L6 (550 MHz) in AUTO for steady thermal equilibrium.
  *   - ContextualPowerMode (outside Game Mode / Mode 7): keep floor at L1 (220 MHz) and cap max_level
@@ -433,18 +470,36 @@ static inline ShengGpuDcvsDecision sheng_gpu_dcvs_decide(
         in->sum_busy >= SHENG_GPU_DISPLAY_WAKE_JOB_NS;
     const bool display_bound = cfg->display_wake && in->active && demand_for_wake &&
         in->disp_age_ns <= cfg->display_bound_ns;
+    const bool hard_busy = (in->sum_ns > 0ull && in->sum_busy * 100ull >= in->sum_ns * 85ull) ||
+        in->run_ns >= 50000000ull;
+    const bool heavy_display_bound = display_bound &&
+        (in->touch_active || (in->sum_ns > 0ull && in->sum_busy * 100ull >= in->sum_ns * 50ull));
+    const unsigned mod_disp_floor = (display_bound && !heavy_display_bound)
+        ? (top < 5u ? top : 5u)
+        : 0u;
 
-    if (in->sum_busy * 100ull >= in->sum_ns * 85ull || in->run_ns >= 50000000ull || display_bound) {
-        if (display_bound && in->sum_busy * 100ull < in->sum_ns * 85ull && in->cur < top)
+    if (hard_busy || heavy_display_bound) {
+        if (display_bound && !hard_busy && in->cur < top)
             out.display_boosted = true;
         out.want = top;
         out.reason = 1u;
     } else if (sheng_gpu_level_for(in->need_mhz * 11ull / 10ull) > in->cur) {
         out.want = sheng_gpu_level_for(in->need_mhz * 11ull / 10ull);
+        if (mod_disp_floor > out.want) {
+            out.want = mod_disp_floor;
+            out.display_boosted = true;
+            out.reason = 1u;
+        } else {
+            out.reason = 2u;
+        }
         if (out.want > top) out.want = top;
-        out.reason = 2u;
+    } else if (mod_disp_floor > in->cur) {
+        out.want = mod_disp_floor;
+        out.display_boosted = true;
+        out.reason = 1u;
     } else if (in->span_active) {
-        const unsigned min_active = in->busy_active ? cfg->active_floor : cfg->floor;
+        unsigned min_active = in->busy_active ? cfg->active_floor : cfg->floor;
+        if (mod_disp_floor > min_active) min_active = mod_disp_floor;
         if (in->cur < min_active) {
             out.want = min_active;
             out.reason = 7u;

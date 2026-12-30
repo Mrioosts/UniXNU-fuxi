@@ -369,6 +369,32 @@ static void test_xo_progressive_and_overtemp_debounce(void) {
   assert(fuxi_thermal_xo_level_step_seq(&xo, 65500, 1, ++xo_seq) == THERMAL_LEVEL_NOMINAL);
 }
 
+static void test_skin_thermal_fusion(void) {
+  /* Uninitialized BSS (flags == 0) and invalid sentinels (-999999, out-of-range) yield THERMAL_NONE. */
+  assert(thermal_level_skin_mc_from_stats(0, 0) == THERMAL_NONE);
+  assert(thermal_level_skin_mc_from_stats(1, -999999) == THERMAL_NONE);
+  assert(thermal_level_skin_mc_from_stats(1, 90001) == THERMAL_NONE);
+  assert(thermal_level_skin_mc_from_stats(1, -40001) == THERMAL_NONE);
+  assert(thermal_level_skin_mc_from_stats(1, 46700) == 46700);
+  assert(thermal_level_skin_mc_from_stats(1, 0) == 0);
+
+  /* Hysteresis steps: 42 C (hyst 2 -> <40), 45 C (hyst 2 -> <43), 48 C (hyst 3 -> <45). */
+  uint8_t crossed = 0u;
+  assert(thermal_level_skin_step(&crossed, 41900, 0u, 0) == THERMAL_LEVEL_NOMINAL && crossed == 0u);
+  assert(thermal_level_skin_step(&crossed, 42000, 0u, 0) == THERMAL_LEVEL_MODERATE && crossed == 1u);
+  assert(thermal_level_skin_step(&crossed, 40000, 0u, 0) == THERMAL_LEVEL_MODERATE && crossed == 1u);
+  assert(thermal_level_skin_step(&crossed, 39900, 0u, 0) == THERMAL_LEVEL_NOMINAL && crossed == 0u);
+  assert(thermal_level_skin_step(&crossed, 46700, 1u, 0) == THERMAL_LEVEL_HEAVY && crossed == 2u);
+  assert(thermal_level_skin_step(&crossed, 43000, 0u, 0) == THERMAL_LEVEL_HEAVY && crossed == 2u);
+  assert(thermal_level_skin_step(&crossed, 42900, 0u, 0) == THERMAL_LEVEL_MODERATE && crossed == 1u);
+  assert(thermal_level_skin_step(&crossed, 48000, 0u, 0) == THERMAL_LEVEL_TRAPPING && crossed == 3u);
+  assert(thermal_level_skin_step(&crossed, 45000, 0u, 0) == THERMAL_LEVEL_TRAPPING && crossed == 3u);
+  assert(thermal_level_skin_step(&crossed, 44900, 0u, 0) == THERMAL_LEVEL_HEAVY && crossed == 2u);
+  /* Battery pack level wins when vskin is unavailable (THERMAL_NONE), and batt_sleeping promotes to 4. */
+  assert(thermal_level_skin_step(&crossed, THERMAL_NONE, THERMAL_LEVEL_MODERATE, 0) == THERMAL_LEVEL_MODERATE && crossed == 0u);
+  assert(thermal_level_skin_step(&crossed, THERMAL_NONE, THERMAL_LEVEL_TRAPPING, 1) == THERMAL_LEVEL_SLEEPING);
+}
+
 int main(void) {
   test_input();
   test_levels();
@@ -379,6 +405,7 @@ int main(void) {
   test_multi_micode();
   test_charger_lim_decoupled();
   test_xo_progressive_and_overtemp_debounce();
+  test_skin_thermal_fusion();
   printf("thermallevel_host: ok\n");
   return 0;
 }

@@ -191,7 +191,7 @@ static inline int fuxi_thermal_overtemp_debounce_gated(
     return fuxi_thermal_overtemp_debounce(streak, level, required);
 }
 
-/* Distinguish genuine heavy rendering from light 60/120 Hz compositor/spinner redraws. */
+/* Distinguish genuine heavy rendering/gaming from light 60/120 Hz video playback and UI redraws. */
 static inline int sheng_cpufreq_heavy_framing(
     int framing,
     int boost,
@@ -200,9 +200,27 @@ static inline int sheng_cpufreq_heavy_framing(
     uint32_t sum_busy_pm)
 {
     if (!framing) return 0;
-    if (d2_busy_pm >= 350u || d1_busy_pm >= 400u || sum_busy_pm >= 1800u) return 1;
-    if (boost && (d2_busy_pm >= 150u || d1_busy_pm >= 200u)) return 1;
+    if (d2_busy_pm >= 700u || d1_busy_pm >= 700u || sum_busy_pm >= 2200u) return 1;
+    if (boost && (d2_busy_pm >= 250u || d1_busy_pm >= 300u)) return 1;
     return 0;
+}
+
+/* Chassis virtual skin / battery pack thermal ceiling (% of non-turbo max), complementing the fast
+ * die loop (95..107 C). Zero effect when chassis is cool (skin_level == 0: vskin < 42 C && batt < 42 C)
+ * so short cool benchmarks retain full clocks while sustained chassis heat is progressively bounded. */
+static inline uint32_t sheng_thermal_skin_cap_pct(unsigned domain, uint32_t skin_level)
+{
+    if (skin_level == 0u) return 100u;
+    if (skin_level == 1u) {
+        if (domain == 0u) return 90u;
+        return domain == 1u ? 85u : 80u;
+    }
+    if (skin_level == 2u) {
+        if (domain == 0u) return 78u;
+        return domain == 1u ? 70u : 65u;
+    }
+    if (domain == 0u) return 0u; /* clamped to spinlock-safe e_floor_khz by caller */
+    return domain == 1u ? 60u : 55u;
 }
 
 /* Domain-aware active thermal cap (% of non-turbo max), aligned with SM8550 silicon / MiCode kalama-thermal.dtsi

@@ -319,21 +319,21 @@ int main(void) {
         assert(res.gx_readable == 0 && res.keep_ifpc_active == 1);
     }
 
-    /* 5. Load-gated IFPC pause/resume hysteresis (120 Hz UI/touch anti-ping-pong + idle wallpaper 400 ms resume + panel_off). */
-    assert(sheng_gpu_ifpc_should_pause_ex(3u, 1u, 60u, 0, 0, 0ull, 0ull, 0) == 0);
-    assert(sheng_gpu_ifpc_should_pause_ex(4u, 1u, 20u, 0, 0, 0ull, 0ull, 0) == 1);
-    assert(sheng_gpu_ifpc_should_pause_ex(1u, 1u, 180u, 0, 0, 0ull, 0ull, 0) == 1);
-    assert(sheng_gpu_ifpc_should_pause_ex(1u, 1u, 70u, 0, 0, 249000000ull, 0ull, 1) == 1);
-    assert(sheng_gpu_ifpc_should_pause_ex(1u, 1u, 70u, 0, 0, 250000000ull, 0ull, 1) == 0);
+    /* 5. Load-gated IFPC pause/resume hysteresis (120 Hz UI/touch anti-ping-pong + video/light 400 ms resume + panel_off). */
+    assert(sheng_gpu_ifpc_should_pause_ex(4u, 1u, 150u, 0, 0, 0ull, 0ull, 0) == 0);
+    assert(sheng_gpu_ifpc_should_pause_ex(5u, 1u, 20u, 0, 0, 0ull, 0ull, 0) == 1);
+    assert(sheng_gpu_ifpc_should_pause_ex(1u, 1u, 280u, 0, 0, 0ull, 0ull, 0) == 1);
+    assert(sheng_gpu_ifpc_should_pause_ex(1u, 1u, 150u, 0, 0, 249000000ull, 0ull, 1) == 1);
+    assert(sheng_gpu_ifpc_should_pause_ex(1u, 1u, 150u, 0, 0, 250000000ull, 0ull, 1) == 0);
     assert(sheng_gpu_ifpc_should_pause_ex(8u, 1u, 900u, 1, 1, 0ull, 0ull, 1) == 0);
-    /* Sustained light UI/wallpaper (< 8% busy, cur_level <= L3, quiet_ns == 0) resumes IFPC at light_ns >= 400 ms and stays resumed. */
-    assert(sheng_gpu_ifpc_should_pause_ex(1u, 1u, 50u, 0, 0, 0ull, 399000000ull, 1) == 1);
-    assert(sheng_gpu_ifpc_should_pause_ex(1u, 1u, 50u, 0, 0, 0ull, 400000000ull, 1) == 0);
-    assert(sheng_gpu_ifpc_should_pause_ex(3u, 1u, 79u, 0, 0, 0ull, 400000000ull, 1) == 0);
-    assert(sheng_gpu_ifpc_should_pause_ex(1u, 1u, 50u, 0, 0, 0ull, 400000000ull, 0) == 0);
-    /* Active 120 Hz UI/3D (>= 80 pm busy, cur_level >= 4, or active_render == 1) must NOT resume IFPC mid-scroll/render. */
-    assert(sheng_gpu_ifpc_should_pause_ex(1u, 1u, 80u, 0, 0, 0ull, 2000000000ull, 1) == 1);
-    assert(sheng_gpu_ifpc_should_pause_ex(4u, 1u, 20u, 0, 0, 0ull, 2000000000ull, 1) == 1);
+    /* Sustained light UI/video playback (< 18% busy, cur_level <= L4, quiet_ns == 0) resumes IFPC at light_ns >= 400 ms. */
+    assert(sheng_gpu_ifpc_should_pause_ex(2u, 1u, 140u, 0, 0, 0ull, 399000000ull, 1) == 1);
+    assert(sheng_gpu_ifpc_should_pause_ex(2u, 1u, 140u, 0, 0, 0ull, 400000000ull, 1) == 0);
+    assert(sheng_gpu_ifpc_should_pause_ex(4u, 1u, 179u, 0, 0, 0ull, 400000000ull, 1) == 0);
+    assert(sheng_gpu_ifpc_should_pause_ex(2u, 1u, 140u, 0, 0, 0ull, 400000000ull, 0) == 0);
+    /* Active 120 Hz UI/3D (>= 180 pm busy, cur_level >= 5, or active_render == 1) must NOT resume IFPC mid-scroll/render. */
+    assert(sheng_gpu_ifpc_should_pause_ex(1u, 1u, 180u, 0, 0, 0ull, 2000000000ull, 1) == 1);
+    assert(sheng_gpu_ifpc_should_pause_ex(5u, 1u, 20u, 0, 0, 0ull, 2000000000ull, 1) == 1);
     assert(sheng_gpu_ifpc_should_pause_ex(1u, 1u, 20u, 1, 0, 0ull, 2000000000ull, 1) == 1);
 
     /* 6. irq_poll_fence waits up to 500 us (A740 GMU IFPC wake takes ~200-400 us). */

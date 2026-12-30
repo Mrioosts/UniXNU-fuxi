@@ -50,6 +50,8 @@ volatile int32_t native_fuxi_xo_mc __attribute__((weak)) = THERMAL_NONE;
 volatile uint32_t native_fuxi_xo_tier __attribute__((weak)) = 0;
 // Monotonic valid-sample sequence incremented by ShengBattery.cpp on every fresh ADC5 XO sample.
 extern volatile uint32_t native_fuxi_xo_seq __attribute__((weak_import));
+// Weighted 5-NTC chassis virtual skin telemetry exported by ShengBattery.cpp ([0]=flags, [1]=vskin mC).
+extern volatile int32_t native_charge_thermal_stats[16] __attribute__((weak_import));
 void sheng_thermal_sample(void);
 int proc_selfpid(void);
 // This file's classes: the build takes the initializer out of __mod_init_func, the probe runs it.
@@ -58,6 +60,8 @@ void sheng_thermal_level_static_init(void) __asm__("__GLOBAL__sub_I_ThermalLevel
 volatile int32_t native_thermal_level_state;
 // Live fused OSThermalPressureLevel (0..4) for thermal pressure consumers.
 volatile uint32_t sheng_thermal_pressure_level;
+// Live chassis skin/battery thermal level (0..4) for CPU/GPU dual-loop skin derating.
+volatile uint32_t sheng_thermal_skin_level;
 void sheng_thermal_level_probe(void);
 void sheng_thermal_level_tick(void);
 unsigned sheng_thermal_level_row(char *row, unsigned size);
@@ -71,6 +75,7 @@ thermal_level_state gLevel;
 thermal_level_ext_state gExt;
 thermal_level_use gUse;
 FuxiXoThermalState gXoState;
+uint8_t gSkinCrossed = 0u;
 uint64_t gLastAbs, gMinIntervalAbs;
 constexpr uint64_t kIopmClearHoldNs = 10ull * NSEC_PER_SEC;
 int32_t gIopmNotifiedVal = -1;
@@ -187,7 +192,19 @@ unsigned currentLevel(bool *freshOut = nullptr) {
         const unsigned tierLevel = thermal_level_apply_xo_tier(0u, xoTier);
         if (tierLevel > xoLevel) xoLevel = tierLevel;
     }
-    const unsigned level = xoLevel > base ? xoLevel : base;
+    int32_t skinMc = THERMAL_NONE;
+    if (&native_charge_thermal_stats != nullptr) {
+        const int32_t ctFlags = __atomic_load_n(&native_charge_thermal_stats[0], __ATOMIC_ACQUIRE);
+        const int32_t ctVskin = __atomic_load_n(&native_charge_thermal_stats[1], __ATOMIC_ACQUIRE);
+        skinMc = thermal_level_skin_mc_from_stats(ctFlags, ctVskin);
+    }
+    const int battSleeping = (gExt.sleeping != 0u && extIn.batt_mc != THERMAL_NONE &&
+                              extIn.batt_mc >= THERMAL_LEVEL_BATT_CRIT_RESUME_MC) ? 1 : 0;
+    const unsigned skinLevel = thermal_level_skin_step(
+        &gSkinCrossed, skinMc, gExt.crossed[THERMAL_LEVEL_EXT_BATT], battSleeping);
+    __atomic_store_n(&sheng_thermal_skin_level, skinLevel, __ATOMIC_RELEASE);
+    unsigned level = xoLevel > base ? xoLevel : base;
+    if (skinLevel > level) level = skinLevel;
     gLevel.level = static_cast<uint8_t>(level);
     if (level > gLevel.highest) gLevel.highest = static_cast<uint8_t>(level);
     gLevel.changes = prevChanges + (level != prevLevel ? 1u : 0u);
@@ -345,12 +362,14 @@ extern "C" void sheng_thermal_level_probe(void) {
     thermal_level_init(&gLevel);
     thermal_level_ext_init(&gExt);
     fuxi_thermal_xo_init(&gXoState);
+    gSkinCrossed = 0u;
     gIopmNotifiedVal = -1;
     gIopmClearPending = false;
     gIopmClearSinceNs = 0;
     gOverTempStreak = 0u;
     __atomic_store_n(&gOverTempSent, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&sheng_thermal_pressure_level, THERMAL_LEVEL_NOMINAL, __ATOMIC_RELEASE);
+    __atomic_store_n(&sheng_thermal_skin_level, THERMAL_LEVEL_NOMINAL, __ATOMIC_RELEASE);
     // Without readings there is nothing to say: the level stays unwritten, as without this file.
     const uint32_t probeStage = __atomic_load_n(&native_thermal_info[0], __ATOMIC_ACQUIRE);
     if (probeStage != 1u && probeStage != 2u) {

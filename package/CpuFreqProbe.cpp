@@ -91,6 +91,7 @@ extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t native_external_display_active __attribute__((weak_import));
 extern volatile uint32_t sheng_thermal_pressure_level __attribute__((weak_import));
+extern volatile uint32_t sheng_thermal_skin_level __attribute__((weak_import));
 extern volatile uint32_t sheng_sched_low_power __attribute__((weak_import));
 extern volatile uint32_t sheng_gpu_busy_pm __attribute__((weak_import));
 extern void sheng_wifi_awdl_panel_power(int on) __attribute__((weak_import));
@@ -1233,10 +1234,12 @@ void governorThread(void *, wait_result_t) {
                 &renderWorkloadSt, framing ? 1 : 0, hasGpuRender ? 1 : 0,
                 primeIsRender ? 1 : 0, gpuBusyPm) != 0;
         }
-        // On iOS, SpringBoard and animated wallpapers (e.g. MercuryPosterExtension) submit Metal
-        // directly at 1-2% GPU busy, setting hasGpuRender=true; only treat it as active GPU load
-        // when GPU busy is genuine (>= 80 pm or sustained renderFraming with >= 50 pm).
-        const bool activeGpuLoad = hasGpuRender && (gpuBusyPm >= 80u || (renderFraming && gpuBusyPm >= 50u));
+        // On iOS, SpringBoard, animated wallpapers, and video players submit Metal at 1-15% GPU
+        // busy while setting hasGpuRender=true; only treat it as active 3D GPU load when GPU busy
+        // is genuine (>= 200 pm or sustained renderFraming with >= 120 pm).
+        const bool activeGpuLoad = hasGpuRender && (gpuBusyPm >= 200u || (renderFraming && gpuBusyPm >= 120u));
+        const uint32_t skinLevel = (&sheng_thermal_skin_level != nullptr)
+            ? __atomic_load_n(&sheng_thermal_skin_level, __ATOMIC_ACQUIRE) : 0u;
         const int gameKneeAllow = (!gThermalLegacy && gGameKneeEnabled && !panelOff && powerMode != SHENG_PM_LOW_POWER) ? 1 : 0;
         const bool gameKneeActive = sheng_game_knee_update(
             &gameKneeSt, gameKneeAllow, (hasRenderTelemetry && renderFraming) ? 1 : 0,
@@ -1329,8 +1332,12 @@ void governorThread(void *, wait_result_t) {
                 }
             }
             if (heavyFraming && (d > 0 || gThermalLegacy)) {
-                const unsigned framePct = policy.frame_pct[d];
-                while (want < effMax && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[effMax] * framePct) ++want;
+                // Only apply frame floor to a P-domain when it is actually carrying load so an
+                // idle Prime X3 never lifts shared SM8550 VDD_APC1 to peak voltage for all 5 P-cores.
+                if (gThermalLegacy || busy[d] >= 150u || (renderFraming && d == 2 && busy[2] >= 100u)) {
+                    const unsigned framePct = policy.frame_pct[d];
+                    while (want < effMax && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[effMax] * framePct) ++want;
+                }
             }
             if (d > 0) {
                 quietNs[d] = busy[d] < 100 ? quietNs[d] + ns : 0;
@@ -1436,6 +1443,22 @@ void governorThread(void *, wait_result_t) {
                         if (want > capIdx) want = capIdx;
                         if (effPressure >= 3u && capIdx < urgentCapIdx) urgentCapIdx = capIdx;
                     }
+                }
+            }
+            if (!gThermalLegacy && skinLevel >= 1u) {
+                const uint32_t skinPct = sheng_thermal_skin_cap_pct(d, skinLevel);
+                uint64_t skinCapKHz = ((uint64_t)l.khz[nonTurboMax] * (uint64_t)skinPct) / 100ull;
+                if (d == 0 && effEFloorKHz && l.khz[nonTurboMax] >= 1500000u && skinCapKHz < effEFloorKHz) {
+                    skinCapKHz = effEFloorKHz;
+                }
+                if (skinCapKHz < l.khz[nonTurboMax]) {
+                    unsigned capIdx = nonTurboMax;
+                    while (capIdx > 0 && l.khz[capIdx] > skinCapKHz) --capIdx;
+                    if (d == 0 && effEFloorKHz && l.khz[nonTurboMax] >= 1500000u) {
+                        while (capIdx + 1 < l.count && l.khz[capIdx] < effEFloorKHz) ++capIdx;
+                    }
+                    if (want > capIdx) want = capIdx;
+                    if (skinLevel >= 2u && capIdx < urgentCapIdx) urgentCapIdx = capIdx;
                 }
             }
             if (d == 0 && !gThermalLegacy && gEShedEnabled) {
@@ -1885,7 +1908,7 @@ extern "C" int sheng_cpufreq_bright_save_control(int set, int value) {
 }
 
 extern "C" void sheng_cpufreq_probe(void) {
-    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 200, frameMs = 300, framePct = 60, primeFramePct = 100, hidBoost = 1;
+    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 200, frameMs = 300, framePct = 60, primeFramePct = 70, hidBoost = 1;
     unsigned boostEn = 0, boostMaxC = FUXI_THERM_BOOST_MAX_MC / 1000, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));

@@ -178,16 +178,16 @@ static inline int sheng_gpu_ifpc_irq_poll_fence(
 /* Load-gated IFPC pause/resume hysteresis: GMU hardware IFPC hysteresis is fixed at
  * 0x1680 XO ticks (300 us), which folds GX between consecutive 120 Hz (8.33 ms) UI frames
  * and stalls the next CP_RB_WPTR write 200-400 us under g.lock. Pause IFPC (hold refcounted
- * ACK'd GMU_OOB_GPU_SET) on active touch/3D rendering, OPP >= L4 (402 MHz), or busy >= 18%
- * (180 pm). Resume IFPC once completely quiet at floor (< 8% busy) for >= 250 ms, under
- * sustained light UI/wallpaper load (cur_level <= L3 && busy_pm < 80) for >= 400 ms,
- * or immediately on panel_off. */
-#define SHENG_GPU_IFPC_PAUSE_LEVEL 4u
-#define SHENG_GPU_IFPC_PAUSE_BUSY_PM 180u
-#define SHENG_GPU_IFPC_RESUME_BUSY_PM 80u
+ * ACK'd GMU_OOB_GPU_SET) on active touch/3D rendering, OPP >= L5 (475 MHz), or busy >= 28%
+ * (280 pm). Resume IFPC once quiet at floor (< 18% busy) for >= 250 ms, under sustained
+ * light UI/video playback (cur_level <= L4 && busy_pm < 180) for >= 400 ms, or immediately
+ * on panel_off. */
+#define SHENG_GPU_IFPC_PAUSE_LEVEL 5u
+#define SHENG_GPU_IFPC_PAUSE_BUSY_PM 280u
+#define SHENG_GPU_IFPC_RESUME_BUSY_PM 180u
 #define SHENG_GPU_IFPC_RESUME_QUIET_NS 250000000ull
-#define SHENG_GPU_IFPC_LIGHT_MAX_LEVEL 3u
-#define SHENG_GPU_IFPC_LIGHT_BUSY_PM 80u
+#define SHENG_GPU_IFPC_LIGHT_MAX_LEVEL 4u
+#define SHENG_GPU_IFPC_LIGHT_BUSY_PM 180u
 #define SHENG_GPU_IFPC_RESUME_LIGHT_NS 400000000ull
 
 static inline int sheng_gpu_ifpc_should_pause_ex(

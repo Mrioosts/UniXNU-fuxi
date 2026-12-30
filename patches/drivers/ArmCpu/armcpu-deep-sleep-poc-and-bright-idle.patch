@@ -2,19 +2,24 @@ diff --git a/ArmCpu.cpp b/ArmCpu.cpp
 index 943bcbf..fde0cf4 100644
 --- a/ArmCpu.cpp
 +++ b/ArmCpu.cpp
-@@ -76,6 +76,8 @@ extern "C" void (*arm64_platform_idle_resume_hook) (cpu_id_t cpu_id) __attribute
+@@ -76,6 +76,9 @@ extern "C" void (*arm64_platform_idle_resume_hook) (cpu_id_t cpu_id) __attribute
  extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
  extern "C" volatile uint32_t native_external_display_active __attribute__((weak_import));
  extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 +extern "C" volatile uint32_t native_touch_contacts __attribute__((weak_import));
 +extern "C" volatile uint32_t sheng_cpufreq_ui_active __attribute__((weak_import));
++extern "C" volatile uint32_t sheng_gpu_busy_pm __attribute__((weak_import));
  extern "C" bool sheng_sched_has_active_gpu_render (void) __attribute__((weak_import));
  extern "C" void ml_arm_sleep (void) __attribute__ ((noreturn));
  extern "C" boolean_t ml_is_quiescing (void);
-@@ -1196,20 +1198,27 @@ boolean_t ArmCpu::psciIdleEnter (cpu_id_t cpu, boolean_t noLocalTimer, boolean_t
+@@ -1196,20 +1199,30 @@ boolean_t ArmCpu::psciIdleEnter (cpu_id_t cpu, boolean_t noLocalTimer, boolean_t
    const bool panelOff = (&native_legacy_panel_off != nullptr &&
                           __atomic_load_n (&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) && !extDisplayOn;
-   const bool activeGpu = (&sheng_sched_has_active_gpu_render != nullptr && sheng_sched_has_active_gpu_render ());
+-  const bool activeGpu = (&sheng_sched_has_active_gpu_render != nullptr && sheng_sched_has_active_gpu_render ());
++  const bool gpuBusyHeavy = (&sheng_gpu_busy_pm == nullptr ||
++                             __atomic_load_n (&sheng_gpu_busy_pm, __ATOMIC_RELAXED) >= 200u);
++  const bool activeGpu = gpuBusyHeavy &&
++                         (&sheng_sched_has_active_gpu_render != nullptr && sheng_sched_has_active_gpu_render ());
 +  const bool touchActive = (&native_touch_contacts != nullptr &&
 +                            __atomic_load_n (&native_touch_contacts, __ATOMIC_RELAXED) != 0);
 +  const bool uiActive = touchActive ||
@@ -45,7 +50,7 @@ index 943bcbf..fde0cf4 100644
        pc.skip_short = pc.skip_short + 1;
      }
      return FALSE;
-@@ -1706,6 +1715,15 @@ static void sleepBootWait (void)
+@@ -1706,6 +1719,15 @@ static void sleepBootWait (void)
        __atomic_store_n (&gSleepDeepPending, 1U, __ATOMIC_RELEASE);
        armcpu_sleep_deep[ArmcpuDeepAttempts] = armcpu_sleep_deep[ArmcpuDeepAttempts] + 1;
        cleanToMemory (gSleepDeep, sizeof (*gSleepDeep));
@@ -61,7 +66,7 @@ index 943bcbf..fde0cf4 100644
        cleanToMemory (const_cast<const uint32_t *> (&gSleepDeepPending), sizeof (gSleepDeepPending));
        cleanToMemory (const_cast<const uint32_t *> (armcpu_sleep_deep), sizeof (armcpu_sleep_deep));
        const int64_t rc = psciCall (gSleepHvc, ARMCPU_PSCI_FN_CPU_SUSPEND, deepState, gSleepResetEntry, 0);
-@@ -1725,8 +1743,14 @@ static void sleepBootWait (void)
+@@ -1725,8 +1747,14 @@ static void sleepBootWait (void)
      if (intid == kVirtualTimerPpi) {
        uint32_t pending[ARMCPU_SLEEP_SPI_WORDS] = {};
        for (unsigned w = 1; w < words; w++) { pending[w] = read32 (gDist, 0x200 + 4 * w); }   // ISPENDR
@@ -78,7 +83,7 @@ index 943bcbf..fde0cf4 100644
          intid = source;
          reason = ArmcpuWakeSource;
          break;
-@@ -1793,10 +1817,16 @@ void ArmCpu::sleepDeepFinish (void)
+@@ -1793,10 +1821,16 @@ void ArmCpu::sleepDeepFinish (void)
    const unsigned words = gSleepDeep->words < ARMCPU_SLEEP_SPI_WORDS ? gSleepDeep->words : ARMCPU_SLEEP_SPI_WORDS;
    uint32_t pending[ARMCPU_SLEEP_SPI_WORDS] = {};
    for (unsigned w = 1; w < words; w++) { pending[w] = read32 (gDist, 0x200 + 4 * w); }   // ISPENDR

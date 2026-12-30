@@ -270,6 +270,38 @@ enum {
 static const struct thermal_level_trip thermal_level_cpuss_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{90000, 2000}, {95000, 2000}, {108000, 2000}};
 static const struct thermal_level_trip thermal_level_other_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{85000, 2000}, {92000, 2000}, {105000, 2000}};
 static const struct thermal_level_trip thermal_level_batt_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{42000, 1500}, {45000, 1500}, {48000, 1500}};
+/* Weighted 5-NTC chassis virtual skin trips (ShengBattery.cpp native_charge_thermal_stats[1]):
+ *   42 C (hyst 2 C -> clears < 40 C) -> Moderate (1)
+ *   45 C (hyst 2 C -> clears < 43 C) -> Heavy    (2)
+ *   48 C (hyst 3 C -> clears < 45 C) -> Trapping (3) */
+static const struct thermal_level_trip thermal_level_skin_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{42000, 2000}, {45000, 2000}, {48000, 3000}};
+
+/* Convert native_charge_thermal_stats[0] (flags; 0 before first sample) and [1] (vskin mC; -999999 when invalid). */
+static inline int32_t thermal_level_skin_mc_from_stats(int32_t flags, int32_t raw_vskin_mc)
+{
+    if (flags == 0 || raw_vskin_mc < -40000 || raw_vskin_mc > 90000) return THERMAL_NONE;
+    return raw_vskin_mc;
+}
+
+/* Step chassis skin thermal level (0..4): combines hysteresis-filtered vskin (42/45/48 C)
+ * with physical battery pack level (42/45/48 C) and sustained battery critical sleeping (52 C). */
+static inline unsigned thermal_level_skin_step(
+    uint8_t *crossed,
+    int32_t skin_mc,
+    unsigned batt_level,
+    int batt_sleeping)
+{
+    unsigned vskin_lvl = 0u;
+    if (crossed) {
+        vskin_lvl = thermal_level_input(*crossed, skin_mc, thermal_level_skin_trips);
+        *crossed = (uint8_t)vskin_lvl;
+    } else {
+        vskin_lvl = thermal_level_input(0u, skin_mc, thermal_level_skin_trips);
+    }
+    unsigned lvl = vskin_lvl > batt_level ? vskin_lvl : batt_level;
+    if (batt_sleeping && lvl < THERMAL_LEVEL_SLEEPING) lvl = THERMAL_LEVEL_SLEEPING;
+    return lvl;
+}
 
 struct thermal_level_ext_input {
     int32_t batt_mc;        /* battery pack temperature in millidegrees C, or THERMAL_NONE */

@@ -158,14 +158,25 @@ void test_ios_vs_macos_display_wake_defaults() {
     assert(iosRender.display_wake == true);
     assert(sheng_gpu_dcvs_eligible(&iosRender, false, 50000, 1u) == true);
 
-    // Display-wait hint triggers immediate display-bound boost on iOS even while active_gpu_render = true.
+    // Display-wait hint triggers immediate display-bound boost on iOS even while active_gpu_render = true:
+    // moderate load (31%, no touch) steps to L5 (475 MHz); heavy load (>= 50% or touch) jumps to L8 (680 MHz).
     ShengGpuDcvsState st = {};
-    const ShengGpuDcvsInput dispIn = {
+    const ShengGpuDcvsInput modDispIn = {
         1u, 0u, 1u, true, true,
         5ull * kMs, 16ull * kMs, 137ull, 137ull, 0ull, 0ull, 4ull * kMs,
         false, false, 50000
     };
-    const ShengGpuDcvsDecision dispDec = sheng_gpu_dcvs_decide(&iosRender, &dispIn, &st);
+    const ShengGpuDcvsDecision modDispDec = sheng_gpu_dcvs_decide(&iosRender, &modDispIn, &st);
+    assert(modDispDec.want == 5u);
+    assert(modDispDec.reason == 1u);
+    assert(modDispDec.display_boosted == true);
+
+    const ShengGpuDcvsInput heavyDispIn = {
+        1u, 0u, 1u, true, true,
+        8ull * kMs, 16ull * kMs, 220ull, 220ull, 0ull, 0ull, 4ull * kMs,
+        false, false, 50000
+    };
+    const ShengGpuDcvsDecision dispDec = sheng_gpu_dcvs_decide(&iosRender, &heavyDispIn, &st);
     assert(dispDec.want == SHENG_GPU_TOP);
     assert(dispDec.reason == 1u);
     assert(dispDec.display_boosted == true);
@@ -244,34 +255,71 @@ void test_fx_t16_idle_compositor_no_wake_boost() {
     assert(dec.want == 1u);
     assert(!dec.display_boosted);
 
-    // Case 3: Genuine demand via busy_pm >= 80 (1.4 ms / 16 ms = 87.5 pm) -> display_bound boosts to L8.
+    // Case 2b: Video playback (14% GPU busy, 6.7 ms across 48 ms, no touch) must NOT trigger display_bound L8!
+    const ShengGpuDcvsInput videoFlip = {
+        1u, 0u, 7u, true, true,
+        6700000ull, 48ull * kMs, 61ull, 61ull, 0ull, 0ull, 4ull * kMs,
+        false, false, 45000
+    };
+    dec = sheng_gpu_dcvs_decide(&cfg, &videoFlip, &st);
+    assert(dec.want == 1u);
+    assert(!dec.display_boosted);
+
+    // Case 3: Moderate demand via busy_pm >= 200 (3.5 ms / 16 ms = 218 pm, no touch) -> display_bound steps to L5 (475 MHz).
     const ShengGpuDcvsInput realBusy = {
         1u, 0u, 1u, true, true,
-        1400000ull, 16ull * kMs, 38ull, 38ull, 0ull, 0ull, 4ull * kMs,
+        3500000ull, 16ull * kMs, 96ull, 96ull, 0ull, 0ull, 4ull * kMs,
         false, false, 45000
     };
     dec = sheng_gpu_dcvs_decide(&cfg, &realBusy, &st);
-    assert(dec.want == SHENG_GPU_TOP);
+    assert(dec.want == 5u);
     assert(dec.display_boosted);
 
-    // Case 4: Genuine demand via single heavy job >= 4 ms in a slow 100 ms window (42 pm) -> boosts to L8.
+    // Case 4: Genuine heavy job >= 8 ms in a slow 100 ms window (82 pm) -> moderate display_bound steps to L5;
+    // >= 50% busy jumps straight to L8.
     const ShengGpuDcvsInput heavyJob = {
         1u, 0u, 1u, true, true,
-        4200000ull, 100ull * kMs, 18ull, 18ull, 0ull, 0ull, 4ull * kMs,
+        8200000ull, 100ull * kMs, 36ull, 36ull, 0ull, 0ull, 4ull * kMs,
         false, false, 45000
     };
     dec = sheng_gpu_dcvs_decide(&cfg, &heavyJob, &st);
+    assert(dec.want == 5u);
+    assert(dec.display_boosted);
+
+    const ShengGpuDcvsInput heavyRender = {
+        1u, 0u, 1u, true, true,
+        8500000ull, 16ull * kMs, 233ull, 233ull, 0ull, 0ull, 4ull * kMs,
+        false, false, 45000
+    };
+    dec = sheng_gpu_dcvs_decide(&cfg, &heavyRender, &st);
     assert(dec.want == SHENG_GPU_TOP);
     assert(dec.display_boosted);
 
-    // Case 5: Real wake_active with >= 80 pm demand (no display wait) -> boosts to L7 (615 MHz).
+    // Case 5: Real wake_active with >= 200 pm demand (no display wait) -> boosts to L7 (615 MHz).
     const ShengGpuDcvsInput realWake = {
         1u, 0u, 1u, true, true,
-        1500000ull, 16ull * kMs, 41ull, 41ull, 0ull, 0ull, UINT64_MAX,
+        3500000ull, 16ull * kMs, 96ull, 96ull, 0ull, 0ull, UINT64_MAX,
         false, true, 45000
     };
     dec = sheng_gpu_dcvs_decide(&cfg, &realWake, &st);
     assert(dec.want == 7u && dec.reason == 6u);
+
+    // Case 6: Skin thermal caps progressively bound GPU without affecting cool (level 0) benchmarks.
+    ShengGpuDcvsConfig skin0 = cfg;
+    sheng_gpu_dcvs_apply_skin_thermal(&skin0, 0u);
+    assert(skin0.max_level == SHENG_GPU_TOP && skin0.display_wake == true && skin0.allow_boost == true);
+    ShengGpuDcvsConfig skin1 = cfg;
+    sheng_gpu_dcvs_apply_skin_thermal(&skin1, 1u);
+    assert(skin1.max_level == 6u && skin1.display_wake == false && skin1.allow_boost == true);
+    ShengGpuDcvsConfig skin2 = cfg;
+    sheng_gpu_dcvs_apply_skin_thermal(&skin2, 2u);
+    assert(skin2.max_level == 4u && skin2.active_floor <= 2u && skin2.display_wake == false && skin2.allow_boost == false);
+    ShengGpuDcvsConfig skin3 = cfg;
+    sheng_gpu_dcvs_apply_skin_thermal(&skin3, 3u);
+    assert(skin3.max_level == 2u && skin3.active_floor == 1u && skin3.allow_boost == false);
+    ShengGpuDcvsConfig skin4 = cfg;
+    sheng_gpu_dcvs_apply_skin_thermal(&skin4, 4u);
+    assert(skin4.max_level == 1u && skin4.active_floor == 1u);
 }
 
 void test_clpc_gpu_hint_coordination() {

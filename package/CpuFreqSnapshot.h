@@ -127,7 +127,7 @@ static inline int sheng_cpufreq_bright_quiet_step(
     return *quiet_ns >= 200000000ull ? 1 : 0;
 }
 
-/* Under bright_save, suppress the 50% P-domain quiet_floor on light idle (busy < 150 pm) so d1
+/* Under bright_save, suppress the 50% P-domain quiet_floor on light idle (busy < 300 pm) so d1
  * drops to 499 MHz and releases the shared SM8550 VDD_APC1 rail (letting d2 drop from 1708 to 595 MHz). */
 static inline int sheng_cpufreq_use_p_quiet_floor(
     uint8_t allow_quiet_floor,
@@ -140,7 +140,7 @@ static inline int sheng_cpufreq_use_p_quiet_floor(
 {
     if (!allow_quiet_floor || quiet_ns >= 192000000ull) return 0;
     if (!bright_save) return 1;
-    return (framing || boost || has_gpu_render || domain_busy_pm >= 150ull) ? 1 : 0;
+    return (framing || boost || has_gpu_render || domain_busy_pm >= 300ull) ? 1 : 0;
 }
 
 /* Wave B1 DDR mem_bcm desktop debounce: preserves instant tier=2 + 960 ms hold during gaming/framing,
@@ -337,10 +337,10 @@ static inline unsigned sheng_cpufreq_l3_target_index(
     return 0u;
 }
 
-/* Extended L3 target with bright-screen idle scaling (cpufreq-idle-l3-save=1):
- * holds top L3 during HID boost, framing, active GPU load (>= 50 pm), heavy CPU load (>= 500 pm),
- * or before the 200 ms idle quiet hold completes; steps down on truly quiet bright desktops while
- * allowing single-window peripheral SPI bursts (300..499 pm, gated by sheng_cpufreq_l3_idle_step). */
+/* Extended L3 target with bright-screen adaptive scaling (cpufreq-idle-l3-save=1):
+ * holds top L3 during HID boost, heavy framing, sustained GPU load (>= 250 pm), or heavy CPU load
+ * (>= 700 pm); steps through 2/3 and 1/3 intermediate OPPs for medium video/UI loads instead of
+ * pinning 100% L3 at 5% GPU busy, and drops to 0 on truly quiet bright desktops. */
 static inline unsigned sheng_cpufreq_l3_target_index_ex(
     unsigned l3_count,
     uint8_t l3_mode,
@@ -356,11 +356,12 @@ static inline unsigned sheng_cpufreq_l3_target_index_ex(
     if (l3_mode < SHENG_CPUFREQ_L3_MAX) {
         return sheng_cpufreq_l3_target_index(l3_count, l3_mode, max_busy_pm, framing);
     }
-    if (!idle_l3_save || !idle_quiet || boost || framing ||
-        gpu_busy_pm >= 50u || max_busy_pm >= 500u) {
+    if (!idle_l3_save || boost || framing ||
+        gpu_busy_pm >= 250u || max_busy_pm >= 700u) {
         return top;
     }
-    if (max_busy_pm < 150u && gpu_busy_pm < 30u) return 0u;
+    if (idle_quiet && max_busy_pm < 150u && gpu_busy_pm < 30u) return 0u;
+    if (max_busy_pm >= 450u || gpu_busy_pm >= 120u) return (top * 2u) / 3u;
     return top / 3u;
 }
 

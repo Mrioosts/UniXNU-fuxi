@@ -240,6 +240,65 @@ def check_configs():
     if 'fuxi-dyld-pager-source-release.patch' in series_text.splitlines() or (DEVICE / 'patches/xnu/fuxi-dyld-pager-source-release.patch').exists():
         raise CheckFailure('dead 4K-only fuxi-dyld-pager-source-release.patch must stay removed')
 
+    # Guard against arm64e static-kernel chained-fixup weak-bind imports (XnuPrelink/kc_image.py rejects
+    # imports > 0 when a weak_import + &sym caller links against a non-hidden weak-only definition).
+    cam_probe = (DEVICE / 'package/CameraProbe.cpp').read_text()
+    if re.search(r'__attribute__\s*\(\([^)]*\bweak\b[^)]*\)\)\s*int\s+fuxi_camera_set_bw\b', cam_probe):
+        raise CheckFailure('package/CameraProbe.cpp must define fuxi_camera_set_bw strongly (not __attribute__((weak)))')
+    scan_files = [
+        p for base in (DEVICE / 'package', DEVICE / 'patches', DEVICE / 'drivers')
+        if base.exists()
+        for p in sorted(base.rglob('*'))
+        if p.is_file() and p.suffix in ('.c', '.cpp', '.cc', '.h', '.hpp', '.patch') and 'tests' not in p.parts
+    ]
+    scan_texts = {p: p.read_text(errors='ignore') for p in scan_files}
+    for p in sorted((DEVICE / 'package').glob('*.c*')):
+        for lineno, line in enumerate(p.read_text(errors='ignore').splitlines(), 1):
+            if 'weak_import' in line or not re.search(r'__attribute__\s*\(\([^)]*\bweak\b', line):
+                continue
+            s = line.strip()
+            if s.endswith(';') and '=' not in s:
+                continue
+            if 'hidden' in s:
+                continue
+            cleaned = re.sub(r'\bextern\s+"C"\s*', '', s)
+            cleaned = re.sub(r'__attribute__\s*\(\([^)]*\)\)\s*', '', cleaned)
+            m = re.search(r'\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(|=|\[)', cleaned)
+            if not m:
+                continue
+            sym = m.group(1)
+            pat_wi = re.compile(rf'\b{re.escape(sym)}\b.*weak_import|weak_import.*\b{re.escape(sym)}\b')
+            pat_addr = re.compile(rf'&\s*{re.escape(sym)}\b')
+            has_wi = any(sym in txt and pat_wi.search(txt) for txt in scan_texts.values())
+            has_addr = any(sym in txt and pat_addr.search(txt) for txt in scan_texts.values())
+            if not (has_wi and has_addr):
+                continue
+            pat_strong = re.compile(
+                rf'^\+?\s*(?:extern\s+"C"\s+)?(?:volatile\s+|const\s+|unsigned\s+|signed\s+|struct\s+\w+\s+)*'
+                rf'[A-Za-z_][A-Za-z0-9_:*\s]*\b{re.escape(sym)}\s*(?:\([^;]*\)\s*(?:\{{|$)|(?:\[[^\]]*\])?\s*(?:=|;))'
+            )
+            has_strong = False
+            for sp, txt in scan_texts.items():
+                if sym not in txt:
+                    continue
+                for sline in txt.splitlines():
+                    if sym not in sline or 'weak' in sline:
+                        continue
+                    if 'extern ' in sline.replace('extern "C"', ''):
+                        continue
+                    if sline.startswith((' ', '\t', '-', '//', '*')):
+                        continue
+                    if pat_strong.match(sline):
+                        has_strong = True
+                        break
+                if has_strong:
+                    break
+            if not has_strong:
+                raise CheckFailure(
+                    f'{p.relative_to(DEVICE)}:{lineno}: non-hidden weak-only definition {sym!r} '
+                    'has weak_import + &sym callers and no strong override (emits chained fixup import)'
+                )
+
     print(f'  OK: kernel_args={len(cmdline)}/1000 B, 16K/4K hybrid, VRR 120 Hz, NativeMetal, manifests valid')
 
 
