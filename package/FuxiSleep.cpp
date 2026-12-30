@@ -36,8 +36,6 @@ extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint3
 extern "C" volatile struct armcpu_sleep_stats armcpu_sleep_stats __attribute__((weak_import));
 
 extern "C" int fuxi_buttons_sleep_should_wake(void) __attribute__((weak_import));
-extern "C" void fuxi_buttons_sleep_prepare(void) __attribute__((weak_import));
-extern "C" void fuxi_buttons_sleep_restore(void) __attribute__((weak_import));
 extern "C" int fuxi_touch_sleep_should_wake(void) __attribute__((weak_import));
 extern "C" int fuxi_sensors_sleep_should_wake(void) __attribute__((weak_import));
 extern "C" void fuxi_hid_send_wake_pulse(void) __attribute__((weak_import));
@@ -277,8 +275,6 @@ void fuxiSleepPrepare(void) {
     cleanCacheRange(&gSavedTouchIntrCfg, sizeof(gSavedTouchIntrCfg));
     cleanCacheRange(&gSavedTouchMasked, sizeof(gSavedTouchMasked));
     __asm__ volatile("dsb sy" ::: "memory");
-    // Mask non-button SPMI EE 0 APIDs (charger/ADC/RTC/haptics) so INTID 513 cannot storm.
-    if (&fuxi_buttons_sleep_prepare) fuxi_buttons_sleep_prepare();
     if (gTouchPdcReady && ttwOn) setTouchPdcEnabled(true);
     native_sleep_board_stats[1] = native_sleep_board_stats[1] + 1;
     sheng_sleep_stats[1] = sheng_sleep_stats[1] + 1;
@@ -342,7 +338,6 @@ void fuxiSleepRestore(void) {
     restoreTlmmPin(gBtRxTlmmVa, gSavedBtRxIntrCfg, gSavedBtRxMasked);
     restoreTlmmPin(gTouchTlmmVa, gSavedTouchIntrCfg, gSavedTouchMasked);
     __asm__ volatile("dsb sy" ::: "memory");
-    if (&fuxi_buttons_sleep_restore) fuxi_buttons_sleep_restore();
     native_sleep_board_stats[2] = native_sleep_board_stats[2] + 1;
 }
 
@@ -358,12 +353,24 @@ void fuxiTickResume(void) {
     if (&boot_reset_watchdog_sleep_resume) boot_reset_watchdog_sleep_resume();
 }
 
-struct armcpu_sleep_board gFuxiSleepBoard = {
+// Immutable __DATA_CONST sleep board descriptors so ArmCpu::sleepDeepFinish() never reads
+// uncleaned mutable globals after PSCI CPU_SUSPEND power-down.
+const struct armcpu_sleep_board kFuxiSleepBoardTtwOn = {
     .prepare = fuxiSleepPrepare,
     .should_wake = fuxiSleepShouldWake,
     .restore = fuxiSleepRestore,
     .wake_spis = kFuxiWakeSpis,
     .wake_spi_count = sizeof(kFuxiWakeSpis) / sizeof(kFuxiWakeSpis[0]),
+    .tick = fuxiSleepTick,
+    .tick_s = 10,
+};
+
+const struct armcpu_sleep_board kFuxiSleepBoardTtwOff = {
+    .prepare = fuxiSleepPrepare,
+    .should_wake = fuxiSleepShouldWake,
+    .restore = fuxiSleepRestore,
+    .wake_spis = kFuxiWakeSpis,
+    .wake_spi_count = 1u,
     .tick = fuxiSleepTick,
     .tick_s = 10,
 };
@@ -553,12 +560,12 @@ void fuxiSleepThread(void *, wait_result_t) {
     gBtRxTlmmVa = mapGpioPage(kBtRxGpio, &gBtRxTlmmMap);
     gTouchTlmmVa = mapGpioPage(FTB_GPIO_IRQ, &gTouchTlmmMap);
     const bool pdcTouchOk = setupTouchPdcWake();
-    gFuxiSleepBoard.wake_spi_count = ttwEnabled != 0u
-        ? (sizeof(kFuxiWakeSpis) / sizeof(kFuxiWakeSpis[0]))
-        : 1u;
+    const struct armcpu_sleep_board *board = ttwEnabled != 0u
+        ? &kFuxiSleepBoardTtwOn
+        : &kFuxiSleepBoardTtwOff;
     int rc = -1;
     for (unsigned tries = 0; tries <= 240; ++tries) {
-        rc = armcpu_sleep_register(&gFuxiSleepBoard);
+        rc = armcpu_sleep_register(board);
         if (rc == 0) break;
         IOSleep(250);
     }

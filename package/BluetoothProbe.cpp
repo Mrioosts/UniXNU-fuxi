@@ -523,9 +523,11 @@ void sleepQuiesceOnWorker() {
                 }
                 irqMask(nullptr, true);
                 disarmRxWake();
-                // Hold RTS deasserted (G_RFR_OFF) during platform sleep so WCN7850 buffers traffic.
-                uwr(nullptr, 0x2ac, 0x80000002u);
-                if (bt.clocked && serialClock(false)) bt.gated = true;
+                if (bt.clocked) {
+                    // Hold RTS deasserted (G_RFR_OFF) during platform sleep so WCN7850 buffers traffic.
+                    uwr(nullptr, 0x2ac, 0x80000002u);
+                    if (serialClock(false)) bt.gated = true;
+                }
                 bt.sleep_gated_by_us = true;
             }
         } else {

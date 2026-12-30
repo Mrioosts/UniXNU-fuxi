@@ -1562,13 +1562,12 @@ extern "C" void sheng_audio_sleep_quiesce(void) {
     wakeLoop();
     // Wait up to 3000 ms (> 2000 ms GPR command timeout) for audioThread to complete
     // any in-flight command, mute/power down CS35L41 amps, and stop ADSP graphs.
+    // serve() releases gAudio.lock BEFORE its __ATOMIC_RELEASE store to sleepAcked;
+    // never perform an unbounded IOLockLock(gAudio.lock) on timeout, which would wedge
+    // IOPMrootDomain inside kIOMessageSystemWillSleep if ADSP is unresponsive.
     for (unsigned i = 0; i < 600u; ++i) {
         if ((int32_t)(__atomic_load_n(&gAudio.sleepAcked, __ATOMIC_ACQUIRE) - seq) >= 0) break;
         IOSleep(5);
-    }
-    if (gAudio.lock) {
-        IOLockLock(gAudio.lock);
-        IOLockUnlock(gAudio.lock);
     }
 }
 

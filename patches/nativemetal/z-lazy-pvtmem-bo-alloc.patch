@@ -1,0 +1,286 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -13413,9 +13413,11 @@
+     NmV2ResourceInfo _shaderRes;
+     NMV2ShaderBinarySlab *_shaderSlab; // nm03 P0-3: retains parent shader binary slab
+     NMV2TransientBO *_pvtmemBO;
++    uint64_t _pvtmemTotalBoBytes;
+     uint32_t _pvtmemSizePerItem;
+     uint32_t _pvtmemTotalSize;
+     BOOL _pvtmemPerWave;
++    std::atomic<bool> _pvtmemReady;
+     BOOL _hasAirCompiled;
+     uint32_t _constlenVec4s;
+     uint32_t _instrlenBlocks;
+@@ -13536,6 +13538,14 @@
+     uint16_t _binningVfdDstRegid[16];
+     NMV2TransientBO *_vsPvtMemBO;
+     NMV2TransientBO *_fsPvtMemBO;
++    uint64_t _vsPvtMemTotalBoBytes;
++    uint64_t _fsPvtMemTotalBoBytes;
++    uint32_t _vsPvtMemPerItem;
++    BOOL _vsPvtMemPerWave;
++    uint32_t _fsPvtMemPerItem;
++    BOOL _fsPvtMemPerWave;
++    std::atomic<bool> _pvtMemReady;
++    NMV2Lock _pvtMemLock;
+     NmV2RenderPipelineDesc _descTemplate;
+     NmV2RenderPipelineMrtExt _mrtExt;
+     BOOL _hasMrtExt;
+@@ -38145,7 +38155,7 @@
+     }
+     _pipeline = pso;
+     nm_v2_cb_retain_fast(_cmdBuf, pso);
+-    if (pso->_pvtmemBO) {
++    if (pso->_pvtmemReady.load(std::memory_order_acquire) && pso->_pvtmemBO) {
+         nm_v2_cb_retain_fast(_cmdBuf, pso->_pvtmemBO);
+     }
+     _computePipelineDirty = YES;
+@@ -38252,7 +38262,33 @@
+         }
+         return NO;
+     }
+-    const NmV2ResourceInfo pvtRes = _pipeline->_pvtmemBO ? _pipeline->_pvtmemBO->_res : NmV2ResourceInfo{};
++    NMV2TransientBO *pvtBO = _pipeline->_pvtmemReady.load(std::memory_order_acquire) ? _pipeline->_pvtmemBO : nil;
++    if (_pipeline->_pvtmemTotalBoBytes > 0ULL && !pvtBO) {
++        NMV2DeviceState *csDevSt = nm_v2_cb_device_state(_cmdBuf);
++        NMV2TransientBO *bo = csDevSt
++            ? [csDevSt _ensurePvtMemBOForTotalBytes:_pipeline->_pvtmemTotalBoBytes
++                                            perItem:_pipeline->_pvtmemSizePerItem
++                                            perWave:_pipeline->_pvtmemPerWave]
++            : nil;
++        if (!bo) {
++            NMV2_LOCK(_cmdBuf) {
++                if (!_cmdBuf->_error) {
++                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND,
++                                                    @"failed to allocate Adreno 740 compute PVT_MEM scratch BO");
++                }
++            }
++            return NO;
++        }
++        NMV2_LOCK(_pipeline) {
++            if (!_pipeline->_pvtmemBO) _pipeline->_pvtmemBO = bo;
++            _pipeline->_pvtmemReady.store(true, std::memory_order_release);
++            pvtBO = _pipeline->_pvtmemBO;
++        }
++    }
++    if (pvtBO) {
++        nm_v2_cb_retain_fast(_cmdBuf, pvtBO);
++    }
++    const NmV2ResourceInfo pvtRes = pvtBO ? pvtBO->_res : NmV2ResourceInfo{};
+     const int32_t rc = nm_v2_batch_bind_compute_pipeline_ex2(
+         _cmdBuf->_batch,
+         _pipeline->_shaderRes.token_id,
+@@ -39064,7 +39100,7 @@
+     if (activePipe != _pipeline) {
+         _pipeline = activePipe;
+         nm_v2_cb_retain_fast(_cmdBuf, activePipe);
+-        if (activePipe->_pvtmemBO) {
++        if (activePipe->_pvtmemReady.load(std::memory_order_acquire) && activePipe->_pvtmemBO) {
+             nm_v2_cb_retain_fast(_cmdBuf, activePipe->_pvtmemBO);
+         }
+         _computePipelineDirty = YES;
+@@ -39951,7 +39987,8 @@
+                         _pipeline->_fullRegs, _pipeline->_halfRegs,
+                         _pipeline->_sharedSizeBytes,
+                         _pipeline->_pvtmemSizePerItem, _pipeline->_pvtmemTotalSize,
+-                        (unsigned long long)(_pipeline->_pvtmemBO ? _pipeline->_pvtmemBO->_res.gpu_va : 0ULL),
++                        (unsigned long long)((_pipeline->_pvtmemReady.load(std::memory_order_acquire) && _pipeline->_pvtmemBO)
++                                                 ? _pipeline->_pvtmemBO->_res.gpu_va : 0ULL),
+                         _pipeline->_wgidConstid, _pipeline->_wgsizeConstid, _pipeline->_wgoffsetConstid,
+                         (unsigned)((_pipeline->_reflectFlags >> 8) & 1u),
+                         _pipeline->_uboSlotMask, _pipeline->_rwBufSlotMask,
+@@ -41538,9 +41575,49 @@
+     const BOOL pipelineJustChanged = _pipelineStateDirty;
+     BOOL needDepthBias = _depthBiasDirty;
+     if (_pipelineStateDirty) {
++        NMV2DeviceState *sdsDevSt = nm_v2_cb_device_state(_cmdBuf);
++        if ((_pipeline->_vsPvtMemTotalBoBytes > 0ULL || _pipeline->_fsPvtMemTotalBoBytes > 0ULL) &&
++            !_pipeline->_pvtMemReady.load(std::memory_order_acquire)) {
++            if (!sdsDevSt) {
++                [self _recordError:NM_V2_ERR_BACKEND message:@"failed to allocate render PVT_MEM scratch BO"];
++                return NO;
++            }
++            NMV2TransientBO *vsBo = nil;
++            NMV2TransientBO *fsBo = nil;
++            if (_pipeline->_vsPvtMemTotalBoBytes > 0ULL) {
++                vsBo = [sdsDevSt _ensurePvtMemBOForTotalBytes:_pipeline->_vsPvtMemTotalBoBytes
++                                                      perItem:_pipeline->_vsPvtMemPerItem
++                                                      perWave:_pipeline->_vsPvtMemPerWave];
++                if (!vsBo) {
++                    [self _recordError:NM_V2_ERR_BACKEND message:@"failed to allocate VS PVT_MEM scratch BO"];
++                    return NO;
++                }
++            }
++            if (_pipeline->_fsPvtMemTotalBoBytes > 0ULL) {
++                fsBo = [sdsDevSt _ensurePvtMemBOForTotalBytes:_pipeline->_fsPvtMemTotalBoBytes
++                                                      perItem:_pipeline->_fsPvtMemPerItem
++                                                      perWave:_pipeline->_fsPvtMemPerWave];
++                if (!fsBo) {
++                    [self _recordError:NM_V2_ERR_BACKEND message:@"failed to allocate FS PVT_MEM scratch BO"];
++                    return NO;
++                }
++            }
++            NMV2_LOCK_RAW(_pipeline->_pvtMemLock) {
++                if (!_pipeline->_pvtMemReady.load(std::memory_order_relaxed)) {
++                    if (vsBo) {
++                        _pipeline->_vsPvtMemBO = vsBo;
++                        _pipeline->_ext2.vs_pvtmem_va = vsBo->_res.gpu_va;
++                    }
++                    if (fsBo) {
++                        _pipeline->_fsPvtMemBO = fsBo;
++                        _pipeline->_ext2.fs_pvtmem_va = fsBo->_res.gpu_va;
++                    }
++                    _pipeline->_pvtMemReady.store(true, std::memory_order_release);
++                }
++            }
++        }
+         if (_pipeline->_vsPvtMemBO) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_vsPvtMemBO);
+         if (_pipeline->_fsPvtMemBO) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_fsPvtMemBO);
+-        NMV2DeviceState *sdsDevSt = nm_v2_cb_device_state(_cmdBuf);
+         const uint64_t curSdsEpoch =
+             sdsDevSt != nil ? sdsDevSt->_smallBufEpochAtomic.load(std::memory_order_acquire) : 0ULL;
+         const BOOL cachedPsoValid =
+@@ -52660,20 +52737,17 @@
+         }
+     }
+ 
+-    // C2-P0.6: Ensure device-level A740 PVT_MEM scratch BO BEFORE publishing compute PSO.
+-    NMV2TransientBO *pvtBO = nil;
++    // C2-P0.6: Validate A740 PVT_MEM layout at PSO creation time, but defer allocating
++    // the 12..192 MiB per-bucket scratch BOs until first actual compute dispatch so
++    // daemons that prewarm thousands of unused Metal pipelines (e.g. cameracaptured)
++    // do not wire 372+ MiB of GPU BOs and trip iOS Jetsam crash-loops.
+     uint32_t pvtPerItem = 0u, pvtPerSp = 0u;
++    uint64_t pvtTotalBo = 0ULL;
+     if (fn->_pvtmemSizeBytes > 0u) {
+-        uint64_t pvtTotalBo = 0ULL;
+         if (!nm_v2_compute_a740_pvtmem_layout(fn->_pvtmemSizeBytes, &pvtPerItem, &pvtPerSp, &pvtTotalBo)) {
+             if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"compute shader pvtmem size exceeds Adreno 740 limit");
+             return nil;
+         }
+-        pvtBO = [st _ensurePvtMemBOForTotalBytes:pvtTotalBo perItem:pvtPerItem perWave:fn->_pvtmemPerWave];
+-        if (!pvtBO) {
+-            if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate Adreno 740 compute PVT_MEM scratch BO");
+-            return nil;
+-        }
+     }
+ 
+     const uint64_t codeBytes = (uint64_t)fn->_ir3Bytecode.length;
+@@ -52705,10 +52779,12 @@
+     pso->_linkedFunctions = [resolvedLinked copy];
+     pso->_shaderRes = shaderInfo;
+     pso->_shaderSlab = shaderSlab;
+-    pso->_pvtmemBO = pvtBO;
++    pso->_pvtmemBO = nil;
++    pso->_pvtmemTotalBoBytes = pvtTotalBo;
+     pso->_pvtmemSizePerItem = pvtPerItem;
+     pso->_pvtmemTotalSize = pvtPerSp;
+     pso->_pvtmemPerWave = fn->_pvtmemPerWave;
++    pso->_pvtmemReady.store(pvtTotalBo == 0ULL, std::memory_order_relaxed);
+     pso->_hasAirCompiled = isAirCompiled;
+     pso->_isOpenCL = (fn->_isOpenCL ||
+                       (fn->_parentLibrary && fn->_parentLibrary->_isOpenCL) ||
+@@ -53613,39 +53689,38 @@
+     if (!descriptor.isRasterizationEnabled) ext2.ext2_flags |= NM_V2_RP_EXT2_RASTER_DISCARD;
+     ext2.reserved0 = fsFn->_fsOutputConstMask;
+ 
+-    // A-P0.2 / B2-P0.3: Ensure VS & FS device-level PVT_MEM scratch BOs when shaders spill.
+-    NMV2TransientBO *vsPvtBO = nil;
+-    NMV2TransientBO *fsPvtBO = nil;
++    // A-P0.2 / B2-P0.3: Validate VS & FS PVT_MEM layout at PSO creation time and defer
++    // allocating the large scratch BOs until first actual draw (avoids wiring hundreds of MiB
++    // during unused pipeline prewarming in Jetsam-constrained daemons such as cameracaptured).
++    uint32_t vsPvtPerItem = 0u, vsPvtPerSp = 0u;
++    uint64_t vsPvtTotalBo = 0ULL;
++    uint32_t fsPvtPerItem = 0u, fsPvtPerSp = 0u;
++    uint64_t fsPvtTotalBo = 0ULL;
+     if (vsFn->_pvtmemSizeBytes > 0u) {
+-        uint32_t perItem = 0u, perSp = 0u;
+-        uint64_t totalBo = 0ULL;
+-        if (!nm_v2_compute_a740_pvtmem_layout(vsFn->_pvtmemSizeBytes, &perItem, &perSp, &totalBo) ||
+-            !(vsPvtBO = [st _ensurePvtMemBOForTotalBytes:totalBo perItem:perItem perWave:vsFn->_pvtmemPerWave])) {
++        if (!nm_v2_compute_a740_pvtmem_layout(vsFn->_pvtmemSizeBytes, &vsPvtPerItem, &vsPvtPerSp, &vsPvtTotalBo)) {
+             nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation, vsInfo.token_kind, vsInfo.token_flags);
+             nm_v2_resource_destroy(st->_dev, fsInfo.token_id, fsInfo.token_generation, fsInfo.token_kind, fsInfo.token_flags);
+-            if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate VS PVT_MEM scratch BO");
++            if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"VS shader pvtmem size exceeds Adreno 740 limit");
+             return nil;
+         }
+-        ext2.vs_pvtmem_va = vsPvtBO->_res.gpu_va;
+-        ext2.vs_pvtmem_size_per_item = perItem;
+-        ext2.vs_pvtmem_total_size = perSp;
++        ext2.vs_pvtmem_va = 0ULL;
++        ext2.vs_pvtmem_size_per_item = vsPvtPerItem;
++        ext2.vs_pvtmem_total_size = vsPvtPerSp;
+         if (vsFn->_pvtmemPerWave) ext2.ext2_flags |= NM_V2_RP_EXT2_VS_PVT_PER_WAVE;
+     }
+     if (fsFn->_pvtmemSizeBytes > 0u) {
+-        uint32_t perItem = 0u, perSp = 0u;
+-        uint64_t totalBo = 0ULL;
+-        if (!nm_v2_compute_a740_pvtmem_layout(fsFn->_pvtmemSizeBytes, &perItem, &perSp, &totalBo) ||
+-            !(fsPvtBO = [st _ensurePvtMemBOForTotalBytes:totalBo perItem:perItem perWave:fsFn->_pvtmemPerWave])) {
++        if (!nm_v2_compute_a740_pvtmem_layout(fsFn->_pvtmemSizeBytes, &fsPvtPerItem, &fsPvtPerSp, &fsPvtTotalBo)) {
+             nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation, vsInfo.token_kind, vsInfo.token_flags);
+             nm_v2_resource_destroy(st->_dev, fsInfo.token_id, fsInfo.token_generation, fsInfo.token_kind, fsInfo.token_flags);
+-            if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate FS PVT_MEM scratch BO");
++            if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"FS shader pvtmem size exceeds Adreno 740 limit");
+             return nil;
+         }
+-        ext2.fs_pvtmem_va = fsPvtBO->_res.gpu_va;
+-        ext2.fs_pvtmem_size_per_item = perItem;
+-        ext2.fs_pvtmem_total_size = perSp;
++        ext2.fs_pvtmem_va = 0ULL;
++        ext2.fs_pvtmem_size_per_item = fsPvtPerItem;
++        ext2.fs_pvtmem_total_size = fsPvtPerSp;
+         if (fsFn->_pvtmemPerWave) ext2.ext2_flags |= NM_V2_RP_EXT2_FS_PVT_PER_WAVE;
+     }
++    const BOOL deferRenderPvtMem = (vsPvtTotalBo > 0ULL || fsPvtTotalBo > 0ULL);
+ 
+     static BOOL sDisableSds = NO;
+     static dispatch_once_t sDisableSdsOnce;
+@@ -53681,7 +53756,7 @@
+     // Compute deterministic 256-bit persistent PSO disk cache key (all immutable inputs; zero VAs/PIDs/timestamps).
+     nm::pso_cache::Key psoDiskKey{};
+     bool havePsoDiskKey = false;
+-    if (psoCacheDir && psoCompilerRev && psoCompilerRev[0] != '\0') {
++    if (!deferRenderPvtMem && psoCacheDir && psoCompilerRev && psoCompilerRev[0] != '\0') {
+         CC_SHA256_CTX pctx;
+         CC_SHA256_Init(&pctx);
+         static const char kPsoDomain[] = "NMPSOCACHE-V1";
+@@ -53946,8 +54021,15 @@
+     pso->_fsRes = fsInfo;
+     pso->_vsShaderSlab = vsShaderSlab;
+     pso->_fsShaderSlab = fsShaderSlab;
+-    pso->_vsPvtMemBO = vsPvtBO;
+-    pso->_fsPvtMemBO = fsPvtBO;
++    pso->_vsPvtMemBO = nil;
++    pso->_fsPvtMemBO = nil;
++    pso->_vsPvtMemTotalBoBytes = vsPvtTotalBo;
++    pso->_fsPvtMemTotalBoBytes = fsPvtTotalBo;
++    pso->_vsPvtMemPerItem = vsPvtPerItem;
++    pso->_vsPvtMemPerWave = vsFn->_pvtmemPerWave;
++    pso->_fsPvtMemPerItem = fsPvtPerItem;
++    pso->_fsPvtMemPerWave = fsFn->_pvtmemPerWave;
++    pso->_pvtMemReady.store(!deferRenderPvtMem, std::memory_order_relaxed);
+     pso->_descTemplate = tpl;
+     pso->_mrtExt = mrtExt;
+     // #237.2: ALWAYS pass mrtExt (including mrt_count == 0 for depth-only PSOs) so pm4-a740
+@@ -54238,7 +54320,7 @@
+     // `CP_SET_DRAW_STATE` group 0 segment (kill switch: NM_DISABLE_SDS=1).
+     // On a persistent PSO disk cache hit, `sdsWords[0..sdsWritten-1]` is already patched with the
+     // live VS/FS/PVT BO VAs, skipping Rust FFI + PM4 register emission completely.
+-    if (!sDisableSds && !psoDiskHit) {
++    if (!sDisableSds && !deferRenderPvtMem && !psoDiskHit) {
+         if (nm_v2_compile_pso_draw_state(
+                 st->_dev, &pso->_descTemplate,
+                 pso->_hasMrtExt ? &pso->_mrtExt : nullptr,
+@@ -54852,7 +54934,7 @@
+         }
+     }
+     // v448: Pre-build immutable Rust PSO handle once at creation so draws bind via 24B Arc clone.
+-    if (pso->_vsRes.token_id != 0 && pso->_fsRes.token_id != 0) {
++    if (!deferRenderPvtMem && pso->_vsRes.token_id != 0 && pso->_fsRes.token_id != 0) {
+         NmV2DrawBundle tplBnd{};
+         const NmV2ResourceInfo vsPvt = pso->_vsPvtMemBO ? pso->_vsPvtMemBO->_res : NmV2ResourceInfo{};
+         const NmV2ResourceInfo fsPvt = pso->_fsPvtMemBO ? pso->_fsPvtMemBO->_res : NmV2ResourceInfo{};

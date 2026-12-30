@@ -17,13 +17,13 @@
 // enabled and refreshes the row. Nothing here is validated on the device until a boot has shown it.
 // Mode 4's governor runs every 8 ms while active and 16 ms while idle: a CPU's busy share is 1 - its idle time over the window
 // (sheng_cpu_idle_mach, a kernel helper over recount), a domain's the share of its busiest CPU. The domain gets the lowest LUT
-// level at or above 2.0 x busy x its current frequency on bright-screen Auto/HiP (1.5 x in LPM or panel-off), jumping to the
-// highest allowed level once a CPU is 70 % busy; it goes up at once and down only after 64 ms (160 ms on Prime during heavy
+// level at or above 1.6 x busy x its current frequency on bright-screen Auto/HiP (1.5 x in LPM or panel-off), jumping to the
+// highest allowed level once a CPU is 80 % busy; it goes up at once and down only after 64 ms (160 ms on Prime during heavy
 // framing), clamping immediately on urgent thermal/CLPC power-budget/DPS caps. Levels stay between `cpufreq-min=<MHz>` (default 0)
 // and mode 3's highest non-turbo level (or the cap). The XNU CPU numbers follow the DTS cpu order: cpus 0-2 are the A510 cores
 // (domain 0, the E cluster), cpus 3-6 the A715/A710 cores (domain 1), cpu 7 the X3 (domain 2).
 // Touch boost: when the touch/HID report count moves, the P domains (1, 2) hold their highest allowed level until
-// `cpufreq-boost-ms=<ms>` (default 300, 0 = off) after the last report, so an app launch or a scroll starts at full speed
+// `cpufreq-boost-ms=<ms>` (default 200, 0 = off) after the last report, so an app launch or a scroll starts at full speed
 // instead of ramping per window, then hands sustained frame pacing off to native CLPC WorkIntervals.
 // Outside a boost the P domains stop at the lowest level at or above half their highest one, and go lower only after
 // sustained quiet (< 10 % busy).
@@ -1064,9 +1064,12 @@ void governorThread(void *, wait_result_t) {
         }
         const sheng_cpufreq_policy prePolicy = currentPolicy();
         const bool prePanelOff = readPanelOff() != 0;
-        // Keep bright-screen idle polling at poll_idle_ms (16 ms) rather than doubling to 32 ms
-        // so non-touch 120 Hz animations wake promptly instead of waiting 7-8 frames at floor OPP.
-        const uint32_t sleepMs = active ? prePolicy.poll_active_ms : prePolicy.poll_idle_ms;
+        // Double idle polling to 32 ms once brightQuiet has settled (still woken immediately on
+        // HID touch, CLPC hints, or GPU submits via wantHidWake / wantFrameWake), keeping 16 ms
+        // during active bright-screen wakefulness.
+        const uint32_t sleepMs = (!active && !prePanelOff && brightQuiet)
+            ? (prePolicy.poll_idle_ms * 2u)
+            : (active ? prePolicy.poll_active_ms : prePolicy.poll_idle_ms);
         const bool wantHidWake = !prePanelOff && !active && prePolicy.hid_boost_mode != SHENG_CPUFREQ_HID_NONE && boostAbs != 0ull;
         const bool wantFrameWake = !prePanelOff && !active && prePolicy.allow_framing && frameAbs != 0ull &&
                                    (&native_adreno_submit_count || &native_adreno_method_stats);
@@ -1298,11 +1301,11 @@ void governorThread(void *, wait_result_t) {
             const uint32_t curKHz = levelKHz(l, cur[d]);
             const uint32_t stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
             unsigned want = effMax;
-            if (busy[d] < 700) {
-                // Target ~50% utilization (2.0x) on bright-screen Auto/HiP so 50..69.9% busy
-                // workloads upscale cleanly out of 307/499/595 MHz instead of stalling in a
-                // <66.7% dead-zone; keep conservative 1.5x scaling when panel-off or in LPM.
-                const uint64_t busyScale = (!panelOff && powerMode != SHENG_PM_LOW_POWER) ? 200ull : 150ull;
+            if (busy[d] < 800) {
+                // Target ~62.5% utilization (1.6x) on bright-screen Auto/HiP so medium-busy
+                // workloads upscale cleanly out of low OPPs without pinning high OPPs at light load;
+                // keep conservative 1.5x scaling when panel-off or in LPM.
+                const uint64_t busyScale = (!panelOff && powerMode != SHENG_PM_LOW_POWER) ? 160ull : 150ull;
                 const uint64_t need = (uint64_t)curKHz * busy[d] * busyScale / 100000ull;
                 want = 0;
                 while (want < effMax && l.khz[want] < need) ++want;
@@ -1608,8 +1611,9 @@ void governorThread(void *, wait_result_t) {
                                 panelOff ? 1 : 0, schedReady ? 1 : 0);
         }
         active = heavyFraming || boost || anyClpcUrgentLift || (!panelOff && (busy[1] >= 350 || busy[2] >= 350));
-        const bool uiActive = !panelOff && (boost || heavyFraming || anyClpcUrgentLift ||
-            (clpcHint.active != 0u && clpcHint.render_wi_active != 0u));
+        // Only suppress bright-screen PSCI idle during real touch/render/CLPC-urgent bursts;
+        // do not pin uiActive=1 on idle SpringBoard/backboardd render WorkInterval registrations.
+        const bool uiActive = !panelOff && (boost || heavyFraming || anyClpcUrgentLift);
         __atomic_store_n(&gGovActive, active ? 1u : 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gGovBoostActive, boost ? 1u : 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&sheng_cpufreq_ui_active, uiActive ? 1u : 0u, __ATOMIC_RELEASE);
@@ -1881,7 +1885,7 @@ extern "C" int sheng_cpufreq_bright_save_control(int set, int value) {
 }
 
 extern "C" void sheng_cpufreq_probe(void) {
-    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 300, frameMs = 300, framePct = 60, primeFramePct = 100, hidBoost = 1;
+    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 200, frameMs = 300, framePct = 60, primeFramePct = 100, hidBoost = 1;
     unsigned boostEn = 0, boostMaxC = FUXI_THERM_BOOST_MAX_MC / 1000, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));
