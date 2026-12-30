@@ -53,6 +53,8 @@ XDCI_BASE_OVERRIDES = [
 # Derived QcomDwc3Xdci override signatures (slot -> (macro, ret, params, mangled_arg_suffix, is_pure)).
 XDCI_NAMED_SLOTS = {
     179: ('XDCI_KEEP_CONFIGURATIONS', 'bool', '', 'v', True),
+    196: ('XDCI_HANDLE_USB_RESET', 'void', '', 'v', False),
+    197: ('XDCI_HANDLE_CONNECT_DONE', 'void', '', 'v', False),
     227: ('XDCI_DESIRED_POWER', 'uint32_t', '', 'v', False),
     267: ('XDCI_TRANSPORT_ACTIVE', 'bool', '', 'v', True),
     268: ('XDCI_POWER_ON', 'IOReturn', '', 'v', True),
@@ -286,8 +288,38 @@ def stage_qcom_dwc3(src_dir, dst_dir):
         cpp_src,
         'bool sm8550_gcc_update32(volatile uint32_t *, uint32_t, uint32_t);',
         'bool sm8550_gcc_update32(volatile uint32_t *, uint32_t, uint32_t);\n'
-        'bool fuxi_charge_auth_dfp_active(void) __attribute__((weak_import));',
-        'declare weak fuxi_charge_auth_dfp_active',
+        'bool fuxi_charge_auth_dfp_active(void) __attribute__((weak_import));\n'
+        'bool fuxi_usb_wall_charger_only(void) __attribute__((weak_import));',
+        'declare weak fuxi_charge_auth_dfp_active and fuxi_usb_wall_charger_only',
+    )
+    cpp_src = replace_once(
+        cpp_src,
+        'static volatile bool gDeviceStackAllowed = true;',
+        'static volatile bool gDeviceStackAllowed = true;\n'
+        'static volatile bool gUsbSleeping = false;',
+        'declare gUsbSleeping before QcomDwc3Xdci',
+    )
+    cpp_src = replace_once(
+        cpp_src,
+        '    IOReturn cable(bool connected) {return changePowerStateTo(connected ? 4 : 0);}',
+        '    IOReturn cable(bool connected) {return changePowerStateTo(connected ? 4 : 0);}\n'
+        '    // Native V57AP AppleUSBXDCI only calls changePowerStateTo(4) on DWC3 DEVT 4 (WKUPEVT),\n'
+        '    // never on DEVT 1 (USBRST) / DEVT 2 (CONNECTDONE). If a host suspends the port\n'
+        '    // (DEVT 6 -> kPowerStateSuspended = 2, dropping kIOPMPreventIdleSleep = 0x40) and then\n'
+        '    // resets/enumerates via USB Bus Reset instead of Resume, AppleUSBXDCI clears\n'
+        '    // SoftwareLinkState back to L0 while staying permanently stuck in CurrentPowerState=2,\n'
+        '    // causing IOPMrootDomain to sleep and drop USB ~45s after screen lock.\n'
+        '    void XDCI_HANDLE_USB_RESET() override {\n'
+        '        AppleUSBXDCI::XDCI_HANDLE_USB_RESET();\n'
+        '        if (gDeviceStackAllowed && !__atomic_load_n(&gUsbSleeping, __ATOMIC_ACQUIRE))\n'
+        '            (void)changePowerStateTo(4);\n'
+        '    }\n'
+        '    void XDCI_HANDLE_CONNECT_DONE() override {\n'
+        '        AppleUSBXDCI::XDCI_HANDLE_CONNECT_DONE();\n'
+        '        if (gDeviceStackAllowed && !__atomic_load_n(&gUsbSleeping, __ATOMIC_ACQUIRE))\n'
+        '            (void)changePowerStateTo(4);\n'
+        '    }',
+        'restore kPowerStateOn (4) on USB Reset / Connect Done to align V57AP PreventIdleSleep',
     )
     cpp_src = replace_once(
         cpp_src,
@@ -451,8 +483,8 @@ def stage_qcom_dwc3(src_dir, dst_dir):
     cpp_src = replace_once(
         cpp_src,
         'QcomDwc3Xhci *gHost;',
-        '#if !defined(FUXI_USB_DEVICE_ONLY)\nQcomDwc3Xhci *gHost;\n#endif\nstatic volatile bool gUsbSleeping = false;',
-        'guard gHost and add gUsbSleeping',
+        '#if !defined(FUXI_USB_DEVICE_ONLY)\nQcomDwc3Xhci *gHost;\n#endif',
+        'guard gHost under FUXI_USB_DEVICE_ONLY',
     )
     cpp_src = replace_once(
         cpp_src,
@@ -481,12 +513,13 @@ def stage_qcom_dwc3(src_dir, dst_dir):
         '        return;\n'
         '    }\n'
         '    int role = kRoleNone;\n'
+        '    const bool wallChargerOnly = (&fuxi_usb_wall_charger_only != nullptr) && fuxi_usb_wall_charger_only();\n'
         '    {\n'
         '        UcsiLockGuard ucsiGuard;\n'
-        '        role = gVbusOn > 0 ? kRoleDevice : kRoleNone;\n'
+        '        role = (gVbusOn > 0 && !wallChargerOnly) ? kRoleDevice : kRoleNone;\n'
         '        if (gUcsi.status_valid && gUcsi.state != kUcsiFailed) {\n'
         '            role = kRoleNone;\n'
-        '            if (gUcsi.connected && gUcsi.usb) {\n'
+        '            if (gUcsi.connected && gUcsi.usb && !wallChargerOnly) {\n'
         '                const bool chargeAuthDfp = (&fuxi_charge_auth_dfp_active != nullptr) && fuxi_charge_auth_dfp_active();\n'
         '                if (gUcsi.partner == kUcsiPartnerDfp) role = kRoleDevice;\n'
         '#if !defined(FUXI_USB_DEVICE_ONLY)\n'
@@ -503,7 +536,13 @@ def stage_qcom_dwc3(src_dir, dst_dir):
         '    wantRole(gForceHost ? kRoleHost : role);\n'
         '#endif\n'
         '}',
-        'protect gUcsi in cableChanged with sleep & MiPPS DFP guards',
+        'protect gUcsi in cableChanged with sleep, MiPPS DFP, and dedicated wall-charger guards',
+    )
+    cpp_src = replace_once(
+        cpp_src,
+        '        for (unsigned i = 0; i < 200 && native_usb_stats[13] == before; ++i) IOSleep(10);',
+        '        for (unsigned i = 0; i < 200 && native_usb_stats[13] == before && gController->getPowerState() != 0; ++i) IOSleep(10);',
+        'avoid 2s spin in leaveRole when controller is already in kPowerStateOff',
     )
     cpp_src = replace_once(
         cpp_src,
@@ -582,14 +621,24 @@ def stage_qcom_dwc3(src_dir, dst_dir):
         '    const bool prev = __atomic_exchange_n(&gUsbSleeping, sleeping, __ATOMIC_ACQ_REL);\n'
         '    if (prev == sleeping) return;\n'
         '    if (sleeping) {\n'
-        '        if (gRoleLock) {\n'
-        '            wantRole(kRoleNone);\n'
-        '            for (unsigned i = 0; i < 100 && __atomic_load_n(&gRoleApplied, __ATOMIC_ACQUIRE) != kRoleNone; ++i)\n'
-        '                IOSleep(5);\n'
+        '        // kIOMessageSystemWillSleep runs on IOPMrootDomain\'s PM workloop; never block\n'
+        '        // waiting on roleThread/leaveRole (which waits for setPowerState(0) on the same\n'
+        '        // workloop). Queue kPowerStateOff (0) asynchronously so tellChangeDown runs\n'
+        '        // XDCI_POWER_OFF() -> vbusOverride(false) cleanly before ml_arm_sleep().\n'
+        '        if (gController && gController->getPowerState() != 0) {\n'
+        '            (void)gController->cable(false);\n'
+        '        } else if (gScratch.va) {\n'
+        '            vbusOverride(false);\n'
         '        }\n'
-        '        if (gScratch.va) vbusOverride(false);\n'
         '    } else {\n'
-        '        if (gRoleLock) cableChanged();\n'
+        '        if (gRoleLock) {\n'
+        '            cableChanged();\n'
+        '            if (__atomic_load_n(&gRoleApplied, __ATOMIC_ACQUIRE) == kRoleDevice &&\n'
+        '                __atomic_load_n(&gRoleWanted, __ATOMIC_ACQUIRE) == kRoleDevice &&\n'
+        '                gController) {\n'
+        '                (void)gController->cable(true);\n'
+        '            }\n'
+        '        }\n'
         '    }\n'
         '}\n'
         'extern "C" void qcom_dwc3_vbus(int online) {\n'

@@ -209,6 +209,14 @@ text_fixups = [
   "HeadphoneProxService,f8060,301ac1daf10310aaf147c1da1f0211eb,080150f808494139e8830b35e25b0014",
   "HeadphoneProxService,f8198,a0250094,abffff17",
   "HeadphoneProxService,10eff0,b40700b4,1aa4ff17",
+  # V57AP (24A446) SpringBoardUIServices -[SBUISystemApertureLayoutMetrics _minimumScreenEdgeInset]:
+  # For 2622-tall V57AP (0xa3e), stock loads 14.0 pt from 0x1a7e4b398 (ldr d8, [x8, #0x398]),
+  # placing the 36.67 pt Dynamic Island pill at 14.00..50.67 pt (phys 38.4..139.1 px), leaving
+  # the top crescent of Xiaomi 13's physical punch-hole camera (~28..93 px, center ~61 px) exposed.
+  # Patch to `fmov d8, #6.5` (0x1e635008) so the pill sits at 6.50..43.17 pt (phys 17.8..118.5 px),
+  # covering the camera cleanly with 10-15 px top black margin, 17.8 px bezel gap, automatic
+  # status-bar alignment via cutoutLayoutGuide, and concentric 17.5 pt expanded corners.
+  "dyld_shared_cache_arm64e.09,799a31c,08cd41fd,0850631e",
 ]
 # Static switches (owner-staged-apps, owner-dataprotect, uefi-watchdog, log, timebase-user,
 # boot-payload-release, thermal, thermal-ms, board-clock, cpufreq-boost, cpufreq-boost-max-c,

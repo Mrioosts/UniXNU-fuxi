@@ -74,6 +74,7 @@ volatile int32_t native_charge_thermal_stats[16];
 namespace {
 IOInterruptEventSource *volatile gBatteryInbox;
 volatile uint32_t gChargeAuthDfpActive = 0u;
+volatile uint32_t gDedicatedWallCharger = 0u;
 constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kRefreshChgMs = 10000, kRefreshChgLowSocMs = 8000,
                    kRefreshChgOffMs = 20000, kXoBattPollMs = 15000, kXoBattWarmPollMs = 5000,
                    kCtPanelOffCoolPollMs = 4000, kSlowEvery = 10, kRing = 16, kMessage = 560,
@@ -816,6 +817,16 @@ class AppleSmartBattery : public IOPMPowerSource {
         static const int milli[13] = {0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0};
         const int usbOn = ((bm.valid >> BmUsbOnline) & 1u) ? (bm.value[BmUsbOnline] != 0) : -1;
         const int wlsOn = ((bm.valid >> BmWlsOnline) & 1u) ? (bm.value[BmWlsOnline] != 0) : -1;
+        const int adapType = ((bm.valid >> BmUsbAdapter) & 1u) ? bm.value[BmUsbAdapter] : 0;
+        const int realType = ((bm.valid >> BmRealType) & 1u) ? bm.value[BmRealType] : 0;
+        const bool usbHost = (&qcom_dwc3_usb_host_attached && qcom_dwc3_usb_host_attached());
+        // Native iPhone 17 TriStar/brick-ID keeps AppleUSBXDCI off for dedicated wall bricks
+        // (BC1.2 DCP=2 / HVDCP=5) so they never hold kPowerStateOn / kIOPMPreventIdleSleep.
+        // Never classify SDP(1), CDP(3), PD(6..8, including USB-C laptops), or enumerated hosts as brick-only.
+        const bool isDedicatedBrick = (usbOn == 1) && !usbHost &&
+            ((realType == 2 || realType == 5) ||
+             ((adapType == 2 || adapType == 5) && realType != 1 && realType != 3 && !(realType >= 6 && realType <= 8)));
+        __atomic_store_n(&gDedicatedWallCharger, isDedicatedBrick ? 1u : 0u, __ATOMIC_RELEASE);
         if (usbOn >= 0 && qcom_dwc3_vbus) qcom_dwc3_vbus(usbOn);
         if ((usbOn >= 0 || wlsOn >= 0) && sheng_touch_charger_changed)
             sheng_touch_charger_changed((usbOn == 1 || wlsOn == 1) ? 1 : 0);
@@ -1196,6 +1207,7 @@ class AppleSmartBattery : public IOPMPowerSource {
                 sheng_battmgr_init(&self->bm);
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->syncChargeAuthDfp();
+                __atomic_store_n(&gDedicatedWallCharger, 0u, __ATOMIC_RELEASE);
                 self->cableKnown = self->usbDisconnected = self->reauthTriedThisAttach = false;
                 self->resetHardResetGuard();
                 self->lastLoggedAuthGen = 0; self->lastLoggedAuthState = ChargeIdle;
@@ -1427,6 +1439,10 @@ extern "C" void sheng_battery_charge_limit_refresh(void) {
 
 extern "C" bool fuxi_charge_auth_dfp_active(void) {
     return __atomic_load_n(&gChargeAuthDfpActive, __ATOMIC_ACQUIRE) != 0u;
+}
+
+extern "C" bool fuxi_usb_wall_charger_only(void) {
+    return __atomic_load_n(&gDedicatedWallCharger, __ATOMIC_ACQUIRE) != 0u;
 }
 
 extern "C" int fuxi_charger_diag(char *out, size_t cap) {
