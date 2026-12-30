@@ -178,9 +178,22 @@ text_fixups = [
   # passing nil to +[NSURL fileURLWithPath:] (restores functional dasd under lite=0 & fixes Preferences XPC hang).
   "dasd,b7748,400200b4,c00c00b4",
   # V57AP (24A446) WeatherUI -[MetalDeviceInfo supportXR10ForDevice:] & -[MetalDeviceInfo supportXR10]:
-  # hardcoded mov w0, #1; ret -> mov w0, #0; ret so WeatherUI uses native sRGB (Adreno 740 has no HW XR10).
-  "dyld_shared_cache_arm64e.28,39663e8,20008052,00008052",
-  "dyld_shared_cache_arm64e.28,39663f0,20008052,00008052",
+  # hardcoded mov w0, #1; ret; mov w0, #1 -> mov w0, #0; ret; mov w0, #0 (packed into one 12-byte entry
+  # at 0x39663e8..0x39663f4) so WeatherUI uses native sRGB (Adreno 740 has no HW XR10).
+  "dyld_shared_cache_arm64e.28,39663e8,20008052c0035fd620008052,00008052c0035fd600008052",
+  # V57AP (24A446) CMCapture dual-camera preview stitching (upstream UniXNU-fuxi b2ebe07): with fuxi's
+  # frame metadata BWPreviewStitcherNode computes a zero-height rotation rect and VideoToolbox returns
+  # -12914 (green viewfinder), so previews render each camera on its own.
+  # BWPreviewStitcherNode, _multiCameraStitchingEnabled reads after configuration -> 0:
+  "dyld_shared_cache_arm64e.13,ce638,08014039,08008052",
+  "dyld_shared_cache_arm64e.13,cff40,21010054,09000014",
+  "dyld_shared_cache_arm64e.13,d0dbc,08014039,08008052",
+  "dyld_shared_cache_arm64e.13,212ee0,08014039,08008052",
+  "dyld_shared_cache_arm64e.13,324280,08014039,08008052",
+  # BWPreviewStitcherRenderer init: store 0 in _multiCameraStitchingEnabled, derive the two dependent fields as if 1.
+  "dyld_shared_cache_arm64e.13,1f29ec,78a20039,7fa20039",
+  "dyld_shared_cache_arm64e.13,1f2a3c,68a24039,28008052",
+  "dyld_shared_cache_arm64e.13,1f2a88,68a24039,28008052",
   # V57AP (24A446) nearbyd non-UWB surrogate mode (sub_1002af4f4, 0x2af500 b.ne +0x10 -> nop):
   # SM8550 has no Apple U2/Rose UWB hardware; force supportsUWB=0 so nearbyd instantiates Apple's
   # native RoseServiceProviderSurrogate and runs BLE proximity estimation for AirPods popups.
@@ -198,17 +211,16 @@ text_fixups = [
   # updateCurrentCard() (0x1000f7fe0 -> makeViewModel 0x100101818 -> makeAssets), while
   # HeadphoneConnectViewController.update(viewModel) drops old players without stop() — spawning
   # 262+ AVQueuePlayers in 12s, saturating videocodecd/mediaplaybackd, and hitting XNU's 512
-  # workqueue thread cap (UI hang). Zero-init unused struct padding byte self+0x52 in
-  # HeadphonePresenter.init (0xf8238), repurpose updateCurrentCard()'s main-queue precondition
-  # assert block (0xf8040..0xf806c) to bracket makeViewModel (0xf8198) with self+0x52=1/0, and
-  # skip redundant videoView(.intro) creation in makeAssets (0x10eff0) during card updates while
-  # keeping initial card creation and assets.features intact.
-  "HeadphoneProxService,f8238,88a20079,885200b9",
-  "HeadphoneProxService,f8040,000080d213830094f60300aae90300aa,3b00001429008052a94a0139f3250094",
-  "HeadphoneProxService,f8050,288d5ff8f00308aaf10309aaf1c7e5f2,bf4a01395200001474840bb4a82308d1",
-  "HeadphoneProxService,f8060,301ac1daf10310aaf147c1da1f0211eb,080150f808494139e8830b35e25b0014",
+  # workqueue thread cap (UI hang). Repurpose updateCurrentCard()'s main-queue precondition
+  # assert block (0xf8040..0xf806c) to bracket makeViewModel (0xf8198) by storing/clearing self
+  # in an unused zero-filled __DATA tail qword (0x10018bff8; __common ends at 0x10018b578,
+  # __DATA ends at 0x10018c000), and skip redundant videoView(.intro) creation in makeAssets
+  # (0x10eff0) during card updates while keeping initial card creation and assets.features intact.
+  "HeadphoneProxService,f8040,000080d213830094f60300aae90300aa,3b000014890400f035fd07f9f3250094",
+  "HeadphoneProxService,f8050,288d5ff8f00308aaf10309aaf1c7e5f2,890400f03ffd07f95100001454840bb4",
+  "HeadphoneProxService,f8060,301ac1daf10310aaf147c1da1f0211eb,880400f008fd47f9e8830bb5e25b0014",
   "HeadphoneProxService,f8198,a0250094,abffff17",
-  "HeadphoneProxService,10eff0,b40700b4,1aa4ff17",
+  "HeadphoneProxService,10eff0,b40700b4,1ba4ff17",
   # V57AP (24A446) SpringBoardUIServices -[SBUISystemApertureLayoutMetrics _minimumScreenEdgeInset]:
   # For 2622-tall V57AP (0xa3e), stock loads 14.0 pt from 0x1a7e4b398 (ldr d8, [x8, #0x398]),
   # placing the 36.67 pt Dynamic Island pill at 14.00..50.67 pt (phys 38.4..139.1 px), leaving

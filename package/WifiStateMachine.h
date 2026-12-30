@@ -435,7 +435,9 @@ static inline void wifi_sm_on_cached_scan_timer(struct WifiControlState *s, uint
 }
 
 // Asynchronous hardware scan-done callback from Ath12kWifi / WifiProbe.
-static inline void wifi_sm_on_hw_scan_done(struct WifiControlState *s, uint64_t now_ms, struct WifiActions *act) {
+// success == false (failed, cancelled, or timed-out scan) still releases wifid from
+// WIFI_SCAN_ON_AIR without advancing last_hw_scan_done_ms so cooldown does not suppress retries.
+static inline void wifi_sm_on_hw_scan_done_ex(struct WifiControlState *s, uint64_t now_ms, bool success, struct WifiActions *act) {
   wifi_actions_clear(act);
   if (s->radio != WIFI_RADIO_ON) {
     if (s->scan == WIFI_SCAN_ON_AIR) {
@@ -452,9 +454,13 @@ static inline void wifi_sm_on_hw_scan_done(struct WifiControlState *s, uint64_t 
   s->scan = WIFI_SCAN_IDLE;
   s->scan_cursor = 0;
   s->scan_started_ms = 0;
-  s->last_hw_scan_done_ms = now_ms;
+  if (success) s->last_hw_scan_done_ms = now_ms;
   s->transitions_scan++;
   act->bits |= WIFI_ACT_POST_SCAN_DONE;
+}
+
+static inline void wifi_sm_on_hw_scan_done(struct WifiControlState *s, uint64_t now_ms, struct WifiActions *act) {
+  wifi_sm_on_hw_scan_done_ex(s, now_ms, true, act);
 }
 
 // Serialized kAbortScan request.

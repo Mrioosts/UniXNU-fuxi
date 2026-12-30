@@ -1566,6 +1566,7 @@
   "_native_legacy_surface_create": "0xfffffe000a3444c8",
   "_native_legacy_surface_allocate": "0xfffffe000a32eec4",
   "_native_legacy_surface_lookup": "0xfffffe000a344130",
+  "_native_legacy_surface_device_unlock": "0xfffffe000a336048",
   "_native_legacy_surface_plane_offset": "0xfffffe000a332d88",
   "_native_legacy_surface_plane_size": "0xfffffe000a332e54",
   "_native_legacy_surface_plane_width": "0xfffffe000a332f20",
@@ -1616,6 +1617,10 @@
   [
    "0xfffffe000a344130",
    "5f2403d57f2303d5f657bda9"
+  ],
+  [
+   "0xfffffe000a336048",
+   "5f2403d57f2303d5f44fbea9"
   ],
   [
    "0xfffffe000a332cbc",

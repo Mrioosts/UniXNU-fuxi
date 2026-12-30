@@ -289,7 +289,7 @@ void native_legacy_pm_observed(unsigned stage, IOReturn status, unsigned long or
     native_legacy_pm_calls = native_legacy_pm_calls + 1;
     if (stage == 3) {
         native_legacy_pm_callbacks = native_legacy_pm_callbacks + 1;
-    } else if (stage == 4 && status == kIOReturnSuccess) {
+    } else if (stage == 4 && (status == kIOReturnSuccess || status > 0)) {
         // NativeLegacyDisplay::setPowerState() has already drained swaps, updated
         // native_legacy_panel_off (respecting gPanelBlanked), and notified QcomDsiBacklight
         // once via sheng_display_standby_notify(); avoid a second synchronous backlight call

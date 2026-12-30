@@ -124,6 +124,14 @@ static void test_on_air_scan_and_power_generation_isolation() {
   CHECK(a.bits == WIFI_ACT_POST_SCAN_DONE);
   CHECK(s.scan == WIFI_SCAN_IDLE);
   CHECK(s.last_hw_scan_done_ms == 7000);
+
+  // Failed/aborted on-air scan releases WIFI_SCAN_ON_AIR without advancing last_hw_scan_done_ms.
+  CHECK(wifi_sm_scan_begin(&s, false, false, false, false, false, chans, 2, 7100, &a, &goOnAir, &merged) == 0);
+  wifi_sm_scan_on_air_result(&s, 0, merged, chans, 2, 7100);
+  wifi_sm_on_hw_scan_done_ex(&s, 7500, false, &a);
+  CHECK(a.bits == WIFI_ACT_POST_SCAN_DONE);
+  CHECK(s.scan == WIFI_SCAN_IDLE);
+  CHECK(s.last_hw_scan_done_ms == 7000);
 }
 
 static void test_join_connected_disconnect_and_stale_callbacks() {

@@ -338,23 +338,23 @@ void cached_scan_done(thread_call_param_t, thread_call_param_t) {
     if (staleShown++ < 32) log(6, "wifi-net: stale cached scan timer ignored (dropped=%u)", dropped);
   }
 }
-void on_scan_done() {
+void on_scan_done(int success) {
   const uint64_t now = continuous_ms();
   WifiActions act{};
   state_lock();
   const enum WifiRadioState radio = gSm.radio;
   const enum WifiScanState scan = gSm.scan;
-  wifi_sm_on_hw_scan_done(&gSm, now, &act);
+  wifi_sm_on_hw_scan_done_ex(&gSm, now, success != 0, &act);
   const uint32_t dropped = gSm.stale_scan_dropped;
   state_unlock();
   if (!act.bits) {
     static unsigned ignoredShown;
-    if (ignoredShown++ < 64) log(6, "wifi-net: hw scan done ignored (radio=%u scan=%u dropped=%u)", radio, scan, dropped);
+    if (ignoredShown++ < 64) log(6, "wifi-net: hw scan done ignored (ok=%d radio=%u scan=%u dropped=%u)", success, radio, scan, dropped);
     return;
   }
   execute_actions(act);
   static unsigned doneShown;
-  if (doneShown++ < 200) log(6, "wifi-net: scan done posted (fresh=%d held=%d)", fresh_bss_count(), nw_wifi_bss_count());
+  if (doneShown++ < 200) log(6, "wifi-net: scan done posted (ok=%d fresh=%d held=%d)", success, fresh_bss_count(), nw_wifi_bss_count());
 }
 void on_connect_done(int result) {
   // Query lower station snapshot BEFORE taking gStateLock (never wrap nw_wifi_* under gStateLock).
@@ -658,7 +658,7 @@ void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
 }
 int flat_read(void *context, size_t offset, void *destination, size_t length) { memcpy(destination, static_cast<uint8_t *>(context) + offset, length); return 0; }
 void on_rx(const uint8_t *eth, size_t length) { on_rx_packet(const_cast<uint8_t *>(eth), length, flat_read); }
-const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx, flush_rx, on_rx_packet, on_link_update };
+const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx, flush_rx, on_rx_packet, on_link_update, nullptr, nullptr };
 
 // ---- the interface ----
 int mbuf_read(void *context, size_t offset, void *destination, size_t length) { return mbuf_copydata(static_cast<mbuf_t>(context), offset, length, destination); }

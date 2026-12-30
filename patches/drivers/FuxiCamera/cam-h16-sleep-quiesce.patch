@@ -1,8 +1,8 @@
 diff --git a/kernel/FuxiAppleH16CamIn.cpp b/kernel/FuxiAppleH16CamIn.cpp
-index 718d8ed..b70b8b1 100644
+index d65afcd..5218f7a 100644
 --- a/kernel/FuxiAppleH16CamIn.cpp
 +++ b/kernel/FuxiAppleH16CamIn.cpp
-@@ -585,6 +585,25 @@ class AppleH16CamIn : public IOService {
+@@ -628,6 +628,25 @@ class AppleH16CamIn : public IOService {
      ChannelQueues     *fChQueues = nullptr;
      uint64_t           fNextJobCookie = 1ULL;
      uint32_t           fChannelSeq[FUXI_H16_MAX_CHANNELS]{};
@@ -28,7 +28,7 @@ index 718d8ed..b70b8b1 100644
  
      static void opsNotifyStrobeProp(void *ctx, int enabled) {
          if (auto *self = static_cast<AppleH16CamIn *>(ctx)) {
-@@ -1788,6 +1807,10 @@ public:
+@@ -2475,6 +2494,10 @@ public:
  
      IOReturn handlePowerOn(uint32_t *out_epoch) {
          IOLockLock(fCtrlLock);
@@ -39,7 +39,7 @@ index 718d8ed..b70b8b1 100644
          uint32_t epoch = 0U;
          const int32_t rc = fuxi_h16_ctrl_power_on(fCtrl, &epoch);
          native_h16_stats[3] = static_cast<int32_t>(epoch);
-@@ -1816,12 +1839,59 @@ public:
+@@ -2503,6 +2526,50 @@ public:
          return static_cast<IOReturn>(rc);
      }
  
@@ -87,9 +87,10 @@ index 718d8ed..b70b8b1 100644
 +        qcom_camera_idle();
 +    }
 +
-     IOReturn handleStartCamera(uint32_t ch_mask) {
-         __atomic_add_fetch(&native_h16_stats[8], 1, __ATOMIC_RELAXED);
-         int32_t rc = 0;
+     IOReturn handleLoadSetfile(task_t task, uint64_t user_va, uint32_t size, uint32_t ch) {
+         static constexpr uint32_t kMaxSetfileBytes = 4U * 1024U * 1024U;
+         if (!task || ch >= FUXI_H16_MAX_CHANNELS) return kIOReturnBadArgument;
+@@ -2590,6 +2657,9 @@ public:
          uint32_t newly_started = 0U;
          {
              CtrlLockGuard cg(this);
@@ -99,7 +100,7 @@ index 718d8ed..b70b8b1 100644
              const uint32_t prev_mask = fCtrl->streaming_mask;
              rc = fuxi_h16_ctrl_start_camera(fCtrl, ch_mask);
              newly_started = fCtrl->streaming_mask & ~prev_mask;
-@@ -1864,9 +1934,10 @@ public:
+@@ -2632,9 +2702,10 @@ public:
              return kIOReturnBadArgument;
          }
  
@@ -112,7 +113,7 @@ index 718d8ed..b70b8b1 100644
          const uint32_t cur_epoch = fCtrl->power_up_count;
          IOLockUnlock(fCtrlLock);
          if (!pwr || (client_type == 2U && sync_epoch != cur_epoch)) {
-@@ -2054,6 +2125,14 @@ public:
+@@ -2822,6 +2893,14 @@ public:
      IOReturn handleSendBuffers(AppleH16CamInUserClient *client, task_t task,
                                 IOExternalMethodArguments *args) {
          if (!client || !task || !args || !args->asyncWakePort) return kIOReturnBadArgument;
@@ -127,7 +128,7 @@ index 718d8ed..b70b8b1 100644
  
          const uint32_t max_bytes = kMaxSendItems * static_cast<uint32_t>(sizeof(FuxiH16SendBufferItem));
          FuxiH16SendBufferItem *items = static_cast<FuxiH16SendBufferItem *>(IOMalloc(max_bytes));
-@@ -3369,6 +3448,16 @@ extern "C" uint32_t fuxi_apple_h16_format_diag(char *out_buf, uint32_t max_len)
+@@ -4168,6 +4247,16 @@ extern "C" uint32_t fuxi_apple_h16_format_diag(char *out_buf, uint32_t max_len)
      return svc->formatDiagSummary(out_buf, max_len);
  }
  
@@ -159,10 +160,10 @@ index 21d9ad1..6f5e85f 100644
  void fuxi_apple_h16_get_stats(int32_t out_stats[16]);
  
 diff --git a/kernel/QcomCameraDarwin.cpp b/kernel/QcomCameraDarwin.cpp
-index 6adf547..55a7fca 100644
+index ef10111..2815606 100644
 --- a/kernel/QcomCameraDarwin.cpp
 +++ b/kernel/QcomCameraDarwin.cpp
-@@ -27,6 +27,8 @@
+@@ -35,6 +35,8 @@ extern "C" int snprintf(char *, size_t, const char *, ...);
  extern "C" {
  bool sm8550_apps_smmu_lock(void) __attribute__((weak_import));
  void sm8550_apps_smmu_unlock(void) __attribute__((weak_import));
@@ -171,7 +172,7 @@ index 6adf547..55a7fca 100644
  int  armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *ctx,
                         uint32_t *out_intid, uint64_t *out_flags) __attribute__((weak_import));
  int  armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
-@@ -369,6 +371,34 @@ void opsSmmuUnlock(void *)
+@@ -409,6 +411,34 @@ void opsSmmuUnlock(void *)
      if (&sm8550_apps_smmu_unlock) sm8550_apps_smmu_unlock();
  }
  
@@ -206,8 +207,8 @@ index 6adf547..55a7fca 100644
  void opsCciLock(void *ctx, uint32_t cci_idx)
  {
      auto *b = static_cast<CameraBridge *>(ctx);
-@@ -1096,9 +1126,8 @@ void ensureActiveBoardResourcesLocked()
- {
+@@ -1388,9 +1418,8 @@ void ensureActiveBoardResourcesLocked()
+     opsTraceStep(&gCam, 10u, gCam.mmRailHeld ? 1u : 0u, gCam.icpHfiMapped ? 1u : 0u);
      if (!gCam.mmRailHeld) {
          if (&fuxi_mm_rail_get != nullptr) {
 -            (void)fuxi_mm_rail_get(kMmRailClientCamBit);
@@ -217,7 +218,7 @@ index 6adf547..55a7fca 100644
      }
      qcom_cam_pipeline_wake(&gCam.pipe);
      __atomic_store_n(&gCam.hwPowered, 1, __ATOMIC_RELEASE);
-@@ -1345,7 +1374,7 @@ extern "C" int qcom_camera_probe(void)
+@@ -1704,7 +1733,7 @@ extern "C" int qcom_camera_probe(void)
          opsUdelay,
          opsMsleep,
          nullptr,
@@ -227,7 +228,7 @@ index 6adf547..55a7fca 100644
          opsSmmuUnlock,
          opsCciLock,
 diff --git a/tests/h16_camin_zc_host.cpp b/tests/h16_camin_zc_host.cpp
-index 079f1cc..f7ca3ae 100644
+index 9061fe3..fe621ad 100644
 --- a/tests/h16_camin_zc_host.cpp
 +++ b/tests/h16_camin_zc_host.cpp
 @@ -32,6 +32,9 @@
@@ -240,7 +241,7 @@ index 079f1cc..f7ca3ae 100644
  
  /* ---- Minimal XNU / IOKit Runtime Stubs for Real FuxiAppleH16CamIn.cpp ---- */
  extern "C" {
-@@ -1063,6 +1066,70 @@ int main()
+@@ -1082,6 +1085,70 @@ int main()
          gMockSurfs[40] = gMockSurfs[41] = gMockSurfs[42] = gMockSurfs[43] = nullptr;
      }
  

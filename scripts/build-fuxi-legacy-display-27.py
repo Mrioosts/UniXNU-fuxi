@@ -230,9 +230,11 @@ def adapt_fuxi_legacy_display(source):
     replacements = [
         (
             'extern "C" void sheng_display_standby_notify(bool off) __attribute__((weak_import));\n'
-            'extern "C" void sheng_display_standby_wait_awake(void) __attribute__((weak_import));',
+            'extern "C" bool sheng_display_standby_mmio_ready(void) __attribute__((weak_import));\n'
+            'extern "C" bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));',
             'extern "C" void sheng_display_standby_notify(bool off) __attribute__((weak_import));\n'
-            'extern "C" void sheng_display_standby_wait_awake(void) __attribute__((weak_import));\n'
+            'extern "C" bool sheng_display_standby_mmio_ready(void) __attribute__((weak_import));\n'
+            'extern "C" bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));\n'
             'extern "C" void sheng_display_standby_wait_fade(void) __attribute__((weak_import));',
         ),
         (
@@ -279,20 +281,42 @@ def adapt_fuxi_legacy_display(source):
             '                const uint64_t blankLength=uint64_t(bw)*bh*4;',
         ),
         (
-            '                if(snapshotPin.deferFallbackKickIfActive())return true;\n'
-            '                if(!native_legacy_prepare_scanout()){native_legacy_transfer_observed(kIOReturnNotReady,request,0);return true;}',
-            '                if(snapshotPin.deferFallbackKickIfActive())return true;\n'
-            '                if(&sheng_display_standby_notify)sheng_display_standby_notify(true);\n'
-            '                if(&sheng_display_standby_wait_fade)sheng_display_standby_wait_fade();\n'
-            '                if(!native_legacy_prepare_scanout()){native_legacy_transfer_observed(kIOReturnNotReady,request,0);return true;}',
+            '                const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);\n'
+            '                if(backendActive && ops && ops->blank) {\n'
+            '                    if(!displayHardwareReady()) {\n'
+            '                        (void)armWakePoll();\n'
+            '                        return true;\n'
+            '                    }\n'
+            '                    // Hardware LM_BORDER_COLOR blanks the panel cleanly without a 10.4 MB uncached bootMapping fill.',
+            '                const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);\n'
+            '                const bool useBackendBlank=(backendActive && ops && ops->blank);\n'
+            '                if(useBackendBlank && !displayHardwareReady()) {\n'
+            '                    (void)armWakePoll();\n'
+            '                    return true;\n'
+            '                }\n'
+            '                bool preFaded=false;\n'
+            '                if((panelPowerOff || (__atomic_load_n(&gPanelBlanked,__ATOMIC_ACQUIRE) && !queueHasNonBlankAfter(request))) &&\n'
+            '                   &sheng_display_standby_notify) {\n'
+            '                    preFaded=true;\n'
+            '                    sheng_display_standby_notify(true);\n'
+            '                    if(&sheng_display_standby_wait_fade)sheng_display_standby_wait_fade();\n'
+            '                }\n'
+            '                if(useBackendBlank) {\n'
+            '                    // Hardware LM_BORDER_COLOR blanks the panel cleanly without a 10.4 MB uncached bootMapping fill.',
         ),
         (
             '                native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);\n'
             '                finishTransfer(request,false,mach_absolute_time());\n'
-            '                if(&sheng_display_standby_notify)sheng_display_standby_notify(true);\n'
+            '                notifyStandbyIfStillBlanked(request);\n'
             '                return true;',
             '                native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);\n'
             '                finishTransfer(request,false,mach_absolute_time());\n'
+            '                if(panelPowerOff || (__atomic_load_n(&gPanelBlanked,__ATOMIC_ACQUIRE) && !queueHasNonBlankAfter(request))) {\n'
+            '                    notifyStandbyIfStillBlanked(request);\n'
+            '                } else if(preFaded) {\n'
+            '                    displayAwakeConfirmed=false;\n'
+            '                    (void)notifyStandbyLocked(false);\n'
+            '                }\n'
             '                return true;',
         ),
         (
@@ -314,20 +338,40 @@ def adapt_fuxi_legacy_display(source):
             '            const uint64_t blankLength=(uint64_t)bw*bh*4;',
         ),
         (
-            '            if(snapshotPin.deferFallbackKickIfActive())return;\n'
-            '            if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}',
-            '            if(snapshotPin.deferFallbackKickIfActive())return;\n'
-            '            if(&sheng_display_standby_notify)sheng_display_standby_notify(true);\n'
-            '            if(&sheng_display_standby_wait_fade)sheng_display_standby_wait_fade();\n'
-            '            if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}',
+            '            const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);\n'
+            '            if(backendActive && ops && ops->blank) {\n'
+            '                if(!displayHardwareReady()) {\n'
+            '                    (void)armWakePoll();\n'
+            '                    return;\n'
+            '                }',
+            '            const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);\n'
+            '            const bool useBackendBlank=(backendActive && ops && ops->blank);\n'
+            '            if(useBackendBlank && !displayHardwareReady()) {\n'
+            '                (void)armWakePoll();\n'
+            '                return;\n'
+            '            }\n'
+            '            bool preFaded=false;\n'
+            '            if((panelPowerOff || (__atomic_load_n(&gPanelBlanked,__ATOMIC_ACQUIRE) && !queueHasNonBlankAfter(request))) &&\n'
+            '               &sheng_display_standby_notify) {\n'
+            '                preFaded=true;\n'
+            '                sheng_display_standby_notify(true);\n'
+            '                if(&sheng_display_standby_wait_fade)sheng_display_standby_wait_fade();\n'
+            '            }\n'
+            '            if(useBackendBlank) {',
         ),
         (
             '            native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);\n'
             '            finishTransfer(request,false,mach_absolute_time());\n'
-            '            if(&sheng_display_standby_notify)sheng_display_standby_notify(true);\n'
+            '            notifyStandbyIfStillBlanked(request);\n'
             '            return;',
             '            native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);\n'
             '            finishTransfer(request,false,mach_absolute_time());\n'
+            '            if(panelPowerOff || (__atomic_load_n(&gPanelBlanked,__ATOMIC_ACQUIRE) && !queueHasNonBlankAfter(request))) {\n'
+            '                notifyStandbyIfStillBlanked(request);\n'
+            '            } else if(preFaded) {\n'
+            '                displayAwakeConfirmed=false;\n'
+            '                (void)notifyStandbyLocked(false);\n'
+            '            }\n'
             '            return;',
         ),
         (
@@ -353,8 +397,8 @@ def adapt_fuxi_legacy_display(source):
             '        }',
         ),
         (
-            '        if(nativeFull && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {',
-            '        if(nativeFull && !gpuBypass && video.v_width==width && video.v_height==height && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {',
+            '        if(nativeFull && !bypassThisFrame && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {',
+            '        if(nativeFull && !bypassThisFrame && video.v_width==width && video.v_height==height && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {',
         ),
         (
             '        if(!nativeFull) {\n'
@@ -569,12 +613,15 @@ adreno_stubs = '' if native_adreno else '''
 extern "C" volatile uint32_t native_adreno_method_stats[22][4];
 extern "C" uint32_t native_adreno_submit_count(void) {return 0;}
 extern "C" volatile uint64_t native_adreno_fence_wake[8];
+extern "C" bool native_adreno_both_rings_fences(uint32_t *,uint32_t *,uint32_t *,uint32_t *) {return false;}
 extern "C" bool native_adreno_fences(uint32_t *,uint32_t *) {return false;}
 extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *) {return false;}
 extern "C" bool native_adreno_surface_fence(uint64_t,uint64_t,uint64_t,void *) {return false;}
 extern "C" void native_adreno_register_display_wake(void (*)(void *),void *) {}
 extern "C" void native_adreno_arm_display_watch(uint32_t,uint32_t,uint32_t,bool) {}
 extern "C" void native_adreno_disarm_display_watch(void) {}
+extern "C" bool native_adreno_ring_done_lockfree(uint32_t[2],uint32_t *) {return false;}
+extern "C" void native_adreno_scanout_released(void) {}
 extern "C" int native_gpu_trace_enabled(void) {return 0;}
 extern "C" void native_gpu_trace_record(uint32_t,uint32_t,const uint64_t *,uint32_t) {}
 '''
@@ -662,8 +709,11 @@ extern "C" void sm8550_apps_smmu_unlock(void) {{IOLockUnlock(fuxi_apps_smmu_lock
 extern "C" void sheng_display_standby_notify(bool off) {{
     if (&qcom_dsi_backlight_display_power) qcom_dsi_backlight_display_power(!off);
 }}
-extern "C" void sheng_display_standby_wait_awake(void) {{
-    if (&qcom_dsi_backlight_wait_awake) (void)qcom_dsi_backlight_wait_awake(2000u);
+extern "C" bool sheng_display_standby_mmio_ready(void) {{
+    return true;
+}}
+extern "C" bool sheng_display_standby_wait_awake(void) {{
+    return (&qcom_dsi_backlight_wait_awake) ? qcom_dsi_backlight_wait_awake(2000u) : true;
 }}
 extern "C" void sheng_display_standby_wait_fade(void) {{
     if (&qcom_dsi_backlight_wait_fade_out) (void)qcom_dsi_backlight_wait_fade_out(400u);

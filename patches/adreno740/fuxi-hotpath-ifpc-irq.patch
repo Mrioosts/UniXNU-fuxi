@@ -1,5 +1,5 @@
 diff --git a/NativeAdrenoPublish.cpp b/NativeAdrenoPublish.cpp
-index 4c36bbf..6fe92fe 100644
+index b245a66..14fa194 100644
 --- a/NativeAdrenoPublish.cpp
 +++ b/NativeAdrenoPublish.cpp
 @@ -378,13 +378,9 @@ static uint32_t wakeReadyWaitersLocked()
@@ -217,10 +217,10 @@ index 7df296e..cc8c276 100644
       * timestamps and resource table cleared between thread syncs); a new user client requests it, as Linux does per context. */
      void requestContextReset() {reset_pending_=true;}
 diff --git a/NativeAdrenoSubmit.cpp b/NativeAdrenoSubmit.cpp
-index 6f70b32..31a33d5 100644
+index d61b6ac..6dba11c 100644
 --- a/NativeAdrenoSubmit.cpp
 +++ b/NativeAdrenoSubmit.cpp
-@@ -705,6 +705,9 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
+@@ -706,6 +706,9 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
           * and wait for consumption before triggering 0 -> 1. */
          if(preempt_.hasOob()) {
              if(!preempt_.holdOob()) {
@@ -230,7 +230,7 @@ index 6f70b32..31a33d5 100644
                  preempt_.noteSkipped();
                  markPreemptDead(1);
                  return;
-@@ -712,7 +715,12 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
+@@ -713,7 +716,12 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
              if(loaded==0 && i==1 && !high) {
                  uint64_t (*const now_fn)(void *)=clock && clock->now_us?clock->now_us:(preempt_setup_.now?preempt_setup_.now:clock_now_);
                  void *const now_cookie=clock && clock->now_us?clock->cookie:(preempt_setup_.now?preempt_setup_.clock:clock_cookie_);
@@ -244,7 +244,7 @@ index 6f70b32..31a33d5 100644
                      preempt_.noteSkipped();
                      markPreemptDead(1);
                      return;
-@@ -727,6 +735,9 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
+@@ -728,6 +736,9 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
          if(preempt_.trigger(i,true)) {incoming->clearRestoreWptr();preempt_nudges_=0;aging_grant_=i==1 && high;ring(0)->setCurrent(false);ring(1)->setCurrent(false);return;}
          /* The trigger itself refused (a register write failed): the second ring cannot be reached, so it is given up at once and the
           * jobs already queued on it are replayed by the restart the hang check asks for. */
@@ -254,7 +254,7 @@ index 6f70b32..31a33d5 100644
          preempt_.noteSkipped();
          markPreemptDead(1);
          return;
-@@ -1224,14 +1235,22 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
+@@ -1225,14 +1236,22 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
      /* A priority change cannot overtake this queue's earlier submissions. It moves
       * rings once its outstanding prefix has completed. Queue IDs are globally scoped. */
      for(const auto &earlier:jobs_)
@@ -281,7 +281,7 @@ index 6f70b32..31a33d5 100644
          native_adreno_ib_log_count=native_adreno_ib_log_count+1;
      }
      lap(4);
-@@ -1386,20 +1405,33 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
+@@ -1387,20 +1406,33 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
          uint32_t at[6]={},later[6]={},bv[5]={},bvLater[5]={};
          if(stalled->progressState(at))for(unsigned k=0;k<6;++k)at[k]=~0u;
          if(stalled->bvProgressState(bv))for(unsigned k=0;k<5;++k)bv[k]=~0u;
@@ -326,16 +326,16 @@ index 6f70b32..31a33d5 100644
          }
          const Job *const owner=find(next);
          native_adreno_stall_kick[20]=moved;native_adreno_stall_kick[21]=0;
-@@ -1892,7 +1924,7 @@ IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
-         const bool reachable=!preempt_.inFlight() && !pendingOn(0);
+@@ -1894,7 +1926,7 @@ IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
          /* The same holds for a first-ring job once switching is given up with the CP left on the second ring (a switch back that
           * the CP never finished): the job waits for a CP that will not come, and is not to blame for it. */
--        for(auto &job:jobs_)if(job.active && !job.retiring && job.ring!=preempt_.loaded() && (job.ring==1 || preempt_dead_)) {
-+        for(auto &job:jobs_)if(job.active && !job.retiring && !job.rescued && job.ring!=preempt_.loaded() && (job.ring==1 || preempt_dead_)) {
+         const Job *stranded=nullptr;
+-        for(const auto &job:jobs_)if(job.active && !job.retiring && job.ring!=preempt_.loaded() && (job.ring==1 || preempt_dead_)) {
++        for(const auto &job:jobs_)if(job.active && !job.retiring && !job.rescued && job.ring!=preempt_.loaded() && (job.ring==1 || preempt_dead_)) {
              const bool aged=job.ring==1 && reachable && now && job.submit_us && now-job.submit_us>PreemptStrandedUs;
-             if(preempt_dead_ || aged) {
-                 /* Keep the stranded ring's state before recovery rewrites its pointers. */
-@@ -1982,6 +2014,66 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
+             if(preempt_dead_ || aged) {stranded=&job;break;}
+         }
+@@ -1986,6 +2018,66 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
      recovery_info_[0]=guilty?uint32_t(guilty->ring):9;recovery_info_[1]=last0;recovery_info_[2]=last1;recovery_info_[3]=preemption()?preempt_.loaded():0;
      const uint32_t completed=stranded?fence:hung;
      out->completed=completed;
@@ -403,7 +403,7 @@ index 6f70b32..31a33d5 100644
      out->status=status;
      if(status) {native_adreno_recover_trace[0]=2;native_adreno_recover_trace[1]=uint32_t(status);return poison();}
 diff --git a/NativeAdrenoSubmit.h b/NativeAdrenoSubmit.h
-index 100c232..f968979 100644
+index 78e0df4..54685f6 100644
 --- a/NativeAdrenoSubmit.h
 +++ b/NativeAdrenoSubmit.h
 @@ -126,6 +126,7 @@ private:

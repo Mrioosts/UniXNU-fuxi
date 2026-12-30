@@ -469,6 +469,14 @@ extern "C" void fuxi_cam_shutdown_icp_pil(void)
     IOLockUnlock(lk);
 }
 
+/* Satisfy QcomCameraDarwin.cpp's weak_import fuxi_camera_set_bw on arm64e static kernel links
+ * (where unresolved weak_import references fail ld64): returning -ENODEV (-19) selects
+ * QCOM_CAM_BW_DIRECT so QcomCamHw.c issues direct MM0/MM1 BCM votes under fuxi_rpmh_tcs_lock. */
+extern "C" __attribute__((weak, noinline)) int fuxi_camera_set_bw(uint32_t, uint64_t, uint64_t)
+{
+    return -ENODEV;
+}
+
 extern "C" void fuxi_camera_probe(void)
 {
     unsigned enabled = 1;
