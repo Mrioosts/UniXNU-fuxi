@@ -185,8 +185,8 @@ static inline void sheng_gpu_dcvs_span_init(ShengGpuDcvsSpan *s, unsigned span)
 
 /* Record one GPU busy sample into the rolling span window (msm_gpu_devfreq .polling_ms = 50 parity).
  * When a single sample already spans >= 50 ms (e.g. 100 ms idle-floor poll), clear prior stale slots
- * and active_mask before recording so a burst is judged directly against the 50% busy formula
- * (need = sum_work * 2 / sum_ns) instead of being diluted 3x-7x across prior 100 ms idle sleeps.
+ * and active_mask before recording so a burst is judged directly against the ~67% busy target
+ * (need = sum_work * 3 / (sum_ns * 2)) instead of being diluted 3x-7x across prior 100 ms idle sleeps.
  * Likewise, clear any prior >= 50 ms slow-poll slot when resuming fast (< 50 ms) polling. */
 static inline ShengGpuDcvsSpanSample sheng_gpu_dcvs_span_record(
     ShengGpuDcvsSpan *s,
@@ -228,7 +228,7 @@ static inline ShengGpuDcvsSpanSample sheng_gpu_dcvs_span_record(
     out.span_active = s->active_mask;
     if (out.sum_ns) {
         out.busy_pm = (uint32_t)(out.sum_busy * 1000ull / out.sum_ns);
-        out.need_mhz = (out.sum_work * 2ull) / out.sum_ns;
+        out.need_mhz = (out.sum_work * 3ull) / (out.sum_ns * 2ull);
     }
     return out;
 }
@@ -473,9 +473,9 @@ static inline ShengGpuDcvsDecision sheng_gpu_dcvs_decide(
     const bool hard_busy = (in->sum_ns > 0ull && in->sum_busy * 100ull >= in->sum_ns * 85ull) ||
         in->run_ns >= 50000000ull;
     const bool heavy_display_bound = display_bound &&
-        (in->touch_active || (in->sum_ns > 0ull && in->sum_busy * 100ull >= in->sum_ns * 50ull));
+        (in->touch_active || (in->sum_ns > 0ull && in->sum_busy * 100ull >= in->sum_ns * 75ull));
     const unsigned mod_disp_floor = (display_bound && !heavy_display_bound)
-        ? (top < 5u ? top : 5u)
+        ? (top < 4u ? top : 4u)
         : 0u;
 
     if (hard_busy || heavy_display_bound) {
@@ -503,7 +503,7 @@ static inline ShengGpuDcvsDecision sheng_gpu_dcvs_decide(
         if (in->cur < min_active) {
             out.want = min_active;
             out.reason = 7u;
-        } else if (in->cur > min_active && in->peak_mhz * 10ull <= (uint64_t)sheng_gpu_mhz[in->cur - 1u] * 8ull) {
+        } else if (in->cur > min_active && in->peak_mhz * 20ull <= (uint64_t)sheng_gpu_mhz[in->cur - 1u] * 17ull) {
             if (++st->down >= 4u + in->hold) {
                 out.want = in->cur - 1u;
                 out.reason = 3u;

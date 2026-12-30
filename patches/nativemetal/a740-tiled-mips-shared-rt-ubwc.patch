@@ -10,9 +10,12 @@ on Adreno 740 (SM8550), matching upstream UniXNU/NativeMetal PR #147 (5a32cad5):
 3. nm_v2_shared_rt_ubwc_allowed(chipId): enable Shared-RT UBWC 4.0 by default
    on iOS Adreno 740 (keeping macOS Adreno 740 default OFF for ANGLE/Steam;
    overridable via NATIVE_METAL_DISABLE_SHARED_RT_UBWC).
+4. ubwcEligible (single-mip color): guard against 16-bit PixelFormatView
+   aliasing hazard (!nm_v2_has_16bit_tiled63_view_hazard(desc, fmt)), matching
+   the multi-mip and 3D UBWC paths.
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 7e0f3c56..cc42782e 100644
+index 539a785..92be270 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -1407,14 +1407,18 @@ static inline BOOL nm_v2_cpu_accessible_storage(MTLStorageMode mode) {
@@ -46,7 +49,7 @@ index 7e0f3c56..cc42782e 100644
  }
  
  static inline BOOL nm_v2_multimip_ubwc_enabled(void) {
-@@ -45518,7 +45523,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+@@ -45536,7 +45541,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
      const BOOL isBgra8Fmt = (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB);
      const uint64_t srRawBytes = (uint64_t)desc.width * (uint64_t)desc.height * (uint64_t)srBpp;
      const BOOL isSharedSrTiled =
@@ -55,3 +58,13 @@ index 7e0f3c56..cc42782e 100644
           isCpuAccessibleTex &&
           !isDepthStencil && !isSharedRtUbwc && isSharedSrPot2d && !isBgra8Fmt &&
           ((desc.usage & MTLTextureUsageShaderRead) != 0) &&
+@@ -45573,7 +45578,8 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+          is3dUbwc ||
+          (!isDepthStencil && sampleCount == 1 && desc.height >= 16 &&
+           (isA750 || (uint64_t)desc.width * (uint64_t)desc.height >= 16384ULL) &&
+-          !isSmallCsOnlyColor && (isPrivOrMem || isSharedRtUbwc || isSharedSrTiled)));
++          !isSmallCsOnlyColor && !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt) &&
++          (isPrivOrMem || isSharedRtUbwc || isSharedSrTiled)));
+     if (ubwcEligible &&
+         nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                      (uint32_t)sampleCount, 1, (uint32_t)layers, &ubwc) == NM_EMIT_OK) {

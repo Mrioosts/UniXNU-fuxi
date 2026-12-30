@@ -3583,7 +3583,7 @@ void gpuDcvsThread(void *, wait_result_t) {
             ++seenRing;
         }
         const uint32_t winBusyPm = static_cast<uint32_t>((busyNs * 1000ull) / ns);
-        const uint64_t winNeed = (busyNs * static_cast<uint64_t>(kGpuMHz[cur]) * 2ull) / ns;
+        const uint64_t winNeed = (busyNs * static_cast<uint64_t>(kGpuMHz[cur]) * 3ull) / (ns * 2ull);
         ShengGpuDcvsSpanSample spanSample =
             sheng_gpu_dcvs_span_record(&dcvsSpan, busyNs, ns, kGpuMHz[cur], active);
         // Anti-dilution fast-path for gpu-dcvs-span > 1: when a single window saturates GPU (>= 85%
@@ -3600,7 +3600,7 @@ void gpuDcvsThread(void *, wait_result_t) {
         const uint64_t sumNs = spanSample.sum_ns;
         const unsigned spanActive = spanSample.span_active;
         __atomic_store_n(&sheng_gpu_busy_pm, spanSample.busy_pm, __ATOMIC_RELAXED);
-        // The MHz that would have kept the span 50 % busy, and the highest such value of the last `keep` windows.
+        // The MHz that would have kept the span ~67 % busy (1.5x work MHz), and the highest such value of the last `keep` windows.
         const uint64_t need = spanSample.need_mhz;
         const uint64_t effNeed = (span > 1u && busyNs >= SHENG_GPU_DISPLAY_WAKE_JOB_NS &&
                                   winBusyPm >= 650u && winNeed > need) ? winNeed : need;

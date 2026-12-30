@@ -229,15 +229,6 @@ def adapt_fuxi_legacy_display(source):
     """
     replacements = [
         (
-            'extern "C" void sheng_display_standby_notify(bool off) __attribute__((weak_import));\n'
-            'extern "C" bool sheng_display_standby_mmio_ready(void) __attribute__((weak_import));\n'
-            'extern "C" bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));',
-            'extern "C" void sheng_display_standby_notify(bool off) __attribute__((weak_import));\n'
-            'extern "C" bool sheng_display_standby_mmio_ready(void) __attribute__((weak_import));\n'
-            'extern "C" bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));\n'
-            'extern "C" void sheng_display_standby_wait_fade(void) __attribute__((weak_import));',
-        ),
-        (
             '                    uint32_t w=0,h=0;getDisplayDimensions(&w,&h);\n'
             '                    native_dpu::LayerDesc layer={};\n'
             '                    layer.active=true;\n'
@@ -281,45 +272,6 @@ def adapt_fuxi_legacy_display(source):
             '                const uint64_t blankLength=uint64_t(bw)*bh*4;',
         ),
         (
-            '                const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);\n'
-            '                if(backendActive && ops && ops->blank) {\n'
-            '                    if(!displayHardwareReady()) {\n'
-            '                        (void)armWakePoll();\n'
-            '                        return true;\n'
-            '                    }\n'
-            '                    // Hardware LM_BORDER_COLOR blanks the panel cleanly without a 10.4 MB uncached bootMapping fill.',
-            '                const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);\n'
-            '                const bool useBackendBlank=(backendActive && ops && ops->blank);\n'
-            '                if(useBackendBlank && !displayHardwareReady()) {\n'
-            '                    (void)armWakePoll();\n'
-            '                    return true;\n'
-            '                }\n'
-            '                bool preFaded=false;\n'
-            '                if((panelPowerOff || (__atomic_load_n(&gPanelBlanked,__ATOMIC_ACQUIRE) && !queueHasNonBlankAfter(request))) &&\n'
-            '                   &sheng_display_standby_notify) {\n'
-            '                    preFaded=true;\n'
-            '                    sheng_display_standby_notify(true);\n'
-            '                    if(&sheng_display_standby_wait_fade)sheng_display_standby_wait_fade();\n'
-            '                }\n'
-            '                if(useBackendBlank) {\n'
-            '                    // Hardware LM_BORDER_COLOR blanks the panel cleanly without a 10.4 MB uncached bootMapping fill.',
-        ),
-        (
-            '                native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);\n'
-            '                finishTransfer(request,false,mach_absolute_time());\n'
-            '                notifyStandbyIfStillBlanked(request);\n'
-            '                return true;',
-            '                native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);\n'
-            '                finishTransfer(request,false,mach_absolute_time());\n'
-            '                if(panelPowerOff || (__atomic_load_n(&gPanelBlanked,__ATOMIC_ACQUIRE) && !queueHasNonBlankAfter(request))) {\n'
-            '                    notifyStandbyIfStillBlanked(request);\n'
-            '                } else if(preFaded) {\n'
-            '                    displayAwakeConfirmed=false;\n'
-            '                    (void)notifyStandbyLocked(false);\n'
-            '                }\n'
-            '                return true;',
-        ),
-        (
             '            PE_Video blank={};\n'
             '            uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);\n'
             '            uint64_t blankLength=(uint64_t)bw*bh*4;\n'
@@ -336,43 +288,6 @@ def adapt_fuxi_legacy_display(source):
             '            }\n'
             '            const uint32_t bw=(uint32_t)blank.v_width,bh=(uint32_t)blank.v_height;\n'
             '            const uint64_t blankLength=(uint64_t)bw*bh*4;',
-        ),
-        (
-            '            const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);\n'
-            '            if(backendActive && ops && ops->blank) {\n'
-            '                if(!displayHardwareReady()) {\n'
-            '                    (void)armWakePoll();\n'
-            '                    return;\n'
-            '                }',
-            '            const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);\n'
-            '            const bool useBackendBlank=(backendActive && ops && ops->blank);\n'
-            '            if(useBackendBlank && !displayHardwareReady()) {\n'
-            '                (void)armWakePoll();\n'
-            '                return;\n'
-            '            }\n'
-            '            bool preFaded=false;\n'
-            '            if((panelPowerOff || (__atomic_load_n(&gPanelBlanked,__ATOMIC_ACQUIRE) && !queueHasNonBlankAfter(request))) &&\n'
-            '               &sheng_display_standby_notify) {\n'
-            '                preFaded=true;\n'
-            '                sheng_display_standby_notify(true);\n'
-            '                if(&sheng_display_standby_wait_fade)sheng_display_standby_wait_fade();\n'
-            '            }\n'
-            '            if(useBackendBlank) {',
-        ),
-        (
-            '            native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);\n'
-            '            finishTransfer(request,false,mach_absolute_time());\n'
-            '            notifyStandbyIfStillBlanked(request);\n'
-            '            return;',
-            '            native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);\n'
-            '            finishTransfer(request,false,mach_absolute_time());\n'
-            '            if(panelPowerOff || (__atomic_load_n(&gPanelBlanked,__ATOMIC_ACQUIRE) && !queueHasNonBlankAfter(request))) {\n'
-            '                notifyStandbyIfStillBlanked(request);\n'
-            '            } else if(preFaded) {\n'
-            '                displayAwakeConfirmed=false;\n'
-            '                (void)notifyStandbyLocked(false);\n'
-            '            }\n'
-            '            return;',
         ),
         (
             '        if(!memory || !memory->metaCast("IOMemoryDescriptor") ||\n'
@@ -642,7 +557,6 @@ extern "C" uint64_t native_legacy_surface_stride(OSObject *);
 extern "C" uint32_t native_legacy_surface_format(OSObject *),native_legacy_surface_planes(OSObject *);
 extern "C" void qcom_dsi_backlight_display_power(bool on) __attribute__((weak_import));
 extern "C" bool qcom_dsi_backlight_wait_awake(uint32_t timeout_ms) __attribute__((weak_import));
-extern "C" bool qcom_dsi_backlight_wait_fade_out(uint32_t timeout_ms) __attribute__((weak_import));
 extern "C" int32_t qcom_dsi_backlight_set_level(int32_t level_q16);
 // Bridge GopFramebuffer IOMFBBrightnessLevel to QcomDsiBacklight (sheng_power_read_mode and
 // sheng_backlight_lpm_scale have their single canonical definitions in ShengPowerPolicy.cpp).
@@ -714,9 +628,6 @@ extern "C" bool sheng_display_standby_mmio_ready(void) {{
 }}
 extern "C" bool sheng_display_standby_wait_awake(void) {{
     return (&qcom_dsi_backlight_wait_awake) ? qcom_dsi_backlight_wait_awake(2000u) : true;
-}}
-extern "C" void sheng_display_standby_wait_fade(void) {{
-    if (&qcom_dsi_backlight_wait_fade_out) (void)qcom_dsi_backlight_wait_fade_out(400u);
 }}
 extern "C" int boot_progress_prepare_scanout(void) {{return 1;}}
 extern "C" void boot_progress_cancel_scanout(void) {{}}

@@ -48,11 +48,11 @@ void test_fx_t13_floor_span_anti_dilution() {
     assert(s2.sum_ns == 100ull * kMs);
     assert(s2.sum_busy == burstNs);
     assert(s2.busy_pm == 813u);
-    // 81.3% * 220 MHz * 2 = 357.72 -> 357 MHz (vs diluted 119 MHz before fix).
-    assert(s2.need_mhz == 357ull);
+    // 81.3% * 220 MHz * 1.5 = 268.29 -> 268 MHz (vs diluted ~89 MHz before anti-dilution fix).
+    assert(s2.need_mhz == 268ull);
     assert(s2.span_active == 1u);
 
-    // Decision engine must immediately ramp from L1 (220 MHz) to L4 (401 MHz: 357 * 1.1 = 392 MHz).
+    // Decision engine must immediately ramp from L1 (220 MHz) to L2 (295 MHz: 268 * 1.1 = 294 MHz).
     const ShengGpuDcvsConfig base = makeFuxiIosBase(SHENG_GPU_DISPLAY_WAKE_OFF);
     const ShengGpuDcvsConfig cfg = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0u, true);
     ShengGpuDcvsState st = {};
@@ -62,7 +62,7 @@ void test_fx_t13_floor_span_anti_dilution() {
         false, false, 45000
     };
     const ShengGpuDcvsDecision dec = sheng_gpu_dcvs_decide(&cfg, &in, &st);
-    assert(dec.want == 4u); // L4 = 401 MHz
+    assert(dec.want == 2u); // L2 = 295 MHz
     assert(dec.reason == 2u);
 
     // Next fast-poll 16 ms tick at L4 (401 MHz) with 14 ms busy (87.5%) must evict the stale 100 ms
@@ -71,7 +71,7 @@ void test_fx_t13_floor_span_anti_dilution() {
     assert(s3.sum_ns == 16ull * kMs);
     assert(s3.sum_busy == 14ull * kMs);
     assert(s3.busy_pm == 875u);
-    assert(s3.need_mhz == 701ull);
+    assert(s3.need_mhz == 526ull); // 87.5% * 401 * 1.5 = 526.31 -> 526 MHz
     assert(s3.span_active == 1u);
 
     const ShengGpuDcvsInput in2 = {
@@ -95,7 +95,7 @@ void test_slow_to_early_wake_transition() {
     assert(s.sum_ns == 10ull * kMs);
     assert(s.sum_busy == 8ull * kMs);
     assert(s.busy_pm == 800u);
-    assert(s.need_mhz == 352ull);
+    assert(s.need_mhz == 264ull); // 80% * 220 * 1.5 = 264 MHz
     assert(s.span_active == 1u);
 }
 
@@ -105,7 +105,7 @@ void test_fast_poll_three_window_span_preserved() {
     sheng_gpu_dcvs_span_init(&span, 3u);
 
     ShengGpuDcvsSpanSample s0 = sheng_gpu_dcvs_span_record(&span, 8ull * kMs, 16ull * kMs, sheng_gpu_mhz[4], true);
-    assert(s0.sum_ns == 16ull * kMs && s0.sum_busy == 8ull * kMs && s0.busy_pm == 500u && s0.need_mhz == 401ull);
+    assert(s0.sum_ns == 16ull * kMs && s0.sum_busy == 8ull * kMs && s0.busy_pm == 500u && s0.need_mhz == 300ull);
     assert(s0.span_active == 0x1u);
 
     ShengGpuDcvsSpanSample s1 = sheng_gpu_dcvs_span_record(&span, 4ull * kMs, 16ull * kMs, sheng_gpu_mhz[4], true);
@@ -114,7 +114,7 @@ void test_fast_poll_three_window_span_preserved() {
 
     ShengGpuDcvsSpanSample s2 = sheng_gpu_dcvs_span_record(&span, 0ull, 16ull * kMs, sheng_gpu_mhz[4], false);
     assert(s2.sum_ns == 48ull * kMs && s2.sum_busy == 12ull * kMs && s2.busy_pm == 250u);
-    assert(s2.need_mhz == 200ull); // (12 * 401 * 2) / 48 = 200.5 -> 200 MHz
+    assert(s2.need_mhz == 150ull); // (12 * 401 * 3) / (48 * 2) = 150.375 -> 150 MHz
     assert(s2.span_active == 0x6u);
 
     // 4th 16 ms window evicts slot 0 (8 ms) and keeps slots 1 + 2 + 3 = 48 ms.
@@ -126,7 +126,7 @@ void test_fast_poll_three_window_span_preserved() {
 
     // Exact boundary: 50 ms single window clears prior 16 ms slots.
     ShengGpuDcvsSpanSample s4 = sheng_gpu_dcvs_span_record(&span, 25ull * kMs, 50ull * kMs, sheng_gpu_mhz[6], true);
-    assert(s4.sum_ns == 50ull * kMs && s4.sum_busy == 25ull * kMs && s4.busy_pm == 500u && s4.need_mhz == 550ull);
+    assert(s4.sum_ns == 50ull * kMs && s4.sum_busy == 25ull * kMs && s4.busy_pm == 500u && s4.need_mhz == 412ull);
     assert(s4.span_active == 0x1u);
 
     // Clamping & reset safety.
@@ -159,21 +159,21 @@ void test_ios_vs_macos_display_wake_defaults() {
     assert(sheng_gpu_dcvs_eligible(&iosRender, false, 50000, 1u) == true);
 
     // Display-wait hint triggers immediate display-bound boost on iOS even while active_gpu_render = true:
-    // moderate load (31%, no touch) steps to L5 (475 MHz); heavy load (>= 50% or touch) jumps to L8 (680 MHz).
+    // moderate load (31%, no touch) steps to L4 (401 MHz); heavy load (>= 75% or touch) jumps to L8 (680 MHz).
     ShengGpuDcvsState st = {};
     const ShengGpuDcvsInput modDispIn = {
         1u, 0u, 1u, true, true,
-        5ull * kMs, 16ull * kMs, 137ull, 137ull, 0ull, 0ull, 4ull * kMs,
+        5ull * kMs, 16ull * kMs, 103ull, 103ull, 0ull, 0ull, 4ull * kMs,
         false, false, 50000
     };
     const ShengGpuDcvsDecision modDispDec = sheng_gpu_dcvs_decide(&iosRender, &modDispIn, &st);
-    assert(modDispDec.want == 5u);
+    assert(modDispDec.want == 4u);
     assert(modDispDec.reason == 1u);
     assert(modDispDec.display_boosted == true);
 
     const ShengGpuDcvsInput heavyDispIn = {
         1u, 0u, 1u, true, true,
-        8ull * kMs, 16ull * kMs, 220ull, 220ull, 0ull, 0ull, 4ull * kMs,
+        12ull * kMs, 16ull * kMs, 247ull, 247ull, 0ull, 0ull, 4ull * kMs,
         false, false, 50000
     };
     const ShengGpuDcvsDecision dispDec = sheng_gpu_dcvs_decide(&iosRender, &heavyDispIn, &st);
@@ -265,30 +265,30 @@ void test_fx_t16_idle_compositor_no_wake_boost() {
     assert(dec.want == 1u);
     assert(!dec.display_boosted);
 
-    // Case 3: Moderate demand via busy_pm >= 200 (3.5 ms / 16 ms = 218 pm, no touch) -> display_bound steps to L5 (475 MHz).
+    // Case 3: Moderate demand via busy_pm >= 200 (3.5 ms / 16 ms = 218 pm, no touch) -> display_bound steps to L4 (401 MHz).
     const ShengGpuDcvsInput realBusy = {
         1u, 0u, 1u, true, true,
-        3500000ull, 16ull * kMs, 96ull, 96ull, 0ull, 0ull, 4ull * kMs,
+        3500000ull, 16ull * kMs, 72ull, 72ull, 0ull, 0ull, 4ull * kMs,
         false, false, 45000
     };
     dec = sheng_gpu_dcvs_decide(&cfg, &realBusy, &st);
-    assert(dec.want == 5u);
+    assert(dec.want == 4u);
     assert(dec.display_boosted);
 
-    // Case 4: Genuine heavy job >= 8 ms in a slow 100 ms window (82 pm) -> moderate display_bound steps to L5;
-    // >= 50% busy jumps straight to L8.
+    // Case 4: Genuine heavy job >= 8 ms in a slow 100 ms window (82 pm) -> moderate display_bound steps to L4;
+    // >= 75% busy jumps straight to L8.
     const ShengGpuDcvsInput heavyJob = {
         1u, 0u, 1u, true, true,
-        8200000ull, 100ull * kMs, 36ull, 36ull, 0ull, 0ull, 4ull * kMs,
+        8200000ull, 100ull * kMs, 27ull, 27ull, 0ull, 0ull, 4ull * kMs,
         false, false, 45000
     };
     dec = sheng_gpu_dcvs_decide(&cfg, &heavyJob, &st);
-    assert(dec.want == 5u);
+    assert(dec.want == 4u);
     assert(dec.display_boosted);
 
     const ShengGpuDcvsInput heavyRender = {
         1u, 0u, 1u, true, true,
-        8500000ull, 16ull * kMs, 233ull, 233ull, 0ull, 0ull, 4ull * kMs,
+        12200000ull, 16ull * kMs, 251ull, 251ull, 0ull, 0ull, 4ull * kMs,
         false, false, 45000
     };
     dec = sheng_gpu_dcvs_decide(&cfg, &heavyRender, &st);
@@ -486,6 +486,44 @@ void test_span3_single_window_burst_and_clpc_budget_ceiling() {
     assert(cappedDec.want == 4u);
 }
 
+void test_video_1080p_settles_at_l4_not_l8() {
+    // Regression for 1080P video L8 power trap (~224 MHz GPU demand: 33% busy at L8=680 MHz = 1518 mW,
+    // 55.9% busy at L4=401 MHz = ~550 mW): with display fence waits active every frame (disp_age=4 ms)
+    // and no touch, DCVS must step cleanly down from L8 -> L7 -> L6 -> L5 -> L4 and hold rock-solid at L4
+    // without bouncing back to L8, while touch or >= 75% heavy 3D still hits L8 immediately.
+    const ShengGpuDcvsConfig base = makeFuxiIosBase(SHENG_GPU_DISPLAY_WAKE_ALWAYS);
+    const ShengGpuDcvsConfig cfg = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0u, true);
+    ShengGpuDcvsState st = {};
+    unsigned cur = SHENG_GPU_TOP;
+    const uint64_t workMhz = 224ull;
+
+    for (unsigned step = 0; step < 60u; ++step) {
+        const uint64_t curMhz = sheng_gpu_mhz[cur];
+        const uint64_t busyNs = (48ull * kMs * workMhz) / curMhz;
+        const uint64_t needMhz = (workMhz * 3ull) / 2ull; // 336 MHz
+        const ShengGpuDcvsInput in = {
+            cur, 0u, 7u, true, true,
+            busyNs, 48ull * kMs, needMhz, needMhz, 0ull, 0ull, 4ull * kMs,
+            false, false, 48000
+        };
+        const ShengGpuDcvsDecision dec = sheng_gpu_dcvs_decide(&cfg, &in, &st);
+        if (dec.want != cur) {
+            cur = dec.want;
+            st.down = 0u;
+        }
+    }
+    assert(cur == 4u); // Settled cleanly at L4 (401 MHz, 55.9% busy) instead of L8 (680 MHz)!
+
+    // Touch during video playback still boosts instantly to L8 (680 MHz).
+    const ShengGpuDcvsInput touchIn = {
+        4u, 0u, 7u, true, true,
+        26800000ull, 48ull * kMs, 336ull, 336ull, 0ull, 0ull, 4ull * kMs,
+        true, false, 48000
+    };
+    const ShengGpuDcvsDecision touchDec = sheng_gpu_dcvs_decide(&cfg, &touchIn, &st);
+    assert(touchDec.want == SHENG_GPU_TOP);
+}
+
 } // namespace
 
 int main() {
@@ -498,6 +536,7 @@ int main() {
     test_clpc_gpu_hint_coordination();
     test_gx_collapsed_polarity_and_non_display_wake();
     test_span3_single_window_burst_and_clpc_budget_ceiling();
+    test_video_1080p_settles_at_l4_not_l8();
     std::printf("gpu_dcvs_policy_host: ok\n");
     return 0;
 }

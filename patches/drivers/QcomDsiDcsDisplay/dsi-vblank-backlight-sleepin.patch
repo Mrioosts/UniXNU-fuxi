@@ -73,10 +73,10 @@ index b499456..e0fac82 100644
  int32_t qcom_dsi_backlight_set_level(int32_t level_q16);
  int32_t qcom_dsi_backlight_set_nits(int32_t nits_q16);
 diff --git a/include/QcomDsiCmdDma.h b/include/QcomDsiCmdDma.h
-index 344850b..6c2ea8b 100644
+index 344850b..0587356 100644
 --- a/include/QcomDsiCmdDma.h
 +++ b/include/QcomDsiCmdDma.h
-@@ -121,14 +121,17 @@ extern "C" {
+@@ -121,14 +121,21 @@ extern "C" {
  #define QCOM_DSI_DEFAULT_TIMEOUT_US     50000u
  /* Wait up to 20 ms (> 2x 120 Hz frames and > 1x 60 Hz frame) for CMD-mode MDP_BUSY == 0.
   * Under continuous 120 Hz INTF_1_TEAR_AUTOREFRESH, STATUS0.MDP_BUSY == 0 is an unlatched
@@ -94,11 +94,15 @@ index 344850b..6c2ea8b 100644
 +#define QCOM_DSI_MDP_SPIN_US            50u
  #define QCOM_DSI_KICKOFF_QUIESCE_US     17000u
  #define QCOM_DSI_SPIN_BUDGET_US         200u
-+#define QCOM_DSI_POST_TRIG_SPIN_US      2000u
++/* Post-TRIG_DMA wait cap: must exceed one full 120 Hz DPU9 MDP pixel burst (~7.5 ms)
++ * so an autonomous TE burst starting right as TRIG_DMA fires finishes cleanly instead of
++ * failing with QCOM_DSI_ERR_TIMEOUT (-7) during panel wake / 120 Hz lock. */
++#define QCOM_DSI_POST_TRIG_SPIN_US      12000u
++#define QCOM_DSI_POST_TRIG_STEP_US      200u
  
  typedef enum {
      QCOM_DSI_TX_HS = 0,
-@@ -166,6 +169,8 @@ typedef struct {
+@@ -166,6 +173,8 @@ typedef struct {
  } qcom_dsi_io_ops_t;
  
  typedef bool (*qcom_dsi_busy_fn_t)(void *cookie);
@@ -107,7 +111,7 @@ index 344850b..6c2ea8b 100644
  
  typedef struct {
      uint64_t tx_ok;
-@@ -192,6 +197,11 @@ typedef struct {
+@@ -192,6 +201,11 @@ typedef struct {
      uint32_t saved_dma;
      uint32_t saved_sched;
      uint32_t saved_len;
@@ -119,7 +123,7 @@ index 344850b..6c2ea8b 100644
  } qcom_dsi_cmd_dma_t;
  
  /* Page-safe MMIO range alignment helper (supports both 4 KiB and 16 KiB CPU pages). */
-@@ -232,6 +242,21 @@ void qcom_dsi_cmd_dma_set_busy_hook(
+@@ -232,6 +246,21 @@ void qcom_dsi_cmd_dma_set_busy_hook(
      qcom_dsi_busy_fn_t is_kickoff_pending,
      void *cookie);
  
@@ -1208,7 +1212,7 @@ index 70e6a19..6f078ae 100644
      bl->requestDbvTarget(goal, 0u, false);
      return kIOReturnSuccess;
 diff --git a/src/QcomDsiCmdDma.c b/src/QcomDsiCmdDma.c
-index 9b7da94..26a2fe2 100644
+index 9b7da94..4ec7104 100644
 --- a/src/QcomDsiCmdDma.c
 +++ b/src/QcomDsiCmdDma.c
 @@ -4,10 +4,15 @@
@@ -1416,13 +1420,16 @@ index 9b7da94..26a2fe2 100644
      /* Finish any TPG/DMA teardown safely deferred when MDP_BUSY was active on a prior TX. */
      if (dma->pending_restore) {
          dsi_restore_tpg_dma_locked(dma, dma->saved_dma, dma->saved_sched, dma->saved_len);
-@@ -408,10 +495,15 @@ static int tx_words_locked(
+@@ -408,10 +495,18 @@ static int tx_words_locked(
      dsi_wr(dma, QCOM_DSI_REG_DMA_LEN, (uint32_t)(word_count * 4u));
      dsi_wr(dma, QCOM_DSI_REG_TRIG_DMA, 1u);
  
-+    /* NEVER drop io.lock (g_dsi0_shared_lock) after writing TPG_CTRL = CMD_FIFO / TRIG_DMA = 1:
-+     * keep io.lock held continuously through CMD_DMA_DONE and TPG_CTRL restoration using
-+     * bounded 10 us spin steps only so DPU9 CTL_0 kickoffs cannot race an active TPG FIFO TX. */
++    /* NEVER drop io.lock (g_dsi0_shared_lock, a sleepable IOLock) after writing
++     * TPG_CTRL = CMD_FIFO / TRIG_DMA = 1: keep io.lock held continuously through CMD_DMA_DONE
++     * and TPG_CTRL restoration so DPU9 CTL_0 kickoffs cannot race an active TPG FIFO TX.
++     * Spin 10 us for the fast-path 200 us window, then transition to 200 us sleepable waits
++     * (thread_block in k_dsi0_delay_us) up to 12 ms so a concurrent ~7.5 ms 120 Hz TE pixel
++     * burst drains cleanly without CPU busy-spinning or spurious rc=-7 wake timeouts. */
      int rc = QCOM_DSI_ERR_TIMEOUT;
      uint32_t intr_status = 0u;
      uint32_t elapsed_us = 0u;
@@ -1433,18 +1440,17 @@ index 9b7da94..26a2fe2 100644
  
      while (elapsed_us < limit_us) {
          intr_status = dsi_rd(dma, QCOM_DSI_REG_INTR_CTRL);
-@@ -423,9 +515,8 @@ static int tx_words_locked(
+@@ -423,7 +518,8 @@ static int tx_words_locked(
              rc = QCOM_DSI_OK;
              break;
          }
 -        const uint32_t step = (elapsed_us < QCOM_DSI_SPIN_BUDGET_US) ? 10u : 1000u;
++        const uint32_t step = (elapsed_us < QCOM_DSI_SPIN_BUDGET_US)
++            ? 10u : QCOM_DSI_POST_TRIG_STEP_US;
          const uint32_t rem = limit_us - elapsed_us;
--        const uint32_t dt = (step < rem) ? step : rem;
-+        const uint32_t dt = (10u < rem) ? 10u : rem;
+         const uint32_t dt = (step < rem) ? step : rem;
          dsi_delay(dma, dt);
-         elapsed_us += dt;
-     }
-@@ -441,8 +532,9 @@ static int tx_words_locked(
+@@ -441,8 +537,9 @@ static int tx_words_locked(
      }
  
      /* Safe teardown: NEVER pulse TPG_FIFO_RESET or clobber CMD_DMA_CTRL/DMA_SCHEDULE_CTRL/DMA_LEN
@@ -1456,7 +1462,7 @@ index 9b7da94..26a2fe2 100644
          dsi_restore_tpg_dma_locked(dma, saved_dma, saved_sched, saved_len);
          dma->pending_restore = false;
      } else {
-@@ -474,6 +566,9 @@ int qcom_dsi_cmd_dma_tx_words(
+@@ -474,6 +571,9 @@ int qcom_dsi_cmd_dma_tx_words(
      if (!dma || !dma->initialized || !words || !word_count || word_count > QCOM_DSI_MAX_TPG_WORDS) {
          return QCOM_DSI_ERR_INVALID_ARG;
      }
@@ -1466,7 +1472,7 @@ index 9b7da94..26a2fe2 100644
      if (dma->io.lock) {
          dma->io.lock(dma->io.cookie);
      }
-@@ -481,6 +576,9 @@ int qcom_dsi_cmd_dma_tx_words(
+@@ -481,6 +581,9 @@ int qcom_dsi_cmd_dma_tx_words(
      if (dma->io.unlock) {
          dma->io.unlock(dma->io.cookie);
      }
@@ -1476,7 +1482,7 @@ index 9b7da94..26a2fe2 100644
      return rc;
  }
  
-@@ -513,8 +611,8 @@ int qcom_dsi_cmd_dma_tx_batch(
+@@ -513,8 +616,8 @@ int qcom_dsi_cmd_dma_tx_batch(
      if (!dma || !dma->initialized || !cmds || !count) {
          return QCOM_DSI_ERR_INVALID_ARG;
      }
@@ -1487,7 +1493,7 @@ index 9b7da94..26a2fe2 100644
      }
      int rc = QCOM_DSI_OK;
      for (size_t i = 0; i < count; ++i) {
-@@ -526,16 +624,23 @@ int qcom_dsi_cmd_dma_tx_batch(
+@@ -526,16 +629,23 @@ int qcom_dsi_cmd_dma_tx_batch(
          if (rc != QCOM_DSI_OK) {
              break;
          }
@@ -1513,7 +1519,7 @@ index 9b7da94..26a2fe2 100644
      }
      return rc;
  }
-@@ -545,16 +650,19 @@ typedef struct {
+@@ -545,16 +655,19 @@ typedef struct {
      IOMemoryMap *map;
      volatile uint8_t *va;
      IOLock *lock;
@@ -1535,7 +1541,7 @@ index 9b7da94..26a2fe2 100644
      if (lock) {
          return lock;
      }
-@@ -563,7 +671,7 @@ static IOLock *dsi0_ensure_shared_lock(void)
+@@ -563,7 +676,7 @@ static IOLock *dsi0_ensure_shared_lock(void)
          return NULL;
      }
      IOLock *expected = NULL;
@@ -1544,7 +1550,7 @@ index 9b7da94..26a2fe2 100644
                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
          IOLockFree(fresh);
          return expected;
-@@ -571,6 +679,11 @@ static IOLock *dsi0_ensure_shared_lock(void)
+@@ -571,6 +684,11 @@ static IOLock *dsi0_ensure_shared_lock(void)
      return fresh;
  }
  
@@ -1556,7 +1562,7 @@ index 9b7da94..26a2fe2 100644
  void qcom_dsi_cmd_lock(void)
  {
      IOLock *lock = dsi0_ensure_shared_lock();
-@@ -602,15 +715,51 @@ static void k_dsi0_wr32(void *cookie, uint32_t off, uint32_t val)
+@@ -602,15 +720,51 @@ static void k_dsi0_wr32(void *cookie, uint32_t off, uint32_t val)
  static void k_dsi0_delay_us(void *cookie, uint32_t us)
  {
      (void)cookie;
@@ -1611,7 +1617,7 @@ index 9b7da94..26a2fe2 100644
  static void k_dsi0_barrier(void *cookie)
  {
      (void)cookie;
-@@ -633,13 +782,30 @@ static void k_dsi0_unlock(void *cookie)
+@@ -633,13 +787,30 @@ static void k_dsi0_unlock(void *cookie)
      }
  }
  
@@ -1643,7 +1649,7 @@ index 9b7da94..26a2fe2 100644
          return NULL;
      }
      IOLockLock(lock);
-@@ -656,6 +822,7 @@ qcom_dsi_cmd_dma_t *qcom_dsi0_kernel_dma(void)
+@@ -656,6 +827,7 @@ qcom_dsi_cmd_dma_t *qcom_dsi0_kernel_dma(void)
                  g_dsi0_kernel.map = map;
                  g_dsi0_kernel.va = (volatile uint8_t *)(map->getVirtualAddress() + off);
                  g_dsi0_kernel.lock = lock;
@@ -1651,7 +1657,7 @@ index 9b7da94..26a2fe2 100644
                  qcom_dsi_io_ops_t ops = {
                      &g_dsi0_kernel,
                      k_dsi0_rd32,
-@@ -666,6 +833,11 @@ qcom_dsi_cmd_dma_t *qcom_dsi0_kernel_dma(void)
+@@ -666,6 +838,11 @@ qcom_dsi_cmd_dma_t *qcom_dsi0_kernel_dma(void)
                      k_dsi0_unlock,
                  };
                  qcom_dsi_cmd_dma_init_common(&g_dsi0_kernel.dma, &ops, false);
@@ -1735,7 +1741,7 @@ index febdafe..3fa44b6 100644
      return 0;
  }
 diff --git a/tests/test_dsi_dcs_120hz.c b/tests/test_dsi_dcs_120hz.c
-index 3ed6a69..4eec512 100644
+index 3ed6a69..f6226da 100644
 --- a/tests/test_dsi_dcs_120hz.c
 +++ b/tests/test_dsi_dcs_120hz.c
 @@ -832,8 +832,9 @@ static void test_mdp_busy_prevents_destructive_tpg_fifo_reset(void)
@@ -1746,11 +1752,11 @@ index 3ed6a69..4eec512 100644
 -    assert(m.sleep_step_calls >= 8u);
 +    /* Post-trigger CMD_DMA_DONE + MDP_BUSY waits MUST spin boundedly under lock (never sleep/unlock). */
 +    assert(m.sleep_step_calls == 0u);
-+    assert(m.total_delay_us == QCOM_DSI_POST_TRIG_SPIN_US + QCOM_DSI_SPIN_BUDGET_US);
++    assert(m.total_delay_us == dma.timeout_us + QCOM_DSI_SPIN_BUDGET_US);
      assert(m.lock_depth == 0);
  
      /* Once MDP_BUSY clears, next TX safely completes deferred restore and succeeds cleanly. */
-@@ -1214,6 +1215,363 @@ static void test_aurora_cltm_upo_entry_conditions(void)
+@@ -1214,6 +1215,377 @@ static void test_aurora_cltm_upo_entry_conditions(void)
      assert(!aurora_cap_allows_hbm(max_nits, 1200.0f, 1.18f, true));
  }
  
@@ -1985,10 +1991,24 @@ index 3ed6a69..4eec512 100644
 +    assert(a.lock_depth == 0u);
 +    assert(a.unlocks_while_tpg_active == 0u);
 +    assert(a.unlocked_sleeps == 0u);
-+    assert(a.max_delay_while_io_locked <= 10u);
++    assert(a.max_delay_while_io_locked <= QCOM_DSI_POST_TRIG_STEP_US);
 +    assert(a.hw.regs[QCOM_DSI_REG_TPG_CTRL / 4u] == 0u);
 +
-+    /* Hard timeout (default 50 ms timeout capped to QCOM_DSI_POST_TRIG_SPIN_US = 2 ms) ALSO keeps
++    /* Concurrent 7.5 ms 120 Hz MDP pixel burst starting right at TRIG_DMA MUST succeed
++     * without rc=-7 timeout while still keeping io.lock held through TPG_CTRL = 0 restore! */
++    a.dma_done_after_us = 7500u;
++    a.total_delay_us = 0u;
++    a.unlocked_sleeps = 0u;
++    a.max_delay_while_io_locked = 0u;
++    assert(qcom_dsi_cmd_dma_tx_dcs(&dma, QCOM_MIPI_DSI_DCS_LONG_WRITE,
++                                   dcs51, sizeof(dcs51), QCOM_DSI_TX_HS) == QCOM_DSI_OK);
++    assert(a.lock_depth == 0u);
++    assert(a.unlocks_while_tpg_active == 0u);
++    assert(a.unlocked_sleeps == 0u);
++    assert(a.max_delay_while_io_locked <= QCOM_DSI_POST_TRIG_STEP_US);
++    assert(a.hw.regs[QCOM_DSI_REG_TPG_CTRL / 4u] == 0u);
++
++    /* Hard timeout (default 50 ms capped to QCOM_DSI_POST_TRIG_SPIN_US = 12 ms) ALSO keeps
 +     * io.lock held continuously through TPG_CTRL = 0 restoration with ZERO unlocks while TPG is active! */
 +    a.dma_done_after_us = 0u;
 +    a.total_delay_us = 0u;
@@ -1998,7 +2018,7 @@ index 3ed6a69..4eec512 100644
 +    assert(a.lock_depth == 0u);
 +    assert(a.unlocks_while_tpg_active == 0u);
 +    assert(a.unlocked_sleeps == 0u);
-+    assert(a.total_delay_us == QCOM_DSI_POST_TRIG_SPIN_US + 2u); /* 2 ms spin + 2 us TPG_FIFO_RESET pulse */
++    assert(a.total_delay_us == QCOM_DSI_POST_TRIG_SPIN_US + 2u); /* 12 ms wait + 2 us TPG_FIFO_RESET pulse */
 +    assert(a.hw.regs[QCOM_DSI_REG_TPG_CTRL / 4u] == 0u);
 +}
 +
@@ -2114,7 +2134,7 @@ index 3ed6a69..4eec512 100644
  int main(void)
  {
      test_page_alignment();
-@@ -1222,6 +1580,11 @@ int main(void)
+@@ -1222,6 +1594,11 @@ int main(void)
      test_backlight_curve_and_dcs51();
      test_dpu9_120hz_te_vblank();
      test_dpu9_vblank_irq_count_gating_and_staleness();
@@ -2126,7 +2146,7 @@ index 3ed6a69..4eec512 100644
      test_ubwc4_and_qseed4_packing();
      test_dsi_error_recovery_restores_regs();
      test_dsi_intr_ctrl_masks_polled_irqs();
-@@ -1237,6 +1600,6 @@ int main(void)
+@@ -1237,6 +1614,6 @@ int main(void)
      test_millinits_clamping_and_hbm_roundtrip();
      test_nits_cap_and_iomfb_level_mapping();
      test_aurora_cltm_upo_entry_conditions();

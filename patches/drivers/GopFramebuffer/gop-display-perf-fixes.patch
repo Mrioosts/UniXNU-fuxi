@@ -1,5 +1,5 @@
 diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
-index f131a0e..3828446 100644
+index f131a0e..c5c4c68 100644
 --- a/NativeLegacyDisplay.cpp
 +++ b/NativeLegacyDisplay.cpp
 @@ -329,6 +329,9 @@ extern "C" bool native_dpu_retain_ubwc_companion(uint64_t anchor_pa,IOMemoryDesc
@@ -567,7 +567,35 @@ index f131a0e..3828446 100644
              ml->pendingHasCounter=false;
              ml->pendingActiveCount=0u;
              mlUnlock(st);
-@@ -4560,17 +4860,13 @@ public:
+@@ -3461,6 +3761,18 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         }
+         return displayMmioReady();
+     }
++    // True when a black blank swap can safely issue ops->blank(true) even during
++    // pre-sleep standby (panelPowerOff / gPhysicalStandbyOff / gBlankIntentStandbyOff)
++    // as long as the board confirms display MMIO clocks remain accessible (disp-standby=0/1).
++    // Hardware-gating standby modes (disp-standby=2/3) report false so MMIO is never touched
++    // while display clocks are gated.
++    bool displayBlankHardwareReady() {
++        if(!isBlankIntentAuthorized())return false;
++        if(&sheng_display_standby_mmio_ready) {
++            return sheng_display_standby_mmio_ready();
++        }
++        return displayHardwareReady();
++    }
+     enum class WakeStatus : uint8_t { Ready, Deferred, Failed };
+     WakeStatus waitDisplayAwake() {
+         // On boards that keep display MMIO clocks alive through system sleep (disp-standby=0/1),
+@@ -4552,7 +4864,7 @@ public:
+                 }
+                 if(snapshotPin.deferFallbackKickIfActive())return true;
+                 if(hasActiveGpuPresenter())return true;
+-                if(!directBoot) {
++                if(!directBoot && !displayBlankHardwareReady()) {
+                     const WakeStatus ws=waitDisplayAwake();
+                     if(ws!=WakeStatus::Ready) {
+                         if(ws==WakeStatus::Deferred || systemSleepingNow())(void)armWakePoll();
+@@ -4560,45 +4872,47 @@ public:
                      }
                  }
                  if(!native_legacy_prepare_scanout()){native_legacy_transfer_observed(kIOReturnNotReady,request,0);return true;}
@@ -578,17 +606,67 @@ index f131a0e..3828446 100644
 -                __asm__ volatile("dsb sy" ::: "memory");
                  const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
                  if(backendActive && ops && ops->blank) {
-                     if(!displayHardwareReady()) {
+-                    if(!displayHardwareReady()) {
++                    if(displayBlankHardwareReady()) {
++                        // Hardware LM_BORDER_COLOR blanks the panel cleanly without a 10.4 MB uncached bootMapping fill.
++                        const bool wasLive=!directBoot;
++                        latchCoarseWake=false;
++                        if(latchTimer)latchTimer->cancelTimeout();
++                        vsyncPllAnchor=0;
++                        if(phase1)lastConfirmedLatchUs=0;
++                        (void)ops->blank(ops->context,true);
++                        shownSlot=-1;
++                        {
++                            const IOInterruptState st=mlLock();
++                            directBoot=true;
++                            for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
++                                ml->shownSlots[l]=-1;
++                                ml->pendingSlots[l]=-1;
++                                ml->stagedSlots[l]=-1;
++                                ml->curLayerState[l]={};
++                                ml->nextLayerState[l]={};
++                            }
++                            ml->curBackground=0u;
++                            ml->nextBackground=0u;
++                            ml->reservedSlotMask=0u;
++                            ml->pendingHasCounter=false;
++                            ml->pendingActiveCount=0u;
++                            ml->activeRequest=nullptr;
++                            mlSyncValidatedStateLocked();
++                            mlUnlock(st);
++                        }
++                        if(wasLive)native_legacy_direct[8]=native_legacy_direct[8]+1;
++                    } else if(!directBoot) {
                          (void)armWakePoll();
                          return true;
                      }
-+                    // Hardware LM_BORDER_COLOR blanks the panel cleanly without a 10.4 MB uncached bootMapping fill.
-                     const bool wasLive=!directBoot;
-                     latchCoarseWake=false;
-                     if(latchTimer)latchTimer->cancelTimeout();
-@@ -4599,6 +4895,11 @@ public:
-                     }
-                     if(wasLive)native_legacy_direct[8]=native_legacy_direct[8]+1;
+-                    const bool wasLive=!directBoot;
+-                    latchCoarseWake=false;
+-                    if(latchTimer)latchTimer->cancelTimeout();
+-                    vsyncPllAnchor=0;
+-                    if(phase1)lastConfirmedLatchUs=0;
+-                    (void)ops->blank(ops->context,true);
+-                    shownSlot=-1;
+-                    {
+-                        const IOInterruptState st=mlLock();
+-                        directBoot=true;
+-                        for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
+-                            ml->shownSlots[l]=-1;
+-                            ml->pendingSlots[l]=-1;
+-                            ml->stagedSlots[l]=-1;
+-                            ml->curLayerState[l]={};
+-                            ml->nextLayerState[l]={};
+-                        }
+-                        ml->curBackground=0u;
+-                        ml->nextBackground=0u;
+-                        ml->reservedSlotMask=0u;
+-                        ml->pendingHasCounter=false;
+-                        ml->pendingActiveCount=0u;
+-                        ml->activeRequest=nullptr;
+-                        mlSyncValidatedStateLocked();
+-                        mlUnlock(st);
+-                    }
+-                    if(wasLive)native_legacy_direct[8]=native_legacy_direct[8]+1;
                  } else {
 +                    if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
 +                        bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
@@ -598,7 +676,7 @@ index f131a0e..3828446 100644
                      directToBoot();
                  }
                  hasBackendLayout=false;
-@@ -4850,7 +5151,7 @@ public:
+@@ -4850,7 +5164,7 @@ public:
              transferred=false;
          }
          if(transferred) {
@@ -607,7 +685,16 @@ index f131a0e..3828446 100644
                  tryStageNext();
                  return;
              }
-@@ -4910,12 +5211,30 @@ public:
+@@ -4902,7 +5216,7 @@ public:
+             }
+             if(snapshotPin.deferFallbackKickIfActive())return;
+             if(hasActiveGpuPresenter())return;
+-            if(!directBoot) {
++            if(!directBoot && !displayBlankHardwareReady()) {
+                 const WakeStatus ws=waitDisplayAwake();
+                 if(ws!=WakeStatus::Ready) {
+                     if(ws==WakeStatus::Deferred || systemSleepingNow())armWakePoll();
+@@ -4910,12 +5224,31 @@ public:
                  }
              }
              if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
@@ -616,20 +703,21 @@ index f131a0e..3828446 100644
 -                native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
 +            const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
 +            if(backendActive && ops && ops->blank) {
-+                if(!displayHardwareReady()) {
++                if(displayBlankHardwareReady()) {
++                    const bool wasLive=!directBoot;
++                    latchCoarseWake=false;
++                    if(latchTimer)latchTimer->cancelTimeout();
++                    vsyncPllAnchor=0;
++                    if(phase1)lastConfirmedLatchUs=0;
++                    (void)ops->blank(ops->context,true);
++                    shownSlot=-1;
++                    directBoot=true;
++                    hasBackendLayout=false;
++                    if(wasLive)native_legacy_direct[8]=native_legacy_direct[8]+1;
++                } else if(!directBoot) {
 +                    (void)armWakePoll();
 +                    return;
 +                }
-+                const bool wasLive=!directBoot;
-+                latchCoarseWake=false;
-+                if(latchTimer)latchTimer->cancelTimeout();
-+                vsyncPllAnchor=0;
-+                if(phase1)lastConfirmedLatchUs=0;
-+                (void)ops->blank(ops->context,true);
-+                shownSlot=-1;
-+                directBoot=true;
-+                hasBackendLayout=false;
-+                if(wasLive)native_legacy_direct[8]=native_legacy_direct[8]+1;
 +            } else {
 +                if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
 +                    bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
@@ -643,7 +731,7 @@ index f131a0e..3828446 100644
              noteScanTaken(request,&scanBlank);
              shadowValid=false;
              transferred=true;
-@@ -5601,7 +5920,11 @@ public:
+@@ -5601,7 +5934,11 @@ public:
                              native_dpu::UbwcInfo ubwc={};
                              if(backendActive && &native_dpu_ubwc_ready && native_dpu_ubwc_ready() &&
                                 &native_dpu_retain_ubwc_companion && &native_dpu_query_ubwc_surface) {
@@ -656,7 +744,7 @@ index f131a0e..3828446 100644
                                  if(!anchorPa) {
                                      if(memory->prepare()!=kIOReturnSuccess) {
                                          reason=4;layersOk=false;
-@@ -5613,13 +5936,30 @@ public:
+@@ -5613,13 +5950,30 @@ public:
                                      memory->complete();
                                  }
                                  if(anchorPa && !(anchorPa&0xfff)) {
@@ -859,7 +947,7 @@ index 274080b..124d394 100644
      queryDetail = nullptr;
      query(true, 170, 169); assert(!d.gpuWrote(&a));
 diff --git a/Test/check-multilayer.py b/Test/check-multilayer.py
-index 1d7170c..f3b6bfd 100644
+index 1d7170c..894ef56 100644
 --- a/Test/check-multilayer.py
 +++ b/Test/check-multilayer.py
 @@ -23,9 +23,12 @@ def extract(start_marker, end_marker):
@@ -970,7 +1058,18 @@ index 1d7170c..f3b6bfd 100644
      bool timedKickDeferred = false, stagedReady = false, hasPrevConfirmedHash = false;
      bool wakePollArmed = false, sleeping = false, mmioReady = true;
      void *gpuPresenter = nullptr;
-@@ -462,16 +487,19 @@ struct Display {
+@@ -427,7 +452,10 @@ struct Display {
+     bool hasActiveGpuPresenter() const { return gpuPresenter != nullptr; }
+     bool systemSleepingNow() const { return sleeping; }
+     bool displayMmioReady() const { return mmioReady && !sleeping; }
++    bool blankHwReadyOverride = false;
++    bool blankHwReadyValue = true;
+     bool displayHardwareReady() const { return displayMmioReady(); }
++    bool displayBlankHardwareReady() const { return blankHwReadyOverride ? blankHwReadyValue : displayHardwareReady(); }
+     bool armWakePoll() { wakePollArmed = true; ++wakePollArms; if (latchTimer) latchTimer->setTimeoutUS(10000); return latchTimer != nullptr; }
+     void wakePollTick() { wakePollArmed = false; ++wakePollTicks; }
+     bool latchSuspended = false, latchLateLogged = false;
+@@ -462,16 +490,19 @@ struct Display {
      }
      void notifyStandbyIfStillBlanked(const OriginalLegacySwapRequest *) { ++standbyIfBlankedCalls; }
      int shownSlot = -1, pendingSlot = -1, stagedSlot = -1;
@@ -993,7 +1092,7 @@ index 1d7170c..f3b6bfd 100644
      const OriginalLegacySwapRequest *latchRequest = nullptr;
      const OriginalLegacySwapRequest *fenceFor = nullptr;
      const OriginalLegacySwapRequest *gpuRequest = nullptr;
-@@ -497,7 +525,7 @@ struct Display {
+@@ -497,7 +528,7 @@ struct Display {
          uint64_t startUs = 0, surfReadyUs = 0, globalReadyUs = 0;
          uint16_t flags = 0;
          uint32_t fenceWaitUs = 0;
@@ -1002,7 +1101,7 @@ index 1d7170c..f3b6bfd 100644
      struct DirectSlot {
          OSObject *surface;
          IOMemoryDescriptor *memory;
-@@ -510,6 +538,7 @@ struct Display {
+@@ -510,6 +541,7 @@ struct Display {
          uint64_t lastPhysical;
          uint64_t anchorPhysical;
          native_dpu::UbwcInfo ubwc;
@@ -1010,7 +1109,7 @@ index 1d7170c..f3b6bfd 100644
      };
      static constexpr unsigned kDirectSlots = 4;
      DirectSlot directSlots[kDirectSlots] = {};
-@@ -529,7 +558,15 @@ struct Display {
+@@ -529,7 +561,15 @@ struct Display {
      uint64_t traceId(const OriginalLegacySwapRequest *) const { return 1; }
      uint64_t seqOf(const OriginalLegacySwapRequest *) const { return 0; }
      void confirmObservedLatch(uint64_t) {}
@@ -1027,7 +1126,7 @@ index 1d7170c..f3b6bfd 100644
      void kickSwapQueue() {
          ++kickCalls;
          if (chainKickReq && !transferred && !latchRequest) {
-@@ -770,7 +807,7 @@ int main() {
+@@ -770,7 +810,7 @@ int main() {
      auto reqBgOnly = makeMlReq(noSurfs, sRects, dRects, 0x80000000U, 0x80000000U, 0xff445566U);
      assert(d.validateSwapMultiLayer(&reqBgOnly));
      assert(d.kickOnceMultiLayer(&reqBgOnly));
@@ -1036,7 +1135,7 @@ index 1d7170c..f3b6bfd 100644
      gB.fc = 105; gB.ctlFlushReg = 0u; gNowUs += 1000;
      d.latchTick();
      assert(d.latchRequest == nullptr && state.curBackground == 0xff445566U);
-@@ -800,7 +837,7 @@ int main() {
+@@ -800,7 +840,7 @@ int main() {
      d.latchTick();
      assert(gB.shownKeys[0] == 0xb4000000ULL);
  
@@ -1045,7 +1144,7 @@ index 1d7170c..f3b6bfd 100644
      std::memset(bootFb.data(), 0xaa, bootFb.size());
      const unsigned bootFlipsBeforeBlank = gBootFlipCalls;
      const unsigned blankBefore = gB.blankCalls;
-@@ -812,7 +849,7 @@ int main() {
+@@ -812,7 +852,7 @@ int main() {
      assert(d.directBoot && !d.hasBackendLayout);
      uint32_t blankPx = 0;
      std::memcpy(&blankPx, bootFb.data(), 4);
@@ -1054,7 +1153,7 @@ index 1d7170c..f3b6bfd 100644
  
      /* Wake from blank into a 0-layer solid-color backdrop -> calls blank(false), samples frameCounter, forces full program! */
      auto reqSolidWake = makeMlReq(noSurfs, sRects, dRects, 0x80000000U, 0x80000000U, 0xff223344U);
-@@ -1369,7 +1406,10 @@ int main() {
+@@ -1369,7 +1409,10 @@ int main() {
          OSObject *hvSurfsA[4] = {&sFull, nullptr, nullptr, nullptr};
          OSObject *hvSurfsB[4] = {&sFullB, nullptr, nullptr, nullptr};
  
@@ -1066,7 +1165,7 @@ index 1d7170c..f3b6bfd 100644
          gNowUs = v0Us + 2000ULL; // 2 ms into frame -> Stage-1 coarse sleep (latchCoarseWake == true)
          auto reqHv1 = makeMlReq(hvSurfsA, sRects, dRects, 0x8000000fU, 0x8000000eU, 0xff000000U);
          assert(d.validateSwapMultiLayer(&reqHv1));
-@@ -1379,7 +1419,11 @@ int main() {
+@@ -1379,7 +1422,11 @@ int main() {
          assert(d.latchCoarseSleeps == 1u && d.latchFinePolls == 0u);
          assert(state.pendingHasCounter && state.pendingStartCounter == 200u);
  
@@ -1079,7 +1178,7 @@ index 1d7170c..f3b6bfd 100644
          const unsigned cancelsBefore = d.latchTimerObj.cancelCalls;
          gNowUs = v0Us + 8353ULL;
          gHwVblankLastAbs = (v0Us + 8333ULL) * 24ULL;
-@@ -1391,13 +1435,19 @@ int main() {
+@@ -1391,13 +1438,19 @@ int main() {
          assert(d.latchRequest == nullptr && !d.transferred);
          assert(!d.latchCoarseWake);
          assert(d.latchCoarseOvershoots == 0u && native_legacy_latch_stats[2] == 0u);
@@ -1103,7 +1202,7 @@ index 1d7170c..f3b6bfd 100644
          gNowUs = gFcLastVblankUs + 16666ULL + 2000ULL; // 18.666 ms (< 33.333 ms stale), ~2 ms past v3 edge!
          gLastStandbySeq = gFirstVblankArmTrueSeq = gLastFcSeq = gLastPresentSeq = 0;
          const unsigned standbyBefore = gStandbyWaitCalls;
-@@ -1408,8 +1458,15 @@ int main() {
+@@ -1408,8 +1461,15 @@ int main() {
          assert(gLastStandbySeq > 0u && gFirstVblankArmTrueSeq > gLastStandbySeq);
          assert(gLastFcSeq > gFirstVblankArmTrueSeq && gLastPresentSeq > gLastFcSeq);
          assert(state.pendingHasCounter && state.pendingStartCounter == 201u);
@@ -1121,7 +1220,7 @@ index 1d7170c..f3b6bfd 100644
  
          // Verify premature CTL_FLUSH==0 before next TE does NOT call pollLatched() or wipe armedKeys!
          const unsigned pollsBeforeBurst = gB.pollLatchedCalls;
-@@ -1417,22 +1474,19 @@ int main() {
+@@ -1417,22 +1477,19 @@ int main() {
          d.latchTick();
          assert(gB.pollLatchedCalls == pollsBeforeBurst);
          assert(d.latchRequest == &reqBurst1 && gB.armedKeys[0] != 0u);
@@ -1149,7 +1248,7 @@ index 1d7170c..f3b6bfd 100644
          assert(gVblankArmed);
          // Complete reqChained on next HW VBlank -> disarms VBlank cleanly when idle.
          gNowUs = gFcLastVblankUs + 8353ULL;
-@@ -1463,14 +1517,14 @@ int main() {
+@@ -1463,14 +1520,14 @@ int main() {
          d.hwVblankTick();
          assert(d.latchRequest == nullptr && !gVblankArmed && d.latchCoarseOvershoots == 0u);
  
@@ -1166,7 +1265,7 @@ index 1d7170c..f3b6bfd 100644
          d.latchCoarseWake = true;
          d.vsyncPllAnchor = gNowUs * 24ULL;
          gNowUs += 1000ULL;
-@@ -1480,6 +1534,54 @@ int main() {
+@@ -1480,6 +1537,79 @@ int main() {
          assert(d.latchCoarseOvershoots == 1u && native_legacy_latch_stats[2] == 1u);
          assert(d.vsyncPllAnchor == 0u);
  
@@ -1178,6 +1277,31 @@ index 1d7170c..f3b6bfd 100644
 +        assert(d.kickOnceMultiLayer(&reqHwBlank));
 +        assert(gB.lastBlank && d.directBoot);
 +        assert(static_cast<const uint8_t *>(d.bootMapping->va)[0] == 0x55u);
++
++        // Part 1G-2: Short-window pre-sleep standby follow-up blank swap MUST NOT stall on armWakePoll()!
++        // (a) disp-standby=1: displayHardwareReady()==false (logical standby flags set), displayBlankHardwareReady()==true
++        //     -> calls ops->blank(true) and retires immediately without arming wakePoll!
++        {
++            const unsigned finBefore = d.finishCalls, wpBefore = d.wakePollArms, blBefore = gB.blankCalls;
++            d.mmioReady = false; // simulates displayHardwareReady()==false during pre-sleep standby
++            d.blankHwReadyOverride = true;
++            d.blankHwReadyValue = true;
++            auto reqBlankStandby = makeMlReq(hvNoSurfs, sRects, dRects, 0x8000000fU, 0x8000000fU, 0xff000000U);
++            assert(d.validateSwapMultiLayer(&reqBlankStandby));
++            assert(d.kickOnceMultiLayer(&reqBlankStandby));
++            assert(d.finishCalls == finBefore + 1u && d.wakePollArms == wpBefore && gB.blankCalls == blBefore + 1u);
++
++            // (b) disp-standby=2/3 (hardware clocks gated): displayBlankHardwareReady()==false while ALREADY blanked (directBoot==true)
++            //     -> skips MMIO ops->blank(true) and retires immediately without stalling on armWakePoll()!
++            d.blankHwReadyValue = false;
++            auto reqBlankGated = makeMlReq(hvNoSurfs, sRects, dRects, 0x8000000fU, 0x8000000fU, 0xff000000U);
++            assert(d.validateSwapMultiLayer(&reqBlankGated));
++            assert(d.kickOnceMultiLayer(&reqBlankGated));
++            assert(d.finishCalls == finBefore + 2u && d.wakePollArms == wpBefore && gB.blankCalls == blBefore + 1u);
++
++            d.blankHwReadyOverride = false;
++            d.mmioReady = true;
++        }
 +
 +        gLastStandbySeq = gLastBlankFalseSeq = 0;
 +        auto reqWake = makeMlReq(hvSurfsA, sRects, dRects, 0x8000000fU, 0x8000000eU, 0xff112233U);
@@ -1221,7 +1345,7 @@ index 1d7170c..f3b6bfd 100644
          // Part 1E: flipLayers() failure cleans up armed VBlank when !vsyncWanted(), preserves VBlank when vsyncWanted()!
          gVblankArmed = false;
          d.vsyncWantedFlag = false;
-@@ -1658,6 +1760,117 @@ int main() {
+@@ -1658,6 +1788,117 @@ int main() {
          assert(d.finishCalls == finishBefore + 1u && d.standbyIfBlankedCalls == 1u);
      }
  
@@ -1339,7 +1463,7 @@ index 1d7170c..f3b6bfd 100644
      /* Cleanup allocated mock slots cleanly for LeakSanitizer. */
      for (unsigned k = 0; k < 12; ++k) {
          if (state.slots[k].compMemory) state.slots[k].compMemory->complete();
-@@ -1687,7 +1900,7 @@ with tempfile.TemporaryDirectory(prefix='gop-multilayer-') as directory:
+@@ -1687,7 +1928,7 @@ with tempfile.TemporaryDirectory(prefix='gop-multilayer-') as directory:
      assert 'void clear_up_swap_queue_gated() override' in text, 'FAIL: missing macOS slot 471 clear_up_swap_queue_gated'
      assert 'IOReturn getDigitalModeBlock(' in text, 'FAIL: missing macOS slot 333 getDigitalModeBlock'
      assert 'd->mlClearAllSlotAnchors();' in text, 'FAIL: missing stop() mlClearAllSlotAnchors() cleanup'
@@ -1348,8 +1472,97 @@ index 1d7170c..f3b6bfd 100644
      assert 'if(latchRequest){if(latchTimer)latchTimer->cancelTimeout();latchCoarseWake=false;wakePollArmed=false;latchTick();}' in text, \
          'FAIL: missing hwVblankTick() latchCoarseWake=false/wakePollArmed=false before latchTick()'
      subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
+diff --git a/Test/check-pm-standby.py b/Test/check-pm-standby.py
+index 427710d..f776406 100644
+--- a/Test/check-pm-standby.py
++++ b/Test/check-pm-standby.py
+@@ -73,6 +73,7 @@ harness = r'''
+ #include <deque>
+ #include <functional>
+ #include <mutex>
++#include <string>
+ #include <thread>
+ #include <vector>
+ #include "NativeDpuBackend.h"
+@@ -323,11 +324,21 @@ static IOLock *standbyNotifyLock() {
+     IOLockFree(fresh);
+     return expected;
+ }
++static std::mutex gOnStandbySpinWaitMtx;
+ static std::function<void()> gOnStandbySpinWait;
++static void setOnStandbySpinWait(std::function<void()> fn) {
++    std::lock_guard<std::mutex> lg(gOnStandbySpinWaitMtx);
++    gOnStandbySpinWait = std::move(fn);
++}
+ static void standbySpinWait() {
+     assert((tLockMask & (kBitWorkLoop | kBitStandbyLck | kBitPresenter)) == 0u ||
+            (tLockMask & (kBitBlankSpin | kBitLifeSpin)) == 0u);
+-    if (gOnStandbySpinWait) gOnStandbySpinWait();
++    std::function<void()> fn;
++    {
++        std::lock_guard<std::mutex> lg(gOnStandbySpinWaitMtx);
++        fn = gOnStandbySpinWait;
++    }
++    if (fn) fn();
+     std::this_thread::yield();
+ }
+ struct StandbySpinGuard {
+@@ -686,7 +697,7 @@ static void resetGlobals() {
+     pStandbyWaitAwake = sheng_display_standby_wait_awake_fn;
+     gWaitAwakeHook = nullptr;
+     gNotifyHook = nullptr;
+-    gOnStandbySpinWait = nullptr;
++    setOnStandbySpinWait(nullptr);
+     {
+         std::lock_guard<std::mutex> lg(gTimelineMtx);
+         gTimeline.clear();
+@@ -789,6 +800,19 @@ int main() {
+         assert(gWaitAwakeCalls.load() == 2);
+         gMmioReadyReturn = true;
+         assert(d.displayMmioReady());
++        // 3c. During pre-sleep standby (panelPowerOff/gBlankIntentStandbyOff, !systemSleepingNow),
++        //     displayHardwareReady() is false while displayBlankHardwareReady() tracks mmio_ready directly.
++        {
++            const bool prevOff = gBlankIntentStandbyOff;
++            gBlankIntentStandbyOff = true;
++            gMmioReadyReturn = true;
++            assert(!d.displayHardwareReady());
++            assert(d.displayBlankHardwareReady());
++            gMmioReadyReturn = false;
++            assert(!d.displayBlankHardwareReady());
++            gMmioReadyReturn = true;
++            gBlankIntentStandbyOff = prevOff;
++        }
+         pStandbyMmioReady = nullptr;
+ 
+         d.stop(nullptr);
+@@ -837,13 +861,13 @@ int main() {
+         std::mutex spinMtx;
+         std::condition_variable spinCv;
+         bool pmOffWaiting = false;
+-        gOnStandbySpinWait = [&]() {
++        setOnStandbySpinWait([&]() {
+             std::lock_guard<std::mutex> lg(spinMtx);
+             if (!pmOffWaiting && __atomic_load_n(&gPhysicalWakeInFlight, __ATOMIC_SEQ_CST) != 0u) {
+                 pmOffWaiting = true;
+                 spinCv.notify_all();
+             }
+-        };
++        });
+         std::atomic<bool> pmOffDone{false};
+         std::thread pmOffThread([&]() {
+             assert(d.setPowerState(0, nullptr) == kIOReturnSuccess);
+@@ -853,7 +877,7 @@ int main() {
+             std::unique_lock<std::mutex> ul(spinMtx);
+             spinCv.wait(ul, [&]() { return pmOffWaiting; });
+         }
+-        gOnStandbySpinWait = nullptr;
++        setOnStandbySpinWait(nullptr);
+         assert(!pmOffDone.load(std::memory_order_acquire));
+         assert(gNotifyTrueCalls.load() == 0 && "standby_notify(true) fired while wait_awake() still in-flight!");
+         // Verify workLoopGate is NOT held by pmOffThread while waiting!
 diff --git a/Test/check-scaled-swap.py b/Test/check-scaled-swap.py
-index 598f38a..0284819 100644
+index 598f38a..bb35289 100644
 --- a/Test/check-scaled-swap.py
 +++ b/Test/check-scaled-swap.py
 @@ -219,6 +219,8 @@ static uint64_t obsGet(unsigned) { return 0; }
@@ -1372,15 +1585,16 @@ index 598f38a..0284819 100644
      void *gpuPresenter = nullptr;
      bool logicalPmReady() const { return logicalPM; }
      bool hasActiveGpuPresenter() const { return gpuPresenter != nullptr; }
-@@ -238,6 +243,7 @@ struct Display {
+@@ -238,6 +243,8 @@ struct Display {
      bool lastBlankIntent = false;
      bool systemSleepingNow() const { return sleeping; }
      bool displayMmioReady() const { return mmioReady && !sleeping && !panelPowerOff && !standbyRequested; }
 +    bool displayHardwareReady() const { return displayMmioReady(); }
++    bool displayBlankHardwareReady() const { return displayHardwareReady(); }
      bool armWakePoll() { ++wakePollArms; return true; }
      WakeStatus waitDisplayAwake() { ++wakeCalls; return nextWakeStatus; }
      bool publishValidationBlankIntent(bool blank, bool hasBlankIntent = true,
-@@ -278,6 +284,7 @@ struct Display {
+@@ -278,6 +285,7 @@ struct Display {
      unsigned handoffCalls = 0, flipCalls = 0, retireCalls = 0;
  
      void getDisplayDimensions(uint32_t *w, uint32_t *h) const { *w = dispW; *h = dispH; }
@@ -1388,7 +1602,7 @@ index 598f38a..0284819 100644
      void handOffConsole() { ++handoffCalls; }
      bool mlAdoptUnvalidatedSwap(const OriginalLegacySwapRequest *) { return false; }
      bool mlIsQueuedSwap(const OriginalLegacySwapRequest *) const { return false; }
-@@ -646,13 +653,18 @@ int main() {
+@@ -646,13 +654,18 @@ int main() {
          const uint32_t full[4] = {0, 0, dispW, dispH};
          auto req = makeReq(&surf, dispW, dispH, full, full, 1, 0, 0);
  
