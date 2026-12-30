@@ -96,6 +96,8 @@ bool isEe0IrqOwned(uint32_t apid) {
     return (gCnfg.va[(BR_CNFG_OWNER + 4u * apid) / 4u] & 7u) == gArb.ee;
 }
 
+volatile uint32_t *apidReg(int apid, uint32_t reg) {return gChn.va + (BR_CHNL_APID_STRIDE * static_cast<uint32_t>(apid) + reg) / 4u;}
+
 void saveAndMaskSleepApid(uint32_t apid) {
     if (!gChn.va || apid >= gApids) return;
     volatile uint32_t *accReg = apidReg(static_cast<int>(apid), kAccEnable);
@@ -153,8 +155,6 @@ int brWrite8Bounded(volatile uint32_t *chn, int apid, uint8_t byteAddr, uint8_t 
     }
     return 1;
 }
-
-volatile uint32_t *apidReg(int apid, uint32_t reg) {return gChn.va + (BR_CHNL_APID_STRIDE * static_cast<uint32_t>(apid) + reg) / 4u;}
 
 void finishDeferredApid(int apid, uint32_t deferFlag, volatile uint32_t *pendingBitsVar) {
     if (apid < 0 || !(__atomic_load_n(&gDeferredMask, __ATOMIC_ACQUIRE) & deferFlag)) return;

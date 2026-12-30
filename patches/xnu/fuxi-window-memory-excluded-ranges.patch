@@ -95,7 +95,7 @@ index 1eb9109..c78c94f 100644
 +
 +	/* Stolen memory is mapped page by page, so it continues behind an excluded range. */
 +	while (first_avail < avail_end && arm_vm_excluded_range(first_avail, &base, &end) && base <= first_avail) {
-+		first_avail = MIN(end, avail_end);
++		first_avail = (end < avail_end) ? end : avail_end;
 +	}
  	return pmap_next_page(pnum);
  }

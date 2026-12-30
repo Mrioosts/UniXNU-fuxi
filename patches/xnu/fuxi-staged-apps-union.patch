@@ -68,7 +68,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  			}
  			at += entry->d_reclen;
  		}
-@@ -8552,22 +8547,154 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
+@@ -8552,22 +8547,70 @@ native_ls_store_drop(proc_t p, user_addr_t scratch)
  		kfree_data(buffer, 4096);
  	}
  	vnode_put(vp);
@@ -77,22 +77,19 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 -		return;
 +	return error;
 +}
-+extern volatile int native_staged_union_stage;
-+extern volatile int native_staged_union_status;
 +static void
 +native_ls_store_drop(proc_t p, user_addr_t scratch)
 +{
 +	/* LaunchServices keeps its database in the Library/Caches of lsd's data container, whose UUID varies per Data store.
-+	 * With deterministic bindfs fsid/UUID persistence (bindfs-stable-fsid-uuid-and-ls-store-persist.patch), clean reboots
-+	 * can reuse the persisted .csstore when the staged-apps union fingerprint (/Applications entries + union status +
-+	 * appsync-sb) matches /private/var/ngpu/ls-store-fp AND a complete .csstore (>= 1 MiB) already exists on disk.
-+	 * First boots, staged-apps changes, unclean boots that left a missing/partial .csstore, or boot-arg ls-drop=1 drop
-+	 * com.apple.LaunchServices-* so lsd cleanly rebuilds. Boot-arg ls-keep=1 always keeps the existing store.
-+	 * Status: -2 kept (ls-keep=1 or fingerprint matched), removed * 1000 + data containers looked at, or -errno. */
++	 * On iOS 27 (24A446) with owner-staged-apps=1, staged system apps live on a read-only bindfs union over /Applications
++	 * and lsd writes its .csstore lazily; an unclean reboot leaves a persisted database missing the staged system apps
++	 * (showing only Phone and Settings on Boot #2+). Drop com.apple.LaunchServices-* on every boot before launchd starts
++	 * so lsd cleanly registers all staged system apps every boot (no user data lives in the LaunchServices cache; matches
++	 * UniXNU-sheng commit 506711b). Boot-arg ls-keep=1 opts out for debugging.
++	 * Status: -2 kept (ls-keep=1), removed * 1000 + data containers looked at, or -errno. */
 +	static const char *const parents[] = {"/private/var/mobile/Containers/Data/InternalDaemon", "/private/var/containers/Data/InternalDaemon",
 +		                              "/private/var/containers/Data/System"};
 +	static const char prefix[] = "com.apple.LaunchServices-";
-+	static const char fp_marker[] = "/private/var/ngpu/ls-store-fp";
 +	uint32_t keep_store = 0;
 +	PE_parse_boot_argn("ls-keep", &keep_store, sizeof(keep_store));
 +	if (keep_store == 1) {
@@ -100,8 +97,6 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		printf("[fuxi-ls] keeping persisted LaunchServices store (ls-keep=1)\n");
 +		return;
 +	}
-+	uint32_t force_drop = 0;
-+	PE_parse_boot_argn("ls-drop", &force_drop, sizeof(force_drop));
 +	char (*containers)[64] = kalloc_data(512 * 64, Z_WAITOK);
 +	char (*files)[64] = kalloc_data(8 * 64, Z_WAITOK);
 +	char *path = kalloc_data(256, Z_WAITOK);
@@ -118,78 +113,6 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 -		int32_t result = 0;
 -		if (!copyout(path, request.path, strlen(path) + 1) && !unlink(p, &request, &result)) {
 -			removed++;
-+	/* Build an order-independent fingerprint of /Applications + staged-apps union state. */
-+	vfs_context_t ctx = vfs_context_current();
-+	unsigned app_count = 0;
-+	uint64_t apps_xor = 0, apps_sum = 0;
-+	if (native_ls_store_names("/Applications", "", containers, 512, &app_count) == 0) {
-+		for (unsigned i = 0; i < app_count; ++i) {
-+			uint64_t h = 0xcbf29ce484222325ULL;
-+			for (const unsigned char *s = (const unsigned char *)containers[i]; *s; ++s) {
-+				h ^= (uint64_t)*s;
-+				h *= 0x100000001b3ULL;
-+			}
-+			apps_xor ^= h;
-+			apps_sum += h * 0x9e3779b97f4a7c15ULL;
-+		}
-+	}
-+	uint32_t appsync_sb = 0;
-+	PE_parse_boot_argn("appsync-sb", &appsync_sb, sizeof(appsync_sb));
-+	char fp[96];
-+	int fp_n = snprintf(fp, sizeof(fp), "v1:%d:%d:%u:%u:%016llx:%016llx\n",
-+	    native_staged_union_stage, native_staged_union_status, appsync_sb, app_count,
-+	    (unsigned long long)apps_xor, (unsigned long long)apps_sum);
-+	size_t fp_len = (fp_n > 0 && (size_t)fp_n < sizeof(fp)) ? (size_t)fp_n : 0;
-+	bool fp_match = false;
-+	if (!force_drop && fp_len > 0 &&
-+	    (native_staged_union_stage == 0 || (native_staged_union_stage == 5 && native_staged_union_status == 0))) {
-+		vnode_t mvp = NULLVP;
-+		if (vnode_open(fp_marker, FREAD | O_NOFOLLOW, 0, 0, &mvp, ctx) == 0) {
-+			fp_match = native_gpu_addon_equal(mvp, (const uint8_t *)fp, fp_len, 0644, ctx) != 0;
-+			vnode_close(mvp, FREAD, ctx);
-+		}
-+	}
-+	if (fp_match) {
-+		/* Verify at least one persisted .csstore (>= 1 MiB) exists so an unclean first boot still self-heals. */
-+		uint64_t best_size = 0;
-+		for (size_t k = 0; k < sizeof(parents) / sizeof(parents[0]); ++k) {
-+			unsigned count = 0;
-+			if (native_ls_store_names(parents[k], "", containers, 512, &count)) {
-+				continue;
-+			}
-+			for (unsigned i = 0; i < count; ++i) {
-+				snprintf(path, 256, "%s/%s/Library/Caches", parents[k], containers[i]);
-+				unsigned n = 0;
-+				if (native_ls_store_names(path, prefix, files, 8, &n)) {
-+					continue;
-+				}
-+				for (unsigned j = 0; j < n; ++j) {
-+					if (strnstr(files[j], ".csstore", sizeof(files[j])) == NULL) {
-+						continue;
-+					}
-+					snprintf(path, 256, "%s/%s/Library/Caches/%s", parents[k], containers[i], files[j]);
-+					vnode_t svp = NULLVP;
-+					if (vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &svp, ctx) == 0) {
-+						struct vnode_attr va;
-+						VATTR_INIT(&va);
-+						VATTR_WANTED(&va, va_data_size);
-+						if (vnode_getattr(svp, &va, ctx) == 0 &&
-+						    VATTR_IS_SUPPORTED(&va, va_data_size) &&
-+						    va.va_data_size > best_size) {
-+							best_size = va.va_data_size;
-+						}
-+						vnode_put(svp);
-+					}
-+				}
-+			}
-+		}
-+		if (best_size >= (1024ULL * 1024ULL)) {
-+			native_ls_store_status = -2;
-+			printf("[fuxi-ls] keeping persisted LaunchServices store (fp matched, apps=%u, csstore=%llu KiB)\n",
-+			    app_count, (unsigned long long)(best_size >> 10));
-+			goto done;
-+		}
-+	}
 +	for (size_t k = 0; k < sizeof(parents) / sizeof(parents[0]); ++k) {
 +		unsigned count = 0;
 +		if (native_ls_store_names(parents[k], "", containers, 512, &count)) {
@@ -214,15 +137,8 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	}
 -	(void)native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
 -	native_ls_store_status = removed;
-+	if (fp_len > 0) {
-+		int werr = native_gpu_addon_write(fp_marker, (const uint8_t *)fp, fp_len, 0644, ctx);
-+		if (werr == ENOENT && native_gpu_addon_parents(p, scratch, fp_marker) == 0) {
-+			(void)native_gpu_addon_write(fp_marker, (const uint8_t *)fp, fp_len, 0644, ctx);
-+		}
-+	}
 +	native_ls_store_status = removed * 1000 + looked;
-+	printf("[fuxi-ls] dropped %d LaunchServices store(s) across %d containers (fp_match=%d apps=%u)\n",
-+	    removed, looked, fp_match ? 1 : 0, app_count);
++	printf("[fuxi-ls] dropped %d LaunchServices store(s) across %d containers\n", removed, looked);
 +done:
 +	if (containers) {
 +		kfree_data(containers, 512 * 64);
@@ -236,7 +152,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  }
  static void
  native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
-@@ -8913,6 +9040,24 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
+@@ -8913,6 +8956,24 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
  	vnode_put(vp);
  }
  
@@ -261,7 +177,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  static int
  native_owner_data_prepare(proc_t p, user_addr_t scratch)
  {
-@@ -8956,6 +9101,8 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+@@ -8956,6 +9017,8 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
  	    (error = copyout("/private/var", request.path, 13)) ||
  	    (error = copyout(device_path, spec, strlen(device_path) + 1)) ||
  	    (error = copyout(payload, request.data, sizeof(payload)))) goto done;
