@@ -1,0 +1,56 @@
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index b22ee93..f29226a 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -1882,10 +1882,21 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
+                 pt_idx = arena.build_from_struct_md(raw_a.struct_type_info_md_id, sz, 0);
+             } else if (raw_a.array_type_info_md_id != 0u) {
+                 pt_idx = arena.build_from_array_md(raw_a.array_type_info_md_id, sz, 0);
+-            } else if (pointee_tid < mod.types.size() &&
+-                       (mod.types[pointee_tid].kind == nm::air::TypeKind::Struct ||
+-                        mod.types[pointee_tid].kind == nm::air::TypeKind::Array)) {
+-                pt_idx = arena.build_from_air_type(pointee_tid, 0);
++            } else {
++                // Apple AIR lowers built-in Metal matrix types (float3x3, float4x4, half4x4, ...)
++                // to named LLVM structs (`%struct.metal::matrix.*`) without `air.struct_type_info`,
++                // carrying the real MSL type in `air.arg_type_name`. Prefer a direct scalar/vector/
++                // matrix MTLDataType from `type_name` over synthesizing a fake struct (`field_0`).
++                const uint32_t named_dt = parse_mtl_data_type_name(raw_a.type_name);
++                const bool is_primitive_mtl_dt =
++                    named_dt != kMtlDataNone && named_dt != kMtlDataStruct && named_dt != kMtlDataArray &&
++                    named_dt != kMtlDataTexture && named_dt != kMtlDataSampler &&
++                    named_dt != kMtlDataPointer && named_dt != kMtlDataVft;
++                if (!is_primitive_mtl_dt && pointee_tid < mod.types.size() &&
++                    (mod.types[pointee_tid].kind == nm::air::TypeKind::Struct ||
++                     mod.types[pointee_tid].kind == nm::air::TypeKind::Array)) {
++                    pt_idx = arena.build_from_air_type(pointee_tid, 0);
++                }
+             }
+ 
+             if (pt_idx != kReflNoneIdx) {
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 2ce5a2a..e475e1d 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -17647,14 +17647,13 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok)
+ - (NSUInteger)sparseSurfaceDefaultValue { return 0; }
+ - (NSUInteger)colorSpaceConversionMatrix { return 0; }
+ - (uint32_t)swizzleKey {
+-    if (_swizzle[0] == NM_A740_SWIZ_RED && _swizzle[1] == NM_A740_SWIZ_GREEN &&
+-        _swizzle[2] == NM_A740_SWIZ_BLUE && _swizzle[3] == NM_A740_SWIZ_ALPHA) {
+-        return 0u;
+-    }
+-    return ((uint32_t)(_swizzle[0] & 0x7u)) |
+-           ((uint32_t)(_swizzle[1] & 0x7u) << 3u) |
+-           ((uint32_t)(_swizzle[2] & 0x7u) << 6u) |
+-           ((uint32_t)(_swizzle[3] & 0x7u) << 9u);
++    // Apple Metal/IOGPU swizzleKey packs MTLTextureSwizzleChannels as 4 bytes:
++    // red | (green << 8) | (blue << 16) | (alpha << 24) (identity RGBA = 0x05040302).
++    const MTLTextureSwizzleChannels sw = [self swizzle];
++    return ((uint32_t)(uint8_t)sw.red) |
++           ((uint32_t)(uint8_t)sw.green << 8u) |
++           ((uint32_t)(uint8_t)sw.blue << 16u) |
++           ((uint32_t)(uint8_t)sw.alpha << 24u);
+ }
+ - (NSInteger)writeAccessPattern { return 0; }
+ - (IOSurfaceRef)_effectiveIoSurface {

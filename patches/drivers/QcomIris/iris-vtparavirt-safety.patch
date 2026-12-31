@@ -483,37 +483,6 @@ index 3d41c8c..47d094d 100644
 +/* Current iris_inst_sub_state bitmask for an open session (0 if closed or invalid). */
 +uint32_t iris_media_sub_state(unsigned device, uint32_t session);
  #endif
-diff --git a/kernel/VtHevcCapabilities.h b/kernel/VtHevcCapabilities.h
-new file mode 100644
-index 0000000..1fc0699
---- /dev/null
-+++ b/kernel/VtHevcCapabilities.h
-@@ -0,0 +1,25 @@
-+// SPDX-License-Identifier: BSD-2-Clause-Patent
-+#pragma once
-+
-+#include "VtWire.h"
-+
-+namespace vtwire {
-+
-+// The decoder list selects the implementation. AVFoundation separately queries
-+// HEVC profiles through dcap before opening a decompression session.
-+inline void hevcCapabilities(Writer &w, const Header &h, Plist &p) {
-+    // Main and Main 10, through level 5.0 (general_level_idc 150, UHD at 30 fps).
-+    const int profiles[] = {p.integer(1), p.integer(2)};
-+    const int names[] = {p.string("1"), p.string("2")};
-+    const int keys[] = {p.string("VTIsHardwareAccelerated"), p.string("VTMaxDecodeLevel"), p.string("VTMaxPlaybackLevel")};
-+    const int values[] = {p.boolean(true), p.integer(150), p.integer(150)};
-+    const int limits = p.dict(keys, values, 3);
-+    const int details[] = {limits, limits};
-+    const int fields[] = {p.string("VTSupportedProfiles"), p.string("VTPerProfileSupport")};
-+    const int data[] = {p.array(profiles, 2), p.dict(names, details, 2)};
-+    w.header(h.type, FlagReply, h.uuid, h.request);
-+    w.s32(cc(",err"), 0);
-+    w.plist(cc(",dca"), p, p.dict(fields, data, 2));
-+}
-+
-+} // namespace vtwire
 diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
 index 62d6a56..4d6da70 100644
 --- a/kernel/VtHost.cpp
@@ -1089,11 +1058,14 @@ index 62d6a56..4d6da70 100644
          break;
      case cc("-dec"):
 diff --git a/kernel/VtParavirt.cpp b/kernel/VtParavirt.cpp
-index b4537f1..9b5739c 100644
+index b4537f1..fca7843 100644
 --- a/kernel/VtParavirt.cpp
 +++ b/kernel/VtParavirt.cpp
-@@ -32,6 +32,8 @@
+@@ -30,8 +30,11 @@
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOUserClient.h>
  #include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IODataQueueShared.h>
  #include <IOKit/IOSharedDataQueue.h>
  #include <IOKit/IOLib.h>
 +#include <IOKit/IOLocks.h>
@@ -1101,13 +1073,15 @@ index b4537f1..9b5739c 100644
  #include <libkern/c++/OSMetaClass.h>
  #include <mach/kmod.h>
  #include <pexpert/pexpert.h>
-@@ -52,11 +54,73 @@ extern "C" int proc_selfpid(void);
+@@ -52,13 +55,87 @@ extern "C" int proc_selfpid(void);
  namespace {
  constexpr uint32_t FirstSendBytes = 0x4000;       // the framework's first request
  constexpr uint64_t MaxSendBytes = 64ull << 20;    // a message's limit (a compressed frame and its attachments)
 +constexpr size_t StackCopyBytes = 512;            // stack snapshot for small control/reply messages
 +constexpr size_t MaxCachedCopyBytes = 256u << 10; // per-client reusable private kernel copy buffer cap
  constexpr uint32_t QueueBytes = 256 * 1024;       // the host's messages waiting for the guest
++constexpr uint32_t MaxGuestDequeueBytes = 0x4000; // VideoToolboxParavirtualizationSupport's fixed 16 KiB IODataQueueDequeue buffer
++constexpr uint32_t MaxStalledDrainNotifications = 4; // cap consecutive selector-4 re-notifies when guest head stops advancing
  constexpr uint32_t HeaderBytes = 48;              // the 'vtpv' atom
  constexpr uint32_t MaxSurfaces = 5;
 +constexpr uint32_t MaxClientsPerTask = 16;        // per-task simultaneous UserClient quota (caps wired kernel buffers)
@@ -1174,8 +1148,33 @@ index b4537f1..9b5739c 100644
 +
  uint32_t big32(const uint8_t *p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
  uint64_t big64(const uint8_t *p) { return uint64_t(big32(p)) << 32 | big32(p + 4); }
++
++// IODataQueue::sendDataAvailableNotification is protected virtual; this never-instantiated subclass
++// dispatches through IODataQueue's vtable with zero extra kernel symbol imports.
++struct VtDataQueueNotify : IODataQueue {
++    static void send(IODataQueue *q) {
++        if (!q) return;
++        constexpr void (IODataQueue::*fn)() = &VtDataQueueNotify::sendDataAvailableNotification;
++        (q->*fn)();
++    }
++};
  }
-@@ -132,6 +196,12 @@ class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
+ 
+ extern "C" {
+@@ -78,7 +155,7 @@ volatile uint32_t vt_paravirt_selectors[8];
+ // registerNotificationPort: calls, the last type and result; the step buffers() last failed at (1 the queue, 2 its mapping,
+ // 3 the send buffer, 4 its mapping, 5 too large); clients closed.
+ volatile uint32_t vt_paravirt_notify_calls, vt_paravirt_notify_type, vt_paravirt_notify_result, vt_paravirt_buffer_fail;
+-volatile uint32_t vt_paravirt_closes;
++volatile uint32_t vt_paravirt_closes, vt_paravirt_drain_renotify;
+ struct vt_paravirt_record vt_paravirt_log[LogEntries];
+ volatile uint64_t vt_paravirt_capture_pa;
+ int vt_paravirt_attach(void);
+@@ -129,13 +206,23 @@ class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
+     IOMemoryMap *sendMap;
+     IOSharedDataQueue *queue;
+     IOMemoryMap *queueMap;
++    IOMemoryMap *queueKernelMap;
      uint64_t capacity;
      IOLock *sendLock;     // the queue has one producer at a time: the guest's thread and the host's workers both send
      void *host;
@@ -1183,19 +1182,29 @@ index b4537f1..9b5739c 100644
 +    bool msgCopyInUse;
 +    bool quotaHeld;
 +    uint32_t activeMessages;
++    uint32_t lastDrainHead;
++    uint32_t drainStallCount;
 +    uint8_t *msgCopy;
 +    size_t msgCopyCapacity;
      static bool sendToGuest(void *transport, const uint8_t *bytes, uint32_t size);
  
      IOReturn buffers(uint64_t size, uint64_t *out);
-@@ -150,9 +220,25 @@ OSDefineMetaClassAndStructors(AppleVideoToolboxParavirtualizationUserClient, IOU
+     IOReturn message(uint64_t length, const uint64_t *surfaces, unsigned count, uint64_t *status);
++    void drainNotify();
+ public:
+     bool initWithTask(task_t task, void *token, UInt32 type, OSDictionary *properties) override;
+     bool start(IOService *provider) override;
+@@ -150,9 +237,28 @@ OSDefineMetaClassAndStructors(AppleVideoToolboxParavirtualizationUserClient, IOU
  bool AppleVideoToolboxParavirtualizationUserClient::initWithTask(task_t task, void *token, UInt32 type, OSDictionary *properties) {
      if (type != 0 || !super::initWithTask(task, token, type, properties)) return false;
      owner = task;
++    queueKernelMap = nullptr;
 +    closing = false;
 +    msgCopyInUse = false;
 +    quotaHeld = false;
 +    activeMessages = 0;
++    lastDrainHead = 0;
++    drainStallCount = 0;
 +    msgCopy = nullptr;
 +    msgCopyCapacity = 0;
 +    if (!acquireTaskQuota(task)) {
@@ -1215,7 +1224,7 @@ index b4537f1..9b5739c 100644
  }
  
  bool AppleVideoToolboxParavirtualizationUserClient::start(IOService *provider) {
-@@ -164,21 +250,88 @@ bool AppleVideoToolboxParavirtualizationUserClient::start(IOService *provider) {
+@@ -164,21 +270,90 @@ bool AppleVideoToolboxParavirtualizationUserClient::start(IOService *provider) {
  
  IOReturn AppleVideoToolboxParavirtualizationUserClient::clientClose() {
      vt_paravirt_closes = vt_paravirt_closes + 1;
@@ -1300,10 +1309,12 @@ index b4537f1..9b5739c 100644
 -    if (sendLock) IOLockFree(sendLock);
 +    if (sendLock) {
 +        IOLockLock(sendLock);
++        OSSafeReleaseNULL(queueKernelMap);
 +        OSSafeReleaseNULL(queueMap);
 +        OSSafeReleaseNULL(queue);
 +        IOLockUnlock(sendLock);
 +    } else {
++        OSSafeReleaseNULL(queueKernelMap);
 +        OSSafeReleaseNULL(queueMap);
 +        OSSafeReleaseNULL(queue);
 +    }
@@ -1312,7 +1323,39 @@ index b4537f1..9b5739c 100644
      super::free();
  }
  
-@@ -217,20 +370,57 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::buffers(uint64_t size, u
+@@ -188,12 +363,26 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::buffers(uint64_t size, u
+     size = size < FirstSendBytes ? FirstSendBytes : (size + page_size - 1) & ~uint64_t(page_size - 1);
+     if (size > MaxSendBytes) { vt_paravirt_buffer_fail = 5; return kIOReturnNoMemory; }
+     if (!queue) {
+-        queue = IOSharedDataQueue::withCapacity(QueueBytes);
+-        if (!queue) { vt_paravirt_buffer_fail = 1; return kIOReturnNoMemory; }
+-        IOMemoryDescriptor *memory = queue->getMemoryDescriptor();
+-        queueMap = memory ? memory->createMappingInTask(owner, 0, kIOMapAnywhere) : nullptr;
++        IOSharedDataQueue *q = IOSharedDataQueue::withCapacity(QueueBytes);
++        if (!q) { vt_paravirt_buffer_fail = 1; return kIOReturnNoMemory; }
++        IOMemoryDescriptor *memory = q->getMemoryDescriptor();
++        IOMemoryMap *userMap = memory ? memory->createMappingInTask(owner, 0, kIOMapAnywhere) : nullptr;
++        IOMemoryMap *kernMap = (memory && userMap) ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
+         OSSafeReleaseNULL(memory);
+-        if (!queueMap) { vt_paravirt_buffer_fail = 2; return kIOReturnNoMemory; }
++        if (!userMap || !kernMap) {
++            OSSafeReleaseNULL(kernMap);
++            OSSafeReleaseNULL(userMap);
++            OSSafeReleaseNULL(q);
++            vt_paravirt_buffer_fail = 2;
++            return kIOReturnNoMemory;
++        }
++        IOLockLock(sendLock);
++        queue = q;
++        queueMap = userMap;
++        queueKernelMap = kernMap;
++        lastDrainHead = 0;
++        drainStallCount = 0;
++        IOLockUnlock(sendLock);
+     }
+     if (!send || size > capacity) {
+         IOBufferMemoryDescriptor *buffer =
+@@ -217,20 +406,57 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::buffers(uint64_t size, u
      return kIOReturnSuccess;
  }
  
@@ -1376,7 +1419,7 @@ index b4537f1..9b5739c 100644
      r.type = big32(bytes + 8);
      r.flags = big32(bytes + 12);
      memcpy(r.uuid, bytes + 16, sizeof r.uuid);
-@@ -238,12 +428,23 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
+@@ -238,12 +464,23 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
      r.surface_count = 0;
      for (unsigned i = 0; i < count && i < MaxSurfaces && surfaces[i]; ++i) r.surfaces[r.surface_count++] = uint32_t(surfaces[i]);
      memset(r.payload, 0, sizeof r.payload);
@@ -1405,7 +1448,55 @@ index b4537f1..9b5739c 100644
      *status = 0;
      return kIOReturnSuccess;
  }
-@@ -265,6 +466,10 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t
+@@ -251,20 +488,58 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
+ // A message to the guest, into its queue (whose notification wakes the framework's dequeue loop).
+ bool AppleVideoToolboxParavirtualizationUserClient::sendToGuest(void *transport, const uint8_t *bytes, uint32_t size) {
+     auto *self = static_cast<AppleVideoToolboxParavirtualizationUserClient *>(transport);
++    if (!bytes || size == 0u || size > MaxGuestDequeueBytes) {
++        vt_paravirt_dropped = vt_paravirt_dropped + 1;
++        return false;
++    }
+     captureMessage(bytes, size, 1);
+     IOLockLock(self->sendLock);
+     const bool sent = self->queue && self->queue->enqueue(const_cast<uint8_t *>(bytes), size);
++    if (sent) self->drainStallCount = 0;
+     IOLockUnlock(self->sendLock);
+     if (sent) vt_paravirt_sent = vt_paravirt_sent + 1;
+     else vt_paravirt_dropped = vt_paravirt_dropped + 1;
+     return sent;
+ }
+ 
++// Selector 4: VideoToolboxParavirtualizationSupport calls this after its dequeue loop exits.
++// If the loop broke early (e.g. handleMessageBlock returned -19093 on a stale reply) with unread
++// entries still in the IOSharedDataQueue (head != tail), the single qlimit=1 Mach notification was
++// already consumed and IOSharedDataQueue::enqueue() only notifies on empty->non-empty transitions.
++// Re-notify when unread data remains so the channel never permanently wedges.
++void AppleVideoToolboxParavirtualizationUserClient::drainNotify() {
++    IOLockLock(sendLock);
++    if (queue && queueKernelMap) {
++        auto *mem = reinterpret_cast<IODataQueueMemory *>(queueKernelMap->getVirtualAddress());
++        if (mem) {
++            const uint32_t head = __atomic_load_n(&mem->head, __ATOMIC_ACQUIRE);
++            const uint32_t tail = __atomic_load_n(&mem->tail, __ATOMIC_ACQUIRE);
++            if (head == tail) {
++                drainStallCount = 0;
++            } else if (drainStallCount == 0u || head != lastDrainHead) {
++                lastDrainHead = head;
++                drainStallCount = 1u;
++                VtDataQueueNotify::send(queue);
++                vt_paravirt_drain_renotify = vt_paravirt_drain_renotify + 1;
++            } else if (drainStallCount < MaxStalledDrainNotifications) {
++                ++drainStallCount;
++                VtDataQueueNotify::send(queue);
++                vt_paravirt_drain_renotify = vt_paravirt_drain_renotify + 1;
++            }
++        }
++    }
++    IOLockUnlock(sendLock);
++}
++
+ IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
+                                                                        IOExternalMethodDispatch *, OSObject *, void *) {
      if (selector < 8) vt_paravirt_selectors[selector] = vt_paravirt_selectors[selector] + 1;
      IOReturn result = kIOReturnUnsupported;
      IOLockLock(lock);
@@ -1416,7 +1507,15 @@ index b4537f1..9b5739c 100644
      switch (selector) {
      case 0:
          if (a->scalarInputCount != 1 || a->scalarOutputCount < 3) { result = kIOReturnBadArgument; break; }
-@@ -297,6 +502,11 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::registerNotificationPort
+@@ -285,6 +560,7 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t
+         if (!result) a->scalarOutputCount = 1;
+         break;
+     case 4:
++        drainNotify();
+         result = kIOReturnSuccess;
+         break;
+     }
+@@ -297,13 +573,21 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::registerNotificationPort
      vt_paravirt_notify_type = type;
      if (type != 0) { vt_paravirt_notify_result = kIOReturnBadArgument; return kIOReturnBadArgument; }
      IOLockLock(lock);
@@ -1428,7 +1527,17 @@ index b4537f1..9b5739c 100644
      IOReturn result = kIOReturnNotReady;
      if (!queue) {
          uint64_t out[3];
-@@ -320,13 +530,17 @@ VT_LATE_INIT(VtParavirt)
+         result = buffers(FirstSendBytes, out);
+     }
+     if (queue) {
++        IOLockLock(sendLock);
+         queue->setNotificationPort(port);
++        IOLockUnlock(sendLock);
++        drainNotify();
+         result = kIOReturnSuccess;
+     }
+     IOLockUnlock(lock);
+@@ -320,13 +604,17 @@ VT_LATE_INIT(VtParavirt)
  static int publish(void) {
      if (vt_paravirt_stage != 1) return vt_paravirt_stage == 2 ? 0 : -1;
      if (!vt_host_available()) return -1;   // no codec to stand for: VideoToolbox keeps its own
@@ -1453,7 +1562,7 @@ index b4537f1..9b5739c 100644
      }
      IOService *resources = IOService::getResourceService();
      AppleVideoToolboxParavirtualizationDriver *driver = OSTypeAlloc(AppleVideoToolboxParavirtualizationDriver);
-@@ -370,7 +584,7 @@ int vt_paravirt_attach(void) {
+@@ -370,7 +658,7 @@ int vt_paravirt_attach(void) {
      if (OSMetaClass::postModLoad(module)) return -1;
  #endif   // a native kext's classes are registered as it loads
      vt_paravirt_stage = 1;
