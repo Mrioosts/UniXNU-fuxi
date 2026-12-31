@@ -4,12 +4,15 @@ using the tunneled AGXDeviceUserClient kernel IOSurfaceSendRight broker
 
 Eliminates per-frame synchronous CPU NMV2IoSurfaceShadowRoot LUT conversion
 and backboardd _hasShadowAtCommit stalls on Extended XR10 ('w30r'/'w40a')
-CAMetalLayer drawables (AegirPoster Astronomy wallpapers, Weather, etc.)
-while falling back transparently to NMV2IoSurfaceShadowRoot if the broker
-is unavailable (older kernel) or NM_V2_DISABLE_XR10_COMPANION=1 is set.
+CAMetalLayer drawables (AegirPoster Astronomy wallpapers, Weather, etc.),
+including framebufferOnly=NO drawables that request MTLTextureUsageShaderWrite
+(such as ClockKitUI CLKUIMetalQuadView / NanoUniverse GPU bloom) verified via
+direct QuartzCore caller inspection on initial swapchain creation only, while
+falling back transparently to NMV2IoSurfaceShadowRoot for CoreImage/CoreVideo
+CPU-readback surfaces, older kernels, or NM_V2_DISABLE_XR10_COMPANION=1.
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 5f80a93..0cab8f5 100644
+index 1a95067..41a2d24 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -2122,6 +2122,7 @@ static inline BOOL nm_v2_rate_limit_hit(std::atomic<uint64_t> &counter, uint64_t
@@ -47,7 +50,7 @@ index 5f80a93..0cab8f5 100644
          CFRelease(_xr10AnchorSurface);
          _xr10AnchorSurface = nullptr;
      }
-@@ -5023,6 +5031,7 @@ struct NMV2YCbCrCscPipeline {
+@@ -5083,6 +5091,7 @@ struct NMV2YCbCrCscPipeline {
                                               wantGpuReadOnly:(BOOL)wantRo
                                                    outSurface:(IOSurfaceRef *)outSurf;
  - (void)_attachXr10AnchorSurface:(IOSurfaceRef)anchor toRoot:(NMV2IoSurfaceRoot *)root;
@@ -55,7 +58,7 @@ index 5f80a93..0cab8f5 100644
  - (uint32_t)_lookupCachedIoSurfaceXr10CompanionIdForId:(uint32_t)surfId;
  - (IOSurfaceRef)_copyCachedXr10CompanionSurfaceForAnchorId:(uint32_t)anchorId
                                                 companionId:(uint32_t)compId;
-@@ -8941,6 +8950,10 @@ nmv2_ios_root_unlocked:
+@@ -9011,6 +9020,10 @@ nmv2_ios_root_unlocked:
  }
  
  - (void)_attachXr10AnchorSurface:(IOSurfaceRef)anchor toRoot:(NMV2IoSurfaceRoot *)root {
@@ -66,7 +69,7 @@ index 5f80a93..0cab8f5 100644
      if (!anchor || !root) return;
      const uint32_t anchorId = IOSurfaceGetID(anchor);
      [_ioSurfaceRootCond lock];
-@@ -8949,6 +8962,7 @@ nmv2_ios_root_unlocked:
+@@ -9019,6 +9032,7 @@ nmv2_ios_root_unlocked:
          root->_xr10AnchorSurface = anchor;
          root->_xr10AnchorSurfaceId = anchorId;
          root->_isXr10Companion = YES;
@@ -74,21 +77,42 @@ index 5f80a93..0cab8f5 100644
      }
      [_ioSurfaceRootCond unlock];
  }
-@@ -48370,8 +48384,11 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -48449,26 +48463,40 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     // RGhA (RGBA16Float) companion IOSurface tagged in CFSTR("Opd2404Xr10Fp16Id")
+     // so both GPU RenderTarget producer (Photos) and RO consumer (WindowServer)
      // share the exact same GPU WC RGBA16Float surface with zero CPU copies.
-     // Non-companion CPU/CoreImage CVPixelBuffers and ShaderWrite compute outputs
-     // continue falling through to the bit-exact NMV2IoSurfaceShadowRoot path.
+-    // Non-companion CPU/CoreImage CVPixelBuffers and ShaderWrite compute outputs
+-    // continue falling through to the bit-exact NMV2IoSurfaceShadowRoot path.
 -#if !TARGET_OS_IPHONE
 -    if (xr10Shadow && planeCount <= 1u && plane == 0u && p0RotMode == 0u &&
++    // Non-companion CPU/CoreImage CVPixelBuffers and non-QuartzCore ShaderWrite
++    // compute outputs continue falling through to the bit-exact
++    // NMV2IoSurfaceShadowRoot path. CAMetalLayer drawables with framebufferOnly=NO
++    // (e.g. AegirPoster / ClockKitUI CLKUIMetalQuadView setting ShaderRead|ShaderWrite|
++    // RenderTarget = 0x7 for GPU bloom/post-process) are admitted via QuartzCore
++    // direct-caller verification on initial companion creation only (0 ns steady state).
 +    static const BOOL sXr10CompEnabled = []() {
 +        const char *dis = getenv("NM_V2_DISABLE_XR10_COMPANION");
 +        return !(dis && dis[0] != '\0' && dis[0] != '0');
 +    }();
++    const char *xr10SkipReason = nullptr;
++    const char *xr10SkipCaller = "";
++    int32_t xr10BrokerFailRc = 0;
 +    if (sXr10CompEnabled && xr10Shadow && planeCount <= 1u && plane == 0u && p0RotMode == 0u &&
          (surfFourCC == 0x77333072u /* 'w30r' */ || surfFourCC == 0x77343061u /* 'w40a' */) &&
          desc.width == IOSurfaceGetWidth(iosurface) &&
          desc.height == IOSurfaceGetHeight(iosurface) &&
-@@ -48387,7 +48404,12 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+         surfId != 0u) {
+         const BOOL wantRo = nm_v2_is_strict_ro_texture_usage(desc.usage);
+-        const BOOL xr10CompProducerEligible =
++        const BOOL xr10CompBaseEligible =
+             !wantRo && !nm_v2_is_replayd_proc() &&
+             (desc.usage == MTLTextureUsageUnknown ||
+-             ((desc.usage & MTLTextureUsageRenderTarget) != 0 &&
+-              (desc.usage & MTLTextureUsageShaderWrite) == 0));
++             (desc.usage & MTLTextureUsageRenderTarget) != 0);
+         const uint64_t compBpr64 = (((uint64_t)desc.width * 8ULL) + 63ULL) & ~63ULL;
+         const uint64_t compBytes64 = (compBpr64 <= UINT32_MAX && (uint64_t)desc.height <= (UINT64_MAX / compBpr64))
              ? (compBpr64 * (uint64_t)desc.height) : 0ULL;
          if (compBytes64 > 0ULL && compBytes64 <= (128ULL << 20)) {
              const uint32_t compBpr = (uint32_t)compBpr64;
@@ -101,7 +125,7 @@ index 5f80a93..0cab8f5 100644
              if (pairedCompId == 0u) {
                  CFTypeRef compIdVal = IOSurfaceCopyValue(iosurface, CFSTR("Opd2404Xr10Fp16Id"));
                  if (compIdVal) {
-@@ -48404,9 +48426,23 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -48485,9 +48513,27 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
              uint64_t compAddr = 0ULL;
              uint64_t compAllocBytes = 0ULL;
              uint32_t compSurfId = 0u;
@@ -112,11 +136,15 @@ index 5f80a93..0cab8f5 100644
 +                if (!compSurf) {
 +                    uint32_t brokerCompId = 0u;
 +                    uint32_t compPort = 0u;
-+                    if (nm_v2_xr10_companion_lookup(st->_dev, surfId, pairedCompId,
-+                                                    &brokerCompId, &compPort) == NM_V2_OK &&
++                    const int32_t lrc = nm_v2_xr10_companion_lookup(st->_dev, surfId, pairedCompId,
++                                                                    &brokerCompId, &compPort);
++                    if (lrc == NM_V2_OK &&
 +                        brokerCompId == pairedCompId && compPort != MACH_PORT_NULL) {
 +                        compSurf = IOSurfaceLookupFromMachPort((mach_port_t)compPort);
 +                        mach_port_deallocate(mach_task_self(), (mach_port_t)compPort);
++                    } else if (lrc != NM_V2_OK) {
++                        xr10BrokerFailRc = lrc;
++                        xr10SkipReason = "broker_lookup_fail";
 +                    }
 +                }
 +#else
@@ -125,27 +153,80 @@ index 5f80a93..0cab8f5 100644
                  if (compSurf &&
                      IOSurfaceGetWidth(compSurf) == desc.width &&
                      IOSurfaceGetHeight(compSurf) == desc.height &&
-@@ -48486,13 +48522,32 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -48527,6 +48573,43 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+                 }
+                 if (compSurf) CFRelease(compSurf);
+             }
++            BOOL xr10CompProducerEligible = NO;
++            if (!compRoot && xr10CompBaseEligible) {
++                if (desc.usage == MTLTextureUsageUnknown ||
++                    (desc.usage & MTLTextureUsageShaderWrite) == 0) {
++                    xr10CompProducerEligible = YES;
++                } else {
++                    void *bt[12] = {};
++                    const int n = backtrace(bt, 12);
++                    for (int i = 1; i < n; ++i) {
++                        if (!bt[i]) continue;
++                        Dl_info info{};
++                        if (!dladdr(bt[i], &info) || !info.dli_fname) continue;
++                        const char *fn = info.dli_fname;
++                        if (strstr(fn, "NativeAdrenoMetal") != nullptr ||
++                            strstr(fn, "/Metal.framework/") != nullptr ||
++                            strstr(fn, "/libobjc.") != nullptr ||
++                            strstr(fn, "/MetalTools.framework/") != nullptr) {
++                            continue;
++                        }
++                        if (strstr(fn, "/QuartzCore.framework/") != nullptr) {
++                            xr10CompProducerEligible = YES;
++                        } else {
++                            const char *slash = strrchr(fn, '/');
++                            xr10SkipCaller = slash ? (slash + 1) : fn;
++                            xr10SkipReason = "shader_write_non_qc";
++                        }
++                        break;
++                    }
++                    if (!xr10CompProducerEligible && !xr10SkipReason) {
++                        xr10SkipReason = "shader_write_no_caller";
++                    }
++                }
++            } else if (!compRoot && !wantRo && !xr10SkipReason) {
++                xr10SkipReason = "producer_ineligible";
++            } else if (!compRoot && wantRo && !xr10SkipReason) {
++                xr10SkipReason = pairedCompId ? "consumer_root_fail" : "no_tag";
++            }
+             if (!compRoot && xr10CompProducerEligible) {
+                 NSDictionary *compProps = @{
+                     (__bridge NSString *)kIOSurfaceWidth: @(desc.width),
+@@ -48567,16 +48650,48 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                                                              wantUbwc4:NO
                                                                  outRc:&crc
                                                       outAliasConflict:nullptr];
 +#if TARGET_OS_IPHONE
 +                        uint64_t brokerGen = 0ULL;
-+                        if (compRoot) {
+                         if (compRoot) {
 +                            mach_port_t compPort = nm_v2_iosurface_create_mach_port_no_usecount(compSurf);
 +                            if (compPort != MACH_PORT_NULL) {
 +                                const int32_t brc = nm_v2_xr10_companion_reg(
 +                                    st->_dev, surfId, newCompId, (uint32_t)compPort, &brokerGen);
 +                                mach_port_deallocate(mach_task_self(), compPort);
-+                                if (brc != NM_V2_OK) brokerGen = 0ULL;
++                                if (brc != NM_V2_OK) {
++                                    brokerGen = 0ULL;
++                                    xr10BrokerFailRc = brc;
++                                    xr10SkipReason = "broker_reg_fail";
++                                }
++                            } else {
++                                xr10SkipReason = "mach_port_null";
 +                            }
 +                            if (brokerGen == 0ULL) {
 +                                [st _releaseIoSurfaceRoot:compRoot];
 +                                compRoot = nil;
 +                            }
++                        } else {
++                            xr10BrokerFailRc = crc;
++                            xr10SkipReason = "comp_root_fail";
 +                        }
 +#endif
-                         if (compRoot) {
++                        if (compRoot) {
 +#if TARGET_OS_IPHONE
 +                            [st _attachXr10AnchorSurface:iosurface toRoot:compRoot brokerGen:brokerGen];
 +#else
@@ -158,9 +239,16 @@ index 5f80a93..0cab8f5 100644
                              compSurfId = newCompId;
 +                            newlyCreatedXr10Comp = YES;
                          }
++                    } else {
++                        xr10SkipReason = "comp_addr_invalid";
                      }
                      CFRelease(compSurf);
-@@ -48517,6 +48572,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
++                } else {
++                    xr10SkipReason = "iosurface_create_nil";
+                 }
+             }
+             if (compRoot) {
+@@ -48598,6 +48713,18 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                      NM_FMT_RGBA16_FLOAT, (uint32_t)desc.width, (uint32_t)desc.height,
                      compBpr, &compView);
                  if (vrc == NM_V2_OK && compView.token_id != 0 && compView.gpu_va != 0ULL) {
@@ -168,13 +256,23 @@ index 5f80a93..0cab8f5 100644
 +                        IOSurfaceSetValue(iosurface, CFSTR("Opd2404Xr10Fp16Id"),
 +                                          (__bridge CFNumberRef)@((int64_t)compSurfId));
 +                    }
++                    static std::atomic<uint32_t> sXr10CompOkLogs{0};
++                    if (sXr10CompOkLogs.fetch_add(1u, std::memory_order_relaxed) < 12u) {
++                        os_log(nm_v2_os_log(),
++                               "nmv2-xr10-comp ok create=%d ro=%d sid=%u cid=%u 4cc=0x%08x %lux%lu usg=0x%lx",
++                               newlyCreatedXr10Comp ? 1 : 0, wantRo ? 1 : 0, surfId, compSurfId,
++                               (unsigned)surfFourCC, (unsigned long)desc.width, (unsigned long)desc.height,
++                               (unsigned long)desc.usage);
++                    }
                      st->_diagDirectIoSurfaceImports.fetch_add(1ULL, std::memory_order_relaxed);
                      NMV2PhysRange compRange = nm_v2_make_phys_range(
                          compSurfId, 0ULL, compAddr, 0ULL, compAllocBytes, NO);
-@@ -48544,11 +48603,14 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -48625,11 +48752,27 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                      nm_v2_apply_xr10_alpha_swizzle(desc.pixelFormat, desc.swizzle, tex->_swizzle);
                      return tex;
                  }
++                xr10BrokerFailRc = vrc;
++                xr10SkipReason = "view_create_fail";
 +                if (newlyCreatedXr10Comp && compRoot->_xr10BrokerGen != 0ULL) {
 +                    nm_v2_xr10_companion_unreg(st->_dev, surfId, compSurfId, compRoot->_xr10BrokerGen);
 +                    compRoot->_xr10BrokerGen = 0ULL;
@@ -184,6 +282,17 @@ index 5f80a93..0cab8f5 100644
          }
      }
 -#endif
++    if (xr10Shadow) {
++        static std::atomic<uint32_t> sXr10CompFallbackLogs{0};
++        if (sXr10CompFallbackLogs.fetch_add(1u, std::memory_order_relaxed) < 8u) {
++            os_log(nm_v2_os_log(),
++                   "nmv2-xr10-comp fallback why=%{public}s rc=%d caller=%{public}s sid=%u 4cc=0x%08x %lux%lu usg=0x%lx pl=%zu rot=%u fmt=%lu",
++                   xr10SkipReason ? xr10SkipReason : "guard_mismatch",
++                   (int)xr10BrokerFailRc, xr10SkipCaller,
++                   surfId, (unsigned)surfFourCC, (unsigned long)desc.width, (unsigned long)desc.height,
++                   (unsigned long)desc.usage, planeCount, (unsigned)p0RotMode, (unsigned long)desc.pixelFormat);
++        }
++    }
  
      const BOOL rotWritable = (p0RotMode != 0u && !nm_v2_is_strict_ro_texture_usage(desc.usage));
      BOOL didUnpairKernelUbwc = NO;

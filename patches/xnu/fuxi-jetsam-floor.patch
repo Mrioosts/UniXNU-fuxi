@@ -1,16 +1,18 @@
 diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 --- a/bsd/kern/kern_memorystatus.c
 +++ b/bsd/kern/kern_memorystatus.c
-@@ -3310,6 +3310,35 @@
+@@ -3310,6 +3310,42 @@
  	}
  #endif /* DEVELOPMENT || DEBUG */
  
 +#if DEVELOPMENT || DEBUG
 +	/*
 +	 * fuxi: optional Jetsam memory-limit floor (jetsam-min-mb=<N>) applied in full to active_limit
-+	 * (with 640 MiB for cameracaptured's 25+ Metal shader libraries), while bounding inactive_limit
-+	 * floor to <= 64 MiB so Turnip/Metal daemons like iconservicesagent (15 MiB stock) stay stable
-+	 * without letting idle background daemons force gigabytes into UFS swapfiles.
++	 * (with 640 MiB active / 256 MiB inactive for cameracaptured's 25+ Metal shader libraries, whose
++	 * steady-state idle footprint ~150-180 MiB otherwise triggers a fatal 19s InactiveHard crash-respawn
++	 * loop), while bounding generic inactive_limit floor to <= 64 MiB so Turnip/Metal daemons like
++	 * iconservicesagent (15 MiB stock) stay stable without letting idle background daemons force
++	 * gigabytes into UFS swapfiles.
 +	 */
 +	{
 +		static int32_t fuxi_jetsam_min_mb = -1;
@@ -21,8 +23,13 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 +		if (fuxi_jetsam_min_mb > 0) {
 +			int32_t eff_active_min_mb = fuxi_jetsam_min_mb;
 +			int32_t eff_inactive_min_mb = (fuxi_jetsam_min_mb > 64) ? 64 : fuxi_jetsam_min_mb;
-+			if (p != PROC_NULL && !strcmp(p->p_name, "cameracaptured") && eff_active_min_mb < 640) {
-+				eff_active_min_mb = 640;
++			if (p != PROC_NULL && !strcmp(p->p_name, "cameracaptured")) {
++				if (eff_active_min_mb < 640) {
++					eff_active_min_mb = 640;
++				}
++				if (eff_inactive_min_mb < 256) {
++					eff_inactive_min_mb = 256;
++				}
 +			}
 +			if (active_limit > 0 && active_limit < eff_active_min_mb) {
 +				active_limit = eff_active_min_mb;

@@ -1,5 +1,5 @@
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 5409ecf..a5e91fe 100644
+index 07e83dc..1a95067 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -148,6 +148,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
@@ -10,7 +10,7 @@ index 5409ecf..a5e91fe 100644
  #include <unordered_map>
  #include <unordered_set>
  #include <utility>
-@@ -4529,6 +4530,125 @@ struct NMV2AirInFlightCompile {
+@@ -4525,6 +4526,185 @@ struct NMV2AirInFlightCompile {
          nm_air_shader_free(&result);
      }
  };
@@ -42,10 +42,56 @@ index 5409ecf..a5e91fe 100644
 +        std::shared_ptr<NmAirCompiledShader> shader;
 +        size_t bytes = 0;
 +    };
++    static constexpr uint64_t kIdlePurgeNs = 15ULL * 1000000000ULL;
 +    std::mutex mu;
 +    std::list<Entry> lru;
 +    std::unordered_map<Key, std::list<Entry>::iterator, KeyHash> map;
 +    size_t totalBytes = 0;
++    uint64_t lastAccessNs = 0ULL;
++    bool idleSweepArmed = false;
++
++    void armIdleSweep(uint64_t delayNs) {
++        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delayNs), q, ^{
++            uint64_t rearmNs = 0ULL;
++            std::list<Entry> dropped;
++            {
++                std::lock_guard<std::mutex> g(this->mu);
++                if (this->lru.empty()) {
++                    this->idleSweepArmed = false;
++                    return;
++                }
++                const uint64_t curNs = nm_v2_uptime_ns();
++                if (this->lastAccessNs != 0ULL && curNs >= this->lastAccessNs &&
++                    (curNs - this->lastAccessNs) < kIdlePurgeNs) {
++                    rearmNs = kIdlePurgeNs - (curNs - this->lastAccessNs);
++                } else {
++                    dropped.swap(this->lru);
++                    this->map.clear();
++                    this->totalBytes = 0;
++                    this->idleSweepArmed = false;
++                }
++            }
++            if (rearmNs > 0ULL) {
++                this->armIdleSweep(rearmNs);
++            } else if (!dropped.empty()) {
++                dropped.clear();
++                malloc_zone_pressure_relief(nullptr, 0);
++            }
++        });
++    }
++
++    bool clear() {
++        std::list<Entry> dropped;
++        {
++            std::lock_guard<std::mutex> g(mu);
++            if (lru.empty()) return false;
++            dropped.swap(lru);
++            map.clear();
++            totalBytes = 0;
++        }
++        return !dropped.empty();
++    }
 +
 +    static bool isDisabled() {
 +        static const bool sDis = []() {
@@ -78,6 +124,7 @@ index 5409ecf..a5e91fe 100644
 +            std::lock_guard<std::mutex> g(mu);
 +            auto it = map.find(k);
 +            if (it == map.end()) return false;
++            lastAccessNs = nm_v2_uptime_ns();
 +            lru.splice(lru.begin(), lru, it->second);
 +            snap = it->second->shader;
 +        }
@@ -102,8 +149,10 @@ index 5409ecf..a5e91fe 100644
 +        k.chipId = chipId;
 +        std::memcpy(k.digest.data(), keyBytes, 32u);
 +        std::vector<std::shared_ptr<NmAirCompiledShader>> evicted;
++        bool needArm = false;
 +        {
 +            std::lock_guard<std::mutex> g(mu);
++            lastAccessNs = nm_v2_uptime_ns();
 +            auto it = map.find(k);
 +            if (it != map.end()) {
 +                totalBytes -= it->second->bytes;
@@ -124,6 +173,13 @@ index 5409ecf..a5e91fe 100644
 +                map.erase(back->key);
 +                lru.pop_back();
 +            }
++            if (!idleSweepArmed && !lru.empty()) {
++                idleSweepArmed = true;
++                needArm = true;
++            }
++        }
++        if (needArm) {
++            armIdleSweep(kIdlePurgeNs);
 +        }
 +    }
 +};
@@ -133,10 +189,38 @@ index 5409ecf..a5e91fe 100644
 +    return *sCache;
 +}
 +#endif
++#endif
++
++#if NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
++static void nm_v2_msl_mem_cache_clear(void);
  #endif
  
  #if NM_V2_HAS_AIR_COMPILER
-@@ -23041,6 +23161,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+@@ -5354,6 +5534,12 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
+                     if (strongSelf->_dev) {
+                         nm_v2_device_purge_pools(strongSelf->_dev);
+                     }
++#if NM_V2_HAS_AIR_COMPILER && NM_V2_HAS_AIR_CACHE
++                    (void)nm_v2_air_mem_cache().clear();
++#endif
++#if NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
++                    nm_v2_msl_mem_cache_clear();
++#endif
+                     [strongSelf _scheduleDebouncedMallocRelief];
+                 }
+             });
+@@ -8134,6 +8320,10 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
+         }
+         if (toDestroy) {
+             toDestroy.reset();
++#if NM_V2_HAS_AIR_CACHE
++            (void)nm_v2_air_mem_cache().clear();
++#endif
++            nm_v2_msl_mem_cache_clear();
+             malloc_zone_pressure_relief(nullptr, 0);
+         }
+     });
+@@ -23038,6 +23228,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
          const char *seedDir = nm_v2_bundle_air_seed_cache_dir();
          const bool captureDebug =
              ((req.flags & (NM_AIR_FLAG_CAPTURE_DISASM | NM_AIR_FLAG_CAPTURE_NIR)) != 0u);
@@ -144,7 +228,7 @@ index 5409ecf..a5e91fe 100644
          static std::atomic<uint32_t> sAirCacheWritableHits{0};
          static std::atomic<uint32_t> sAirCacheSysHits{0};
          static std::atomic<uint32_t> sAirCachePackHits{0};
-@@ -23050,13 +23171,20 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+@@ -23047,13 +23238,20 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
          NmAirCacheKey cacheKey{};
          bool haveKey = false;
          bool cacheHit = false;
@@ -167,7 +251,7 @@ index 5409ecf..a5e91fe 100644
              if (nm_air_cache_load_ex(cacheDir, cacheChipId, &cacheKey,
                                       cacheMetalNaming ? 1 : 0, &compiled) == NM_AIR_CACHE_HIT) {
                  ast = NM_AIR_OK;
-@@ -23097,6 +23225,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+@@ -23094,6 +23292,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                  }
              }
          }
@@ -177,7 +261,7 @@ index 5409ecf..a5e91fe 100644
          if (!cacheHit) {
              sAirCacheColdMisses.fetch_add(1u, std::memory_order_relaxed);
          }
-@@ -23104,8 +23235,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+@@ -23101,8 +23302,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
              const uint32_t q = sAirCacheTotalQueries.fetch_add(1u, std::memory_order_relaxed) + 1u;
              if (q == 1u || (q & 31u) == 0u) {
                  os_log(nm_v2_os_log(),
@@ -188,7 +272,7 @@ index 5409ecf..a5e91fe 100644
                         sAirCacheWritableHits.load(std::memory_order_relaxed),
                         sAirCacheSysHits.load(std::memory_order_relaxed),
                         sAirCachePackHits.load(std::memory_order_relaxed),
-@@ -23158,6 +23290,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+@@ -23155,6 +23357,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                      } else {
                          ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
                      }
@@ -198,7 +282,27 @@ index 5409ecf..a5e91fe 100644
                      if (ast == NM_AIR_OK && haveKey && cacheDir) {
                          // Persist cold-compiled shaders into writable cacheDir using the exact
                          // layout probed by nm_v2_pick_writable_cache_dir() (never touch read-only seedDir).
-@@ -45410,6 +45545,117 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -23683,7 +23888,18 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         if (effectiveCV) {
+             fn->_constantValuesSnapshot = effectiveCV;
+         }
+-        fn->_ir3Bytecode = [NSData dataWithBytes:compiled.ir3_bytes length:compiled.ir3_byte_count];
++        // Transfer ownership of the malloc'd IR3 bytecode buffer directly into NSData so
++        // NMV2Function does not retain a permanent duplicate copy inside _airCompiled.ir3_bytes.
++        NSData *adoptedIr3 = [NSData dataWithBytesNoCopy:fn->_airCompiled.ir3_bytes
++                                                  length:fn->_airCompiled.ir3_byte_count
++                                            freeWhenDone:YES];
++        if (adoptedIr3) {
++            fn->_ir3Bytecode = adoptedIr3;
++            fn->_airCompiled.ir3_bytes = nullptr;
++            fn->_airCompiled.ir3_byte_count = 0;
++        } else {
++            fn->_ir3Bytecode = [NSData dataWithBytes:compiled.ir3_bytes length:compiled.ir3_byte_count];
++        }
+         __atomic_store_n(&fn->_hasCompiledBinaryHash, YES, __ATOMIC_RELEASE);
+         fn->_hasAirCompiled = YES;
+         return YES;
+@@ -45432,6 +45648,117 @@ static inline Class nm_v2_device_superclass(void) {
  }
  - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
  - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
@@ -316,7 +420,7 @@ index 5409ecf..a5e91fe 100644
  - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
      switch (gpuFamily) {
          case MTLGPUFamilyCommon1:
-@@ -45436,10 +45682,15 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -45458,10 +45785,15 @@ static inline Class nm_v2_device_superclass(void) {
              }();
              return sEnableMetal3;
  #else
@@ -336,7 +440,7 @@ index 5409ecf..a5e91fe 100644
  #endif
          }
  #if !TARGET_OS_OSX
-@@ -45498,6 +45749,9 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -45520,6 +45852,9 @@ static inline Class nm_v2_device_superclass(void) {
          }
  #endif
          case MTLGPUFamilyApple4: {
@@ -346,7 +450,7 @@ index 5409ecf..a5e91fe 100644
              // In WindowServer, QuartzCore checks `supportsFamily:Apple4` (MetalContext+3821 bit 3)
              // at 4 sites: `create_variable_blur_mip_surface`, `capture_backdrop`,
              // `create_blur_surface_internal`, and `add_path_buffer_texture`. With Apple4=NO it falls
-@@ -45591,6 +45845,15 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -45613,6 +45948,15 @@ static inline Class nm_v2_device_superclass(void) {
  #endif
              return NO;
          }
@@ -362,7 +466,7 @@ index 5409ecf..a5e91fe 100644
          default: {
              static const int sTestAppleFam = []() {
                  const char *e = getenv("NM_V2_TEST_APPLE_FAMILY");
-@@ -49526,7 +49789,13 @@ typedef void (^NMV2CodeGenReply)(int32_t status, const void *reply, size_t lengt
+@@ -49555,7 +49899,13 @@ typedef void (^NMV2CodeGenReply)(int32_t status, const void *reply, size_t lengt
  // and priority-orders waiters with pthread_override_qos_class_start_np active boost.
  static inline qos_class_t nm_v2_floor_live_qos(qos_class_t qos) {
      if (qos == QOS_CLASS_UNSPECIFIED) return QOS_CLASS_USER_INTERACTIVE;
@@ -377,7 +481,7 @@ index 5409ecf..a5e91fe 100644
  }
  
  static constexpr uint32_t kNMV2MaxCompilerWorkers = 8u;
-@@ -49996,14 +50265,87 @@ static NSString *nm_v2_msl_cache_dir(BOOL *outMetalSandboxNaming) {
+@@ -50025,14 +50375,87 @@ static NSString *nm_v2_msl_cache_dir(BOOL *outMetalSandboxNaming) {
      return sDir;
  }
  
@@ -470,7 +574,7 @@ index 5409ecf..a5e91fe 100644
  }
  
  static NSString *nm_v2_msl_compile_args(MTLCompileOptions *options,
-@@ -50194,7 +50536,7 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
+@@ -50223,7 +50646,7 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
      BOOL metalNaming = NO;
      NSString *cacheDir = nm_v2_msl_cache_dir(&metalNaming);
      if (outMetalSandboxNaming) *outMetalSandboxNaming = metalNaming;
@@ -479,7 +583,7 @@ index 5409ecf..a5e91fe 100644
      CC_SHA256_CTX ctx;
      CC_SHA256_Init(&ctx);
      static const char kTag[] = "nm-v2-msl-v2\0";
-@@ -50211,6 +50553,7 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
+@@ -50240,6 +50663,7 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
      if (outDigest) {
          memcpy(outDigest, digest, CC_SHA256_DIGEST_LENGTH);
      }
@@ -487,7 +591,7 @@ index 5409ecf..a5e91fe 100644
      if (metalNaming) {
          // Match Chromium / macOS Seatbelt allow-metal-shader-cache regex:
          //   ^<dir>/com\.apple\.metal/[^/]+/libraries[0-9]*\.data(\.tmp)?$
-@@ -50231,6 +50574,70 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
+@@ -50260,6 +50684,144 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
      return [cacheDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.mtlb", hex]];
  }
  
@@ -510,10 +614,58 @@ index 5409ecf..a5e91fe 100644
 +        Key key;
 +        NSData *mtlb = nil;
 +    };
++    static constexpr uint64_t kIdlePurgeNs = 15ULL * 1000000000ULL;
 +    std::mutex mu;
 +    std::list<Entry> lru;
 +    std::unordered_map<Key, std::list<Entry>::iterator, KeyHash> map;
 +    size_t totalBytes = 0;
++    uint64_t lastAccessNs = 0ULL;
++    bool idleSweepArmed = false;
++
++    void armIdleSweep(uint64_t delayNs) {
++        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delayNs), q, ^{
++            @autoreleasepool {
++                uint64_t rearmNs = 0ULL;
++                std::list<Entry> dropped;
++                {
++                    std::lock_guard<std::mutex> g(this->mu);
++                    if (this->lru.empty()) {
++                        this->idleSweepArmed = false;
++                        return;
++                    }
++                    const uint64_t curNs = nm_v2_uptime_ns();
++                    if (this->lastAccessNs != 0ULL && curNs >= this->lastAccessNs &&
++                        (curNs - this->lastAccessNs) < kIdlePurgeNs) {
++                        rearmNs = kIdlePurgeNs - (curNs - this->lastAccessNs);
++                    } else {
++                        dropped.swap(this->lru);
++                        this->map.clear();
++                        this->totalBytes = 0;
++                        this->idleSweepArmed = false;
++                    }
++                }
++                if (rearmNs > 0ULL) {
++                    this->armIdleSweep(rearmNs);
++                } else if (!dropped.empty()) {
++                    dropped.clear();
++                    malloc_zone_pressure_relief(nullptr, 0);
++                }
++            }
++        });
++    }
++
++    bool clear() {
++        std::list<Entry> dropped;
++        {
++            std::lock_guard<std::mutex> g(mu);
++            if (lru.empty()) return false;
++            dropped.swap(lru);
++            map.clear();
++            totalBytes = 0;
++        }
++        return !dropped.empty();
++    }
 +
 +    NSData *lookup(const uint8_t digest[CC_SHA256_DIGEST_LENGTH]) {
 +        Key k{};
@@ -521,6 +673,7 @@ index 5409ecf..a5e91fe 100644
 +        std::lock_guard<std::mutex> g(mu);
 +        auto it = map.find(k);
 +        if (it == map.end()) return nil;
++        lastAccessNs = nm_v2_uptime_ns();
 +        lru.splice(lru.begin(), lru, it->second);
 +        return it->second->mtlb;
 +    }
@@ -529,23 +682,44 @@ index 5409ecf..a5e91fe 100644
 +        if (!mtlb || mtlb.length < 4u || mtlb.length > (2u * 1024u * 1024u)) return;
 +        Key k{};
 +        memcpy(k.data(), digest, CC_SHA256_DIGEST_LENGTH);
-+        std::lock_guard<std::mutex> g(mu);
-+        auto it = map.find(k);
-+        if (it != map.end()) {
-+            totalBytes -= it->second->mtlb.length;
-+            it->second->mtlb = mtlb;
-+            totalBytes += mtlb.length;
-+            lru.splice(lru.begin(), lru, it->second);
-+        } else {
-+            lru.push_front(Entry{k, mtlb});
-+            map.emplace(k, lru.begin());
-+            totalBytes += mtlb.length;
++        NSMutableArray<NSData *> *evicted = nil;
++        bool needArm = false;
++        {
++            std::lock_guard<std::mutex> g(mu);
++            lastAccessNs = nm_v2_uptime_ns();
++            auto it = map.find(k);
++            if (it != map.end()) {
++                totalBytes -= it->second->mtlb.length;
++                if (it->second->mtlb) {
++                    if (!evicted) evicted = [[NSMutableArray alloc] init];
++                    [evicted addObject:it->second->mtlb];
++                }
++                it->second->mtlb = mtlb;
++                totalBytes += mtlb.length;
++                lru.splice(lru.begin(), lru, it->second);
++            } else {
++                lru.push_front(Entry{k, mtlb});
++                map.emplace(k, lru.begin());
++                totalBytes += mtlb.length;
++            }
++            while (lru.size() > kMaxEntries || (totalBytes > kMaxTotalBytes && lru.size() > 1u)) {
++                auto back = std::prev(lru.end());
++                totalBytes -= back->mtlb.length;
++                if (back->mtlb) {
++                    if (!evicted) evicted = [[NSMutableArray alloc] init];
++                    [evicted addObject:back->mtlb];
++                }
++                map.erase(back->key);
++                lru.pop_back();
++            }
++            if (!idleSweepArmed && !lru.empty()) {
++                idleSweepArmed = true;
++                needArm = true;
++            }
 +        }
-+        while (lru.size() > kMaxEntries || (totalBytes > kMaxTotalBytes && lru.size() > 1u)) {
-+            auto back = std::prev(lru.end());
-+            totalBytes -= back->mtlb.length;
-+            map.erase(back->key);
-+            lru.pop_back();
++        evicted = nil;
++        if (needArm) {
++            armIdleSweep(kIdlePurgeNs);
 +        }
 +    }
 +};
@@ -555,10 +729,14 @@ index 5409ecf..a5e91fe 100644
 +    return *sCache;
 +}
 +
++static void nm_v2_msl_mem_cache_clear(void) {
++    (void)nm_v2_msl_mem_cache().clear();
++}
++
  static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8) {
      return nm_v2_msl_cache_path_and_digest(cacheKeyArgs, sourceUtf8, nullptr, nullptr);
  }
-@@ -50331,6 +50738,16 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+@@ -50360,6 +50922,16 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
          uint8_t cacheDigest[CC_SHA256_DIGEST_LENGTH] = {0};
          BOOL metalNaming = NO;
          NSString *cachePath = nm_v2_msl_cache_path_and_digest(cacheKeyArgs, srcUtf8, cacheDigest, &metalNaming);
@@ -575,7 +753,7 @@ index 5409ecf..a5e91fe 100644
          if (cachePath.length > 0) {
              // Read non-mmapped from writable cache dir to avoid SIGBUS on concurrent replacement.
              NSData *cached = [NSData dataWithContentsOfFile:cachePath options:0 error:nil];
-@@ -50354,6 +50771,7 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+@@ -50383,6 +50955,7 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
                      ? [self _newLibraryFromMetallibNSData:cachedMtlb error:&cacheErr]
                      : nil;
                  if (cachedLib) {
@@ -583,7 +761,7 @@ index 5409ecf..a5e91fe 100644
                      if ([cachedLib isKindOfClass:[NMV2Library class]]) {
                          nm_v2_library_adopt_compile_options((NMV2Library *)cachedLib, options);
                      }
-@@ -50415,6 +50833,77 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+@@ -50444,6 +51017,77 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
          } else {
              metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
          }
@@ -661,7 +839,7 @@ index 5409ecf..a5e91fe 100644
          if (metallib && metallib.length >= 4u) {
              id<MTLLibrary> lib = [self _newLibraryFromMetallibNSData:metallib error:error];
              if (lib) {
-@@ -50425,7 +50914,10 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+@@ -50454,7 +51098,10 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
                      nm_v2_diag_logf("newLibraryWithSource warnings (in-process MTLCompiler): %.240s",
                                      warnings.UTF8String ?: "");
                  }
@@ -673,7 +851,7 @@ index 5409ecf..a5e91fe 100644
                  if (memcmp(metallib.bytes, "MTLB", 4) == 0 && cachePath.length > 0) {
                      const char *finalFs = cachePath.fileSystemRepresentation;
                      if (metalNaming) {
-@@ -54638,6 +55130,14 @@ static Class nm_v2_metal_device_class(void) {
+@@ -54667,6 +55314,14 @@ static Class nm_v2_metal_device_class(void) {
                          (IMP)nm_v2_resolve_iogpu_instance_method, "B24@0:8:16");
          objc_registerClassPair(cls);
          deviceCls = cls;
