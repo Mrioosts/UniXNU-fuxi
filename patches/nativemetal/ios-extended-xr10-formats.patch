@@ -1,0 +1,44 @@
+Advertise single-plane Extended XR10 formats (552..555: BGRA10_XR,
+BGRA10_XR_sRGB, BGR10_XR, BGR10_XR_sRGB) on iOS.
+
+NativeAdrenoMetalV2 already implements full RGBA16Float-backed 552..555
+textures, views, render pipeline attachments, and bit-exact 0-ULP FP16<->XR10
+NMV2IoSurfaceShadowRoot unpack/writeback on iOS without any macOS-only guard,
+while GopFramebuffer advertises BGRA/RGhA scanout so backboardd composites
+'w30r'/'w40a' app layers via xr10Shadow without switching panel scanout.
+Advertising supportsExtendedXR10Formats=YES on iOS fixes QuartzCore
+CAMetalLayerInvalid SIGABRT crashes in AegirPoster (Astronomy wallpapers) and
+lets WeatherUI use native XR10 without the legacy supportXR10=0 text_fixup.
+RenderBox.framework remains excluded from MTLGPUFamilyApple3 so RenderBox
+never allocates unsupported bi-planar 550/551 (RGB10A8_2P_XR10) formats.
+
+Allow opt-out via NM_V2_DISABLE_EXTENDED_XR10=1 for on-device diagnostics.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -11999,7 +11999,7 @@ static inline NMV2DeviceState *nm_v2_state(id device) {
+ #include "NativeMetalXR10Board.h"
+ #endif
+ #ifndef NM_V2_ADVERTISE_EXTENDED_XR10
+-#define NM_V2_ADVERTISE_EXTENDED_XR10 TARGET_OS_OSX
++#define NM_V2_ADVERTISE_EXTENDED_XR10 1
+ #endif
+ #ifndef NM_V2_XR10_PANEL_LAYOUT
+ #define NM_V2_XR10_PANEL_LAYOUT nullptr
+@@ -44459,7 +44459,14 @@ static inline Class nm_v2_device_superclass(void) {
+ - (BOOL)supportsTextureSwizzle { return YES; }
+ - (BOOL)supportsSRGBwrites { return YES; }
+ - (BOOL)supportsBGR10A2 { return YES; }
+-- (BOOL)supportsExtendedXR10Formats { return NM_V2_ADVERTISE_EXTENDED_XR10; }
++- (BOOL)supportsExtendedXR10Formats {
++    static const BOOL sEnabled = []() {
++        const char *dis = getenv("NM_V2_DISABLE_EXTENDED_XR10");
++        if (dis && dis[0] != '\0' && dis[0] != '0') return NO;
++        return NM_V2_ADVERTISE_EXTENDED_XR10 ? YES : NO;
++    }();
++    return sEnabled;
++}
+ // Contract 7 honest reporting + Turnip pure-GPU 2-plane YCbCr CSC:
+ // keep supportsExtendedYUVFormats == NO so AVFoundation/WebKit inline video prefers zero-copy
+ // DPU / R8+RG8 plane views, while explicit 500..505 / Invalid bi-planar YCbCr IOSurface requests

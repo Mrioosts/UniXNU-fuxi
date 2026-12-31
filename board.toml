@@ -177,10 +177,6 @@ text_fixups = [
   # (freezer_app_ranking_model.mlmodelc absent on 24A446), branch to clean epilogue 0x1000b78e0 instead of
   # passing nil to +[NSURL fileURLWithPath:] (restores functional dasd under lite=0 & fixes Preferences XPC hang).
   "dasd,b7748,400200b4,c00c00b4",
-  # V57AP (24A446) WeatherUI -[MetalDeviceInfo supportXR10ForDevice:] & -[MetalDeviceInfo supportXR10]:
-  # hardcoded mov w0, #1; ret; mov w0, #1 -> mov w0, #0; ret; mov w0, #0 (packed into one 12-byte entry
-  # at 0x39663e8..0x39663f4) so WeatherUI uses native sRGB (Adreno 740 has no HW XR10).
-  "dyld_shared_cache_arm64e.28,39663e8,20008052c0035fd620008052,00008052c0035fd600008052",
   # V57AP (24A446) CMCapture dual-camera preview stitching (upstream UniXNU-fuxi b2ebe07): with fuxi's
   # frame metadata BWPreviewStitcherNode computes a zero-height rotation rect and VideoToolbox returns
   # -12914 (green viewfinder), so previews render each camera on its own.

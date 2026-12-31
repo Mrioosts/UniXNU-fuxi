@@ -1,45 +1,31 @@
-Enable TILE6_3 mipmaps, Shared ShaderRead tiling, and iOS Shared-RT UBWC 4.0
-on Adreno 740 (SM8550), matching upstream UniXNU/NativeMetal PR #147 (5a32cad5):
+Enable TILE6_3 mipmaps on Adreno 740 (SM8550) while keeping Adreno 740
+Shared textures linear outside mip chains, matching upstream UniXNU/NativeMetal
+PR #147 (5a32cad5) + b94bdfcd ("fix(objc): keep Adreno 740 Shared textures
+linear outside mip chains"):
 
 1. nm_v2_tiled63_mips_enabled(chipId): enable TILE6_3 (TILE_ALL) macrotile
    layout for multi-mip/multi-slice color textures on Adreno 740
    (overridable via NATIVE_METAL_DISABLE_TILED_MIPS).
-2. isSharedSrTiled: promote >=128 KiB PoT 2D MTLStorageModeShared ShaderRead
-   textures (non-WindowServer, non-BGRA8, non-PixelFormatView) to UBWC 4.0 /
-   TILE6_3 on Adreno 740 (overridable via NATIVE_METAL_DISABLE_SHARED_SR_TILED).
-3. nm_v2_shared_rt_ubwc_allowed(chipId): enable Shared-RT UBWC 4.0 by default
-   on iOS Adreno 740 (keeping macOS Adreno 740 default OFF for ANGLE/Steam;
-   overridable via NATIVE_METAL_DISABLE_SHARED_RT_UBWC).
+2. Keep nm_v2_shared_rt_ubwc_allowed(chipId) and isSharedSrTiled OFF by
+   default on Adreno 740 so Shared render targets (ANGLE/Skia) and Shared
+   ShaderRead textures (such as WeatherMaps 512x512 AQI tiles) stay linear
+   with direct CPU replaceRegion:/getBytes: and no cross-queue UBWC/tiled
+   upload hazards.
+3. Single-level TILE6_3 guards on Adreno 740 (matching b94bdfcd):
+   - nm_v2_heap_color_layout_for_desc: single-level Shared BC textures keep
+     CPU linear copies on Adreno 740.
+   - newTextureWithDescriptor:: single-level TILE6_3 on Adreno 740 covers
+     Private/Memoryless textures (BC or >= 16384 px) only, preserving the
+     linear small-slab path and direct Shared CPU copies.
 4. ubwcEligible (single-mip color): guard against 16-bit PixelFormatView
    aliasing hazard (!nm_v2_has_16bit_tiled63_view_hazard(desc, fmt)), matching
    the multi-mip and 3D UBWC paths.
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 539a785..92be270 100644
+index 539a785..e980ee6 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -1407,14 +1407,18 @@ static inline BOOL nm_v2_cpu_accessible_storage(MTLStorageMode mode) {
- 
- // Chip-aware Shared-RT UBWC 4.0 policy:
- // Explicit NATIVE_METAL_DISABLE_SHARED_RT_UBWC ("0" -> allow, non-empty non-"0" -> disable) always wins.
--// Default OFF on Adreno 740 (0x43050a01 / unknown) so ANGLE/Skia/Steam MTLStorageModeShared render targets
-+// Default OFF on macOS Adreno 740 (0x43050a01 / unknown) so ANGLE/Skia/Steam MTLStorageModeShared render targets
- // use direct CPU linear replaceRegion:/getBytes: instead of unordered cross-queue _internalUploadQueue A2D
--// blits over shared 64x16 UBWC tiles (while Private/Memoryless RTs keep UBWC 4.0 ON), and ON on A750.
-+// blits over shared 64x16 UBWC tiles (while Private/Memoryless RTs keep UBWC 4.0 ON). Default ON on A750
-+// and on iOS Adreno 740 (verified 11/11 UniXNU-Bench pass, +30% IOSurface blit, +58% mesh throughput).
- static inline BOOL nm_v2_shared_rt_ubwc_allowed(uint32_t chipId) {
-     const char *e = getenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC");
-     if (e != nullptr && e[0] != '\0') {
-         return (strcmp(e, "0") == 0) ? YES : NO;
-     }
-+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
-+    if (chipId == NM_ADRENO740_CHIP_ID) return YES;
-+#endif
-     return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
- }
- #if NM_V2_HAS_AIR_REFLECTION_TYPES
-@@ -20406,7 +20410,8 @@ static inline BOOL nm_v2_tiled63_mips_enabled(uint32_t chipId) {
+@@ -20406,7 +20406,8 @@ static inline BOOL nm_v2_tiled63_mips_enabled(uint32_t chipId) {
          if (e != nullptr && e[0] != '\0') return (strcmp(e, "0") == 0) ? 1 : 0;
          return -1;
      }();
@@ -49,16 +35,17 @@ index 539a785..92be270 100644
  }
  
  static inline BOOL nm_v2_multimip_ubwc_enabled(void) {
-@@ -45536,7 +45541,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
-     const BOOL isBgra8Fmt = (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB);
-     const uint64_t srRawBytes = (uint64_t)desc.width * (uint64_t)desc.height * (uint64_t)srBpp;
-     const BOOL isSharedSrTiled =
--        (isA750 && !sDisableSharedSrTiled && !nm_v2_is_window_server_proc() &&
-+        ((chipId == NM_ADRENO740_CHIP_ID || isA750) && !sDisableSharedSrTiled && !nm_v2_is_window_server_proc() &&
-          isCpuAccessibleTex &&
-          !isDepthStencil && !isSharedRtUbwc && isSharedSrPot2d && !isBgra8Fmt &&
-          ((desc.usage & MTLTextureUsageShaderRead) != 0) &&
-@@ -45573,7 +45578,8 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+@@ -20593,7 +20594,8 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+                 return NM_LAYOUT_TILED_6_3;
+             }
+         } else if (mips == 1 && slices == 1 && desc.width >= 16 && desc.height >= 16 &&
+-                   (nm_v2_is_bc_format(fmt) != 0u ||
++                   ((nm_v2_is_bc_format(fmt) != 0u &&
++                     (chipId == NM_ADRENO750_CHIP_ID || !isCpuAccessibleMode)) ||
+                     desc.storageMode == MTLStorageModePrivate ||
+                     desc.storageMode == MTLStorageModeMemoryless ||
+                     sharedRtAllowed)) {
+@@ -45573,7 +45575,8 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
           is3dUbwc ||
           (!isDepthStencil && sampleCount == 1 && desc.height >= 16 &&
            (isA750 || (uint64_t)desc.width * (uint64_t)desc.height >= 16384ULL) &&
@@ -68,3 +55,25 @@ index 539a785..92be270 100644
      if (ubwcEligible &&
          nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
                                       (uint32_t)sampleCount, 1, (uint32_t)layers, &ubwc) == NM_EMIT_OK) {
+@@ -46028,13 +46031,19 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+     }
+     // v264: Single-mip, single-slice 2D color textures ineligible for UBWC (e.g. BC/ASTC compressed
+     // or non-UBWC Private/RT formats >= 16x16) use TILE6_3 macrotile layout. Small Shared UI glyphs
+-    // stay on the fast linear small-slab path below.
++    // stay on the fast linear small-slab path below. On Adreno 740 this covers Private/Memoryless textures only
++    // (Shared ones keep CPU copies in replaceRegion:/getBytes:), with the same 16384-pixel minimum as UBWC above
++    // for formats that are not block-compressed.
+     const BOOL isBc = (nm_v2_is_bc_format(fmt) != 0u);
++    const BOOL t63SingleLevel = isA750
++        ? (isBc || isPrivOrMem || isSharedRtUbwc || isSharedSrTiled)
++        : (isSharedRtUbwc ||
++           (isPrivOrMem && (isBc || (uint64_t)desc.width * (uint64_t)desc.height >= 16384ULL)));
+     if (nm_v2_tiled63_mips_enabled(chipId) && sampleCount == 1 && !is3D && mips == 1 && layers == 1 &&
+         nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
+         desc.width >= 16 && desc.height >= 16 &&
+         !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt) &&
+-        (isBc || isPrivOrMem || isSharedRtUbwc || isSharedSrTiled)) {
++        t63SingleLevel) {
+         NmA740Tiled63Layout tiled{};
+         if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                            1u, 1u, &tiled) == NM_EMIT_OK) {
