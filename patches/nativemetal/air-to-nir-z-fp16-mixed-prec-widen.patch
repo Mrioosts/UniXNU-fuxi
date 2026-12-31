@@ -1,0 +1,211 @@
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 6ead03a..b22ee93 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -599,6 +599,8 @@ const char *nm_air_compiler_revision(void) {
+         const bool no_txfinc = (no_txfinc_env && no_txfinc_env[0] != '\0' && no_txfinc_env[0] != '0');
+         const char *no_f16div_env = std::getenv("NM_AIR_NO_WIDEN_F16_DIV");
+         const bool no_f16div = (no_f16div_env && no_f16div_env[0] != '\0' && no_f16div_env[0] != '0');
++        const char *no_f16mix_env = std::getenv("NM_AIR_NO_WIDEN_F16_MIXED_PREC");
++        const bool no_f16mix = (no_f16mix_env && no_f16mix_env[0] != '\0' && no_f16mix_env[0] != '0');
+         const char *no_fp16sub_env = std::getenv("NM_AIR_NO_FP16_SUBNORMAL_PROMOTE");
+         const bool no_fp16sub = (no_fp16sub_env && no_fp16sub_env[0] != '\0' && no_fp16sub_env[0] != '0');
+         const char *force_fine_deriv_env = std::getenv("NM_AIR_FORCE_FINE_DERIV");
+@@ -619,7 +621,7 @@ const char *nm_air_compiler_revision(void) {
+         // v123: bump past both upstream PR#137 (v122) and local v536 (v122) so unified upstream
+         // + Mesa ir3 passes (dedup-preamble, fuse-reduce, opt-hoist-simplify-imul) never collide
+         // with pre-merge disk caches.
+-        std::string tag = "air-to-nir-v127-valufma-nulltex-tpcap" + std::to_string(fstpcap) +
++        std::string tag = "air-to-nir-v128-f16mix-valufma-nulltex-tpcap" + std::to_string(fstpcap) +
+                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
+                           "w4i" + std::to_string(w128_w4i);
+         const char *cs_nosalu_env = std::getenv("NM_AIR_CS_NOSALU");
+@@ -653,6 +655,7 @@ const char *nm_air_compiler_revision(void) {
+         if (no_w8occ) tag += "-now8occ";
+         if (no_txfinc) tag += "-notxfinc";
+         if (no_f16div) tag += "-nof16div";
++        if (no_f16mix) tag += "-nof16mix";
+         if (no_fp16sub) tag += "-nofp16sub";
+         if (icache_unroll_cap != 0) tag += "-iuc" + std::to_string(icache_unroll_cap);
+         if (icache_min_total != 900) tag += "-ium" + std::to_string(icache_min_total);
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index 9801105..df45b4a 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -10765,6 +10765,168 @@ bool widen_fp16_div_for_ftz(nir_shader *nir) {
+     return any_progress;
+ }
+ 
++// Promote 16-bit non-exact FP arithmetic (`fmul`/`fadd`/`fsub`/`fmad`/`ffma`) whose ONLY
++// consumers are `f2f32` directly to FP32 on Adreno A6xx/A7xx (< A8xx).
++// Apple Silicon (AGX) executes mixed-precision `float(half_a * half_b)` without intermediate
++// FP16 overflow, whereas Adreno A740 `mul.f16` overflows values > HALF_MAX (65504.0) to +inf
++// before `cov.f16f32` — e.g. WeatherMaps colormap shaders (`wm_sample_static_overlay`, etc.)
++// compute `half(width) * half(height)` = `256.0h * 256.0h` = `65536.0` (+inf in FP16) and
++// immediately `fpext half -> float`, collapsing every AQI map LUT index to 0 (solid green).
++bool widen_fp16_mixed_prec_f2f32(nir_shader *nir) {
++    if (!nir) return false;
++    const char *no_env = std::getenv("NM_AIR_NO_WIDEN_F16_MIXED_PREC");
++    if (no_env && no_env[0] != '\0' && no_env[0] != '0') return false;
++
++    auto swiz_def = [](nir_builder *b, nir_def *v, const nir_alu_src &src, unsigned ncomp) -> nir_def * {
++        bool identity = (v->num_components == ncomp);
++        for (unsigned i = 0u; identity && i < ncomp; ++i) {
++            if (src.swizzle[i] != i) identity = false;
++        }
++        if (identity) return v;
++        unsigned sw[NIR_MAX_VEC_COMPONENTS]{};
++        for (unsigned i = 0u; i < ncomp; ++i) sw[i] = src.swizzle[i];
++        return nir_swizzle(b, v, sw, ncomp);
++    };
++
++    auto is_mixed_prec_op = [](nir_op op) -> bool {
++        switch (op) {
++            case nir_op_fmul:
++            case nir_op_fadd:
++            case nir_op_fsub:
++            case nir_op_fmad:
++            case nir_op_ffma:
++                return true;
++            default:
++                return false;
++        }
++    };
++
++    bool any_progress = false;
++    nir_foreach_function_impl (impl, nir) {
++        std::vector<nir_alu_instr *> candidates;
++        nir_foreach_block (blk, impl) {
++            nir_foreach_instr (instr, blk) {
++                if (instr->type != nir_instr_type_alu) continue;
++                nir_alu_instr *alu = nir_instr_as_alu(instr);
++                if (alu->def.bit_size != 16u || alu->def.num_components > 4u ||
++                    nir_alu_instr_is_exact(alu) || !is_mixed_prec_op(alu->op)) {
++                    continue;
++                }
++                const unsigned nsrc = nir_op_infos[alu->op].num_inputs;
++                bool srcs_ok = true;
++                for (unsigned i = 0u; i < nsrc; ++i) {
++                    if (!alu->src[i].src.ssa || alu->src[i].src.ssa->bit_size != 16u) {
++                        srcs_ok = false;
++                        break;
++                    }
++                }
++                if (!srcs_ok) continue;
++
++                bool has_if_use = false;
++                nir_foreach_if_use_safe (u, &alu->def) {
++                    (void)u;
++                    has_if_use = true;
++                    break;
++                }
++                if (has_if_use) continue;
++
++                uint32_t use_cnt = 0u;
++                bool all_f2f32 = true;
++                nir_foreach_use (u, &alu->def) {
++                    ++use_cnt;
++                    nir_instr *uins = nir_src_use_instr(u);
++                    if (!uins || uins->type != nir_instr_type_alu) {
++                        all_f2f32 = false;
++                        break;
++                    }
++                    nir_alu_instr *ua = nir_instr_as_alu(uins);
++                    if (ua->op != nir_op_f2f32 || ua->def.num_components > 4u) {
++                        all_f2f32 = false;
++                        break;
++                    }
++                }
++                if (use_cnt > 0u && all_f2f32) {
++                    candidates.push_back(alu);
++                }
++            }
++        }
++        if (candidates.empty()) continue;
++
++        nir_builder b = nir_builder_create(impl);
++        for (nir_alu_instr *alu : candidates) {
++            b.cursor = nir_before_instr(&alu->instr);
++
++            auto widen_src = [&](unsigned idx) -> nir_def * {
++                const unsigned sc = nir_ssa_alu_instr_src_components(alu, idx);
++                nir_def *raw = alu->src[idx].src.ssa;
++                nir_instr *sins = nir_def_instr(raw);
++                const uint32_t saved = b.fp_math_ctrl;
++                b.fp_math_ctrl = nir_fp_fast_math;
++                nir_def *res = nullptr;
++                if (sins && sins->type == nir_instr_type_load_const &&
++                    raw->bit_size == 16u && raw->num_components > 0u && raw->num_components <= 4u) {
++                    const nir_load_const_instr *lc = nir_instr_as_load_const(sins);
++                    nir_const_value vals[4]{};
++                    for (unsigned i = 0u; i < sc; ++i) {
++                        const unsigned lane = std::min<unsigned>(alu->src[idx].swizzle[i], raw->num_components - 1u);
++                        vals[i].f32 = _mesa_half_to_float(lc->value[lane].u16);
++                    }
++                    res = nir_build_imm(&b, sc, 32u, vals);
++                } else {
++                    nir_def *sv = swiz_def(&b, raw, alu->src[idx], sc);
++                    res = nir_f2f32(&b, sv);
++                }
++                b.fp_math_ctrl = saved;
++                return res;
++            };
++
++            nir_def *s0 = widen_src(0u);
++            nir_def *s1 = widen_src(1u);
++            nir_def *s2 = (nir_op_infos[alu->op].num_inputs >= 3u) ? widen_src(2u) : nullptr;
++            const uint32_t saved = b.fp_math_ctrl;
++            b.fp_math_ctrl = nir_op_valid_fp_math_ctrl(alu->op, alu->fp_math_ctrl);
++            nir_def *r32 = nullptr;
++            switch (alu->op) {
++                case nir_op_fmul: r32 = nir_fmul(&b, s0, s1); break;
++                case nir_op_fadd: r32 = nir_fadd(&b, s0, s1); break;
++                case nir_op_fsub: r32 = nir_fsub(&b, s0, s1); break;
++                case nir_op_fmad: r32 = nir_fmad(&b, s0, s1, s2); break;
++                case nir_op_ffma: r32 = nir_ffma(&b, s0, s1, s2); break;
++                default: break;
++            }
++            b.fp_math_ctrl = saved;
++            if (!r32) continue;
++
++            std::vector<nir_alu_instr *> f2f32_uses;
++            nir_foreach_use (u, &alu->def) {
++                nir_instr *uins = nir_src_use_instr(u);
++                if (uins && uins->type == nir_instr_type_alu) {
++                    f2f32_uses.push_back(nir_instr_as_alu(uins));
++                }
++            }
++            for (nir_alu_instr *ua : f2f32_uses) {
++                b.cursor = nir_before_instr(&ua->instr);
++                const uint32_t saved_u = b.fp_math_ctrl;
++                b.fp_math_ctrl = nir_fp_fast_math;
++                nir_def *rep = swiz_def(&b, r32, ua->src[0], ua->def.num_components);
++                b.fp_math_ctrl = saved_u;
++                nir_def_replace(&ua->def, rep);
++            }
++            nir_instr_remove(&alu->instr);
++        }
++
++        nir_progress(true, impl, nir_metadata_control_flow);
++        any_progress = true;
++    }
++
++    if (any_progress) {
++        nir->info.bit_sizes_float |= 32u;
++        nir_opt_copy_prop(nir);
++        nir_opt_dce(nir);
++    }
++    return any_progress;
++}
++
+ // v440: Promote FP16 ALU chains seeded by subnormal or near-subnormal FP16 float constants
+ // (0 < |c| < 2^-11 ≈ 4.88e-4, raw magnitude < 0x1000) to FP32 on Adreno A7xx.
+ // Apple Silicon GPUs preserve IEEE-754 FP16 subnormals in hardware even under fast-math,
+@@ -11293,6 +11455,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+         mark_nonuniform_bindless_accesses(s);
+         if (!legacy_v34_mode() && compiler->gen < 8u) {
+             widen_fp16_div_for_ftz(s);
++            widen_fp16_mixed_prec_f2f32(s);
+             promote_fp16_subnormal_chains(s);
+         }
+     };

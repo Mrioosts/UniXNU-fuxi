@@ -1,0 +1,659 @@
+Enable v546 zero-copy WC RGBA16F ('RGhA') XR10 companion path on iOS
+using the tunneled AGXDeviceUserClient kernel IOSurfaceSendRight broker
+(methods 0x7201 Reg / 0x7202 Lookup / 0x7203 Unreg).
+
+Eliminates per-frame synchronous CPU NMV2IoSurfaceShadowRoot LUT conversion
+and backboardd _hasShadowAtCommit stalls on Extended XR10 ('w30r'/'w40a')
+CAMetalLayer drawables (AegirPoster Astronomy wallpapers, Weather, etc.)
+while falling back transparently to NMV2IoSurfaceShadowRoot if the broker
+is unavailable (older kernel) or NM_V2_DISABLE_XR10_COMPANION=1 is set.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 5f80a93..0cab8f5 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2122,6 +2122,7 @@ static inline BOOL nm_v2_rate_limit_hit(std::atomic<uint64_t> &counter, uint64_t
+     BOOL _isXr10Companion;
+     IOSurfaceRef _xr10AnchorSurface; // Original 'w30r'/'w40a' IOSurface paired with this WC RGBA16F companion root
+     uint32_t _xr10AnchorSurfaceId;   // Cached IOSurfaceGetID(_xr10AnchorSurface) for 0-trap XR10 companion lookup
++    uint64_t _xr10BrokerGen;         // Non-zero when registered in kernel XR10 companion broker (iOS producer)
+     std::atomic<bool> _cpuMappedDirectly; // True if ever wrapped in MTLBuffer/bytesNoCopy -> disable P0-B1 cpu_tag skip
+ }
+ @end
+@@ -2188,6 +2189,16 @@ static inline void nm_v2_untag_xr10_companion_id(IOSurfaceRef anchor, uint32_t e
+         _didUntagBeforeDestroy = YES;
+         nm_v2_untag_ubwc_companion_id(_ubwcAnchorSurface, _iosurfaceId, _ubwcCompanionGen);
+     }
++    if (_xr10AnchorSurface && (_gpuAccessMask & 2u) != 0u && _iosurfaceId != 0u) {
++        nm_v2_untag_xr10_companion_id(_xr10AnchorSurface, _iosurfaceId);
++    }
++    if (_xr10BrokerGen != 0ULL && _xr10AnchorSurfaceId != 0u && _iosurfaceId != 0u) {
++        NmV2Device *dev = _backendBox ? _backendBox->_dev : nullptr;
++        if (dev) {
++            nm_v2_xr10_companion_unreg(dev, _xr10AnchorSurfaceId, _iosurfaceId, _xr10BrokerGen);
++        }
++        _xr10BrokerGen = 0ULL;
++    }
+     uint32_t destroyStatus = NM_V2_DESTROY_FREED;
+     if (_res.token_id != 0) {
+         NmV2Device *dev = _backendBox ? _backendBox->_dev : nullptr;
+@@ -2205,9 +2216,6 @@ static inline void nm_v2_untag_xr10_companion_id(IOSurfaceRef anchor, uint32_t e
+         _retainedAnchorRoot = nil;
+     }
+     if (_xr10AnchorSurface) {
+-        if ((_gpuAccessMask & 2u) != 0u && _iosurfaceId != 0u) {
+-            nm_v2_untag_xr10_companion_id(_xr10AnchorSurface, _iosurfaceId);
+-        }
+         CFRelease(_xr10AnchorSurface);
+         _xr10AnchorSurface = nullptr;
+     }
+@@ -5023,6 +5031,7 @@ struct NMV2YCbCrCscPipeline {
+                                              wantGpuReadOnly:(BOOL)wantRo
+                                                   outSurface:(IOSurfaceRef *)outSurf;
+ - (void)_attachXr10AnchorSurface:(IOSurfaceRef)anchor toRoot:(NMV2IoSurfaceRoot *)root;
++- (void)_attachXr10AnchorSurface:(IOSurfaceRef)anchor toRoot:(NMV2IoSurfaceRoot *)root brokerGen:(uint64_t)brokerGen;
+ - (uint32_t)_lookupCachedIoSurfaceXr10CompanionIdForId:(uint32_t)surfId;
+ - (IOSurfaceRef)_copyCachedXr10CompanionSurfaceForAnchorId:(uint32_t)anchorId
+                                                companionId:(uint32_t)compId;
+@@ -8941,6 +8950,10 @@ nmv2_ios_root_unlocked:
+ }
+ 
+ - (void)_attachXr10AnchorSurface:(IOSurfaceRef)anchor toRoot:(NMV2IoSurfaceRoot *)root {
++    [self _attachXr10AnchorSurface:anchor toRoot:root brokerGen:0ULL];
++}
++
++- (void)_attachXr10AnchorSurface:(IOSurfaceRef)anchor toRoot:(NMV2IoSurfaceRoot *)root brokerGen:(uint64_t)brokerGen {
+     if (!anchor || !root) return;
+     const uint32_t anchorId = IOSurfaceGetID(anchor);
+     [_ioSurfaceRootCond lock];
+@@ -8949,6 +8962,7 @@ nmv2_ios_root_unlocked:
+         root->_xr10AnchorSurface = anchor;
+         root->_xr10AnchorSurfaceId = anchorId;
+         root->_isXr10Companion = YES;
++        if (brokerGen != 0ULL) root->_xr10BrokerGen = brokerGen;
+     }
+     [_ioSurfaceRootCond unlock];
+ }
+@@ -48370,8 +48384,11 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     // share the exact same GPU WC RGBA16Float surface with zero CPU copies.
+     // Non-companion CPU/CoreImage CVPixelBuffers and ShaderWrite compute outputs
+     // continue falling through to the bit-exact NMV2IoSurfaceShadowRoot path.
+-#if !TARGET_OS_IPHONE
+-    if (xr10Shadow && planeCount <= 1u && plane == 0u && p0RotMode == 0u &&
++    static const BOOL sXr10CompEnabled = []() {
++        const char *dis = getenv("NM_V2_DISABLE_XR10_COMPANION");
++        return !(dis && dis[0] != '\0' && dis[0] != '0');
++    }();
++    if (sXr10CompEnabled && xr10Shadow && planeCount <= 1u && plane == 0u && p0RotMode == 0u &&
+         (surfFourCC == 0x77333072u /* 'w30r' */ || surfFourCC == 0x77343061u /* 'w40a' */) &&
+         desc.width == IOSurfaceGetWidth(iosurface) &&
+         desc.height == IOSurfaceGetHeight(iosurface) &&
+@@ -48387,7 +48404,12 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+             ? (compBpr64 * (uint64_t)desc.height) : 0ULL;
+         if (compBytes64 > 0ULL && compBytes64 <= (128ULL << 20)) {
+             const uint32_t compBpr = (uint32_t)compBpr64;
++#if TARGET_OS_IPHONE
++            // Always verify authoritative Opd2404Xr10Fp16Id so consumer picks up recreated companions.
++            uint32_t pairedCompId = 0u;
++#else
+             uint32_t pairedCompId = wantRo ? [st _lookupCachedIoSurfaceXr10CompanionIdForId:surfId] : 0u;
++#endif
+             if (pairedCompId == 0u) {
+                 CFTypeRef compIdVal = IOSurfaceCopyValue(iosurface, CFSTR("Opd2404Xr10Fp16Id"));
+                 if (compIdVal) {
+@@ -48404,9 +48426,23 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+             uint64_t compAddr = 0ULL;
+             uint64_t compAllocBytes = 0ULL;
+             uint32_t compSurfId = 0u;
++            BOOL newlyCreatedXr10Comp = NO;
+             if (pairedCompId != 0u) {
+                 IOSurfaceRef compSurf = [st _copyCachedXr10CompanionSurfaceForAnchorId:surfId companionId:pairedCompId];
++#if TARGET_OS_IPHONE
++                if (!compSurf) {
++                    uint32_t brokerCompId = 0u;
++                    uint32_t compPort = 0u;
++                    if (nm_v2_xr10_companion_lookup(st->_dev, surfId, pairedCompId,
++                                                    &brokerCompId, &compPort) == NM_V2_OK &&
++                        brokerCompId == pairedCompId && compPort != MACH_PORT_NULL) {
++                        compSurf = IOSurfaceLookupFromMachPort((mach_port_t)compPort);
++                        mach_port_deallocate(mach_task_self(), (mach_port_t)compPort);
++                    }
++                }
++#else
+                 if (!compSurf) compSurf = IOSurfaceLookup((IOSurfaceID)pairedCompId);
++#endif
+                 if (compSurf &&
+                     IOSurfaceGetWidth(compSurf) == desc.width &&
+                     IOSurfaceGetHeight(compSurf) == desc.height &&
+@@ -48486,13 +48522,32 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+                                                             wantUbwc4:NO
+                                                                 outRc:&crc
+                                                      outAliasConflict:nullptr];
++#if TARGET_OS_IPHONE
++                        uint64_t brokerGen = 0ULL;
++                        if (compRoot) {
++                            mach_port_t compPort = nm_v2_iosurface_create_mach_port_no_usecount(compSurf);
++                            if (compPort != MACH_PORT_NULL) {
++                                const int32_t brc = nm_v2_xr10_companion_reg(
++                                    st->_dev, surfId, newCompId, (uint32_t)compPort, &brokerGen);
++                                mach_port_deallocate(mach_task_self(), compPort);
++                                if (brc != NM_V2_OK) brokerGen = 0ULL;
++                            }
++                            if (brokerGen == 0ULL) {
++                                [st _releaseIoSurfaceRoot:compRoot];
++                                compRoot = nil;
++                            }
++                        }
++#endif
+                         if (compRoot) {
++#if TARGET_OS_IPHONE
++                            [st _attachXr10AnchorSurface:iosurface toRoot:compRoot brokerGen:brokerGen];
++#else
+                             [st _attachXr10AnchorSurface:iosurface toRoot:compRoot];
+-                            IOSurfaceSetValue(iosurface, CFSTR("Opd2404Xr10Fp16Id"),
+-                                              (__bridge CFNumberRef)@((int64_t)newCompId));
++#endif
+                             compAddr = addr;
+                             compAllocBytes = (uint64_t)ca;
+                             compSurfId = newCompId;
++                            newlyCreatedXr10Comp = YES;
+                         }
+                     }
+                     CFRelease(compSurf);
+@@ -48517,6 +48572,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+                     NM_FMT_RGBA16_FLOAT, (uint32_t)desc.width, (uint32_t)desc.height,
+                     compBpr, &compView);
+                 if (vrc == NM_V2_OK && compView.token_id != 0 && compView.gpu_va != 0ULL) {
++                    if (newlyCreatedXr10Comp) {
++                        IOSurfaceSetValue(iosurface, CFSTR("Opd2404Xr10Fp16Id"),
++                                          (__bridge CFNumberRef)@((int64_t)compSurfId));
++                    }
+                     st->_diagDirectIoSurfaceImports.fetch_add(1ULL, std::memory_order_relaxed);
+                     NMV2PhysRange compRange = nm_v2_make_phys_range(
+                         compSurfId, 0ULL, compAddr, 0ULL, compAllocBytes, NO);
+@@ -48544,11 +48603,14 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+                     nm_v2_apply_xr10_alpha_swizzle(desc.pixelFormat, desc.swizzle, tex->_swizzle);
+                     return tex;
+                 }
++                if (newlyCreatedXr10Comp && compRoot->_xr10BrokerGen != 0ULL) {
++                    nm_v2_xr10_companion_unreg(st->_dev, surfId, compSurfId, compRoot->_xr10BrokerGen);
++                    compRoot->_xr10BrokerGen = 0ULL;
++                }
+                 [st _releaseIoSurfaceRoot:compRoot];
+             }
+         }
+     }
+-#endif
+ 
+     const BOOL rotWritable = (p0RotMode != 0u && !nm_v2_is_strict_ro_texture_usage(desc.usage));
+     BOOL didUnpairKernelUbwc = NO;
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index f2e2705..5e13b3d 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -107,6 +107,15 @@ uint32_t nm_v2_device_status_flags(NmV2Device *dev);
+ int32_t nm_v2_device_trim_on_pressure(NmV2Device *dev, uint32_t *out_under_pressure);
+ int32_t nm_v2_device_dpu_ubwc_scanout_mode(NmV2Device *dev);
+ int32_t nm_v2_device_supports_ubwc_companion_state(NmV2Device *dev);
++int32_t nm_v2_xr10_companion_reg(NmV2Device *dev, uint32_t anchor_id,
++                                 uint32_t comp_id, uint32_t comp_port,
++                                 uint64_t *out_generation);
++int32_t nm_v2_xr10_companion_lookup(NmV2Device *dev, uint32_t anchor_id,
++                                    uint32_t expected_comp_id,
++                                    uint32_t *out_comp_id,
++                                    uint32_t *out_comp_port);
++int32_t nm_v2_xr10_companion_unreg(NmV2Device *dev, uint32_t anchor_id,
++                                   uint32_t comp_id, uint64_t generation);
+ 
+ int32_t nm_v2_resource_alloc(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
+                              uint32_t align_bytes, uint16_t pixel_format, uint32_t width,
+diff --git a/rust/backend-xnu-adreno/src/abi.rs b/rust/backend-xnu-adreno/src/abi.rs
+index 0f47643..27d1b2a 100644
+--- a/rust/backend-xnu-adreno/src/abi.rs
++++ b/rust/backend-xnu-adreno/src/abi.rs
+@@ -47,6 +47,9 @@ pub mod method {
+     pub const SUBMIT_MANIFEST: u32 = 19;
+     pub const GET_SURFACE_GEN: u32 = 20;
+     pub const SUBMIT_MANIFEST_FLEX: u32 = 21;
++    pub const XR10_BROKER_REG: u32 = 0x7201;
++    pub const XR10_BROKER_LOOKUP: u32 = 0x7202;
++    pub const XR10_BROKER_UNREG: u32 = 0x7203;
+ }
+ 
+ pub mod params_flags {
+@@ -516,6 +519,43 @@ pub struct NgpComplete {
+     pub reserved: u32,
+ }
+ 
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++pub struct NativeAdrenoXr10BrokerRegIn {
++    pub anchor_id: u32,
++    pub comp_id: u32,
++    pub comp_port: u32,
++    pub reserved: u32,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++pub struct NativeAdrenoXr10BrokerRegOut {
++    pub generation: u64,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++pub struct NativeAdrenoXr10BrokerLookupIn {
++    pub anchor_id: u32,
++    pub expected_comp_id: u32,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++pub struct NativeAdrenoXr10BrokerLookupOut {
++    pub comp_id: u32,
++    pub comp_port: u32,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++pub struct NativeAdrenoXr10BrokerUnregIn {
++    pub anchor_id: u32,
++    pub comp_id: u32,
++    pub generation: u64,
++}
++
+ // Compile-time size proofs matching NativeAdrenoABI.h:166-181 and NativeGOPWire.h:18-19!
+ const _: () = {
+     assert!(size_of::<NativeAdrenoAbiDeviceInfo>() == 64);
+@@ -545,6 +585,11 @@ const _: () = {
+     assert!(size_of::<NgpMode>() == 40);
+     assert!(size_of::<NgpPresent>() == 32);
+     assert!(size_of::<NgpTransfer>() == 16);
++    assert!(size_of::<NativeAdrenoXr10BrokerRegIn>() == 16);
++    assert!(size_of::<NativeAdrenoXr10BrokerRegOut>() == 8);
++    assert!(size_of::<NativeAdrenoXr10BrokerLookupIn>() == 8);
++    assert!(size_of::<NativeAdrenoXr10BrokerLookupOut>() == 8);
++    assert!(size_of::<NativeAdrenoXr10BrokerUnregIn>() == 16);
+ };
+ 
+ /// Marker trait for verified zero-padding `#[repr(C)]` NativeAdrenoABI wire types (`C2-P2`).
+@@ -590,6 +635,11 @@ unsafe impl AbiWirePod for NgpComplete {}
+ unsafe impl AbiWirePod for NgpMode {}
+ unsafe impl AbiWirePod for NgpPresent {}
+ unsafe impl AbiWirePod for NgpTransfer {}
++unsafe impl AbiWirePod for NativeAdrenoXr10BrokerRegIn {}
++unsafe impl AbiWirePod for NativeAdrenoXr10BrokerRegOut {}
++unsafe impl AbiWirePod for NativeAdrenoXr10BrokerLookupIn {}
++unsafe impl AbiWirePod for NativeAdrenoXr10BrokerLookupOut {}
++unsafe impl AbiWirePod for NativeAdrenoXr10BrokerUnregIn {}
+ 
+ #[inline]
+ pub fn as_bytes<T: AbiWirePod>(val: &T) -> &[u8] {
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index 3dd1d14..3f82e41 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -33,7 +33,10 @@ use crate::abi::{
+     NativeAdrenoAbiSubmitAccess, NativeAdrenoAbiSubmitAccessLegacy, NativeAdrenoAbiSubmitBuffer,
+     NativeAdrenoAbiSubmitManifest, NativeAdrenoAbiSubmitManifestFlexHdr, NativeAdrenoAbiSubmitReply,
+     NativeAdrenoAbiSubmitScoped,
+-    NativeAdrenoAbiTimestamp, NativeAdrenoAbiWaitFence, NativeAdrenoSharedStatus, NgpMode,
++    NativeAdrenoAbiTimestamp, NativeAdrenoAbiWaitFence, NativeAdrenoSharedStatus,
++    NativeAdrenoXr10BrokerLookupIn, NativeAdrenoXr10BrokerLookupOut,
++    NativeAdrenoXr10BrokerRegIn, NativeAdrenoXr10BrokerRegOut,
++    NativeAdrenoXr10BrokerUnregIn, NgpMode,
+     NATIVE_ADRENO_ABI_MAX_BUFFERS, NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES,
+     NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ACCESSES, NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_BUFFERS,
+     NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ENTRIES, NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_WIRE_BYTES,
+@@ -3127,6 +3130,83 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         result
+     }
+ 
++    /// Register a cross-process XR10 zero-copy RGBA16F companion IOSurfaceSendRight Mach port
++    /// in the kernel broker keyed by `(anchor_id, comp_id)` and return its monotonic generation.
++    pub fn xr10_companion_reg(
++        &mut self,
++        anchor_id: u32,
++        comp_id: u32,
++        comp_port: u32,
++    ) -> Result<u64, XnuAdrenoError> {
++        if anchor_id == 0 || comp_id == 0 || comp_port == 0 {
++            return Err(XnuAdrenoError::InvalidArgument("xr10 companion reg"));
++        }
++        let req = NativeAdrenoXr10BrokerRegIn {
++            anchor_id,
++            comp_id,
++            comp_port,
++            reserved: 0,
++        };
++        let mut rep = NativeAdrenoXr10BrokerRegOut::default();
++        let got = self.transport.call_tunnel(
++            method::XR10_BROKER_REG,
++            as_bytes(&req),
++            as_bytes_mut(&mut rep),
++        )?;
++        if got != core::mem::size_of::<NativeAdrenoXr10BrokerRegOut>() || rep.generation == 0 {
++            return Err(XnuAdrenoError::AbiMismatch("xr10 broker reg reply"));
++        }
++        Ok(rep.generation)
++    }
++
++    /// Look up a registered XR10 companion IOSurfaceSendRight Mach port for `(anchor_id, expected_comp_id)`.
++    pub fn xr10_companion_lookup(
++        &mut self,
++        anchor_id: u32,
++        expected_comp_id: u32,
++    ) -> Result<(u32, u32), XnuAdrenoError> {
++        if anchor_id == 0 || expected_comp_id == 0 {
++            return Err(XnuAdrenoError::InvalidArgument("xr10 companion lookup"));
++        }
++        let req = NativeAdrenoXr10BrokerLookupIn {
++            anchor_id,
++            expected_comp_id,
++        };
++        let mut rep = NativeAdrenoXr10BrokerLookupOut::default();
++        let got = self.transport.call_tunnel(
++            method::XR10_BROKER_LOOKUP,
++            as_bytes(&req),
++            as_bytes_mut(&mut rep),
++        )?;
++        if got != core::mem::size_of::<NativeAdrenoXr10BrokerLookupOut>()
++            || rep.comp_id != expected_comp_id
++            || rep.comp_port == 0
++        {
++            return Err(XnuAdrenoError::AbiMismatch("xr10 broker lookup reply"));
++        }
++        Ok((rep.comp_id, rep.comp_port))
++    }
++
++    /// Unregister an owned XR10 companion broker entry matching `(anchor_id, comp_id, generation)`.
++    pub fn xr10_companion_unreg(
++        &mut self,
++        anchor_id: u32,
++        comp_id: u32,
++        generation: u64,
++    ) -> Result<(), XnuAdrenoError> {
++        if anchor_id == 0 || comp_id == 0 || generation == 0 {
++            return Err(XnuAdrenoError::InvalidArgument("xr10 companion unreg"));
++        }
++        let req = NativeAdrenoXr10BrokerUnregIn {
++            anchor_id,
++            comp_id,
++            generation,
++        };
++        self.transport
++            .call_tunnel(method::XR10_BROKER_UNREG, as_bytes(&req), &mut [])
++            .map(|_| ())
++    }
++
+     fn send_scanout_meta(
+         &mut self,
+         handle: u64,
+diff --git a/rust/backend-xnu-adreno/src/transport.rs b/rust/backend-xnu-adreno/src/transport.rs
+index 095a645..6201f01 100644
+--- a/rust/backend-xnu-adreno/src/transport.rs
++++ b/rust/backend-xnu-adreno/src/transport.rs
+@@ -800,6 +800,10 @@ pub struct MockXnuTransport {
+     pub ubw0_unsupported: bool,
+     /// Exact copy of the most recent `SET_METADATA` request accepted/seen for wire-format verification.
+     pub last_metadata_request: Option<crate::abi::NativeAdrenoAbiMetadata>,
++    /// Simulated kernel XR10 companion broker table (`anchor_id -> (comp_id, comp_port, generation)`).
++    pub xr10_companions: BTreeMap<u32, (u32, u32, u64)>,
++    pub xr10_next_gen: u64,
++    pub xr10_broker_unsupported: bool,
+ }
+ 
+ impl Default for MockXnuTransport {
+@@ -868,6 +872,9 @@ impl Default for MockXnuTransport {
+             ubwc_pair_no_resources_remaining: 0,
+             ubw0_unsupported: false,
+             last_metadata_request: None,
++            xr10_companions: BTreeMap::new(),
++            xr10_next_gen: 1,
++            xr10_broker_unsupported: false,
+         }
+     }
+ }
+@@ -2264,6 +2271,108 @@ impl XnuAdrenoTransport for MockXnuTransport {
+                 output[..b.len()].copy_from_slice(b);
+                 Ok(b.len())
+             }
++            method::XR10_BROKER_REG => {
++                use crate::abi::{as_bytes_mut, NativeAdrenoXr10BrokerRegIn, NativeAdrenoXr10BrokerRegOut};
++                if self.xr10_broker_unsupported {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: 0xe000_02c7u32 as i32,
++                    });
++                }
++                if input.len() != size_of::<NativeAdrenoXr10BrokerRegIn>()
++                    || output.len() != size_of::<NativeAdrenoXr10BrokerRegOut>()
++                {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: 0xe000_02c2u32 as i32,
++                    });
++                }
++                let mut req = NativeAdrenoXr10BrokerRegIn::default();
++                as_bytes_mut(&mut req).copy_from_slice(input);
++                if req.anchor_id == 0 || req.comp_id == 0 || req.comp_port == 0 || req.reserved != 0 {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: 0xe000_02c2u32 as i32,
++                    });
++                }
++                let generation = self.xr10_next_gen;
++                self.xr10_next_gen = self.xr10_next_gen.wrapping_add(1).max(1);
++                self.xr10_companions.insert(req.anchor_id, (req.comp_id, req.comp_port, generation));
++                let rep = NativeAdrenoXr10BrokerRegOut { generation };
++                let b = as_bytes(&rep);
++                output[..b.len()].copy_from_slice(b);
++                Ok(b.len())
++            }
++            method::XR10_BROKER_LOOKUP => {
++                use crate::abi::{as_bytes_mut, NativeAdrenoXr10BrokerLookupIn, NativeAdrenoXr10BrokerLookupOut};
++                if self.xr10_broker_unsupported {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: 0xe000_02c7u32 as i32,
++                    });
++                }
++                if input.len() != size_of::<NativeAdrenoXr10BrokerLookupIn>()
++                    || output.len() != size_of::<NativeAdrenoXr10BrokerLookupOut>()
++                {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: 0xe000_02c2u32 as i32,
++                    });
++                }
++                let mut req = NativeAdrenoXr10BrokerLookupIn::default();
++                as_bytes_mut(&mut req).copy_from_slice(input);
++                if req.anchor_id == 0 || req.expected_comp_id == 0 {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: 0xe000_02c2u32 as i32,
++                    });
++                }
++                let Some(&(comp_id, comp_port, _)) = self.xr10_companions.get(&req.anchor_id) else {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: 0xe000_02f0u32 as i32,
++                    });
++                };
++                if comp_id != req.expected_comp_id {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: 0xe000_02f0u32 as i32,
++                    });
++                }
++                let rep = NativeAdrenoXr10BrokerLookupOut { comp_id, comp_port };
++                let b = as_bytes(&rep);
++                output[..b.len()].copy_from_slice(b);
++                Ok(b.len())
++            }
++            method::XR10_BROKER_UNREG => {
++                use crate::abi::{as_bytes_mut, NativeAdrenoXr10BrokerUnregIn};
++                if self.xr10_broker_unsupported {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: 0xe000_02c7u32 as i32,
++                    });
++                }
++                if input.len() != size_of::<NativeAdrenoXr10BrokerUnregIn>() || !output.is_empty() {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: 0xe000_02c2u32 as i32,
++                    });
++                }
++                let mut req = NativeAdrenoXr10BrokerUnregIn::default();
++                as_bytes_mut(&mut req).copy_from_slice(input);
++                if req.anchor_id == 0 || req.comp_id == 0 || req.generation == 0 {
++                    return Err(XnuAdrenoError::IoKitError {
++                        method: abi_method,
++                        status: 0xe000_02c2u32 as i32,
++                    });
++                }
++                if let Some(&(cid, _, g)) = self.xr10_companions.get(&req.anchor_id) {
++                    if cid == req.comp_id && g == req.generation {
++                        self.xr10_companions.remove(&req.anchor_id);
++                    }
++                }
++                Ok(0)
++            }
+             _ => Err(XnuAdrenoError::UnsupportedMethod(abi_method)),
+         }
+     }
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index f165a26..8144d0c 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -4838,6 +4838,92 @@ pub extern "C" fn nm_v2_resource_pair_ubwc_companion(
+     })
+ }
+ 
++/// Register an XR10 zero-copy RGBA16F companion IOSurfaceSendRight Mach port in the kernel
++/// broker (iOS cross-process sharing without IOSurfaceIsGlobal) and return its generation.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_xr10_companion_reg(
++    dev: *mut NmV2Device,
++    anchor_id: u32,
++    comp_id: u32,
++    comp_port: u32,
++    out_generation: *mut u64,
++) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() || anchor_id == 0 || comp_id == 0 || comp_port == 0 || out_generation.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let d = unsafe { &*dev };
++        let Ok(mut g) = d.inner.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        match g.backend.xr10_companion_reg(anchor_id, comp_id, comp_port) {
++            Ok(generation) => {
++                unsafe { *out_generation = generation };
++                NM_V2_OK
++            }
++            Err(e) => map_ubwc_metadata_err(&e),
++        }
++    })
++}
++
++/// Look up a registered XR10 companion IOSurfaceSendRight Mach port for `(anchor_id, expected_comp_id)`.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_xr10_companion_lookup(
++    dev: *mut NmV2Device,
++    anchor_id: u32,
++    expected_comp_id: u32,
++    out_comp_id: *mut u32,
++    out_comp_port: *mut u32,
++) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null()
++            || anchor_id == 0
++            || expected_comp_id == 0
++            || out_comp_id.is_null()
++            || out_comp_port.is_null()
++        {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let d = unsafe { &*dev };
++        let Ok(mut g) = d.inner.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        match g.backend.xr10_companion_lookup(anchor_id, expected_comp_id) {
++            Ok((cid, port)) => {
++                unsafe {
++                    *out_comp_id = cid;
++                    *out_comp_port = port;
++                }
++                NM_V2_OK
++            }
++            Err(e) => map_ubwc_metadata_err(&e),
++        }
++    })
++}
++
++/// Unregister an owned XR10 companion broker entry matching `(anchor_id, comp_id, generation)`.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_xr10_companion_unreg(
++    dev: *mut NmV2Device,
++    anchor_id: u32,
++    comp_id: u32,
++    generation: u64,
++) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() || anchor_id == 0 || comp_id == 0 || generation == 0 {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let d = unsafe { &*dev };
++        let Ok(mut g) = d.inner.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        match g.backend.xr10_companion_unreg(anchor_id, comp_id, generation) {
++            Ok(()) => NM_V2_OK,
++            Err(e) => map_ubwc_metadata_err(&e),
++        }
++    })
++}
++
+ /// Returns 1 when the connected kernel advertises `NativeAdrenoParamsUbwcCompanionState`
+ /// (bit 12 in `params.flags`), else 0.
+ #[unsafe(no_mangle)]
+@@ -23386,6 +23472,36 @@ mod tests {
+         );
+         nm_v2_device_destroy(dev_leg);
+     }
++
++    #[test]
++    fn ffi_xr10_companion_broker_lifecycle() {
++        let tr = backend_xnu_adreno::transport::MockXnuTransport::default();
++        let dev = device_create_with_backend(XnuAdrenoBackend::new(tr, 1).unwrap());
++        let mut gen1: u64 = 0;
++        assert_eq!(nm_v2_xr10_companion_reg(dev, 42, 1001, 0x777, &mut gen1), NM_V2_OK);
++        assert_ne!(gen1, 0);
++        let mut out_cid: u32 = 0;
++        let mut out_port: u32 = 0;
++        assert_eq!(nm_v2_xr10_companion_lookup(dev, 42, 1001, &mut out_cid, &mut out_port), NM_V2_OK);
++        assert_eq!((out_cid, out_port), (1001, 0x777));
++        // Wrong expected_comp_id must not match.
++        assert_ne!(nm_v2_xr10_companion_lookup(dev, 42, 9999, &mut out_cid, &mut out_port), NM_V2_OK);
++        // Stale generation unreg must not remove the live entry.
++        assert_eq!(nm_v2_xr10_companion_unreg(dev, 42, 1001, gen1 + 1), NM_V2_OK);
++        assert_eq!(nm_v2_xr10_companion_lookup(dev, 42, 1001, &mut out_cid, &mut out_port), NM_V2_OK);
++        // Exact unreg removes the entry.
++        assert_eq!(nm_v2_xr10_companion_unreg(dev, 42, 1001, gen1), NM_V2_OK);
++        assert_ne!(nm_v2_xr10_companion_lookup(dev, 42, 1001, &mut out_cid, &mut out_port), NM_V2_OK);
++        nm_v2_device_destroy(dev);
++
++        // Older kernel without broker returns NM_V2_ERR_UNSUPPORTED.
++        let mut tr_old = backend_xnu_adreno::transport::MockXnuTransport::default();
++        tr_old.xr10_broker_unsupported = true;
++        let dev_old = device_create_with_backend(XnuAdrenoBackend::new(tr_old, 1).unwrap());
++        assert_eq!(nm_v2_xr10_companion_reg(dev_old, 42, 1001, 0x777, &mut gen1), NM_V2_ERR_UNSUPPORTED);
++        assert_eq!(nm_v2_xr10_companion_lookup(dev_old, 42, 1001, &mut out_cid, &mut out_port), NM_V2_ERR_UNSUPPORTED);
++        nm_v2_device_destroy(dev_old);
++    }
+ }
+ 
+ #[cfg(any(test, feature = "host-mock"))]

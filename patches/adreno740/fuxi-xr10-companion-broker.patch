@@ -1,0 +1,296 @@
+Add cross-process XR10 ('w30r'/'w40a') zero-copy RGBA16F companion broker
+to AGXDeviceUserClient (tunneled methods 0x7201 Reg / 0x7202 Lookup / 0x7203 Unreg).
+
+On iOS, app sandboxes block IOSurfaceIsGlobal/IOSurfaceLookup, forcing Extended XR10
+CAMetalLayer drawables (AegirPoster Astronomy wallpapers, Weather, etc.) onto the
+synchronous CPU NMV2IoSurfaceShadowRoot LUT-conversion path (~73 MB/frame).
+Tunneled over the already sandbox-admitted 0x4147 AGXDeviceUserClient connection and
+locked independently via gGlSurfaceLock (zero g.lock contention), the broker retains
+verified IOSurfaceSendRight objects keyed by (anchor_id, comp_id, gen) with per-client
+LRU caps and automatic cleanup on clientClose()/free().
+
+diff --git a/NativeAdrenoPublish.cpp b/NativeAdrenoPublish.cpp
+index 14fa194..423125a 100644
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -127,6 +127,41 @@ extern "C" IOReturn native_gop_handoff_call(uint32_t op,task_t task,const void *
+  * the newest complete blob to its export area. The render server sends its pipeline caches this way, so a later image can be built with them.
+  * Input: {generation, total, offset, bytes} then the bytes. No GPU state is touched; any connection of the render server may send it. */
+ enum : UInt32 {NativeAdrenoExportMethod=0x7100,NativeAdrenoExportMaxPiece=3968};
++/* Cross-process XR10 ('w30r'/'w40a') zero-copy RGBA16F companion broker (iOS sandboxes block
++ * IOSurfaceIsGlobal/IOSurfaceLookup; clients share the companion's IOSurfaceSendRight Mach port
++ * through their already sandbox-admitted 0x4147 AGXDeviceUserClient tunnel). */
++enum : UInt32 {
++    NativeAdrenoXr10BrokerReg=0x7201,
++    NativeAdrenoXr10BrokerLookup=0x7202,
++    NativeAdrenoXr10BrokerUnreg=0x7203,
++};
++struct NativeAdrenoXr10BrokerRegIn {
++    uint32_t anchor_id;
++    uint32_t comp_id;
++    uint32_t comp_port;
++    uint32_t reserved;
++};
++struct NativeAdrenoXr10BrokerRegOut {
++    uint64_t gen;
++};
++struct NativeAdrenoXr10BrokerLookupIn {
++    uint32_t anchor_id;
++    uint32_t expected_comp_id;
++};
++struct NativeAdrenoXr10BrokerLookupOut {
++    uint32_t comp_id;
++    uint32_t comp_port;
++};
++struct NativeAdrenoXr10BrokerUnregIn {
++    uint32_t anchor_id;
++    uint32_t comp_id;
++    uint64_t gen;
++};
++static_assert(sizeof(NativeAdrenoXr10BrokerRegIn)==16,"Xr10BrokerRegIn size");
++static_assert(sizeof(NativeAdrenoXr10BrokerRegOut)==8,"Xr10BrokerRegOut size");
++static_assert(sizeof(NativeAdrenoXr10BrokerLookupIn)==8,"Xr10BrokerLookupIn size");
++static_assert(sizeof(NativeAdrenoXr10BrokerLookupOut)==8,"Xr10BrokerLookupOut size");
++static_assert(sizeof(NativeAdrenoXr10BrokerUnregIn)==16,"Xr10BrokerUnregIn size");
+ extern "C" int boot_log_export_put(uint32_t generation,uint32_t total,uint32_t offset,const void *data,uint32_t size) __attribute__((weak_import));
+ extern "C" {volatile uint32_t native_adreno_export_stats[4];}   /* [0] pieces taken, [1] refused, [2] last generation, [3] its total bytes */
+ extern "C" IOMemoryDescriptor *native_gop_handoff_memory(void);
+@@ -157,6 +192,17 @@ enum { kMaxGlSurfaces = 64, kMaxGlSurfacesPerTask = 16 };
+ IOLock *gGlSurfaceLock=nullptr;
+ uint64_t gGlSurfaceNextGen=1;
+ GlSurfaceEntry gGlSurfaces[kMaxGlSurfaces]={};
++struct Xr10CompanionEntry {
++    bool inUse;
++    uint32_t anchorId;
++    uint32_t compId;
++    uint64_t gen;
++    const void *ownerClient;
++    OSObject *sendRight;
++};
++enum { kMaxXr10Companions = 128, kMaxXr10CompanionsPerClient = 64 };
++uint64_t gXr10CompanionNextGen=1;
++Xr10CompanionEntry gXr10Companions[kMaxXr10Companions]={};
+ static GlSurfaceEntry *glFindEntryLocked(task_t task,uint32_t sid,bool create)
+ {
+     GlSurfaceEntry *freeSlot=nullptr;
+@@ -654,6 +700,8 @@ class AGXDeviceUserClient : public IOUserClient {
+     bool glSurfaceOnly_=false;
+     bool glBrokerUsed_=false;
+     bool glClosed_=false;
++    bool xr10BrokerUsed_=false;
++    bool xr10Closed_=false;
+     task_t owningTask_=nullptr;
+     uint32_t surfaceSid_=0;
+     NativeAdrenoUserClient *core_=nullptr;   /* own core; deleted in free(), so a call that raced the close sees live_ false, never freed memory */
+@@ -681,8 +729,11 @@ class AGXDeviceUserClient : public IOUserClient {
+ public:
+     void setHandoffOnly() {handoffOnly_=true;}
+     void setGlSurfaceOnly(task_t task) {glSurfaceOnly_=true;owningTask_=task;}
++    void setOwningTask(task_t task) {owningTask_=task;}
+     void releaseGlSurfaceState();
++    void releaseXr10BrokerState();
+     IOReturn handleGlSurfaceMethod(uint32_t selector,IOExternalMethodArguments *arguments);
++    IOReturn handleXr10BrokerMethod(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size);
+     bool mount(bool kernel);
+     friend IOReturn runCore(AGXDeviceUserClient *,uint32_t,const void *,size_t,void *,size_t,uint64_t *);
+     friend void nativeAdrenoMailboxPoller(void *,wait_result_t);
+@@ -850,6 +901,7 @@ bool AGXDeviceUserClient::growViews(uint32_t token)
+ IOReturn AGXDeviceUserClient::clientClose()
+ {
+     if(glSurfaceOnly_)releaseGlSurfaceState();
++    releaseXr10BrokerState();
+     dropViews(0);
+     IOLockLock(g.lock);
+     waitRetireIdleLocked();
+@@ -883,6 +935,7 @@ IOReturn AGXDeviceUserClient::clientClose()
+ void AGXDeviceUserClient::free()
+ {
+     if(glSurfaceOnly_)releaseGlSurfaceState();
++    releaseXr10BrokerState();
+     dropViews(0);
+     if(views_) {IODelete(views_,View,view_capacity_);views_=nullptr;view_capacity_=0;}
+     /* Still live only when a teardown failed: its objects stay referenced by the VM and the ring, so the core is kept, not freed. */
+@@ -1531,6 +1584,8 @@ IOReturn AGXDeviceUserClient::runTimed(uint32_t method,const void *input,size_t
+         native_adreno_export_stats[2]=piece.generation;native_adreno_export_stats[3]=piece.total;
+         return kIOReturnSuccess;
+     }
++    if(method==NativeAdrenoXr10BrokerReg || method==NativeAdrenoXr10BrokerLookup || method==NativeAdrenoXr10BrokerUnreg)
++        return handleXr10BrokerMethod(method,input,input_size,output,output_size);
+     if(method==NativeAdrenoMethodBoCpuUnmap && input && input_size==sizeof(NativeAdrenoAbiBoCpuUnmap)) {
+         /* The view is shared by every CPU mapping of the BO, and dropViews removes all of them. A BO mapped twice (the view cache served 207
+          * second requests in int-177) lost both mappings at the first unmap, and the other holder's next store hit an unmapped page: the
+@@ -1928,6 +1983,162 @@ IOReturn AGXDeviceUserClient::handleGlSurfaceMethod(uint32_t selector,IOExternal
+         return kIOReturnUnsupported;
+     }
+ }
++void AGXDeviceUserClient::releaseXr10BrokerState()
++{
++    if(!gGlSurfaceLock)return;
++    OSObject *toDrop[kMaxXr10Companions];
++    unsigned dropCount=0;
++    IOLockLock(gGlSurfaceLock);
++    xr10Closed_=true;
++    if(xr10BrokerUsed_) {
++        for(unsigned i=0;i<kMaxXr10Companions;++i) {
++            Xr10CompanionEntry &e=gXr10Companions[i];
++            if(!e.inUse || e.ownerClient!=this)continue;
++            if(e.sendRight && dropCount<kMaxXr10Companions)toDrop[dropCount++]=e.sendRight;
++            memset(&e,0,sizeof(e));
++        }
++        xr10BrokerUsed_=false;
++    }
++    IOLockUnlock(gGlSurfaceLock);
++    for(unsigned i=0;i<dropCount;++i)toDrop[i]->release();
++}
++IOReturn AGXDeviceUserClient::handleXr10BrokerMethod(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size)
++{
++    if(!gGlSurfaceLock || !live_)return kIOReturnNotReady;
++    task_t callerTask=owningTask_?owningTask_:current_task();
++    if(!callerTask || callerTask==kernel_task)return kIOReturnNotPrivileged;
++    if(current_task()!=kernel_task && current_task()!=callerTask)return kIOReturnNotPrivileged;
++    if(method==NativeAdrenoXr10BrokerReg) {
++        if(!input || input_size!=sizeof(NativeAdrenoXr10BrokerRegIn) ||
++           !output || output_size!=sizeof(NativeAdrenoXr10BrokerRegOut))return kIOReturnBadArgument;
++        NativeAdrenoXr10BrokerRegIn req{};
++        memcpy(&req,input,sizeof(req));
++        if(!req.anchor_id || !req.comp_id || !req.comp_port || req.reserved)return kIOReturnBadArgument;
++        OSObject *obj=nullptr;
++        const IOReturn kr=IOUserClient::copyObjectForPortNameInTask(callerTask,mach_port_name_t(req.comp_port),&obj);
++        if(kr!=kIOReturnSuccess || !obj || !obj->metaCast("IOSurfaceSendRight")) {
++            if(obj)obj->release();
++            return kIOReturnBadArgument;
++        }
++        OSObject *oldObjs[2]={nullptr,nullptr};
++        unsigned oldCount=0;
++        uint64_t outGen=0;
++        IOReturn st=kIOReturnSuccess;
++        IOLockLock(gGlSurfaceLock);
++        if(xr10Closed_) {
++            st=kIOReturnNotOpen;
++        } else {
++            Xr10CompanionEntry *existing=nullptr;
++            Xr10CompanionEntry *freeSlot=nullptr;
++            Xr10CompanionEntry *oldestClient=nullptr;
++            Xr10CompanionEntry *oldestGlobal=nullptr;
++            unsigned clientCount=0;
++            for(unsigned i=0;i<kMaxXr10Companions;++i) {
++                Xr10CompanionEntry &e=gXr10Companions[i];
++                if(!e.inUse) {
++                    if(!freeSlot)freeSlot=&e;
++                    continue;
++                }
++                if(e.anchorId==req.anchor_id)existing=&e;
++                if(e.ownerClient==this) {
++                    ++clientCount;
++                    if(!oldestClient || e.gen<oldestClient->gen)oldestClient=&e;
++                }
++                if(!oldestGlobal || e.gen<oldestGlobal->gen)oldestGlobal=&e;
++            }
++            Xr10CompanionEntry *slot=nullptr;
++            if(existing) {
++                slot=existing;
++                if(existing->ownerClient!=this && clientCount>=kMaxXr10CompanionsPerClient && oldestClient) {
++                    if(oldestClient->sendRight)oldObjs[oldCount++]=oldestClient->sendRight;
++                    memset(oldestClient,0,sizeof(*oldestClient));
++                }
++            } else if(clientCount>=kMaxXr10CompanionsPerClient && oldestClient) {
++                slot=oldestClient;
++            } else if(freeSlot) {
++                slot=freeSlot;
++            } else {
++                slot=oldestGlobal;
++            }
++            if(!slot) {
++                st=kIOReturnNoResources;
++            } else {
++                if(slot->inUse && slot->sendRight)oldObjs[oldCount++]=slot->sendRight;
++                outGen=gXr10CompanionNextGen++;
++                if(gXr10CompanionNextGen==0)gXr10CompanionNextGen=1;
++                slot->inUse=true;
++                slot->anchorId=req.anchor_id;
++                slot->compId=req.comp_id;
++                slot->gen=outGen;
++                slot->ownerClient=this;
++                slot->sendRight=obj;
++                xr10BrokerUsed_=true;
++            }
++        }
++        IOLockUnlock(gGlSurfaceLock);
++        if(st!=kIOReturnSuccess) {
++            obj->release();
++            return st;
++        }
++        for(unsigned i=0;i<oldCount;++i)if(oldObjs[i])oldObjs[i]->release();
++        NativeAdrenoXr10BrokerRegOut rep{outGen};
++        memcpy(output,&rep,sizeof(rep));
++        return kIOReturnSuccess;
++    }
++    if(method==NativeAdrenoXr10BrokerLookup) {
++        if(!input || input_size!=sizeof(NativeAdrenoXr10BrokerLookupIn) ||
++           !output || output_size!=sizeof(NativeAdrenoXr10BrokerLookupOut))return kIOReturnBadArgument;
++        NativeAdrenoXr10BrokerLookupIn req{};
++        memcpy(&req,input,sizeof(req));
++        if(!req.anchor_id || !req.expected_comp_id)return kIOReturnBadArgument;
++        OSObject *obj=nullptr;
++        uint32_t foundCompId=0;
++        bool closed=false;
++        IOLockLock(gGlSurfaceLock);
++        closed=xr10Closed_;
++        if(!closed) {
++            for(unsigned i=0;i<kMaxXr10Companions;++i) {
++                Xr10CompanionEntry &e=gXr10Companions[i];
++                if(e.inUse && e.anchorId==req.anchor_id && e.compId==req.expected_comp_id && e.sendRight) {
++                    obj=e.sendRight;
++                    obj->retain();
++                    foundCompId=e.compId;
++                    break;
++                }
++            }
++        }
++        IOLockUnlock(gGlSurfaceLock);
++        if(closed)return kIOReturnNotOpen;
++        if(!obj)return kIOReturnNotFound;
++        mach_port_name_t outPort=0;
++        const IOReturn kr=IOUserClient::copyPortNameForObjectInTask(callerTask,obj,&outPort);
++        obj->release();
++        if(kr!=kIOReturnSuccess || outPort==0)return kr?kr:kIOReturnError;
++        NativeAdrenoXr10BrokerLookupOut rep{foundCompId,uint32_t(outPort)};
++        memcpy(output,&rep,sizeof(rep));
++        return kIOReturnSuccess;
++    }
++    if(method==NativeAdrenoXr10BrokerUnreg) {
++        if(!input || input_size!=sizeof(NativeAdrenoXr10BrokerUnregIn) || output_size)return kIOReturnBadArgument;
++        NativeAdrenoXr10BrokerUnregIn req{};
++        memcpy(&req,input,sizeof(req));
++        if(!req.anchor_id || !req.comp_id || !req.gen)return kIOReturnBadArgument;
++        OSObject *oldObj=nullptr;
++        IOLockLock(gGlSurfaceLock);
++        for(unsigned i=0;i<kMaxXr10Companions;++i) {
++            Xr10CompanionEntry &e=gXr10Companions[i];
++            if(e.inUse && e.ownerClient==this && e.anchorId==req.anchor_id && e.compId==req.comp_id && e.gen==req.gen) {
++                oldObj=e.sendRight;
++                memset(&e,0,sizeof(e));
++                break;
++            }
++        }
++        IOLockUnlock(gGlSurfaceLock);
++        if(oldObj)oldObj->release();
++        return kIOReturnSuccess;
++    }
++    return kIOReturnUnsupported;
++}
+ /* limit > 0 caps the connections ever granted: a plugin that crashes its host process on every launch (the process respawns and
+  * loads it again) must not be able to keep a system process in a crash loop, so after the cap further opens are refused. */
+ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t owningTask,void *securityID,UInt32 type,
+@@ -2070,7 +2281,10 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
+     IOLockUnlock(g.lock);
+     IOReturn refusal=kIOReturnSuccess;
+     if(capped)refusal=kIOReturnBusy;
+-    else if(!connection->mount(kernel))refusal=kIOReturnBusy;   /* no address space or queue range */
++    else {
++        connection->setOwningTask(owningTask);
++        if(!connection->mount(kernel))refusal=kIOReturnBusy;
++    }   /* no address space or queue range */
+     if(refusal) {
+         connection->release();
+         native_adreno_metal_diag.busy=native_adreno_metal_diag.busy+1;

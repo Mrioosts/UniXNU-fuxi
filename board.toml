@@ -225,6 +225,20 @@ text_fixups = [
   # covering the camera cleanly with 10-15 px top black margin, 17.8 px bezel gap, and concentric
   # 17.5 pt expanded corners.
   "dyld_shared_cache_arm64e.09,799a31c,08cd41fd,0850631e",
+  # V57AP (24A446) stock iOS 27 native Compact Dynamic Island (94.67 x 36.67 pt = 284 x 110 px @3x
+  # vs legacy 125.33 x 36.67 pt = 376 x 110 px): Apple gates the narrower pill via identical
+  # MGIsDeviceOneOfType(D93, D94, V53, V54, V57) checks in SpringBoardUIServices
+  # -[SBUISystemApertureLayoutMetrics _device6_3or6_9InchPredatesCompactIslandWidth] (0x1a7d9a290)
+  # and SpringBoard sb_displayShapeForScreenType: helper (0x225151ba8). Patching both return loads
+  # to `mov w0, #0` (0x52800000) enables stock iOS 27's compact island width (x=153.67..248.33 pt,
+  # phys 412.8..667.2 px on 1080px Xiaomi 13, covering the ~507..573 px punch-hole with ~94 px
+  # horizontal margin per side) and widens DynamicSplit left/right status bar regions automatically.
+  # Update UIKitCore _UIScreenDisplayType's 28-entry __TEXT,__const exclusionArea table (idx 22/23,
+  # enum 27/28) from w=375.0/x=415.0 to w=284.0/x=461.0 so the fast-path display matcher stays exact.
+  "dyld_shared_cache_arm64e.09,799a290,00817b39,00008052",
+  "dyld_shared_cache_arm64e.36,4d51ba8,00214439,00008052",
+  "dyld_shared_cache_arm64e.01,620f5e0,00000000007077400000000000707740,0000000000c071400000000000c07140",
+  "dyld_shared_cache_arm64e.01,620f7a0,0000000000f079400000000000f07940,0000000000d07c400000000000d07c40",
   # V57AP (24A446) SystemStatusUI & UIKitCore DynamicSplit status-bar vertical alignment:
   # STUIStatusBarVisualProvider_DynamicSplit (0x2243868bc -> 0x22438697c) and
   # _UIStatusBarVisualProvider_DynamicSplit (0x185ac4174 -> 0x185ac41f8) read cutout.origin.y
