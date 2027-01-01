@@ -1,0 +1,147 @@
+diff --git a/NativeAdrenoPublish.cpp b/NativeAdrenoPublish.cpp
+index 423125a..96f5280 100644
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -2300,6 +2300,26 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
+     *handler=connection;
+     return kIOReturnSuccess;
+ }
++/* For a service whose CPU reads a surface (the video encoder's host) and that does something else in the meantime: kIOReturnBusy while a
++ * submission made before the first call may write the surface whose first page is first_pa, or has written it and is not retired (the
++ * CPU's lines of non-coherent memory are dropped at the retirement). state: NativeAdrenoSubmit::surfaceWritersLeft. Does not wait for the
++ * GPU; the driver's lock is held for one pass over the unfinished submissions. */
++extern "C" IOReturn native_adreno_service_surface_writers(uint64_t first_pa,uint32_t state[3])
++{
++    if(!first_pa || !state)return kIOReturnBadArgument;
++    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.submit)return kIOReturnNotReady;
++    for(bool passed=false;;passed=true) {
++        bool finished=false;
++        IOLockLock(g.lock);
++        const bool failed=g.submit->poisoned();
++        const bool left=!failed && g.submit->surfaceWritersLeft(first_pa,state,&finished);
++        IOLockUnlock(g.lock);
++        if(failed)return kIOReturnNotReady;
++        if(!left)return kIOReturnSuccess;
++        if(!finished || passed)return kIOReturnBusy;
++        fencePass(false);   /* the GPU is through and the interrupt's pass has not come yet */
++    }
++}
+ extern "C" void native_adreno_note_property_read(const char *key)
+ {
+     if(key && !strcmp(key,"MetalPluginName")) {
+diff --git a/NativeAdrenoSubmit.cpp b/NativeAdrenoSubmit.cpp
+index 6dba11c..d959785 100644
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -847,6 +847,28 @@ bool NativeAdrenoSubmit::surfaceFenceProgress(uint64_t first_pa,uint64_t mid_pa,
+     }
+     return true;
+ }
++bool NativeAdrenoSubmit::surfaceWritersLeft(uint64_t first_pa,uint32_t state[3],bool *finished)
++{
++    if(finished)*finished=true;
++    if(!attached_ || !first_pa || !state || !finished)return false;
++    uint32_t done[2]={};
++    for(unsigned i=0;i<ring_count_;++i)if(ring(i)->fenceValue(&done[i]))*finished=false;
++    const bool first=!state[0] && !state[1];
++    bool left=false;
++    for(const auto &job:jobs_) {
++        if(!job.active || job.ring>=2)continue;
++        if(!first && (!state[job.ring] || (int32_t)(job.fence-state[job.ring])>0))continue;
++        bool match=!job.writes_complete;
++        for(uint8_t k=0;k<job.write_count && !match;++k)match=job.writes[k].first_pa==first_pa;
++        if(!match)continue;
++        left=true;
++        if((int32_t)(job.fence-done[job.ring])>0)*finished=false;
++        if(!first)continue;
++        if(!job.writes_complete)state[2]=1;
++        if(!state[job.ring] || (int32_t)(job.fence-state[job.ring])>0)state[job.ring]=job.fence;
++    }
++    return left;
++}
+ bool NativeAdrenoSubmit::hasAnyRetiring() const
+ {
+     if(!attached_)return false;
+diff --git a/NativeAdrenoSubmit.h b/NativeAdrenoSubmit.h
+index 54685f6..63de347 100644
+--- a/NativeAdrenoSubmit.h
++++ b/NativeAdrenoSubmit.h
+@@ -277,6 +277,11 @@ public:
+      * identified by physical pages (first_pa, mid_pa, last_pa). Falls back conservatively on any
+      * job with !writes_complete or zero first_pa. */
+     bool surfaceFenceProgress(uint64_t first_pa,uint64_t mid_pa,uint64_t last_pa,NativeAdrenoSurfaceFenceInfo *info);
++    /* Whether a submission that may write the surface whose first page is first_pa has not been retired: its CPU lines are dropped only
++     * then. state, zero at the first call for a surface, keeps [0], [1] the newest such submission of each ring at that call, which
++     * later calls ignore work beyond; [2] is set when a submission without a write list was matched. *finished: the GPU is through with
++     * every remaining one, so a completion pass can retire it. */
++    bool surfaceWritersLeft(uint64_t first_pa,uint32_t state[3],bool *finished);
+     /* Whether the CP has still to write fence on the ring that issued it: true only for a fence a job holds (or, with one ring, one
+      * that ring handed out) whose ring's fence word is below it. A fence of the other ring that is still pending does not count, unlike
+      * the scanout's prefix. False for everything else (a retired or unknown fence, a poisoned object), where wait() has the answer.
+diff --git a/tests/test_obs3_manifest.cpp b/tests/test_obs3_manifest.cpp
+index e7fc548..149dc5f 100644
+--- a/tests/test_obs3_manifest.cpp
++++ b/tests/test_obs3_manifest.cpp
+@@ -920,6 +920,62 @@ int main()
+ 
+         fence1mem[1] = 4;
+         CHECK(p11.execbuf.retireCompleted() == kIOReturnSuccess);
++
++        /* 11e: surfaceWritersLeft() — busy while writer runs, finished before retirement,
++         * clear after retirement, later submissions ignored, and !writes_complete fallback flagged. */
++        {
++            uint32_t wstate[3] = {};
++            bool wfin = false;
++            CHECK(!p11.execbuf.surfaceWritersLeft(sPa0, wstate, &wfin) && wfin);
++
++            /* Submit writer on ring 0 writing surfS (fence 5) */
++            mWs.manifest_seq = 5;
++            NativeAdrenoAbiSubmitReply repW1{};
++            CHECK(p11.client.setPriority(0, 0) == kIOReturnSuccess);
++            CHECK(p11.client.dispatch(NativeAdrenoMethodSubmitManifest, &mWs, sizeof(mWs), &repW1, sizeof(repW1), &ringclock) == kIOReturnSuccess);
++            CHECK(repW1.fence == 5);
++
++            /* First query sees writer active and not yet finished on GPU */
++            CHECK(p11.execbuf.surfaceWritersLeft(sPa0, wstate, &wfin));
++            CHECK(!wfin && wstate[0] == 5 && wstate[1] == 0 && wstate[2] == 0);
++
++            /* Unrelated surface has no writers */
++            uint32_t otherState[3] = {};
++            bool otherFin = false;
++            CHECK(!p11.execbuf.surfaceWritersLeft(sPa0 + 0x100000ULL, otherState, &otherFin) && otherFin);
++
++            /* Submit a LATER writer on ring 0 writing surfS (fence 6) after first query */
++            mWs.manifest_seq = 6;
++            NativeAdrenoAbiSubmitReply repW2{};
++            CHECK(p11.client.dispatch(NativeAdrenoMethodSubmitManifest, &mWs, sizeof(mWs), &repW2, sizeof(repW2), &ringclock) == kIOReturnSuccess);
++            CHECK(repW2.fence == 6);
++
++            /* GPU finishes fence 5 (still unretired, fence 6 still running): finished==true, left==true */
++            fencemem[1] = 5;
++            CHECK(p11.execbuf.surfaceWritersLeft(sPa0, wstate, &wfin));
++            CHECK(wfin);
++
++            /* Retire fence 5: wstate is now clear even though later fence 6 is still in flight! */
++            CHECK(p11.execbuf.retireCompleted() == kIOReturnSuccess);
++            CHECK(!p11.execbuf.surfaceWritersLeft(sPa0, wstate, &wfin) && wfin);
++
++            /* Clean up fence 6 */
++            fencemem[1] = 6;
++            CHECK(p11.execbuf.retireCompleted() == kIOReturnSuccess);
++
++            /* Incomplete manifest (!writes_complete) sets wstate[2] == 1 */
++            NativeAdrenoAbiSubmitReply repW3{};
++            CHECK(p11.client.setPriority(2, 2) == kIOReturnSuccess);
++            CHECK(p11.client.dispatch(NativeAdrenoMethodSubmit, &mInc, sizeof(mInc), &repW3, sizeof(repW3), &ringclock) == kIOReturnSuccess);
++            uint32_t incState[3] = {};
++            bool incFin = false;
++            CHECK(p11.execbuf.surfaceWritersLeft(0x77777000ULL, incState, &incFin));
++            CHECK(!incFin && incState[1] == repW3.fence && incState[2] == 1);
++            fence1mem[1] = repW3.fence;
++            CHECK(p11.execbuf.retireCompleted() == kIOReturnSuccess);
++            CHECK(!p11.execbuf.surfaceWritersLeft(0x77777000ULL, incState, &incFin) && incFin);
++        }
++
+         NativeAdrenoAbiQueue cq0{q0.queue}, cq1{q1.queue};
+         CHECK(p11.client.closeQueue(&cq0) == kIOReturnSuccess);
+         CHECK(p11.client.closeQueue(&cq1) == kIOReturnSuccess);
