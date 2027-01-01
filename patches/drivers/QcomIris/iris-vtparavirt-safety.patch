@@ -667,6 +667,37 @@ index 3d41c8c..3ec6d24 100644
 +/* Current iris_inst_sub_state bitmask for an open session (0 if closed or invalid). */
 +uint32_t iris_media_sub_state(unsigned device, uint32_t session);
  #endif
+diff --git a/kernel/VtHevcCapabilities.h b/kernel/VtHevcCapabilities.h
+new file mode 100644
+index 0000000..1fc0699
+--- /dev/null
++++ b/kernel/VtHevcCapabilities.h
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++
++#include "VtWire.h"
++
++namespace vtwire {
++
++// The decoder list selects the implementation. AVFoundation separately queries
++// HEVC profiles through dcap before opening a decompression session.
++inline void hevcCapabilities(Writer &w, const Header &h, Plist &p) {
++    // Main and Main 10, through level 5.0 (general_level_idc 150, UHD at 30 fps).
++    const int profiles[] = {p.integer(1), p.integer(2)};
++    const int names[] = {p.string("1"), p.string("2")};
++    const int keys[] = {p.string("VTIsHardwareAccelerated"), p.string("VTMaxDecodeLevel"), p.string("VTMaxPlaybackLevel")};
++    const int values[] = {p.boolean(true), p.integer(150), p.integer(150)};
++    const int limits = p.dict(keys, values, 3);
++    const int details[] = {limits, limits};
++    const int fields[] = {p.string("VTSupportedProfiles"), p.string("VTPerProfileSupport")};
++    const int data[] = {p.array(profiles, 2), p.dict(names, details, 2)};
++    w.header(h.type, FlagReply, h.uuid, h.request);
++    w.s32(cc(",err"), 0);
++    w.plist(cc(",dca"), p, p.dict(fields, data, 2));
++}
++
++} // namespace vtwire
 diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
 index 62d6a56..97acb99 100644
 --- a/kernel/VtHost.cpp
