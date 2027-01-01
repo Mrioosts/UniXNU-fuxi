@@ -237,6 +237,8 @@ def check_configs():
     ld_abi = json.loads((DEVICE / 'scripts/legacy-display-24A446-v57ap.json').read_text())
     if ld_abi.get('methods', {}).get('protectionBits') != 263:
         raise CheckFailure('legacy-display-24A446-v57ap.json must bind protectionBits at V57AP slot 263')
+    if ld_abi.get('methods', {}).get('setColorRemapMode') != 208 or ld_abi.get('methods', {}).get('getColorRemapMode') != 209:
+        raise CheckFailure('legacy-display-24A446-v57ap.json must bind setColorRemapMode/getColorRemapMode at V57AP slots 208/209')
     if 'fuxi-dyld-pager-source-release.patch' in series_text.splitlines() or (DEVICE / 'patches/xnu/fuxi-dyld-pager-source-release.patch').exists():
         raise CheckFailure('dead 4K-only fuxi-dyld-pager-source-release.patch must stay removed')
 

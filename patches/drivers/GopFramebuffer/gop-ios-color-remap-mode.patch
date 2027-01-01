@@ -1,0 +1,17 @@
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -6514,6 +6514,14 @@
+ #define LEAF(n) __attribute__((noreturn,noinline)) void opaque##n() override { native_legacy_backend_guard(n,this,__builtin_return_address(0)); }
+     NATIVE_LEGACY_LEAVES(LEAF)
+ #undef LEAF
++#if !(defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS) && defined(NATIVE_LEGACY_COLOR_REMAP) && NATIVE_LEGACY_COLOR_REMAP
++    // Real Apple displays report 0 (no color remap); stock IOMobileFramebufferLegacy
++    // returns 6, causing iOS 27 QuartzCore IOMFBDisplay::copy_surface() to disable
++    // Metal GPU cloning (rgb_to_420f) and require AppleM2Scaler/IOSurfaceAccelerator.
++    uint32_t colorRemapMode=0;
++    IOReturn setColorRemapMode(uint32_t mode) override {colorRemapMode=mode;return kIOReturnSuccess;}
++    IOReturn getColorRemapMode(uint32_t *mode) override {if(!mode)return kIOReturnBadArgument;*mode=colorRemapMode;return kIOReturnSuccess;}
++#endif
+ };
+ OSDefineMetaClassAndStructors(NativeLegacyDisplay,IOMobileFramebufferLegacy)
+ extern "C" IOReturn native_legacy_relbuf_notify(void *display,uint32_t swapID,uint64_t time1,uint64_t time2) {

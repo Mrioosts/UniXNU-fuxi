@@ -124,6 +124,8 @@ PROTOTYPES = {
     'cancelSwapsAfterTimeout': 'bool cancelSwapsAfterTimeout()',
     'create_default_fb_surface': 'void create_default_fb_surface()',
     'protectionBits': 'uint64_t protectionBits()',
+    'setColorRemapMode': 'IOReturn setColorRemapMode(uint32_t)',
+    'getColorRemapMode': 'IOReturn getColorRemapMode(uint32_t *)',
 }
 
 by_slot = {slot: name for name, slot in abi['methods'].items()}
@@ -137,6 +139,11 @@ for base, (name, suffix) in abi['names'].items():
     renames.append(f'#define {base} {name}\n')
 leaves = ' '.join(f'LEAF({i})' for i in abi['leaves'])
 PROTECTION_DEFINE = '#define NATIVE_LEGACY_PROTECTION_BITS 1\n' if 'protectionBits' in abi['methods'] else ''
+COLOR_REMAP_DEFINE = (
+    '#define NATIVE_LEGACY_COLOR_REMAP 1\n'
+    if ('setColorRemapMode' in abi['methods'] and 'getColorRemapMode' in abi['methods'])
+    else ''
+)
 
 header = f'''// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Opaque ABI storage for the original V57AP iOS 27 (24A446) class, generated from {ABI_PATH.name}.
@@ -151,7 +158,7 @@ static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},
 #define NATIVE_LEGACY_LEAVES(LEAF) {leaves}
 #define NATIVE_LEGACY_DEFAULT_SURFACE 1
 #define NATIVE_LEGACY_CANCEL_SWAPS 1
-{PROTECTION_DEFINE}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
+{PROTECTION_DEFINE}{COLOR_REMAP_DEFINE}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
 {''.join(renames)}class IOMobileFramebufferLegacy : public IOService {{
  OSDeclareAbstractStructors(IOMobileFramebufferLegacy)
  unsigned char originalPrivate[{abi['instance_size']}-sizeof(IOService)];

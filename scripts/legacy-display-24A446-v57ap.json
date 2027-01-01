@@ -1540,7 +1540,9 @@
   "applyStateRequest": 375,
   "create_default_fb_surface": 316,
   "cancelSwapsAfterTimeout": 366,
-  "protectionBits": 263
+  "protectionBits": 263,
+  "setColorRemapMode": 208,
+  "getColorRemapMode": 209
  },
  "leaves": [
   214,
@@ -1845,13 +1847,13 @@
    "opaque207_106009",
    "Ev"
   ],
-  "opaque208": [
-   "opaque208_155571",
-   "Ev"
+  "setColorRemapMode": [
+   "setColorRemapMode_186788",
+   "Ej"
   ],
-  "opaque209": [
-   "opaque209_129156",
-   "Ev"
+  "getColorRemapMode": [
+   "getColorRemapMode_152046",
+   "EPj"
   ],
   "opaque210": [
    "opaque210_132058",

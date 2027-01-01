@@ -1,0 +1,42 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -15371,10 +15371,6 @@
+ static inline BOOL nm_v2_is_ws_linear_iosurface_write(__unsafe_unretained NMV2Texture *tex) {
+     const BOOL isWs = nm_v2_is_window_server_proc();
+     if (__builtin_expect(!isWs && !nm_v2_is_replayd_proc(), 1)) return NO;
+-    // Mid-frame compositor passes inside `CAWindowServerDisplay beginExternalUpdate..finishExternalUpdate`
+-    // are synchronized with GPU/DPU fences (not synchronous IPC screen captures); never stall WindowServer's
+-    // main thread in `nm_v2_wait_fence` during fullscreen/window transition composition.
+-    if (isWs && nm_v2_is_ws_in_external_update()) return NO;
+     static const bool sDisableCaptureSync = []() {
+         const char *e = getenv("NATIVE_METAL_DISABLE_CAPTURE_SYNC");
+         return e && e[0] != '\0' && e[0] != '0';
+@@ -15386,11 +15382,23 @@
+     if (base->_layout == NM_LAYOUT_UBWC_4) return NO;
+     const OSType fourcc = IOSurfaceGetPixelFormat(base->_iosurface);
+     if (fourcc == 0x26424741u /* '&BGA' */ || fourcc == 0x26773461u /* '&w4a' */) return NO;
+-    // Active compositor surfaces retained by SkyLight/CoreAnimation (e.g. menu bar 3000x90 and
+-    // fullscreen window transition snapshots) have IOSurfaceIsInUse == true and are consumed on
+-    // the GPU ring; one-shot IPC captures (screencapture -x / -R / CGDisplayCreateImage) have
+-    // IOSurfaceIsInUse == false and retain full synchronous fence wait. Always keep replayd synced.
+-    if (isWs && IOSurfaceIsInUse(base->_iosurface)) return NO;
++    // Planar YUV ('420f'/'420v') IOSurfaces written by backboardd/WindowServer are virtual-display
++    // writeback targets (ReplayKit screen recording / AirPlay) handed over IPC to replayd/QcomIris
++    // while IOSurfaceIsInUse is true and often inside an external display update; always wait for
++    // GPU retirement + kernel acquireDeviceWrites so the encoder never reads stale or partial frames.
++    const BOOL isYuvWriteback =
++        (fourcc == 0x34323066u /* '420f' */ || fourcc == 0x34323076u /* '420v' */);
++    if (!isYuvWriteback) {
++        // Mid-frame compositor passes inside `CAWindowServerDisplay beginExternalUpdate..finishExternalUpdate`
++        // are synchronized with GPU/DPU fences (not synchronous IPC screen captures); never stall WindowServer's
++        // main thread in `nm_v2_wait_fence` during fullscreen/window transition composition.
++        if (isWs && nm_v2_is_ws_in_external_update()) return NO;
++        // Active compositor surfaces retained by SkyLight/CoreAnimation (e.g. menu bar 3000x90 and
++        // fullscreen window transition snapshots) have IOSurfaceIsInUse == true and are consumed on
++        // the GPU ring; one-shot IPC captures (screencapture -x / -R / CGDisplayCreateImage) have
++        // IOSurfaceIsInUse == false and retain full synchronous fence wait. Always keep replayd synced.
++        if (isWs && IOSurfaceIsInUse(base->_iosurface)) return NO;
++    }
+     if (__builtin_expect(isWs && gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
+         gNmCpuProf.lastCapW.store((uint32_t)IOSurfaceGetWidth(base->_iosurface), std::memory_order_relaxed);
+         gNmCpuProf.lastCapH.store((uint32_t)IOSurfaceGetHeight(base->_iosurface), std::memory_order_relaxed);
