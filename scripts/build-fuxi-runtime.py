@@ -283,10 +283,10 @@ def _ensure_native_metal_patches(nm_dir: Path, device: Path) -> None:
                     shutil.copy2(nm_dir / rel, dst)
                 ok = True
                 for p in reversed(patches[:k]):
-                    r = subprocess.run(
-                        ['patch', '-R', '-f', '-F', '0', '-p1', '-i', str(p)],
-                        cwd=tmp, capture_output=True, text=True,
-                    )
+                    cmd = (['git', 'apply', '--reverse', str(p)]
+                           if use_git else
+                           ['patch', '-R', '-f', '-F', '0', '-p1', '-i', str(p)])
+                    r = subprocess.run(cmd, cwd=tmp, capture_output=True, text=True)
                     if r.returncode != 0:
                         ok = False
                         break

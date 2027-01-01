@@ -1,0 +1,26 @@
+Relax leftover MACH_ASSERT in vm_map_remap_extract() when copying a VM_OBJECT_NULL
+entry inside a constant submap (or VM_PROT_NONE guard entry).
+
+In xnu-12377.121.6, vm_map_remap_extract() passes VMRL_SH_DESCEND_INTO_CONSTANT to
+vm_map_range_sh_lock(), and its preflight skips VMO_ALLOCATE / CoW setup whenever
+vm_map_lock_ctx_in_constant_submap(ctx) is true (e.g. the dyld shared-cache submap,
+which legitimately has mapped_in_other_pmaps == TRUE). When a process such as Aweme
+invokes vm_protect(..., VM_PROT_COPY) across a VM_OBJECT_NULL entry in that submap,
+line 16012 fires `Assertion failed: !src_map->mapped_in_other_pmaps` on DEVELOPMENT
+kernels (hanging the process and SpringBoard with the VM map lock held), whereas
+RELEASE kernels compile the assertion out and vm_object_copy_quickly(VM_OBJECT_NULL)
+safely returns TRUE without mutating src_map or src_entry.
+
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -16009,7 +16009,9 @@
+ 					assert(src_entry->protection == VM_PROT_NONE);
+ 				}
+ 				assert(src_entry->use_pmap);
+-				assert(!src_map->mapped_in_other_pmaps);
++				assert(vm_map_lock_ctx_in_constant_submap(ctx) ||
++				    src_entry->max_protection == VM_PROT_NONE ||
++				    !src_map->mapped_in_other_pmaps);
+ 			}
+ 
+ 			/* CoW setup and src_entry->needs_copy=true was done in preflight */
