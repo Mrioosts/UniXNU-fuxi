@@ -1,6 +1,8 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 4ffc83041b310302880c4d095241b3ab4af92217..d319d554e20aa1ff647c22914f346b9727d71432 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -13413,9 +13413,11 @@
+@@ -14077,9 +14077,11 @@ struct NMV2FastSpecEntry {
      NmV2ResourceInfo _shaderRes;
      NMV2ShaderBinarySlab *_shaderSlab; // nm03 P0-3: retains parent shader binary slab
      NMV2TransientBO *_pvtmemBO;
@@ -12,7 +14,7 @@
      BOOL _hasAirCompiled;
      uint32_t _constlenVec4s;
      uint32_t _instrlenBlocks;
-@@ -13536,6 +13538,14 @@
+@@ -14200,6 +14202,14 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
      uint16_t _binningVfdDstRegid[16];
      NMV2TransientBO *_vsPvtMemBO;
      NMV2TransientBO *_fsPvtMemBO;
@@ -27,7 +29,7 @@
      NmV2RenderPipelineDesc _descTemplate;
      NmV2RenderPipelineMrtExt _mrtExt;
      BOOL _hasMrtExt;
-@@ -38145,7 +38155,7 @@
+@@ -40445,7 +40455,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
      }
      _pipeline = pso;
      nm_v2_cb_retain_fast(_cmdBuf, pso);
@@ -36,7 +38,7 @@
          nm_v2_cb_retain_fast(_cmdBuf, pso->_pvtmemBO);
      }
      _computePipelineDirty = YES;
-@@ -38252,7 +38262,33 @@
+@@ -40552,7 +40562,33 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
          }
          return NO;
      }
@@ -71,7 +73,7 @@
      const int32_t rc = nm_v2_batch_bind_compute_pipeline_ex2(
          _cmdBuf->_batch,
          _pipeline->_shaderRes.token_id,
-@@ -39064,7 +39100,7 @@
+@@ -41381,7 +41417,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
      if (activePipe != _pipeline) {
          _pipeline = activePipe;
          nm_v2_cb_retain_fast(_cmdBuf, activePipe);
@@ -80,7 +82,7 @@
              nm_v2_cb_retain_fast(_cmdBuf, activePipe->_pvtmemBO);
          }
          _computePipelineDirty = YES;
-@@ -39951,7 +39987,8 @@
+@@ -42279,7 +42315,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                          _pipeline->_fullRegs, _pipeline->_halfRegs,
                          _pipeline->_sharedSizeBytes,
                          _pipeline->_pvtmemSizePerItem, _pipeline->_pvtmemTotalSize,
@@ -90,7 +92,7 @@
                          _pipeline->_wgidConstid, _pipeline->_wgsizeConstid, _pipeline->_wgoffsetConstid,
                          (unsigned)((_pipeline->_reflectFlags >> 8) & 1u),
                          _pipeline->_uboSlotMask, _pipeline->_rwBufSlotMask,
-@@ -41538,9 +41575,49 @@
+@@ -43980,9 +44017,49 @@ static BOOL nm_v2_resolve_depth_stencil(NMV2CommandBuffer *cb, const NMV2SingleS
      const BOOL pipelineJustChanged = _pipelineStateDirty;
      BOOL needDepthBias = _depthBiasDirty;
      if (_pipelineStateDirty) {
@@ -141,7 +143,7 @@
          const uint64_t curSdsEpoch =
              sdsDevSt != nil ? sdsDevSt->_smallBufEpochAtomic.load(std::memory_order_acquire) : 0ULL;
          const BOOL cachedPsoValid =
-@@ -52660,20 +52737,17 @@
+@@ -55667,20 +55744,17 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
          }
      }
  
@@ -167,7 +169,7 @@
      }
  
      const uint64_t codeBytes = (uint64_t)fn->_ir3Bytecode.length;
-@@ -52705,10 +52779,12 @@
+@@ -55712,10 +55786,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
      pso->_linkedFunctions = [resolvedLinked copy];
      pso->_shaderRes = shaderInfo;
      pso->_shaderSlab = shaderSlab;
@@ -181,7 +183,7 @@
      pso->_hasAirCompiled = isAirCompiled;
      pso->_isOpenCL = (fn->_isOpenCL ||
                        (fn->_parentLibrary && fn->_parentLibrary->_isOpenCL) ||
-@@ -53613,39 +53689,38 @@
+@@ -56765,39 +56841,38 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
      if (!descriptor.isRasterizationEnabled) ext2.ext2_flags |= NM_V2_RP_EXT2_RASTER_DISCARD;
      ext2.reserved0 = fsFn->_fsOutputConstMask;
  
@@ -239,7 +241,7 @@
  
      static BOOL sDisableSds = NO;
      static dispatch_once_t sDisableSdsOnce;
-@@ -53681,7 +53756,7 @@
+@@ -56833,7 +56908,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
      // Compute deterministic 256-bit persistent PSO disk cache key (all immutable inputs; zero VAs/PIDs/timestamps).
      nm::pso_cache::Key psoDiskKey{};
      bool havePsoDiskKey = false;
@@ -248,7 +250,7 @@
          CC_SHA256_CTX pctx;
          CC_SHA256_Init(&pctx);
          static const char kPsoDomain[] = "NMPSOCACHE-V1";
-@@ -53946,8 +54021,15 @@
+@@ -57085,8 +57160,15 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
      pso->_fsRes = fsInfo;
      pso->_vsShaderSlab = vsShaderSlab;
      pso->_fsShaderSlab = fsShaderSlab;
@@ -266,7 +268,7 @@
      pso->_descTemplate = tpl;
      pso->_mrtExt = mrtExt;
      // #237.2: ALWAYS pass mrtExt (including mrt_count == 0 for depth-only PSOs) so pm4-a740
-@@ -54238,7 +54320,7 @@
+@@ -57377,7 +57459,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
      // `CP_SET_DRAW_STATE` group 0 segment (kill switch: NM_DISABLE_SDS=1).
      // On a persistent PSO disk cache hit, `sdsWords[0..sdsWritten-1]` is already patched with the
      // live VS/FS/PVT BO VAs, skipping Rust FFI + PM4 register emission completely.
@@ -275,7 +277,7 @@
          if (nm_v2_compile_pso_draw_state(
                  st->_dev, &pso->_descTemplate,
                  pso->_hasMrtExt ? &pso->_mrtExt : nullptr,
-@@ -54852,7 +54934,7 @@
+@@ -57954,7 +58036,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
          }
      }
      // v448: Pre-build immutable Rust PSO handle once at creation so draws bind via 24B Arc clone.

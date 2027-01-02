@@ -1,8 +1,8 @@
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 30f1605..a1bff66 100644
+index 34ecb4657a6d8c0b02b4e6f51ac6b147fc78b6aa..4ffc83041b310302880c4d095241b3ab4af92217 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -4814,7 +4814,10 @@ struct NMV2YCbCrCscPipeline {
+@@ -5406,7 +5406,10 @@ static id<MTLCommandQueue> nm_v2_new_upload_queue(id<MTLDevice> device, BOOL iso
      std::atomic<uint64_t> _diagInlineSubmitCount;
      std::atomic<uint64_t> _pressureCheckCounter;
      std::atomic<uint64_t> _diagQueuedSubmitCount;
@@ -13,7 +13,7 @@ index 30f1605..a1bff66 100644
      NMV2Lock _volatileResourcesLock;
      NSHashTable<id> *_volatileResources; // weak registry of standalone purgeable Volatile resources
      std::atomic<uint64_t> _lastMallocReliefNs;
-@@ -5420,7 +5423,9 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
+@@ -6021,7 +6024,9 @@ static int32_t nm_v2_wait_async_tail(NMV2DeviceState *st, NMV2CommandBuffer *cb)
      _diagShadowWritebackCount.store(0ULL, std::memory_order_relaxed);
      _diagInlineSubmitCount.store(0ULL, std::memory_order_relaxed);
      _diagQueuedSubmitCount.store(0ULL, std::memory_order_relaxed);
@@ -23,15 +23,15 @@ index 30f1605..a1bff66 100644
      _tier2HeapsReady.store(false, std::memory_order_relaxed);
      if (_ioSurfaceMaintQueue) {
          _ioSurfaceSweepTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _ioSurfaceMaintQueue);
-@@ -14205,6 +14210,7 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer
+@@ -14887,6 +14892,7 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer
  @public
      NMV2Lock _lock;
      __weak id<MTLDevice> _device;
 +    __weak NMV2DeviceState *_weakDeviceState;
-     NMV2BackendBox *_backendBox;
      dispatch_queue_t _submitQueue;
      // Drains submits instead of `_submitQueue` when the device uses real-time executors (WindowServer).
-@@ -14242,6 +14248,11 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer
+     std::shared_ptr<nm_v2_rt_sync::RealtimeExecutor> _rtSubmitExecutor;
+@@ -14931,6 +14937,11 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer
      BOOL _statEnabled;
      BOOL _executionEnabled;
      BOOL _skipRender;
@@ -43,7 +43,7 @@ index 30f1605..a1bff66 100644
      uint64_t _statOptions;
      uint64_t _statLocations;
      NSUInteger _numInternalSampleCounters;
-@@ -14286,6 +14297,7 @@ enum : uint32_t {
+@@ -15049,6 +15060,7 @@ enum : uint32_t {
      kNMV2PresentNow = 0,
      kNMV2PresentAtTime = 1,
      kNMV2PresentAfterMinDuration = 2,
@@ -51,7 +51,7 @@ index 30f1605..a1bff66 100644
  };
  
  @interface NMV2PendingPresent : NSObject {
-@@ -14294,6 +14306,7 @@ enum : uint32_t {
+@@ -15057,6 +15069,7 @@ enum : uint32_t {
      NMV2Texture *_texture;
      uint32_t _mode;
      double _param;
@@ -59,7 +59,7 @@ index 30f1605..a1bff66 100644
  }
  @end
  @implementation NMV2PendingPresent
-@@ -27169,6 +27182,13 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
+@@ -29174,6 +29187,13 @@ static NMV2BinaryArchive *nmba_create_archive(id<MTLDevice> device,
  - (void)dealloc {
      if (_rtSubmitExecutor) _rtSubmitExecutor->stop();
      if (_rtCallbackExecutor) _rtCallbackExecutor->stop();
@@ -73,7 +73,7 @@ index 30f1605..a1bff66 100644
  }
  static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
  - (NMV2TransientBO *)_takeQueueOqScratchBo {
-@@ -27272,10 +27292,11 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+@@ -29277,10 +29297,11 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
  - (void)setExecutionEnabled:(BOOL)enabled { _executionEnabled = enabled; }
  - (BOOL)skipRender { return _skipRender; }
  - (void)setSkipRender:(BOOL)skip { _skipRender = skip; }
@@ -89,16 +89,16 @@ index 30f1605..a1bff66 100644
  - (BOOL)supportsBackgroundAppRole { return YES; }
  - (void)setCompletionQueue:(dispatch_queue_t)queue {
      if (queue) {
-@@ -27493,6 +27514,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
- - (void)setResponsibleProcess:(pid_t)pid { _responsiblePid = pid; }
+@@ -29539,6 +29560,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+ }
  - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
      if (!cb) return;
 +    if (_commitSynchronously) preferInline = YES;
-     [cb _emitPendingGpuRotPresents];
-     [cb _runCommitTimeUboCopies];
-     NSArray<NMV2ResidencySet *> *queueSets = nil;
-@@ -27622,6 +27644,8 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
-             movedAnyToReady = YES;
+     // Reclaim before taking queue ownership or registering shadow writes.
+     NMV2DeviceState *commitSt;
+     NMV2_LOCK(cb) {
+@@ -29648,6 +29670,8 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+             [self _promoteCommittedPrefixLocked];
          }
      }
 +    const BOOL cbQueuedForSubmit = cb->_queuedForSubmit;
@@ -106,7 +106,7 @@ index 30f1605..a1bff66 100644
  
      // Inline caller-thread fast-path for `commitAndWaitUntilSubmitted` (eliminates the
      // 48-level XNU priority inversion between pri-79 WindowServer and background submit workers!):
-@@ -27721,6 +27745,20 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+@@ -29752,6 +29776,20 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
          if (_queueCondWaiters > 0u) [_queueCond broadcast];
          [_queueCond unlock];
      }
@@ -127,7 +127,7 @@ index 30f1605..a1bff66 100644
  }
  - (void)_drainSubmitWorker {
      NMV2DeviceState *st = nm_v2_state(_device);
-@@ -27967,7 +28005,7 @@ static std::atomic<uint64_t> gNmV2NextCbSeqId{1ULL};
+@@ -30034,7 +30072,7 @@ static std::atomic<uint64_t> gNmV2NextCbSeqId{1ULL};
      [_queueCond unlock];
  }
  - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
@@ -136,9 +136,9 @@ index 30f1605..a1bff66 100644
  @end
  
  static os_unfair_lock gNmWsQueuesLock = OS_UNFAIR_LOCK_INIT;
-@@ -28455,7 +28493,10 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
+@@ -30625,7 +30663,10 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
  - (void)__waitUntilCompletedAsync:(MTLCommandBufferHandler)handler {
-     [self addCompletedHandler:handler];
+     [self _addCompletedHandler:handler allowPostSeal:YES];
  }
 -- (void)_enqueuePresentDrawable:(id<MTLDrawable>)drawable mode:(uint32_t)mode param:(double)param {
 +- (void)_enqueuePresentDrawable:(id<MTLDrawable>)drawable
@@ -148,7 +148,7 @@ index 30f1605..a1bff66 100644
      if (!drawable) return;
      NMV2_LOCK(self) {
          if (_status >= MTLCommandBufferStatusCommitted) return;
-@@ -28565,6 +28606,7 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
+@@ -30735,6 +30776,7 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
      pending->_texture = nmTex;
      pending->_mode = mode;
      pending->_param = param;
@@ -156,7 +156,7 @@ index 30f1605..a1bff66 100644
      NMV2_LOCK(self) {
          if (!_presentedDrawables) _presentedDrawables = [[NSMutableArray alloc] init];
          [_presentedDrawables addObject:pending];
-@@ -28572,17 +28614,20 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
+@@ -30742,17 +30784,20 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
      }
  }
  - (void)presentDrawable:(id<MTLDrawable>)drawable {
@@ -182,7 +182,7 @@ index 30f1605..a1bff66 100644
  }
  - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
      if (![event isKindOfClass:[NMV2Event class]] || !_batch) return;
-@@ -29965,8 +30010,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -32197,8 +32242,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                  }
              }
              if (p->_drawable) {
@@ -197,7 +197,7 @@ index 30f1605..a1bff66 100644
                      [p->_drawable presentAtTime:p->_param];
                  } else if (p->_mode == kNMV2PresentAfterMinDuration &&
                             [p->_drawable respondsToSelector:@selector(presentAfterMinimumDuration:)]) {
-@@ -30854,10 +30903,14 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -33117,10 +33166,14 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
          if (schedPresents.count > 0) {
              hasAnyPresent = NO;
              dispatch_async(st->_presentQueue, ^{
@@ -214,7 +214,7 @@ index 30f1605..a1bff66 100644
                              [p->_drawable presentAtTime:p->_param];
                          } else if (p->_mode == kNMV2PresentAfterMinDuration &&
                                     [p->_drawable respondsToSelector:@selector(presentAfterMinimumDuration:)]) {
-@@ -45189,6 +45242,11 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
+@@ -47863,6 +47916,11 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
  }
  
  static Class nm_v2_metal_device_class(void);
@@ -226,7 +226,7 @@ index 30f1605..a1bff66 100644
  static inline Class nm_v2_device_superclass(void) {
      Class devCls = nm_v2_metal_device_class();
      return devCls ? class_getSuperclass(devCls) : Nil;
-@@ -45276,7 +45334,54 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -47950,7 +48008,54 @@ static inline Class nm_v2_device_superclass(void) {
          ? @"Qualcomm Adreno 750"
          : @"Qualcomm Adreno 740";
  }
@@ -282,7 +282,7 @@ index 30f1605..a1bff66 100644
  - (id)newGLDrawable {
      return [[NMV2GLDrawable alloc] initWithDevice:self];
  }
-@@ -45429,8 +45534,25 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -48103,8 +48208,25 @@ static inline Class nm_v2_device_superclass(void) {
  - (float)maxLineWidth { return 1.0f; }
  - (float)maxPointSize { return 511.0f; }
  - (NSUInteger)commandQueueLimit { return 64; }
@@ -309,7 +309,7 @@ index 30f1605..a1bff66 100644
  - (NSUInteger)bufferRobustnessSupport { return 0; }
  - (NSUInteger)sparseTexturesSupport { return 0; }
  - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
-@@ -49698,6 +49820,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -52632,6 +52754,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                                            nm_v2_state_chip_id(st), &fgPrio, &bgPrio);
      q->_gpuPriority = fgPrio;
      q->_bgPriority = bgPrio;
@@ -320,7 +320,7 @@ index 30f1605..a1bff66 100644
      if (nm_v2_is_window_server_proc()) {
          nm_v2_ws_register_queue(q);
      }
-@@ -49727,6 +49853,36 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -52661,6 +52787,36 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
          if ([descriptor respondsToSelector:glModeSel]) {
              nq->_openGLModeEnabled = ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, glModeSel);
          }
@@ -357,7 +357,7 @@ index 30f1605..a1bff66 100644
      }
      return q;
  }
-@@ -55020,7 +55176,29 @@ static void nm_v2_fill_base_limits(id device);
+@@ -58121,7 +58277,29 @@ static void nm_v2_fill_base_limits(id device);
  - (void)initLimits {
      nm_v2_fill_base_limits(self);
  }
@@ -388,9 +388,9 @@ index 30f1605..a1bff66 100644
  - (void)initGPUFamilySupport {}
  - (void)initWorkarounds {}
  
-@@ -55396,6 +55574,10 @@ static Class nm_v2_metal_device_class(void) {
-     objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
-                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+@@ -58495,6 +58673,10 @@ static Class nm_v2_metal_device_class(void) {
+     }
+     nm_v2_attach_device_state(deviceObj, state);
      nm_v2_fill_base_limits(deviceObj);
 +    SEL initFQ = sel_registerName("initFeatureQueries");
 +    if ([deviceObj respondsToSelector:initFQ]) {

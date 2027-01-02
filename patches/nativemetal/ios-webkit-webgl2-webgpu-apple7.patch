@@ -1,5 +1,5 @@
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 07e83dc..1a95067 100644
+index 32cf3ab19f0c6c33b488bf6dac1a1b6195dee246..b170a4f7952273ee1bb6e02f6663016105369265 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -148,6 +148,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
@@ -10,7 +10,7 @@ index 07e83dc..1a95067 100644
  #include <unordered_map>
  #include <unordered_set>
  #include <utility>
-@@ -4525,6 +4526,185 @@ struct NMV2AirInFlightCompile {
+@@ -5048,6 +5049,185 @@ struct NMV2AirInFlightCompile {
          nm_air_shader_free(&result);
      }
  };
@@ -195,8 +195,8 @@ index 07e83dc..1a95067 100644
 +static void nm_v2_msl_mem_cache_clear(void);
  #endif
  
- #if NM_V2_HAS_AIR_COMPILER
-@@ -5354,6 +5534,12 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
+ #if NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
+@@ -5893,6 +6073,12 @@ static int32_t nm_v2_wait_async_tail(NMV2DeviceState *st, NMV2CommandBuffer *cb)
                      if (strongSelf->_dev) {
                          nm_v2_device_purge_pools(strongSelf->_dev);
                      }
@@ -209,7 +209,7 @@ index 07e83dc..1a95067 100644
                      [strongSelf _scheduleDebouncedMallocRelief];
                  }
              });
-@@ -8134,6 +8320,10 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
+@@ -8680,6 +8866,10 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
          }
          if (toDestroy) {
              toDestroy.reset();
@@ -220,7 +220,7 @@ index 07e83dc..1a95067 100644
              malloc_zone_pressure_relief(nullptr, 0);
          }
      });
-@@ -23038,6 +23228,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+@@ -23823,6 +24013,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
          const char *seedDir = nm_v2_bundle_air_seed_cache_dir();
          const bool captureDebug =
              ((req.flags & (NM_AIR_FLAG_CAPTURE_DISASM | NM_AIR_FLAG_CAPTURE_NIR)) != 0u);
@@ -228,7 +228,7 @@ index 07e83dc..1a95067 100644
          static std::atomic<uint32_t> sAirCacheWritableHits{0};
          static std::atomic<uint32_t> sAirCacheSysHits{0};
          static std::atomic<uint32_t> sAirCachePackHits{0};
-@@ -23047,13 +23238,20 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+@@ -23832,13 +24023,20 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
          NmAirCacheKey cacheKey{};
          bool haveKey = false;
          bool cacheHit = false;
@@ -251,7 +251,7 @@ index 07e83dc..1a95067 100644
              if (nm_air_cache_load_ex(cacheDir, cacheChipId, &cacheKey,
                                       cacheMetalNaming ? 1 : 0, &compiled) == NM_AIR_CACHE_HIT) {
                  ast = NM_AIR_OK;
-@@ -23094,6 +23292,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+@@ -23879,6 +24077,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                  }
              }
          }
@@ -261,7 +261,7 @@ index 07e83dc..1a95067 100644
          if (!cacheHit) {
              sAirCacheColdMisses.fetch_add(1u, std::memory_order_relaxed);
          }
-@@ -23101,8 +23302,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+@@ -23886,8 +24087,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
              const uint32_t q = sAirCacheTotalQueries.fetch_add(1u, std::memory_order_relaxed) + 1u;
              if (q == 1u || (q & 31u) == 0u) {
                  os_log(nm_v2_os_log(),
@@ -272,7 +272,7 @@ index 07e83dc..1a95067 100644
                         sAirCacheWritableHits.load(std::memory_order_relaxed),
                         sAirCacheSysHits.load(std::memory_order_relaxed),
                         sAirCachePackHits.load(std::memory_order_relaxed),
-@@ -23155,6 +23357,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+@@ -23941,6 +24143,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                      } else {
                          ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
                      }
@@ -282,7 +282,7 @@ index 07e83dc..1a95067 100644
                      if (ast == NM_AIR_OK && haveKey && cacheDir) {
                          // Persist cold-compiled shaders into writable cacheDir using the exact
                          // layout probed by nm_v2_pick_writable_cache_dir() (never touch read-only seedDir).
-@@ -23683,7 +23888,18 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+@@ -24507,7 +24712,18 @@ static void nm_v2_populate_function_from_air_compiled(NMV2Function *fn,
          if (effectiveCV) {
              fn->_constantValuesSnapshot = effectiveCV;
          }
@@ -299,13 +299,14 @@ index 07e83dc..1a95067 100644
 +        } else {
 +            fn->_ir3Bytecode = [NSData dataWithBytes:compiled.ir3_bytes length:compiled.ir3_byte_count];
 +        }
-         __atomic_store_n(&fn->_hasCompiledBinaryHash, YES, __ATOMIC_RELEASE);
          fn->_hasAirCompiled = YES;
-         return YES;
-@@ -45432,6 +45648,117 @@ static inline Class nm_v2_device_superclass(void) {
+         compiled = {};
+     }
+@@ -48011,6 +48227,118 @@ static inline Class nm_v2_device_superclass(void) {
  }
- - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
- - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
+ NM_V2_NO_PIPELINE(Mesh, MTLMeshRenderPipelineDescriptor)
+ NM_V2_NO_PIPELINE(Tile, MTLTileRenderPipelineDescriptor)
++
 +#if !TARGET_OS_OSX
 +static inline BOOL nm_v2_is_webkit_process(void) {
 +    static BOOL sIsWebKit = NO;
@@ -420,7 +421,7 @@ index 07e83dc..1a95067 100644
  - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
      switch (gpuFamily) {
          case MTLGPUFamilyCommon1:
-@@ -45458,10 +45785,15 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -48037,10 +48365,15 @@ NM_V2_NO_PIPELINE(Tile, MTLTileRenderPipelineDescriptor)
              }();
              return sEnableMetal3;
  #else
@@ -440,7 +441,7 @@ index 07e83dc..1a95067 100644
  #endif
          }
  #if !TARGET_OS_OSX
-@@ -45520,6 +45852,9 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -48099,6 +48432,9 @@ NM_V2_NO_PIPELINE(Tile, MTLTileRenderPipelineDescriptor)
          }
  #endif
          case MTLGPUFamilyApple4: {
@@ -450,7 +451,7 @@ index 07e83dc..1a95067 100644
              // In WindowServer, QuartzCore checks `supportsFamily:Apple4` (MetalContext+3821 bit 3)
              // at 4 sites: `create_variable_blur_mip_surface`, `capture_backdrop`,
              // `create_blur_surface_internal`, and `add_path_buffer_texture`. With Apple4=NO it falls
-@@ -45613,6 +45948,15 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -48192,6 +48528,15 @@ NM_V2_NO_PIPELINE(Tile, MTLTileRenderPipelineDescriptor)
  #endif
              return NO;
          }
@@ -466,7 +467,7 @@ index 07e83dc..1a95067 100644
          default: {
              static const int sTestAppleFam = []() {
                  const char *e = getenv("NM_V2_TEST_APPLE_FAMILY");
-@@ -49555,7 +49899,13 @@ typedef void (^NMV2CodeGenReply)(int32_t status, const void *reply, size_t lengt
+@@ -52231,7 +52576,13 @@ typedef void (^NMV2CodeGenReply)(int32_t status, const void *reply, size_t lengt
  // and priority-orders waiters with pthread_override_qos_class_start_np active boost.
  static inline qos_class_t nm_v2_floor_live_qos(qos_class_t qos) {
      if (qos == QOS_CLASS_UNSPECIFIED) return QOS_CLASS_USER_INTERACTIVE;
@@ -481,26 +482,17 @@ index 07e83dc..1a95067 100644
  }
  
  static constexpr uint32_t kNMV2MaxCompilerWorkers = 8u;
-@@ -50025,14 +50375,87 @@ static NSString *nm_v2_msl_cache_dir(BOOL *outMetalSandboxNaming) {
-     return sDir;
+@@ -52713,13 +53064,76 @@ static NSString *nm_v2_msl_cache_dir(BOOL *outMetalSandboxNaming) {
  }
  
--static NSString *nm_v2_msl_modules_cache_dir(void) {
+ static NSString *nm_v2_msl_modules_cache_dir(void) {
 -    static NSString *sDir = nil;
-+static NSString *nm_v2_msl_modules_writable_dir(void) {
-+    static NSString *sWritable = nil;
-     static dispatch_once_t once;
-     dispatch_once(&once, ^{
+-    static dispatch_once_t once;
+-    dispatch_once(&once, ^{
 -        sDir = [nm_v2_pick_writable_cache_dir(@"NativeAdrenoMetalV2-msl-modules",
 -                                              nullptr, YES, nullptr) copy];
-+        sWritable = [nm_v2_pick_writable_cache_dir(@"NativeAdrenoMetalV2-msl-modules",
-+                                                   nullptr, YES, nullptr) copy];
-     });
+-    });
 -    return sDir;
-+    return sWritable;
-+}
-+
-+static NSString *nm_v2_msl_modules_cache_dir(void) {
 +#if !TARGET_OS_OSX
 +    // On iOS/iPadOS 27, strict Seatbelt sandboxes (such as com.apple.WebKit.GPU) cannot write
 +    // Clang's monolithic_metal.pcm into process-private directories, causing every cold shader
@@ -515,7 +507,7 @@ index 07e83dc..1a95067 100644
 +    os_unfair_lock_unlock(&sModLock);
 +    if (latched.length > 0) return latched;
 +
-+    NSString *writable = nm_v2_msl_modules_writable_dir();
++    NSString *writable = nm_v2_msl_writable_modules_cache_dir();
 +    if (writable.length > 0) {
 +        NSString *ts = [writable stringByAppendingPathComponent:@"modules.timestamp"];
 +        if (access(ts.fileSystemRepresentation, R_OK) == 0) {
@@ -569,12 +561,12 @@ index 07e83dc..1a95067 100644
 +    }
 +    return writable;
 +#else
-+    return nm_v2_msl_modules_writable_dir();
++    return nm_v2_msl_writable_modules_cache_dir();
 +#endif
  }
  
  static NSString *nm_v2_msl_compile_args(MTLCompileOptions *options,
-@@ -50223,7 +50646,7 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
+@@ -52910,7 +53324,7 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
      BOOL metalNaming = NO;
      NSString *cacheDir = nm_v2_msl_cache_dir(&metalNaming);
      if (outMetalSandboxNaming) *outMetalSandboxNaming = metalNaming;
@@ -583,7 +575,7 @@ index 07e83dc..1a95067 100644
      CC_SHA256_CTX ctx;
      CC_SHA256_Init(&ctx);
      static const char kTag[] = "nm-v2-msl-v2\0";
-@@ -50240,6 +50663,7 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
+@@ -52927,6 +53341,7 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
      if (outDigest) {
          memcpy(outDigest, digest, CC_SHA256_DIGEST_LENGTH);
      }
@@ -591,7 +583,7 @@ index 07e83dc..1a95067 100644
      if (metalNaming) {
          // Match Chromium / macOS Seatbelt allow-metal-shader-cache regex:
          //   ^<dir>/com\.apple\.metal/[^/]+/libraries[0-9]*\.data(\.tmp)?$
-@@ -50260,6 +50684,144 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
+@@ -52947,6 +53362,144 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
      return [cacheDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.mtlb", hex]];
  }
  
@@ -736,7 +728,7 @@ index 07e83dc..1a95067 100644
  static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8) {
      return nm_v2_msl_cache_path_and_digest(cacheKeyArgs, sourceUtf8, nullptr, nullptr);
  }
-@@ -50360,6 +50922,16 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+@@ -53047,6 +53600,16 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
          uint8_t cacheDigest[CC_SHA256_DIGEST_LENGTH] = {0};
          BOOL metalNaming = NO;
          NSString *cachePath = nm_v2_msl_cache_path_and_digest(cacheKeyArgs, srcUtf8, cacheDigest, &metalNaming);
@@ -753,7 +745,7 @@ index 07e83dc..1a95067 100644
          if (cachePath.length > 0) {
              // Read non-mmapped from writable cache dir to avoid SIGBUS on concurrent replacement.
              NSData *cached = [NSData dataWithContentsOfFile:cachePath options:0 error:nil];
-@@ -50383,6 +50955,7 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+@@ -53070,6 +53633,7 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
                      ? [self _newLibraryFromMetallibNSData:cachedMtlb error:&cacheErr]
                      : nil;
                  if (cachedLib) {
@@ -761,16 +753,33 @@ index 07e83dc..1a95067 100644
                      if ([cachedLib isKindOfClass:[NMV2Library class]]) {
                          nm_v2_library_adopt_compile_options((NMV2Library *)cachedLib, options);
                      }
-@@ -50444,6 +51017,77 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+@@ -53162,43 +53726,70 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
          } else {
              metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
          }
+-        // If Clang failed while using a read-only shared -fmodules-cache-path (e.g. WebKit ANGLE
+-        // or WebGPU language/macro/preserve-invariance combos whose PCM hash is not in the RO cache),
+-        // retry with a process-writable -fmodules-cache-path first so the PCM is built ONCE and
+-        // reused across all subsequent shaders; only fall back to uncached compile if that fails too.
+-        if ((!metallib || metallib.length < 4u) && !knownRoMiss &&
+-            rwModDir.length > 0 && roModDir.length > 0 && ![roModDir isEqualToString:rwModDir]) {
+-            NSString *rwOpt = buildWritableOptStr();
+-            if (rwOpt.length > 0) {
+-                std::vector<uint8_t> rwReq = buildMslReq(rwOpt.UTF8String ?: "");
+-                NSString *rwWarn = nil;
+-                NSString *rwFail = nil;
+-                std::unique_lock<std::mutex> pcmGuard(sPcmInitLock);
+-                NSData *rwMtlb = nm_v2_mtlcompiler_codegen(13u, rwReq, &rwWarn, &rwFail);
+-                pcmGuard.unlock();
+-                if (rwMtlb && rwMtlb.length >= 4u) {
+-                    metallib = rwMtlb;
+-                    warnings = rwWarn;
 +        // If Clang failed specifically due to a read-only/unwritable/corrupt -fmodules-cache-path
-+        // (e.g. an exotic language version or macro combination whose PCM hash is not pre-populated),
-+        // retry first with the process's own writable msl-modules cache (if available) so future
-+        // compiles hit disk, and only fall back to uncached compilation if the writable cache also
-+        // fails with a module-cache error. Never retry normal MSL syntax/feature-probe failures
-+        // (avoids 3x uncached full metal_stdlib parses per failed shader).
++        // (e.g. WebKit ANGLE or WebGPU language/macro/preserve-invariance combos whose PCM hash is
++        // not in the RO cache), retry with a process-writable -fmodules-cache-path first so the PCM
++        // is built ONCE and reused across all subsequent shaders; only fall back to uncached compile
++        // if that fails with a module-cache error too. Never retry normal MSL syntax/feature-probe
++        // failures (avoids 3x uncached full metal_stdlib parses per failed shader).
 +        auto isModuleCacheFailure = [](NSString *msg) -> BOOL {
 +            if (!msg || msg.length == 0) return YES;
 +            const char *s = msg.UTF8String;
@@ -789,57 +798,66 @@ index 07e83dc..1a95067 100644
 +                    strstr(s, "cannot create directory") != nullptr ||
 +                    strstr(s, "fatal error: module") != nullptr) ? YES : NO;
 +        };
-+        if ((!metallib || metallib.length < 4u) &&
-+            cacheKeyArgs.length > 0 && ![cacheKeyArgs isEqualToString:compileArgs] &&
-+            isModuleCacheFailure(failure)) {
-+            auto retryCodegen = [&](NSString *retryArgs, BOOL *outModCacheErr) -> BOOL {
-+                if (outModCacheErr) *outModCacheErr = NO;
-+                const char *fbOptStr = retryArgs.UTF8String ?: "";
-+                const uint64_t fbOptBytes = (uint64_t)strlen(fbOptStr) + 1ULL;
-+                std::vector<uint8_t> fbReq((size_t)(16ULL + sourceBytes + fbOptBytes), 0u);
-+                memcpy(fbReq.data(), &sourceBytes, 8);
-+                memcpy(fbReq.data() + 8, &fbOptBytes, 8);
-+                memcpy(fbReq.data() + 16, srcUtf8.bytes, srcUtf8.length);
-+                memcpy(fbReq.data() + 16 + sourceBytes, fbOptStr, (size_t)fbOptBytes);
++        if ((!metallib || metallib.length < 4u) && isModuleCacheFailure(failure)) {
++            BOOL tryUncached = YES;
++            if (!knownRoMiss &&
++                rwModDir.length > 0 && roModDir.length > 0 && ![roModDir isEqualToString:rwModDir]) {
++                NSString *rwOpt = buildWritableOptStr();
++                if (rwOpt.length > 0) {
++                    std::vector<uint8_t> rwReq = buildMslReq(rwOpt.UTF8String ?: "");
++                    NSString *rwWarn = nil;
++                    NSString *rwFail = nil;
++                    std::unique_lock<std::mutex> pcmGuard(sPcmInitLock);
++                    NSData *rwMtlb = nm_v2_mtlcompiler_codegen(13u, rwReq, &rwWarn, &rwFail);
++                    pcmGuard.unlock();
++                    if (rwMtlb && rwMtlb.length >= 4u) {
++                        metallib = rwMtlb;
++                        warnings = rwWarn;
++                        failure = nil;
++                        if (!keyStr.empty()) {
++                            std::lock_guard<std::mutex> g(sRoModMissLock);
++                            if (sRoModMissKeys.size() < 256u) sRoModMissKeys.insert(keyStr);
++                        }
++                    } else if (!isModuleCacheFailure(rwFail) && rwFail.length > 0) {
++                        warnings = rwWarn;
++                        failure = rwFail;
++                        tryUncached = NO;
++                    }
++                }
++            }
++            if ((!metallib || metallib.length < 4u) && tryUncached &&
++                cacheKeyArgs.length > 0 && ![cacheKeyArgs isEqualToString:compileArgs]) {
++                std::vector<uint8_t> fbReq = buildMslReq(cacheKeyArgs.UTF8String ?: "");
 +                NSString *fbWarn = nil;
 +                NSString *fbFail = nil;
 +                NSData *fbMtlb = nm_v2_mtlcompiler_codegen(13u, fbReq, &fbWarn, &fbFail);
 +                if (fbMtlb && fbMtlb.length >= 4u) {
 +                    metallib = fbMtlb;
 +                    warnings = fbWarn;
-+                    failure = nil;
-+                    return YES;
-+                }
-+                const BOOL modErr = isModuleCacheFailure(fbFail);
-+                if (outModCacheErr) *outModCacheErr = modErr;
-+                if (!modErr && fbFail.length > 0) {
-+                    warnings = fbWarn;
-+                    failure = fbFail;
-+                }
-+                return NO;
-+            };
-+            BOOL recovered = NO;
-+            BOOL tryUncached = YES;
-+#if !TARGET_OS_OSX
-+            NSString *writableMod = nm_v2_msl_modules_writable_dir();
-+            if (writableMod.length > 0) {
-+                NSString *writableFlag = nm_v2_msl_quote_arg([@"-fmodules-cache-path=" stringByAppendingString:writableMod]);
-+                NSString *writableArgs = [cacheKeyArgs stringByAppendingFormat:@" %@", writableFlag];
-+                if (![writableArgs isEqualToString:compileArgs]) {
-+                    BOOL writableModErr = NO;
-+                    recovered = retryCodegen(writableArgs, &writableModErr);
-+                    tryUncached = writableModErr;
-+                }
-+            }
-+#endif
-+            if (!recovered && tryUncached) {
-+                (void)retryCodegen(cacheKeyArgs, nullptr);
-+            }
-+        }
+                     failure = nil;
+-                    if (!keyStr.empty()) {
+-                        std::lock_guard<std::mutex> g(sRoModMissLock);
+-                        if (sRoModMissKeys.size() < 256u) sRoModMissKeys.insert(keyStr);
+-                    }
+                 }
+             }
+         }
+-        if ((!metallib || metallib.length < 4u) &&
+-            cacheKeyArgs.length > 0 && ![cacheKeyArgs isEqualToString:compileArgs]) {
+-            std::vector<uint8_t> fbReq = buildMslReq(cacheKeyArgs.UTF8String ?: "");
+-            NSString *fbWarn = nil;
+-            NSString *fbFail = nil;
+-            NSData *fbMtlb = nm_v2_mtlcompiler_codegen(13u, fbReq, &fbWarn, &fbFail);
+-            if (fbMtlb && fbMtlb.length >= 4u) {
+-                metallib = fbMtlb;
+-                warnings = fbWarn;
+-                failure = nil;
+-            }
+-        }
          if (metallib && metallib.length >= 4u) {
              id<MTLLibrary> lib = [self _newLibraryFromMetallibNSData:metallib error:error];
              if (lib) {
-@@ -50454,7 +51098,10 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+@@ -53209,7 +53800,10 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
                      nm_v2_diag_logf("newLibraryWithSource warnings (in-process MTLCompiler): %.240s",
                                      warnings.UTF8String ?: "");
                  }
@@ -850,8 +868,8 @@ index 07e83dc..1a95067 100644
 +                }
                  if (memcmp(metallib.bytes, "MTLB", 4) == 0 && cachePath.length > 0) {
                      const char *finalFs = cachePath.fileSystemRepresentation;
-                     if (metalNaming) {
-@@ -54667,6 +55314,14 @@ static Class nm_v2_metal_device_class(void) {
+                     auto writeAll = [](int wfd, const uint8_t *p, size_t n) -> bool {
+@@ -57494,6 +58088,14 @@ static Class nm_v2_metal_device_class(void) {
                          (IMP)nm_v2_resolve_iogpu_instance_method, "B24@0:8:16");
          objc_registerClassPair(cls);
          deviceCls = cls;

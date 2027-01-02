@@ -22,10 +22,10 @@ linear outside mip chains"):
    the multi-mip and 3D UBWC paths.
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 539a785..e980ee6 100644
+index 36b2a3948109a7a8b88f774bc5584b137d74eb7f..ba65fe022d9e02465c5b61f58f3f61b4103997ec 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -20406,7 +20406,8 @@ static inline BOOL nm_v2_tiled63_mips_enabled(uint32_t chipId) {
+@@ -21086,7 +21086,8 @@ static inline BOOL nm_v2_tiled63_mips_enabled(uint32_t chipId) {
          if (e != nullptr && e[0] != '\0') return (strcmp(e, "0") == 0) ? 1 : 0;
          return -1;
      }();
@@ -35,7 +35,7 @@ index 539a785..e980ee6 100644
  }
  
  static inline BOOL nm_v2_multimip_ubwc_enabled(void) {
-@@ -20593,7 +20594,8 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+@@ -21273,7 +21274,8 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
                  return NM_LAYOUT_TILED_6_3;
              }
          } else if (mips == 1 && slices == 1 && desc.width >= 16 && desc.height >= 16 &&
@@ -45,7 +45,7 @@ index 539a785..e980ee6 100644
                      desc.storageMode == MTLStorageModePrivate ||
                      desc.storageMode == MTLStorageModeMemoryless ||
                      sharedRtAllowed)) {
-@@ -45573,7 +45575,8 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+@@ -48173,7 +48175,8 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
           is3dUbwc ||
           (!isDepthStencil && sampleCount == 1 && desc.height >= 16 &&
            (isA750 || (uint64_t)desc.width * (uint64_t)desc.height >= 16384ULL) &&
@@ -55,7 +55,7 @@ index 539a785..e980ee6 100644
      if (ubwcEligible &&
          nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
                                       (uint32_t)sampleCount, 1, (uint32_t)layers, &ubwc) == NM_EMIT_OK) {
-@@ -46028,13 +46031,19 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+@@ -48631,13 +48634,19 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
      }
      // v264: Single-mip, single-slice 2D color textures ineligible for UBWC (e.g. BC/ASTC compressed
      // or non-UBWC Private/RT formats >= 16x16) use TILE6_3 macrotile layout. Small Shared UI glyphs

@@ -1,5 +1,5 @@
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 96d8bd9..ae143c4 100644
+index 768d6174297c362a85cefaba6389c35fb40b9d1b..0274295be52d73a71b4522994ac24b8958f03b57 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -48,6 +48,12 @@ typedef kern_return_t IOReturn;
@@ -15,7 +15,7 @@ index 96d8bd9..ae143c4 100644
  #ifndef kIOMapWriteCombineCache
  #define kIOMapWriteCombineCache (4U << 8)
  #endif
-@@ -2092,6 +2098,7 @@ static inline BOOL nm_v2_rate_limit_hit(std::atomic<uint64_t> &counter, uint64_t
+@@ -2633,6 +2639,7 @@ static inline BOOL nm_v2_rate_limit_hit(std::atomic<uint64_t> &counter, uint64_t
      __weak id<MTLDevice> _device;
      NMV2BackendBox *_backendBox;
      NmV2ResourceInfo _res;
@@ -23,7 +23,7 @@ index 96d8bd9..ae143c4 100644
      IOSurfaceRef _iosurface;
      uint64_t _pageAlignedBase;
      uint64_t _totalPinBytes;
-@@ -5248,7 +5255,7 @@ static inline uint64_t nm_v2_desc_arena_chunk_bytes(void) {
+@@ -5782,7 +5789,7 @@ static inline uint64_t nm_v2_desc_arena_chunk_bytes(void) {
      return nm_v2_is_window_server_proc() ? kNMV2DescArenaChunkBytesWs : kNMV2DescArenaChunkBytesClient;
  }
  static inline NSUInteger nm_v2_iosurface_idle_max_count(void) {
@@ -32,7 +32,7 @@ index 96d8bd9..ae143c4 100644
  }
  // R9: With Adreno740 O(pages) phys_index_ preflight, coherent RO IOSurface imports are enabled by
  // default (zero map/submit/complete CPU cache maintenance); set NATIVE_METAL_IOSURFACE_ALLOW_RO=0
-@@ -5270,8 +5277,10 @@ static inline uint64_t nm_v2_iosurface_idle_ttl_ns(void) {
+@@ -5804,8 +5811,10 @@ static inline uint64_t nm_v2_iosurface_idle_ttl_ns(void) {
  // v437: Grace TTL for cross-process app swapchain IOSurfaces in WindowServer whose process-local
  // CFGetRetainCount drops to 1 and IOSurfaceGetUseCount drops to 0 between frames while the
  // producer app (Weather, Safari, Finder, etc.) still owns and re-presents them 8-33ms later!
@@ -44,7 +44,7 @@ index 96d8bd9..ae143c4 100644
  }
  static inline uint64_t nm_v2_iosurface_evicting_headroom_bytes(void) {
      return nm_v2_is_window_server_proc() ? (64ULL * 1024ULL * 1024ULL) : (32ULL * 1024ULL * 1024ULL);
-@@ -15449,6 +15458,23 @@ static inline void nm_v2_sync_buffer_shadow_tex(__unsafe_unretained NMV2Texture
+@@ -16154,6 +16163,23 @@ static inline void nm_v2_sync_buffer_shadow_tex(__unsafe_unretained NMV2Texture
      }
  }
  
@@ -68,7 +68,7 @@ index 96d8bd9..ae143c4 100644
  // WindowServer / replayd return linear capture IOSurfaces (screencapture, ScreenCaptureKit,
  // CGDisplayCreateImage) over IPC after commit/scheduled without waiting for GPU completion,
  // relying on IOGPUFamily's implicit write-fence sync inside IOSurfaceLock (absent on UniXNU).
-@@ -15472,11 +15498,36 @@ static inline BOOL nm_v2_is_ws_linear_iosurface_write(__unsafe_unretained NMV2Te
+@@ -16177,11 +16203,36 @@ static inline BOOL nm_v2_is_ws_linear_iosurface_write(__unsafe_unretained NMV2Te
      if (base->_layout == NM_LAYOUT_UBWC_4) return NO;
      const OSType fourcc = IOSurfaceGetPixelFormat(base->_iosurface);
      if (fourcc == 0x26424741u /* '&BGA' */ || fourcc == 0x26773461u /* '&w4a' */) return NO;

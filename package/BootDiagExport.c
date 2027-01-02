@@ -7,6 +7,7 @@
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
+#include <IOKit/IOLib.h>
 #if __has_include(<sys/msgbuf.h>)
 #include <sys/msgbuf.h>
 #define BDE_MSGBUF_TYPE struct msgbuf
@@ -35,6 +36,12 @@ extern int fuxi_board_clock_get_offset_us(int64_t *out) __attribute__((weak_impo
 extern int fuxi_board_clock_set_offset_us(int64_t offset_us) __attribute__((weak_import));
 extern int fuxi_gpu_smmu_diag(char *out, size_t cap) __attribute__((weak_import));
 extern int fuxi_charger_diag(char *out, size_t cap) __attribute__((weak_import));
+extern int fuxi_haptics_text(char *out, size_t capacity) __attribute__((weak_import));
+extern int fuxi_haptics_play(uint32_t id, uint32_t magnitude) __attribute__((weak_import));
+extern int fuxi_haptics_vibrate(uint32_t magnitude, uint32_t duration_ms) __attribute__((weak_import));
+extern int fuxi_haptics_gain_control(int set, int value) __attribute__((weak_import));
+extern size_t fuxi_llcc_text(char *out, size_t capacity) __attribute__((weak_import));
+extern int fuxi_llcc_slice(unsigned slice, int on) __attribute__((weak_import));
 extern volatile uint32_t sheng_power_mode __attribute__((weak_import));
 extern void sheng_power_policy_set_mode(uint32_t mode, int from_userspace) __attribute__((weak_import));
 extern volatile int32_t sheng_sleep_stats[8] __attribute__((weak_import));
@@ -481,3 +488,83 @@ SYSCTL_PROC(_kern, OID_AUTO, nvram_offset_usecs,
             CTLTYPE_QUAD | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_KERN | CTLFLAG_LOCKED,
             NULL, 0, fuxi_sysctl_nvram_offset_usecs, "Q",
             d_nvram_offset_usecs);
+
+static int unixnu_haptics SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    char out[768];
+    if (!&fuxi_haptics_text) return ENOTSUP;
+    (void)fuxi_haptics_text(out, sizeof(out));
+    return SYSCTL_OUT(req, out, strlen(out) + 1);
+}
+static const char d_haptics[] BDE_DC =
+    "Haptics module, resonance period, waveform sessions with FIFO fill levels, SPMI time";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_haptics,
+            CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_haptics, "A", d_haptics);
+
+static int unixnu_haptics_play SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+    if (!&fuxi_haptics_play || !&fuxi_haptics_vibrate) return ENOTSUP;
+    int value = 0;
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    const int auth = unixnu_require_root(req);
+    if (auth) return auth;
+    const int rc = (value >= 10 && value <= 2000)
+        ? fuxi_haptics_vibrate(0x7fffu, (uint32_t)value)
+        : fuxi_haptics_play((uint32_t)value, 0x7fffu);
+    return !rc ? 0 : EIO;
+}
+static const char d_haptics_play[] BDE_DC =
+    "Plays at full strength: 0..5 effect_0..5, 32768..32776 primitive_0..8, 10..2000 constant vibration ms";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_haptics_play,
+            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_haptics_play, "I", d_haptics_play);
+
+static int unixnu_haptics_gain SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+    if (!&fuxi_haptics_gain_control) return ENOTSUP;
+    int value = fuxi_haptics_gain_control(0, 0);
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    const int auth = unixnu_require_root(req);
+    if (auth) return auth;
+    return fuxi_haptics_gain_control(1, value) == 0 ? 0 : EINVAL;
+}
+static const char d_haptics_gain[] BDE_DC =
+    "Strength of iOS haptic waveforms, 0..32767 for 0..7200 mV, from the next waveform on";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_haptics_gain,
+            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_haptics_gain, "I", d_haptics_gain);
+
+static int unixnu_llcc SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    enum { kBytes = 8192 };
+    if (!&fuxi_llcc_text || !&fuxi_llcc_slice) return ENOTSUP;
+    if (req->newptr) {
+        char text[8] = "";
+        const int auth = unixnu_require_root(req);
+        if (auth) return auth;
+        const int error = sysctl_handle_string(oidp, text, sizeof(text), req);
+        if (error) return error;
+        char *end = NULL;
+        const unsigned slice = (unsigned)strtouq(text, &end, 10);
+        if (end == text || *end != '=') return EINVAL;
+        return fuxi_llcc_slice(slice, end[1] == '1') ? EIO : 0;
+    }
+    if (!req->oldptr) {
+        req->oldidx = kBytes;
+        return 0;
+    }
+    char *text = IOMallocData(kBytes);
+    if (!text) return ENOMEM;
+    const size_t bytes = fuxi_llcc_text(text, kBytes);
+    const int error = bytes ? SYSCTL_OUT(req, text, bytes) : ENXIO;
+    IOFreeData(text, kBytes);
+    return error;
+}
+static const char d_llcc[] BDE_DC =
+    "Slices of the system level cache; <slice>=0 or 1 switches one of the always active ones";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_llcc,
+            CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_llcc, "A", d_llcc);

@@ -1,8 +1,8 @@
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index a5e91fe..30f1605 100644
+index 786690bccf77b1e1049c311a81a023803efc0034..34ecb4657a6d8c0b02b4e6f51ac6b147fc78b6aa 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -14909,6 +14909,8 @@ struct NMV2SingleSampleResolveCopy {
+@@ -15688,6 +15688,8 @@ struct NMV2SingleSampleResolveCopy {
      uint32_t _depthClipClamp;
      BOOL _depthBiasDirty;
      BOOL _passOpenGLModeEnabled;
@@ -11,7 +11,7 @@ index a5e91fe..30f1605 100644
      BOOL _viewportTransformEnabled;
      BOOL _pipelineStateDirty;
      BOOL _depthStencilDirty;
-@@ -34754,6 +34756,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
+@@ -37024,6 +37026,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
      for (int i = 0; i < 8; ++i) {
          enc->_colorAttachments[i] = colorTextures[i];
          enc->_resolveAttachments[i] = candidateResolveTextures[i];
@@ -19,7 +19,7 @@ index a5e91fe..30f1605 100644
          if (colorTextures[i] && nm_v2_texture_gpu_rot_root(colorTextures[i])) {
              const uint32_t sa = rp.colors[i].store_action;
              if (sa == NM_STORE_ACTION_STORE ||
-@@ -34824,9 +34827,27 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
+@@ -37094,9 +37097,27 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
          } else {
              enc->_passOpenGLModeEnabled = NO;
          }
@@ -50,7 +50,7 @@ index a5e91fe..30f1605 100644
          enc->_viewportScissorDirty = YES;
          enc->_depthBiasDirty = YES;
      } else {
-@@ -40330,6 +40351,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -42772,6 +42793,7 @@ static BOOL nm_v2_resolve_depth_stencil(NMV2CommandBuffer *cb, const NMV2SingleS
          [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported deferred color MTLStoreAction"];
          return;
      }
@@ -58,7 +58,7 @@ index a5e91fe..30f1605 100644
      const BOOL wantsResolve =
          (mapped == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
           mapped == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
-@@ -40383,6 +40405,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -42825,6 +42847,7 @@ static BOOL nm_v2_resolve_depth_stencil(NMV2CommandBuffer *cb, const NMV2SingleS
          [self _recordError:rc message:@"nm_v2_batch_set_color_store_action failed"];
          return;
      }
@@ -66,7 +66,7 @@ index a5e91fe..30f1605 100644
      if (NMV2Texture *cRotRoot = nm_v2_texture_gpu_rot_root(ctex)) {
          if (mapped == NM_STORE_ACTION_STORE ||
              mapped == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) {
-@@ -40757,9 +40780,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -43199,9 +43222,14 @@ static BOOL nm_v2_resolve_depth_stencil(NMV2CommandBuffer *cb, const NMV2SingleS
          const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
          const MTLScissorRect &sc = _slots->scissors[(i < scCount) ? i : (scCount - 1u)];
          entries[i].origin_x = (float)vp.originX;
@@ -83,7 +83,7 @@ index a5e91fe..30f1605 100644
          entries[i].znear = (float)vp.znear;
          entries[i].zfar = (float)vp.zfar;
          uint64_t sx = (uint64_t)sc.x;
-@@ -40777,6 +40805,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -43219,6 +43247,9 @@ static BOOL nm_v2_resolve_depth_stencil(NMV2CommandBuffer *cb, const NMV2SingleS
                  const uint64_t maxH = (uint64_t)_renderHeight - sy;
                  if (sw > maxW) sw = maxW;
                  if (sh > maxH) sh = maxH;
@@ -93,7 +93,7 @@ index a5e91fe..30f1605 100644
              }
          }
          entries[i].scissor_x = (uint32_t)sx;
-@@ -41472,12 +41503,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -43914,12 +43945,14 @@ static BOOL nm_v2_resolve_depth_stencil(NMV2CommandBuffer *cb, const NMV2SingleS
              if (_pipeline->_binningSdsSlab) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_binningSdsSlab);
              if (_pipeline->_binningVsShaderSlab) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_binningVsShaderSlab);
              bnd.cached_pso = _pipeline->_rustCachedPso;
@@ -110,7 +110,7 @@ index a5e91fe..30f1605 100644
              const NmV2ResourceInfo vsPvt = _pipeline->_vsPvtMemBO ? _pipeline->_vsPvtMemBO->_res : NmV2ResourceInfo{};
              const NmV2ResourceInfo fsPvt = _pipeline->_fsPvtMemBO ? _pipeline->_fsPvtMemBO->_res : NmV2ResourceInfo{};
              bnd.pipe_desc = &pipeDesc;
-@@ -41550,7 +41583,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -43992,7 +44025,7 @@ static BOOL nm_v2_resolve_depth_stencil(NMV2CommandBuffer *cb, const NMV2SingleS
              bnd.fs_prefetch = &_pipeline->_fsPrefetch;
          }
          if (_depthBias != 0.0f || _depthSlopeScale != 0.0f || _depthClipClamp != 0u ||
@@ -119,7 +119,7 @@ index a5e91fe..30f1605 100644
              needDepthBias = YES;
          }
      }
-@@ -41565,9 +41598,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -44007,9 +44040,14 @@ static BOOL nm_v2_resolve_depth_stencil(NMV2CommandBuffer *cb, const NMV2SingleS
              const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
              const MTLScissorRect &sc = _slots->scissors[(i < scCount) ? i : (scCount - 1u)];
              vpEntries[i].origin_x = (float)vp.originX;
@@ -136,7 +136,7 @@ index a5e91fe..30f1605 100644
              vpEntries[i].znear = (float)vp.znear;
              vpEntries[i].zfar = (float)vp.zfar;
              uint64_t sx = (uint64_t)sc.x;
-@@ -41582,6 +41620,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -44024,6 +44062,9 @@ static BOOL nm_v2_resolve_depth_stencil(NMV2CommandBuffer *cb, const NMV2SingleS
                      const uint64_t maxH = (uint64_t)_renderHeight - sy;
                      if (sw > maxW) sw = maxW;
                      if (sh > maxH) sh = maxH;
@@ -146,7 +146,7 @@ index a5e91fe..30f1605 100644
                  }
              }
              vpEntries[i].scissor_x = (uint32_t)sx;
-@@ -41605,10 +41646,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -44047,10 +44088,11 @@ static BOOL nm_v2_resolve_depth_stencil(NMV2CommandBuffer *cb, const NMV2SingleS
      }
  
      if (needDepthBias) {
@@ -159,7 +159,7 @@ index a5e91fe..30f1605 100644
          if (_depthBias != 0.0f || _depthSlopeScale != 0.0f) {
              dbFlags |= NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN;
          }
-@@ -43883,7 +43925,7 @@ regularIndexed:
+@@ -46342,7 +46384,7 @@ regularIndexed:
      _depthClipClamp = 0u;
      _viewportTransformEnabled = YES;
      _depthBiasDirty = YES;
@@ -168,7 +168,7 @@ index a5e91fe..30f1605 100644
          _viewportScissorDirty = YES;
      }
      _pipelineStateDirty = NO;
-@@ -44018,15 +44060,183 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+@@ -46477,15 +46519,183 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
  }
  - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
  - (void)setColorResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level atIndex:(NSUInteger)index {
@@ -359,7 +359,7 @@ index a5e91fe..30f1605 100644
  - (void)setDepthResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level {
      (void)texture; (void)slice; (void)depthPlane; (void)level;
  }
-@@ -44464,14 +44674,19 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+@@ -46923,14 +47133,19 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
  }
  - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
  - (void)setColorResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level atIndex:(NSUInteger)index {

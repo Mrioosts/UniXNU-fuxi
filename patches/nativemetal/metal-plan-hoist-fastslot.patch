@@ -4,10 +4,10 @@ CPU-writable buffers/heaps, matching upstream UniXNU/NativeMetal PR #149
 (fbb7a7d2).
 
 diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
-index 18b2f802..fffed646 100644
+index 69dcf23fe3fabc110d28e3ad7e9af4d712a0b571..51c831f6f330548ea25aadb3a40151ccd9f9d07d 100644
 --- a/rust/metal-plan/src/batch_builder.rs
 +++ b/rust/metal-plan/src/batch_builder.rs
-@@ -5165,6 +5165,9 @@ impl CommandPlan {
+@@ -5190,6 +5190,9 @@ impl CommandPlan {
                              }
                              hoist_targets.clear();
                              let mut last_hoist: ((u64, u32, u16, u16), usize) = ((0, 0, 0, 0), 0);
@@ -17,7 +17,7 @@ index 18b2f802..fffed646 100644
                              let mut add_hoist = |tok: NmResourceToken, stg: u32, acc: u32| {
                                  let r_stg = if (acc & (ACCESS_READ | ACCESS_EXEC)) != 0 { stg } else { 0 };
                                  let w_stg = if (acc & ACCESS_WRITE) != 0 { stg } else { 0 };
-@@ -5178,16 +5181,27 @@ impl CommandPlan {
+@@ -5203,16 +5206,27 @@ impl CommandPlan {
                                      entry.2 |= w_stg;
                                      return;
                                  }
@@ -50,10 +50,10 @@ index 18b2f802..fffed646 100644
                                  last_hoist = (key, idx);
                              };
 diff --git a/rust/metal-plan/src/sync.rs b/rust/metal-plan/src/sync.rs
-index aa37265b..6a94f14e 100644
+index a752c3757e965995c06b32cdce1e2e43b7092a03..eba9baa318278bda381ebd1d4aed76433024064b 100644
 --- a/rust/metal-plan/src/sync.rs
 +++ b/rust/metal-plan/src/sync.rs
-@@ -136,11 +136,19 @@ impl CacheOwnershipTracker {
+@@ -159,11 +159,19 @@ impl CacheOwnershipTracker {
          // strictly to Phase 3 (under `d.inner` lock: `root_cleaned_cpu_gen` updates ONLY AFTER
          // `backend.make_gpu_visible` returns `Ok(())`, and `GpuDirty` updates ONLY AFTER
          // `backend.submit` returns `Ok(fence)`), so aborted/failed commits never corrupt state.
@@ -70,9 +70,9 @@ index aa37265b..6a94f14e 100644
 +            && desc.token.kind != native_metal_schema::ResourceKind::ExternalIoSurface as u16
 +            && (is_host_import || is_cpu_writable_buf_or_heap);
          let action = if needs_clean
-             && (owner == CacheOwner::CpuDirty
+             && (state.cpu_dirty
 -                || (is_non_iosurface_host_import
 +                || (may_have_untracked_cpu_writes
-                     && owner != CacheOwner::GpuDirty
+                     && !state.gpu_dirty
                      && (gpu_access & (ACCESS_READ | ACCESS_EXEC)) != 0))
          {

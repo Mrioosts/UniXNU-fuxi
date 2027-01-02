@@ -8,10 +8,10 @@ fragmentTransformYUV accurately detect unbound texture arguments instead of
 constant-folding is_null_texture() to false.
 
 diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
-index a5bb98b..b179422 100644
+index 9450014ac4a9a930625556cb53488f9db480be9e..412adb35147832fc34a33166db14c05fb4121062 100644
 --- a/cpp/air-to-nir/src/air_to_nir.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir.cpp
-@@ -3135,6 +3135,29 @@ private:
+@@ -3254,6 +3254,29 @@ private:
          return make_bindless_handle(stage_desc_set(), p.desc_slot);
      }
  
@@ -41,7 +41,7 @@ index a5bb98b..b179422 100644
      // Adreno A6xx/A7xx `stib.b.typed` ignores NIR `image_store` src[4] (`lod`) and always writes
      // the descriptor's base mip level. For non-zero/dynamic lod writes on a direct bindless
      // texture, index into the runtime-populated per-mip descriptor table at slots 232..247.
-@@ -8124,12 +8147,20 @@ private:
+@@ -8597,12 +8620,20 @@ private:
          if (starts_with(name, "air.is_null_texture_")) {
              // B1-P0.4: Check null_tex_cond BEFORE recursing into Selected leaves so 3-way texture
              // PHIs (T0, T1, null) properly report true when null!
@@ -67,7 +67,7 @@ index a5bb98b..b179422 100644
              if (!args.empty() && args[0].is_ptr) {
                  out.ssa = eval_tex_is_null(eval_tex_is_null, args[0].ptr);
 diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-index 8f29c63..dbaed66 100644
+index b74590eaffaf99555e1f159e801f984aeefa7525..a503521a35483d420f5899ae3fa2164e3eaadd00 100644
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 @@ -77,13 +77,13 @@ constexpr const char *kRevisionV34NoAliasRtNoPre =

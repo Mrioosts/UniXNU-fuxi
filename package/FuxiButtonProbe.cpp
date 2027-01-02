@@ -231,6 +231,16 @@ uint32_t pressed() {
     return mask;
 }
 
+// The arbiter can drop or refuse a command while the system starts; the whole sequence then runs again, for up to a second.
+template <typename Step> int retried(Step step) {
+    int rc = step();
+    for (unsigned tries = 0; rc && tries < 20; ++tries) {
+        IOSleep(50);
+        rc = step();
+    }
+    return rc;
+}
+
 bool setup() {
     gArb.ee = 0;
     if (!mapWindow(gCore, kCore, 0x3000) || !mapWindow(gCnfg, kCnfg, 0x4000) || !mapWindow(gIntr, kIntr, 0x1000) || !mapWindow(gPdc, kPdc, 0x2000)) {
@@ -246,8 +256,8 @@ bool setup() {
     gPon = findApid(kPonPpid); gGpio = findApid(kGpioPpid);
     native_buttons_stats[4] = gPon; native_buttons_stats[5] = gGpio;
     if (gPon < 0) {fail(4, -2); return false;}
-    int rc = armPeripheral(gPon, kPowerBit | kResinBit);
-    if (!rc && gGpio >= 0) rc = armPeripheral(gGpio, kGpioBit);
+    int rc = retried([] {return armPeripheral(gPon, kPowerBit | kResinBit);});
+    if (!rc && gGpio >= 0) rc = retried([] {return armPeripheral(gGpio, kGpioBit);});
     if (rc) {fail(5, rc); return false;}
     // PDC pin 1: level high, enabled.
     gPdcVersion = gPdc.va[kPdcVersion / 4];

@@ -41,6 +41,7 @@ extern "C" volatile uint32_t fuxi_netstack_opens, fuxi_netstack_props;
 extern "C" void native_keystore_probe(void);
 extern "C" void sheng_thermal_probe(void);
 extern "C" void sheng_cpufreq_probe(void);
+extern "C" void fuxi_llcc_start(void);
 extern "C" void sheng_thermal_level_probe(void);
 extern "C" void fuxi_clpc_probe(void);
 extern "C" void sheng_gpu_power_probe(void);
@@ -1234,6 +1235,7 @@ void native_legacy_display_late_probe(void) {
                         sheng_thermal_probe();
                         sheng_thermal_level_probe();
                         fuxi_clpc_probe();
+                        fuxi_llcc_start();
                         sheng_cpufreq_probe();
                         // Bring up Adreno 740 and publish AGXAccelerator BEFORE launchd/backboardd starts
                         // so CARenderServer discovers Metal on its very first IOServiceMatching("IOAcceleratorES").

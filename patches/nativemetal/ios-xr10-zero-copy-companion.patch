@@ -12,10 +12,10 @@ falling back transparently to NMV2IoSurfaceShadowRoot for CoreImage/CoreVideo
 CPU-readback surfaces, older kernels, or NM_V2_DISABLE_XR10_COMPANION=1.
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 1a95067..41a2d24 100644
+index b170a4f7952273ee1bb6e02f6663016105369265..786690bccf77b1e1049c311a81a023803efc0034 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -2122,6 +2122,7 @@ static inline BOOL nm_v2_rate_limit_hit(std::atomic<uint64_t> &counter, uint64_t
+@@ -2663,6 +2663,7 @@ static inline BOOL nm_v2_rate_limit_hit(std::atomic<uint64_t> &counter, uint64_t
      BOOL _isXr10Companion;
      IOSurfaceRef _xr10AnchorSurface; // Original 'w30r'/'w40a' IOSurface paired with this WC RGBA16F companion root
      uint32_t _xr10AnchorSurfaceId;   // Cached IOSurfaceGetID(_xr10AnchorSurface) for 0-trap XR10 companion lookup
@@ -23,7 +23,7 @@ index 1a95067..41a2d24 100644
      std::atomic<bool> _cpuMappedDirectly; // True if ever wrapped in MTLBuffer/bytesNoCopy -> disable P0-B1 cpu_tag skip
  }
  @end
-@@ -2188,6 +2189,16 @@ static inline void nm_v2_untag_xr10_companion_id(IOSurfaceRef anchor, uint32_t e
+@@ -2729,6 +2730,16 @@ static inline void nm_v2_untag_xr10_companion_id(IOSurfaceRef anchor, uint32_t e
          _didUntagBeforeDestroy = YES;
          nm_v2_untag_ubwc_companion_id(_ubwcAnchorSurface, _iosurfaceId, _ubwcCompanionGen);
      }
@@ -37,10 +37,10 @@ index 1a95067..41a2d24 100644
 +        }
 +        _xr10BrokerGen = 0ULL;
 +    }
-     uint32_t destroyStatus = NM_V2_DESTROY_FREED;
-     if (_res.token_id != 0) {
-         NmV2Device *dev = _backendBox ? _backendBox->_dev : nullptr;
-@@ -2205,9 +2216,6 @@ static inline void nm_v2_untag_xr10_companion_id(IOSurfaceRef anchor, uint32_t e
+     const NMV2IoSurfaceDestroy item(_res, _iosurface);
+     const bool freed = !_backendBox || item.destroy(_backendBox->_dev);
+     _res.token_id = 0;
+@@ -2740,9 +2751,6 @@ static inline void nm_v2_untag_xr10_companion_id(IOSurfaceRef anchor, uint32_t e
          _retainedAnchorRoot = nil;
      }
      if (_xr10AnchorSurface) {
@@ -50,7 +50,7 @@ index 1a95067..41a2d24 100644
          CFRelease(_xr10AnchorSurface);
          _xr10AnchorSurface = nullptr;
      }
-@@ -5083,6 +5091,7 @@ struct NMV2YCbCrCscPipeline {
+@@ -5616,6 +5624,7 @@ static id<MTLCommandQueue> nm_v2_new_upload_queue(id<MTLDevice> device, BOOL iso
                                               wantGpuReadOnly:(BOOL)wantRo
                                                    outSurface:(IOSurfaceRef *)outSurf;
  - (void)_attachXr10AnchorSurface:(IOSurfaceRef)anchor toRoot:(NMV2IoSurfaceRoot *)root;
@@ -58,7 +58,7 @@ index 1a95067..41a2d24 100644
  - (uint32_t)_lookupCachedIoSurfaceXr10CompanionIdForId:(uint32_t)surfId;
  - (IOSurfaceRef)_copyCachedXr10CompanionSurfaceForAnchorId:(uint32_t)anchorId
                                                 companionId:(uint32_t)compId;
-@@ -9011,6 +9020,10 @@ nmv2_ios_root_unlocked:
+@@ -9542,6 +9551,10 @@ nmv2_ios_root_unlocked:
  }
  
  - (void)_attachXr10AnchorSurface:(IOSurfaceRef)anchor toRoot:(NMV2IoSurfaceRoot *)root {
@@ -69,7 +69,7 @@ index 1a95067..41a2d24 100644
      if (!anchor || !root) return;
      const uint32_t anchorId = IOSurfaceGetID(anchor);
      [_ioSurfaceRootCond lock];
-@@ -9019,6 +9032,7 @@ nmv2_ios_root_unlocked:
+@@ -9550,6 +9563,7 @@ nmv2_ios_root_unlocked:
          root->_xr10AnchorSurface = anchor;
          root->_xr10AnchorSurfaceId = anchorId;
          root->_isXr10Companion = YES;
@@ -77,7 +77,7 @@ index 1a95067..41a2d24 100644
      }
      [_ioSurfaceRootCond unlock];
  }
-@@ -48449,26 +48463,40 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -51083,26 +51097,40 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
      // RGhA (RGBA16Float) companion IOSurface tagged in CFSTR("Opd2404Xr10Fp16Id")
      // so both GPU RenderTarget producer (Photos) and RO consumer (WindowServer)
      // share the exact same GPU WC RGBA16Float surface with zero CPU copies.
@@ -125,7 +125,7 @@ index 1a95067..41a2d24 100644
              if (pairedCompId == 0u) {
                  CFTypeRef compIdVal = IOSurfaceCopyValue(iosurface, CFSTR("Opd2404Xr10Fp16Id"));
                  if (compIdVal) {
-@@ -48485,9 +48513,27 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -51119,9 +51147,27 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
              uint64_t compAddr = 0ULL;
              uint64_t compAllocBytes = 0ULL;
              uint32_t compSurfId = 0u;
@@ -153,7 +153,7 @@ index 1a95067..41a2d24 100644
                  if (compSurf &&
                      IOSurfaceGetWidth(compSurf) == desc.width &&
                      IOSurfaceGetHeight(compSurf) == desc.height &&
-@@ -48527,6 +48573,43 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -51161,6 +51207,43 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                  }
                  if (compSurf) CFRelease(compSurf);
              }
@@ -197,7 +197,7 @@ index 1a95067..41a2d24 100644
              if (!compRoot && xr10CompProducerEligible) {
                  NSDictionary *compProps = @{
                      (__bridge NSString *)kIOSurfaceWidth: @(desc.width),
-@@ -48567,16 +48650,48 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -51213,16 +51296,48 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                                                              wantUbwc4:NO
                                                                  outRc:&crc
                                                       outAliasConflict:nullptr];
@@ -248,10 +248,10 @@ index 1a95067..41a2d24 100644
                  }
              }
              if (compRoot) {
-@@ -48598,6 +48713,18 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -51244,6 +51359,18 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                      NM_FMT_RGBA16_FLOAT, (uint32_t)desc.width, (uint32_t)desc.height,
                      compBpr, &compView);
-                 if (vrc == NM_V2_OK && compView.token_id != 0 && compView.gpu_va != 0ULL) {
+                 if (nm_v2_accept_texture_view(st->_dev, vrc, compView)) {
 +                    if (newlyCreatedXr10Comp) {
 +                        IOSurfaceSetValue(iosurface, CFSTR("Opd2404Xr10Fp16Id"),
 +                                          (__bridge CFNumberRef)@((int64_t)compSurfId));
@@ -267,7 +267,7 @@ index 1a95067..41a2d24 100644
                      st->_diagDirectIoSurfaceImports.fetch_add(1ULL, std::memory_order_relaxed);
                      NMV2PhysRange compRange = nm_v2_make_phys_range(
                          compSurfId, 0ULL, compAddr, 0ULL, compAllocBytes, NO);
-@@ -48625,11 +48752,27 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -51271,11 +51398,27 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                      nm_v2_apply_xr10_alpha_swizzle(desc.pixelFormat, desc.swizzle, tex->_swizzle);
                      return tex;
                  }
@@ -297,10 +297,10 @@ index 1a95067..41a2d24 100644
      const BOOL rotWritable = (p0RotMode != 0u && !nm_v2_is_strict_ro_texture_usage(desc.usage));
      BOOL didUnpairKernelUbwc = NO;
 diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
-index f2e2705..5e13b3d 100644
+index df0041e6815f44e60deec5c4cc2d7cf005d58a6e..b492e5880198472ee025a304e1b8fbc08ca55dd8 100644
 --- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
 +++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
-@@ -107,6 +107,15 @@ uint32_t nm_v2_device_status_flags(NmV2Device *dev);
+@@ -110,6 +110,15 @@ uint32_t nm_v2_device_status_flags(NmV2Device *dev);
  int32_t nm_v2_device_trim_on_pressure(NmV2Device *dev, uint32_t *out_under_pressure);
  int32_t nm_v2_device_dpu_ubwc_scanout_mode(NmV2Device *dev);
  int32_t nm_v2_device_supports_ubwc_companion_state(NmV2Device *dev);
@@ -317,7 +317,7 @@ index f2e2705..5e13b3d 100644
  int32_t nm_v2_resource_alloc(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
                               uint32_t align_bytes, uint16_t pixel_format, uint32_t width,
 diff --git a/rust/backend-xnu-adreno/src/abi.rs b/rust/backend-xnu-adreno/src/abi.rs
-index 0f47643..27d1b2a 100644
+index 0f47643c093cd621488d34d571fe9bbc5a5a73cf..27d1b2a093f369d9aabe7a6b474743f001ab1d84 100644
 --- a/rust/backend-xnu-adreno/src/abi.rs
 +++ b/rust/backend-xnu-adreno/src/abi.rs
 @@ -47,6 +47,9 @@ pub mod method {
@@ -399,10 +399,10 @@ index 0f47643..27d1b2a 100644
  #[inline]
  pub fn as_bytes<T: AbiWirePod>(val: &T) -> &[u8] {
 diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
-index 3dd1d14..3f82e41 100644
+index 2491a3d0b20f6c399f2fc6baec6129f2217e1dc9..e4915912c1705d3de33dde90cdb02a51d5253cf7 100644
 --- a/rust/backend-xnu-adreno/src/lib.rs
 +++ b/rust/backend-xnu-adreno/src/lib.rs
-@@ -33,7 +33,10 @@ use crate::abi::{
+@@ -34,7 +34,10 @@ use crate::abi::{
      NativeAdrenoAbiSubmitAccess, NativeAdrenoAbiSubmitAccessLegacy, NativeAdrenoAbiSubmitBuffer,
      NativeAdrenoAbiSubmitManifest, NativeAdrenoAbiSubmitManifestFlexHdr, NativeAdrenoAbiSubmitReply,
      NativeAdrenoAbiSubmitScoped,
@@ -414,7 +414,7 @@ index 3dd1d14..3f82e41 100644
      NATIVE_ADRENO_ABI_MAX_BUFFERS, NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES,
      NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ACCESSES, NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_BUFFERS,
      NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ENTRIES, NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_WIRE_BYTES,
-@@ -3127,6 +3130,83 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+@@ -3180,6 +3183,83 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
          result
      }
  
@@ -499,10 +499,10 @@ index 3dd1d14..3f82e41 100644
          &mut self,
          handle: u64,
 diff --git a/rust/backend-xnu-adreno/src/transport.rs b/rust/backend-xnu-adreno/src/transport.rs
-index 095a645..6201f01 100644
+index 34006507ceddae263bf3f41093b6e0c437d85536..881beb1d8f2666dcd0255eff5b29650fb761d6a3 100644
 --- a/rust/backend-xnu-adreno/src/transport.rs
 +++ b/rust/backend-xnu-adreno/src/transport.rs
-@@ -800,6 +800,10 @@ pub struct MockXnuTransport {
+@@ -867,6 +867,10 @@ pub struct MockXnuTransport {
      pub ubw0_unsupported: bool,
      /// Exact copy of the most recent `SET_METADATA` request accepted/seen for wire-format verification.
      pub last_metadata_request: Option<crate::abi::NativeAdrenoAbiMetadata>,
@@ -513,7 +513,7 @@ index 095a645..6201f01 100644
  }
  
  impl Default for MockXnuTransport {
-@@ -868,6 +872,9 @@ impl Default for MockXnuTransport {
+@@ -939,6 +943,9 @@ impl Default for MockXnuTransport {
              ubwc_pair_no_resources_remaining: 0,
              ubw0_unsupported: false,
              last_metadata_request: None,
@@ -523,7 +523,7 @@ index 095a645..6201f01 100644
          }
      }
  }
-@@ -2264,6 +2271,108 @@ impl XnuAdrenoTransport for MockXnuTransport {
+@@ -2364,6 +2371,108 @@ unsafe impl XnuAdrenoTransport for MockXnuTransport {
                  output[..b.len()].copy_from_slice(b);
                  Ok(b.len())
              }
@@ -633,10 +633,10 @@ index 095a645..6201f01 100644
          }
      }
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index f165a26..8144d0c 100644
+index c51570d66f3219dae945b7fee5a1d086acf03fd5..cd839aa91524b5ffe243d5557e7641f5ac33ed34 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
-@@ -4838,6 +4838,92 @@ pub extern "C" fn nm_v2_resource_pair_ubwc_companion(
+@@ -5367,6 +5367,92 @@ pub extern "C" fn nm_v2_resource_pair_ubwc_companion(
      })
  }
  
@@ -729,9 +729,9 @@ index f165a26..8144d0c 100644
  /// Returns 1 when the connected kernel advertises `NativeAdrenoParamsUbwcCompanionState`
  /// (bit 12 in `params.flags`), else 0.
  #[unsafe(no_mangle)]
-@@ -23386,6 +23472,36 @@ mod tests {
+@@ -24390,6 +24476,36 @@ mod tests {
          );
-         nm_v2_device_destroy(dev_leg);
+         unsafe { nm_v2_device_destroy(dev_leg) };
      }
 +
 +    #[test]
@@ -753,7 +753,7 @@ index f165a26..8144d0c 100644
 +        // Exact unreg removes the entry.
 +        assert_eq!(nm_v2_xr10_companion_unreg(dev, 42, 1001, gen1), NM_V2_OK);
 +        assert_ne!(nm_v2_xr10_companion_lookup(dev, 42, 1001, &mut out_cid, &mut out_port), NM_V2_OK);
-+        nm_v2_device_destroy(dev);
++        unsafe { nm_v2_device_destroy(dev) };
 +
 +        // Older kernel without broker returns NM_V2_ERR_UNSUPPORTED.
 +        let mut tr_old = backend_xnu_adreno::transport::MockXnuTransport::default();
@@ -761,7 +761,7 @@ index f165a26..8144d0c 100644
 +        let dev_old = device_create_with_backend(XnuAdrenoBackend::new(tr_old, 1).unwrap());
 +        assert_eq!(nm_v2_xr10_companion_reg(dev_old, 42, 1001, 0x777, &mut gen1), NM_V2_ERR_UNSUPPORTED);
 +        assert_eq!(nm_v2_xr10_companion_lookup(dev_old, 42, 1001, &mut out_cid, &mut out_port), NM_V2_ERR_UNSUPPORTED);
-+        nm_v2_device_destroy(dev_old);
++        unsafe { nm_v2_device_destroy(dev_old) };
 +    }
  }
  

@@ -1,6 +1,8 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 6332e6a01ccd07fabd759a5ab90524c619e40ea8..1edf626d0661d1c2641032dc153300761f6d4a0d 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -8527,9 +8527,13 @@
+@@ -9071,9 +9071,13 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
                  }
                  if (!overlaps) continue;
                  const BOOL rIsRw = ((r->_gpuAccessMask & 2u) != 0u);
@@ -16,7 +18,7 @@
                  const BOOL idleGeomMatches =
                      accessMatches && (r->_isUbwc4 == wantUbwc4) && !r->_ubwcUnpaired && !_ioSurfaceCacheFaulted &&
                      iosurfaceId != 0u && r->_iosurfaceId == iosurfaceId &&
-@@ -8581,8 +8585,9 @@
+@@ -9125,8 +9129,9 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
                      r->_totalPinBytes == totalPinBytes) {
                      const BOOL canReuseActive = (r->_isUbwc4 == wantUbwc4) && !r->_ubwcUnpaired &&
                          (wantGpuReadOnly ||
@@ -28,7 +30,7 @@
                      if (canReuseActive) {
                          activeHit = r;
                      }
-@@ -48165,6 +48170,37 @@
+@@ -50591,6 +50596,37 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
          // NIR/IR3 CSC compute kernel directly from the FMT6_R8_G8B8_2PLANE_420_UNORM / FMT6_P010
          // hardware descriptor ({Z, X, Y, W} swizzle per fd6_view.cc:46-68).
          if ((desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0) {

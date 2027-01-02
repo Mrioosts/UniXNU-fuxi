@@ -1,8 +1,8 @@
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 422c966..43aab08 100644
+index 6f7173b42d46c2ef8aa8a73d2a8a3a5af93b3283..40f00414ce8f36af33c3794910ce5f5f1f5d77f8 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -45447,8 +45447,7 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -48098,8 +48098,7 @@ NM_V2_NO_PIPELINE(Tile, MTLTileRenderPipelineDescriptor)
              // back to PingPong multi-pass render encoders (~168 renderEnc/f and ~91 heapTex/f in
              // Weather / Liquid Glass); with Apple4=YES it uses explicit compute imageblock shaders
              // (`BlurStateCompute`, `backdrop_capture_compute_tile_lp{h,f}`, `variable_blur_*_compute`)
@@ -12,7 +12,7 @@ index 422c966..43aab08 100644
              static const BOOL sWsApple4 = []() {
                  if (!nm_v2_is_window_server_proc()) return NO;
                  const char *dis = getenv("NM_V2_DISABLE_WS_APPLE4");
-@@ -45456,7 +45455,84 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -48107,7 +48106,84 @@ NM_V2_NO_PIPELINE(Tile, MTLTileRenderPipelineDescriptor)
                  if (access("/tmp/nm_disable_ws_apple4", F_OK) == 0) return NO;
                  return YES;
              }();

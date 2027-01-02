@@ -1,8 +1,8 @@
 diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-index b22ee93..f29226a 100644
+index 2b7c7831615cdd55d32e59348371312e2a70cf1e..9b91e9b73ba0ccf75f0604f9f31eb1533b9ed7db 100644
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-@@ -1882,10 +1882,21 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
+@@ -1883,10 +1883,21 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
                  pt_idx = arena.build_from_struct_md(raw_a.struct_type_info_md_id, sz, 0);
              } else if (raw_a.array_type_info_md_id != 0u) {
                  pt_idx = arena.build_from_array_md(raw_a.array_type_info_md_id, sz, 0);
@@ -29,10 +29,10 @@ index b22ee93..f29226a 100644
  
              if (pt_idx != kReflNoneIdx) {
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 2ce5a2a..e475e1d 100644
+index d319d554e20aa1ff647c22914f346b9727d71432..6332e6a01ccd07fabd759a5ab90524c619e40ea8 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -17647,14 +17647,13 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok)
+@@ -18255,14 +18255,13 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok)
  - (NSUInteger)sparseSurfaceDefaultValue { return 0; }
  - (NSUInteger)colorSpaceConversionMatrix { return 0; }
  - (uint32_t)swizzleKey {

@@ -1,5 +1,5 @@
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 8787710..96d8bd9 100644
+index 1edf626d0661d1c2641032dc153300761f6d4a0d..768d6174297c362a85cefaba6389c35fb40b9d1b 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -157,6 +157,8 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
@@ -9,9 +9,9 @@ index 8787710..96d8bd9 100644
 +#include "NativeMetalPlanar.h"
 +#include "planar/NativeMetalPlanarAir.h"
  #include "NativeMetalPsoCache.hpp"
- #include "native_metal/command_batch.h"
- #include "native_metal/resource_contract.h"
-@@ -4350,6 +4352,13 @@ static void nm_v2_xr10_upload_plane(uint8_t *dstFp16, size_t dstBpr, size_t logW
+ #include "NMV2BinaryArchiveCodec.h"
+ #include "NMV2BinaryArchiveKey.h"
+@@ -4887,6 +4889,13 @@ static void nm_v2_xr10_upload_plane(uint8_t *dstFp16, size_t dstBpr, size_t logW
                                      const uint8_t *srcXr10, size_t srcBpr, size_t physW, size_t physH,
                                      uint16_t xr10Fmt, uint8_t rotMode) {
      if (!dstFp16 || !srcXr10 || logW == 0 || logH == 0) return;
@@ -25,7 +25,7 @@ index 8787710..96d8bd9 100644
      const size_t dstRowBytes = logW * 8u;
      if (rotMode == 0u) {
          for (size_t y = 0; y < logH; ++y) {
-@@ -4394,6 +4403,13 @@ static void nm_v2_xr10_writeback_plane(uint8_t *dstXr10, size_t dstBpr, size_t p
+@@ -4931,6 +4940,13 @@ static void nm_v2_xr10_writeback_plane(uint8_t *dstXr10, size_t dstBpr, size_t p
                                         const uint8_t *srcFp16, size_t srcBpr, size_t logW, size_t logH,
                                         uint16_t xr10Fmt, uint8_t rotMode) {
      if (!dstXr10 || !srcFp16 || logW == 0 || logH == 0) return;
@@ -39,7 +39,7 @@ index 8787710..96d8bd9 100644
      if (rotMode == 0u) {
          for (size_t y = 0; y < logH; ++y) {
              nm_v2_xr10_pack_row(dstXr10 + y * dstBpr, (const uint16_t *)(srcFp16 + y * srcBpr), logW, xr10Fmt);
-@@ -4445,7 +4461,8 @@ static void nm_v2_xr10_writeback_plane(uint8_t *dstXr10, size_t dstBpr, size_t p
+@@ -4983,7 +4999,8 @@ static void nm_v2_xr10_writeback_plane(uint8_t *dstXr10, size_t dstBpr, size_t p
      uint32_t _shadowHeight;       // Logical shadow height (rows)
      uint32_t _rotBpp;             // Bytes per pixel for rotated/XR10 IOSurface sync
      uint8_t _rotMode;             // 0=none, 1=90deg, 2=180deg, 3=270deg
@@ -49,16 +49,16 @@ index 8787710..96d8bd9 100644
      uint32_t _shadowBpr;          // (origBpr or shadowWidth*bpp + 63) & ~63
      uint64_t _shadowViewBytes;    // shadowBpr * planeHeight (exact, NOT page-rounded!)
      uint64_t _shadowAllocBytes;   // page-rounded BO allocation size
-@@ -4738,6 +4755,8 @@ struct NMV2YCbCrCscPipeline {
- };
- #endif
+@@ -5266,6 +5283,8 @@ static thread_local const NMV2YCbCrCscPipeline *tNMV2TestCscPipeline = nullptr;
+ 
+ static id<MTLCommandQueue> nm_v2_new_upload_queue(id<MTLDevice> device, BOOL isolated);
  
 +@class NMV2PackedPlane;
 +
  @interface NMV2DeviceState : NSObject {
  @public
      NMV2Lock _lock;
-@@ -4850,6 +4869,8 @@ struct NMV2YCbCrCscPipeline {
+@@ -5377,6 +5396,8 @@ static id<MTLCommandQueue> nm_v2_new_upload_queue(id<MTLDevice> device, BOOL iso
      uint64_t _diagIoSurfaceRejOverlap;
      uint64_t _diagIoSurfaceRejBudget;
      std::unordered_map<uint32_t, NMV2RwSeenIdentity> _rwSeenIoSurfaces;
@@ -67,16 +67,16 @@ index 8787710..96d8bd9 100644
      uint64_t _diagSubmitCount;
      std::atomic<uint64_t> _cpuDirtyEpoch;
      // #510: Shadow backing coordinator for non-64B-aligned IOSurface planes/slices.
-@@ -4933,6 +4954,8 @@ struct NMV2YCbCrCscPipeline {
+@@ -5462,6 +5483,8 @@ static id<MTLCommandQueue> nm_v2_new_upload_queue(id<MTLDevice> device, BOOL iso
+                        NMV2AirCacheKeyHash> _airInFlight;
      std::mutex _ycbcrCscPipeMu;           // guards _ycbcrCscPipelines[12] (never held across nm_air_compile_ycbcr_csc_cs)
-     std::mutex _ycbcrCscDispatchMu;       // serializes per-texture lazy GPU YCbCr CSC seed check + batch commit
      NMV2YCbCrCscPipeline _ycbcrCscPipelines[12];
 +    std::mutex _planarPipeMu; // guards _planarPipes
 +    id<MTLComputePipelineState> _planarPipes[nm_v2_planar::KernelCount];
  #endif
- }
- - (instancetype)initWithAcceleratorPort:(io_service_t)port;
-@@ -10147,16 +10170,20 @@ nmv2_ios_root_unlocked:
+ #if NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
+     std::mutex _ycbcrCscDispatchMu; // serializes seed check through RGB publication
+@@ -10702,16 +10725,20 @@ nmv2_ios_root_unlocked:
      uint64_t shadowBpr64 = 0ULL;
      size_t effShadowH = planeHeight;
      if (xr10MtlFormat != 0u) {
@@ -101,7 +101,7 @@ index 8787710..96d8bd9 100644
          effShadowH = (size_t)shadowHeight;
      } else if (rotMode != 0u) {
          if (rotBpp == 0u || physWidth == 0u || shadowWidth == 0u || shadowHeight == 0u ||
-@@ -11166,7 +11193,9 @@ nmv2_ios_root_unlocked:
+@@ -11693,7 +11720,9 @@ nmv2_ios_root_unlocked:
              }
              BOOL needsUpload = NO;
              [_shadowCond lock];
@@ -112,7 +112,7 @@ index 8787710..96d8bd9 100644
              [_shadowCond unlock];
              BOOL copyOk = YES;
              if (needsUpload) {
-@@ -11689,6 +11718,7 @@ nmv2_ios_root_unlocked:
+@@ -12220,6 +12249,7 @@ nmv2_ios_root_unlocked:
          p.shaderSlab = nil;
          p.immWords = nil;
      }
@@ -120,7 +120,7 @@ index 8787710..96d8bd9 100644
      _airCompiler.reset();
  #endif
      _ubwcPromoQueue = nil;
-@@ -12590,6 +12620,20 @@ static void nm_v2_register_spi_protocols(void);
+@@ -13129,6 +13159,20 @@ static void nm_v2_register_spi_protocols(void);
  @property(copy, nullable) NSString *label;
  @end
  
@@ -141,7 +141,7 @@ index 8787710..96d8bd9 100644
  @interface NMV2Texture : NMV2Object <MTLTexture> {
  @public
      __weak id<MTLDevice> _device;
-@@ -12617,6 +12661,10 @@ static void nm_v2_register_spi_protocols(void);
+@@ -13156,6 +13200,10 @@ static void nm_v2_register_spi_protocols(void);
      NMV2PhysRange _physRange;        // #510: physical IOSurface/noCopy range of plane 0
      NMV2PhysRange _plane1PhysRange;  // #510: physical IOSurface range of plane 1 (bi-planar YCbCr)
      NmV2ResourceInfo _plane1Res; // Non-zero for bi-planar YCbCr (420v/420f/P010) plane 1 view
@@ -152,7 +152,7 @@ index 8787710..96d8bd9 100644
      MTLTextureDescriptor *_desc;
      NMV2Buffer *_parentBuffer; // Non-nil when aliasing a parent NMV2Buffer (#179.4)
      NMV2Texture *_parentTexture; // Non-nil for texture views (Layer 6B)
-@@ -12722,6 +12770,9 @@ static void nm_v2_register_spi_protocols(void);
+@@ -13261,6 +13309,9 @@ static void nm_v2_register_spi_protocols(void);
      NMV2Texture *_ycbcrSourceTex;
      NMV2Texture *_ycbcrSourceTexPlane1;
      id _ycbcrRgbEntry; // NMV2YcbcrRgbEntry* shared with NMV2DeviceState::_ycbcrRgbCache
@@ -162,7 +162,7 @@ index 8787710..96d8bd9 100644
      // Immutable flag set at creation for IOSurface-backed textures & views so hot encoder
      // texture-binding paths skip _recordLinearAnchorUse: (and its _purgeLock) with zero overhead.
      BOOL _hasIosurfaceBacking;
-@@ -13949,6 +14000,12 @@ static inline BOOL nm_v2_texture_layout_block_metrics(MTLPixelFormat mtlFmt,
+@@ -14537,6 +14588,12 @@ static inline BOOL nm_v2_texture_layout_block_metrics(MTLPixelFormat mtlFmt,
                                                        uint32_t *outBh,
                                                        uint32_t *outBpp) {
      uint32_t bw = 1u, bh = 1u, bpp = 0u;
@@ -175,7 +175,7 @@ index 8787710..96d8bd9 100644
      switch (mtlFmt) {
          // BC1..BC7 (4x4 blocks)
          case MTLPixelFormatBC1_RGBA:
-@@ -14300,6 +14357,10 @@ struct NMV2ThreadPtrScope {
+@@ -14891,6 +14948,10 @@ struct NMV2ThreadPtrScope {
  @class NMV2CommandBuffer;
  @class NMV2CommandQueue;
  static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer *callerCb);
@@ -184,9 +184,9 @@ index 8787710..96d8bd9 100644
 +static BOOL nm_v2_use_packed_plane_words(NMV2CommandBuffer *cb, NMV2PackedPlane *plane);
 +static void nm_v2_commit_packed_planes(NMV2CommandBuffer *cb);
  
- @interface NMV2CommandQueue : NMV2Object <MTLCommandQueue> {
- @public
-@@ -14636,6 +14697,13 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
+ // A stable position in enqueue order, even after ARC clears the weak reference.
+ // Once committed, _inFlightCommitted owns the buffer through submission.
+@@ -15320,6 +15381,13 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
      return *mp;
  }
  
@@ -200,7 +200,7 @@ index 8787710..96d8bd9 100644
  @interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
  @public
      NMV2Lock _lock;
-@@ -14722,6 +14790,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
+@@ -15411,6 +15479,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
      BOOL _queuedForSubmit;
      BOOL _waitFlagAtCommit;
      BOOL _hasSegmentsAtCommit;
@@ -208,7 +208,7 @@ index 8787710..96d8bd9 100644
      BOOL _hasShadowAtCommit; // #510: frozen at commit; forces _submitQueue (never inline on caller thread)
      BOOL _canCoalesceLeaderAtCommit;
      BOOL _canCoalesceFollowerAtCommit;
-@@ -14973,6 +15042,16 @@ struct NMV2DrawTail {
+@@ -15667,6 +15736,16 @@ struct NMV2DrawTail {
      uint32_t draw_prim_restart_index;
  };
  
@@ -225,7 +225,7 @@ index 8787710..96d8bd9 100644
  struct NMV2SingleSampleResolveCopy {
      __unsafe_unretained NMV2Texture *src; // retained in _cmdBuf->_retainedObjects
      __unsafe_unretained NMV2Texture *dst; // retained in _cmdBuf->_retainedObjects
-@@ -15000,6 +15079,8 @@ struct NMV2SingleSampleResolveCopy {
+@@ -15696,6 +15775,8 @@ struct NMV2SingleSampleResolveCopy {
      __unsafe_unretained NMV2Texture *_stencilAttachment;
      NMV2SingleSampleResolveCopy _singleSampleResolveCopies[10];
      uint32_t _singleSampleResolveCount;
@@ -234,7 +234,7 @@ index 8787710..96d8bd9 100644
      NMV2RenderSlotTable *_slots;
      BOOL _ownsSlots;
      uint32_t _viewportCount;
-@@ -17115,7 +17196,8 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok)
+@@ -17815,7 +17896,8 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok)
      // True zero-copy aliased texture view over `self` when 64B-aligned, or transparent 64B-pitched
      // shadow backing when `bytesPerRow` or `gpu_va + offset` fails Adreno 740 64B alignment.
      NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
@@ -244,7 +244,7 @@ index 8787710..96d8bd9 100644
          nm_v2_oslog_err("buf.newLinearTex -> nil (invalid_args dev=%d desc=%d w=%lu h=%lu)",
                          dev != nullptr, desc != nil,
                          (unsigned long)(desc ? desc.width : 0), (unsigned long)(desc ? desc.height : 0));
-@@ -18670,6 +18752,11 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
+@@ -19278,6 +19360,11 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
      }
  }
  
@@ -256,7 +256,7 @@ index 8787710..96d8bd9 100644
  - (void)replaceRegion:(MTLRegion)region
            mipmapLevel:(NSUInteger)level
                  slice:(NSUInteger)slice
-@@ -18679,6 +18766,30 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
+@@ -19287,6 +19374,30 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
      if (_isImmutableGpuRo || (_desc && _desc.sampleCount > 1)) {
          return;
      }
@@ -287,7 +287,7 @@ index 8787710..96d8bd9 100644
      // Snapshot layout/backing under gNmV2WsUbwcPromoteLock -> _purgeLock and pin activeCbRefs +
      // bump linearUseEpoch across linear IOSurface CPU writes so promotion never swaps mid-copy.
      NMV2LinearCpuAccessGuard cpuGuard(self, YES);
-@@ -18853,12 +18964,14 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
+@@ -19460,12 +19571,14 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
          return;
      }
      const uint16_t fmt = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
@@ -304,7 +304,7 @@ index 8787710..96d8bd9 100644
      if ((bw > 1u && (region.origin.x % bw) != 0u) || (bh > 1u && (region.origin.y % bh) != 0u)) {
          return;
      }
-@@ -19047,6 +19160,31 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
+@@ -19654,6 +19767,31 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
      if (_desc && _desc.sampleCount > 1) {
          return;
      }
@@ -336,7 +336,7 @@ index 8787710..96d8bd9 100644
      // Snapshot layout/backing under gNmV2WsUbwcPromoteLock -> _purgeLock and pin activeCbRefs
      // across linear IOSurface CPU reads so promotion never swaps/destroys backing mid-read.
      NMV2LinearCpuAccessGuard cpuGuard(self, NO);
-@@ -19175,12 +19313,14 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
+@@ -19791,12 +19929,14 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
          return;
      }
      const uint16_t fmt = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
@@ -353,7 +353,7 @@ index 8787710..96d8bd9 100644
      if ((bw > 1u && (region.origin.x % bw) != 0u) || (bh > 1u && (region.origin.y % bh) != 0u)) {
          return;
      }
-@@ -19363,6 +19503,17 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
+@@ -19979,6 +20119,17 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
          nm_v2_diag_logf("newTextureViewWithPixelFormat:%lu -> nil (invalid_parent)", (unsigned long)pixelFormat);
          return nil;
      }
@@ -371,7 +371,7 @@ index 8787710..96d8bd9 100644
      NmV2ResourceInfo parentRes{};
      NMV2PhysRange parentPhys{};
      BOOL parentValid = NO;
-@@ -19777,6 +19928,9 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
+@@ -20393,6 +20544,9 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
      view->_ycbcrSourceTex = _ycbcrSourceTex;
      view->_ycbcrSourceTexPlane1 = _ycbcrSourceTexPlane1;
      view->_ycbcrRgbEntry = _ycbcrRgbEntry;
@@ -381,7 +381,7 @@ index 8787710..96d8bd9 100644
  
      uint8_t childSwiz[4]{};
      nm_v2_init_swizzle_from_channels(swizzle, childSwiz);
-@@ -19876,6 +20030,9 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
+@@ -20492,6 +20646,9 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
      view->_ycbcrSourceTex = _ycbcrSourceTex;
      view->_ycbcrSourceTexPlane1 = _ycbcrSourceTexPlane1;
      view->_ycbcrRgbEntry = _ycbcrRgbEntry;
@@ -391,7 +391,7 @@ index 8787710..96d8bd9 100644
      view->_hasIosurfaceBacking = _hasIosurfaceBacking;
      memcpy(view->_swizzle, _swizzle, sizeof(view->_swizzle));
      return view;
-@@ -20094,8 +20251,9 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
+@@ -20710,8 +20867,9 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
                      (p.depth_or_layers > 1u) || (p.tex_type == NM_A740_TEX_3D) ||
                      (p.tex_type == NM_A740_TEX_CUBE) || (_layout != NM_LAYOUT_LINEAR);
                  p.array_pitch_bytes = needsExplicitArrayPitch ? _layerSizeBytes : 0u;
@@ -403,7 +403,7 @@ index 8787710..96d8bd9 100644
                  memcpy(swiz, _swizzle, sizeof(swiz));
                  minLod = _minLodClamp;
              }
-@@ -20261,7 +20419,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
+@@ -20877,7 +21035,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
      }
      NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
      if (dev) {
@@ -412,9 +412,9 @@ index 8787710..96d8bd9 100644
              nm_v2_resource_destroy(dev, _plane1Res.token_id, _plane1Res.token_generation,
                                     _plane1Res.token_kind, _plane1Res.token_flags);
          }
-@@ -28316,6 +28474,125 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
-     return lease;
- }
+@@ -30369,6 +30527,125 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
+ 
+ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_roots_one(id res);
  
 +// Integer views of both planes of an RGB8/RGB10_420_2P IOSurface texture, through the ordinary per-plane import so
 +// that hazards, shadow copies and IOSurface seeds are tracked as for any plane texture.
@@ -538,7 +538,7 @@ index 8787710..96d8bd9 100644
  @implementation NMV2CommandBuffer
  + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalCommandBuffer"; }
  - (id<MTLDevice>)device { return _device; }
-@@ -31904,6 +32181,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -34091,6 +34368,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
  }
  - (void)commit {
      [self _waitForActiveEncodersBeforeCommit];
@@ -546,7 +546,7 @@ index 8787710..96d8bd9 100644
      if (_queue) {
          static dispatch_once_t inlineCommitOnce;
          static BOOL inlineCommitEnabled = YES;
-@@ -32059,6 +32337,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -34250,6 +34528,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
  }
  - (BOOL)commitAndWaitUntilSubmitted {
      [self _waitForActiveEncodersBeforeCommit];
@@ -554,23 +554,7 @@ index 8787710..96d8bd9 100644
      static const BOOL sWsSyncCaw = []() -> BOOL {
          const char *e1 = getenv("NM_V2_WS_SYNC_CAW");
          const char *e2 = getenv("NM_V2_WS_INLINE_COMMIT");
-@@ -32204,6 +32483,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
-         gNmCpuProf.lastWaitFlags.store((_submitDone ? 1u : 0u) | (_scheduledHandlersDone ? 2u : 0u) | (_completionStatePublished ? 4u : 0u), std::memory_order_relaxed);
-     }
-     if ([self status] < MTLCommandBufferStatusCommitted) {
-+        nm_v2_commit_packed_planes(self);
-         if (_queue) {
-             [_queue _commitBuffer:self preferInline:YES];
-         } else {
-@@ -32241,6 +32521,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
-         gNmCpuProf.lastWaitFlags.store((_submitDone ? 1u : 0u) | (_scheduledHandlersDone ? 2u : 0u) | (_completionStatePublished ? 4u : 0u), std::memory_order_relaxed);
-     }
-     if ([self status] < MTLCommandBufferStatusCommitted) {
-+        nm_v2_commit_packed_planes(self);
-         if (_queue) {
-             [_queue _commitBuffer:self preferInline:YES];
-         } else {
-@@ -33695,6 +33976,8 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
+@@ -35874,6 +36153,8 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
      const uint32_t resolveCopyLayers = renderArrayLen ? renderArrayLen : 1u;
      NMV2SingleSampleResolveCopy ssResolveCopies[10]{};
      uint32_t ssResolveCount = 0u;
@@ -579,7 +563,7 @@ index 8787710..96d8bd9 100644
      BOOL depthDirectSwapped = NO;
  
      const NSUInteger rtW = desc.renderTargetWidth;
-@@ -33761,6 +34044,18 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
+@@ -35940,6 +36221,18 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
              return nil;
          }
          NMV2Texture *tex = (NMV2Texture *)texObj;
@@ -598,7 +582,7 @@ index 8787710..96d8bd9 100644
          nm_v2_tex_ensure_pod(tex);
          BOOL inParallelReplay = NO;
          NMV2_LOCK(self) { inParallelReplay = (_activeParallelEncCount > 0u); }
-@@ -33979,6 +34274,18 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
+@@ -36158,6 +36451,18 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                      }
                  }
              }
@@ -617,7 +601,7 @@ index 8787710..96d8bd9 100644
              if (rtex) {
                  const uint32_t rSamples = rtex->_desc.sampleCount ? (uint32_t)rtex->_desc.sampleCount : 1u;
                  if (rtex->_res.token_id == 0 || rSamples != 1u) {
-@@ -34049,6 +34356,12 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
+@@ -36228,6 +36533,12 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
                  }
              }
          }
@@ -630,7 +614,7 @@ index 8787710..96d8bd9 100644
          if (!explicitWidth) {
              const uint32_t w = tex->_descPodValid ? tex->_cachedWidth : (uint32_t)tex->_desc.width;
              derivedWidth = (derivedWidth == 0u || w < derivedWidth) ? w : derivedWidth;
-@@ -34067,8 +34380,12 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
+@@ -36246,8 +36557,12 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
          dst.load_action = nm_v2_map_load_action(cLoadAction);
          dst.store_action = cStore;
          if (cLoadAction == MTLLoadActionClear) {
@@ -644,7 +628,7 @@ index 8787710..96d8bd9 100644
              dst.clear_value[0] = nm_v2_pack_clear_channel(cFmt, cc.red);
              dst.clear_value[1] = nm_v2_pack_clear_channel(cFmt, cc.green);
              dst.clear_value[2] = nm_v2_pack_clear_channel(cFmt, cc.blue);
-@@ -34963,6 +35280,10 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
+@@ -37131,6 +37446,10 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
      for (uint32_t ri = 0u; ri < ssResolveCount; ++ri) {
          enc->_singleSampleResolveCopies[ri] = ssResolveCopies[ri];
      }
@@ -655,7 +639,7 @@ index 8787710..96d8bd9 100644
      enc->_renderWidth = derivedWidth;
      enc->_renderHeight = derivedHeight;
      enc->_slots->viewports[0] = MTLViewport{0.0, 0.0, (double)derivedWidth, (double)derivedHeight, 0.0, 1.0};
-@@ -35641,6 +35962,8 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+@@ -37818,6 +38137,8 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
      }
      NMV2Texture *s = (NMV2Texture *)sourceTexture;
      NMV2Texture *d = (NMV2Texture *)destinationTexture;
@@ -664,7 +648,7 @@ index 8787710..96d8bd9 100644
      if (__builtin_expect(s->_hasIosurfaceBacking, 0)) {
          [_cmdBuf _recordLinearAnchorUse:s];
      }
-@@ -36663,10 +36986,36 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+@@ -38852,10 +39173,36 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
          }
          return;
      }
@@ -703,7 +687,7 @@ index 8787710..96d8bd9 100644
          ? nm_v2_xr10_bytes_per_pixel(d->_iosurfaceShadowRoot->_xr10MtlFormat)
          : nm_v2_block_size_bytes(fmt);
      if (bpp == 0) {
-@@ -37036,7 +37385,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+@@ -39225,7 +39572,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
                  void *db = IOSurfaceGetBaseAddress(dSurf);
                  const size_t da = IOSurfaceGetAllocSize(dSurf);
                  const size_t lastDstY = (size_t)(destinationOrigin.y + sourceSize.height - 1u);
@@ -712,7 +696,7 @@ index 8787710..96d8bd9 100644
                  const size_t lastRowLim = (lastDstY + 1u < dSr->_planeHeight) ? dSr->_origBpr : dSr->_lastRowCopyBytes;
                  if (db && dSr->_physRange.relOffset <= (uint64_t)da &&
                      dSr->_physRange.byteExtent <= (uint64_t)da - dSr->_physRange.relOffset &&
-@@ -37465,10 +37814,36 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
+@@ -39654,10 +40001,36 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
          }
          return;
      }
@@ -751,7 +735,7 @@ index 8787710..96d8bd9 100644
          ? nm_v2_xr10_bytes_per_pixel(s->_iosurfaceShadowRoot->_xr10MtlFormat)
          : nm_v2_block_size_bytes(fmt);
      if (bpp == 0) {
-@@ -37884,7 +38259,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
+@@ -40071,7 +40444,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                  void *sb = IOSurfaceGetBaseAddress(sSurf);
                  const size_t sa = IOSurfaceGetAllocSize(sSurf);
                  const size_t lastSrcY = (size_t)(sourceOrigin.y + sourceSize.height - 1u);
@@ -760,7 +744,7 @@ index 8787710..96d8bd9 100644
                  const size_t lastRowLim = (lastSrcY + 1u < sSr->_planeHeight) ? sSr->_origBpr : sSr->_lastRowCopyBytes;
                  if (sb && sSr->_physRange.relOffset <= (uint64_t)sa &&
                      sSr->_physRange.byteExtent <= (uint64_t)sa - sSr->_physRange.relOffset &&
-@@ -38812,6 +39187,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -41007,6 +41380,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
          if (__builtin_expect(t->_ycbcrSourceTex != nil, 0)) {
              nm_v2_refresh_ycbcr_rgb_texture(t, _cmdBuf);
          }
@@ -768,7 +752,7 @@ index 8787710..96d8bd9 100644
          nm_v2_append_texture_accesses(resAcc, t, isWriteBool);
      } else {
          return;
-@@ -39333,6 +39709,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -41544,6 +41918,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
              }
              sn.writable = texWritable;
              sn.valid = YES;
@@ -776,7 +760,7 @@ index 8787710..96d8bd9 100644
              nm_v2_append_texture_accesses(
                  _scratchPhysAcc, tex, texWritable,
                  &sn.res, &sn.plane1,
-@@ -40567,6 +40944,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -42891,6 +43266,13 @@ static BOOL nm_v2_resolve_depth_stencil(NMV2CommandBuffer *cb, const NMV2SingleS
      const BOOL wantsResolve =
          (mapped == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
           mapped == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
@@ -790,15 +774,15 @@ index 8787710..96d8bd9 100644
      BOOL handledSingleSample = NO;
      for (uint32_t ri = 0u; ri < _singleSampleResolveCount; ++ri) {
          if (_singleSampleResolveCopies[ri].slot == (uint8_t)colorAttachmentIndex) {
-@@ -42367,6 +42751,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -44692,6 +45074,7 @@ static BOOL nm_v2_resolve_depth_stencil(NMV2CommandBuffer *cb, const NMV2SingleS
                                                                    bindlessSlot, t]];
                      return NO;
                  }
 +                if (tex->_packedPlane) nm_v2_use_packed_plane(_cmdBuf, tex->_packedPlane, YES, texWritable);
-                 if (tex->_isBufferShadow || tex->_iosurfaceShadowRoot || tex->_plane1ShadowRoot ||
+                 if (tex->_ycbcrCscFmt || tex->_isBufferShadow || tex->_iosurfaceShadowRoot || tex->_plane1ShadowRoot ||
                      tex->_iosurfaceRoot || tex->_parentBuffer || tex->_parentTexture || rotRoot != nil) {
-                     nm_v2_append_texture_accesses(
-@@ -43467,6 +43852,7 @@ regularIndexed:
+ #if NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
+@@ -45796,6 +46179,7 @@ regularIndexed:
              if (__builtin_expect(t->_ycbcrSourceTex != nil, 0)) {
                  nm_v2_refresh_ycbcr_rgb_texture(t, _cmdBuf);
              }
@@ -806,7 +790,7 @@ index 8787710..96d8bd9 100644
              const BOOL memoSafe = !(t->_isBufferShadow || t->_iosurfaceShadowRoot ||
                                      t->_plane1ShadowRoot || t->_iosurfaceRoot || t->_iosurface ||
                                      t->_parentBuffer || t->_parentTexture);
-@@ -43642,6 +44028,7 @@ regularIndexed:
+@@ -45971,6 +46355,7 @@ regularIndexed:
              if (__builtin_expect(t->_ycbcrSourceTex != nil, 0)) {
                  nm_v2_refresh_ycbcr_rgb_texture(t, _cmdBuf);
              }
@@ -814,7 +798,7 @@ index 8787710..96d8bd9 100644
              const BOOL memoSafe = !(t->_isBufferShadow || t->_iosurfaceShadowRoot ||
                                      t->_plane1ShadowRoot || t->_iosurfaceRoot || t->_iosurface ||
                                      t->_parentBuffer || t->_parentTexture);
-@@ -44124,6 +44511,20 @@ regularIndexed:
+@@ -46465,6 +46850,20 @@ regularIndexed:
          }
          [_gpuRotShaderWriteRoots removeAllObjects];
      }
@@ -835,7 +819,7 @@ index 8787710..96d8bd9 100644
  }
  
  - (void)_recordGpuRotShaderWrite:(NMV2Texture *)rotRoot {
-@@ -45065,6 +45466,39 @@ static inline uint32_t nm_v2_ycbcr_eotf_mode(uint64_t f) {
+@@ -47406,6 +47805,39 @@ static inline uint32_t nm_v2_ycbcr_eotf_mode(uint64_t f) {
      if (f >= 563u && f <= 569u) return 2u; // ST.2084 PQ -> linear
      return 0u;
  }
@@ -875,15 +859,15 @@ index 8787710..96d8bd9 100644
  struct NMV2YcbcrCscParams {
      float rowR[4];
      float rowG[4];
-@@ -45096,6 +45530,7 @@ static_assert(sizeof(NMV2P420CscParams) == 64, "NMV2P420CscParams must be 64 byt
-     std::atomic<uint64_t> _lastRefreshCbSeq;
-     std::atomic<bool> _forceRefresh;
-     std::atomic<bool> _hasConverted;
+@@ -47445,6 +47877,7 @@ static_assert(sizeof(NMV2P420CscParams) == 64, "NMV2P420CscParams must be 64 byt
+     uint64_t _testSampleHash;
+     void (^_testBeforePublish)(NMV2CommandBuffer *);
+ #endif
 +    uint64_t _packedFormat; // MTLPixelFormat (nm_v2_planar::isKernelRead) when a planar kernel fills _rgbTex, 0 otherwise
  }
  @end
  @implementation NMV2YcbcrRgbEntry
-@@ -45116,6 +45551,9 @@ static inline uint64_t nm_v2_ycbcr_sample_hash(NMV2Texture *tex) {
+@@ -47477,6 +47910,9 @@ static inline uint64_t nm_v2_ycbcr_sample_hash(NMV2Texture *tex) {
      const uint64_t bpr = (uint64_t)src->_bytesPerRow;
      NMV2YcbcrRgbEntry *entry = (NMV2YcbcrRgbEntry *)tex->_ycbcrRgbEntry;
      if (!pageBase || !bpr || !entry || !entry->_width || !entry->_height) return 0ULL;
@@ -893,9 +877,35 @@ index 8787710..96d8bd9 100644
      const OSType fcc = tex->_iosurface ? IOSurfaceGetPixelFormat(tex->_iosurface) : 0u;
      const BOOL isPacked10 = (fcc == 0x70343230u /* 'p420' */ || fcc == 0x70663230u /* 'pf20' */);
      const uint64_t rowBytes = isPacked10
-@@ -45165,10 +45603,8 @@ static inline uint32_t nm_v2_ycbcr_csc_params_for_iosurface(IOSurfaceRef surf,
-             CFRelease(mv);
+@@ -47505,17 +47941,19 @@ static inline uint64_t nm_v2_ycbcr_sample_hash(NMV2Texture *tex) {
+     return hash ? hash : 1ULL;
+ }
+ 
+-static inline uint32_t nm_v2_ycbcr_csc_params_for_iosurface(IOSurfaceRef surf,
+-                                                            NMV2YcbcrRgbEntry *entry,
+-                                                            NMV2YcbcrCscParams *outParams) {
+-    const uint32_t width = entry->_width, height = entry->_height;
++static inline uint32_t nm_v2_ycbcr_csc_params_ex(IOSurfaceRef surf,
++                                                 uint32_t width,
++                                                 uint32_t height,
++                                                 uint32_t eotfMode,
++                                                 CFStringRef testMatrix,
++                                                 NMV2YcbcrCscParams *outParams) {
++    (void)testMatrix;
+     const OSType fourcc = surf ? IOSurfaceGetPixelFormat(surf) : 0u;
+-    const uint32_t eotfMode = entry->_eotfMode;
+     // 0 = BT.709, 1 = BT.601, 2 = BT.2020, 3 = SMPTE 240M
+     uint32_t matId = (width >= 1280u || height >= 720u) ? 0u : 1u;
+     CFTypeRef mv = surf ? IOSurfaceCopyValue(surf, CFSTR("IOSurfaceYCbCrMatrix")) : nullptr;
+ #ifdef NM_V2_HOST_TEST
+-    if (!surf && entry->_testMatrix) mv = CFRetain(entry->_testMatrix);
++    if (!surf && testMatrix) mv = CFRetain(testMatrix);
+ #endif
+     if (mv) {
+         if (CFGetTypeID(mv) == CFStringGetTypeID()) {
+@@ -47527,10 +47965,8 @@ static inline uint32_t nm_v2_ycbcr_csc_params_for_iosurface(IOSurfaceRef surf,
          }
+         CFRelease(mv);
      }
 -    const BOOL isP010 = (fourcc == 0x78343230u /* 'x420' */ || fourcc == 0x78663230u /* 'xf20' */ ||
 -                         fourcc == 0x70343230u /* 'p420' */ || fourcc == 0x70663230u /* 'pf20' */);
@@ -906,7 +916,25 @@ index 8787710..96d8bd9 100644
  
      float yOff = 0.0f, yScale = 1.0f, cOff = 128.0f / 255.0f, cScale = 1.0f;
      if (isP010) {
-@@ -45354,6 +45790,163 @@ static id<MTLComputePipelineState> nm_v2_get_p420_to_rgb_pso(id<MTLDevice> devOb
+@@ -47582,6 +48018,17 @@ static inline uint32_t nm_v2_ycbcr_csc_params_for_iosurface(IOSurfaceRef surf,
+     return (eotfMode << 8) | (matId << 4) | (isP010 ? 2u : 0u) | (isFull ? 1u : 0u);
+ }
+ 
++static inline uint32_t nm_v2_ycbcr_csc_params_for_iosurface(IOSurfaceRef surf,
++                                                            NMV2YcbcrRgbEntry *entry,
++                                                            NMV2YcbcrCscParams *outParams) {
++    CFStringRef testMatrix = nullptr;
++#ifdef NM_V2_HOST_TEST
++    testMatrix = entry->_testMatrix;
++#endif
++    return nm_v2_ycbcr_csc_params_ex(surf, entry->_width, entry->_height, entry->_eotfMode,
++                                     testMatrix, outParams);
++}
++
+ static id<MTLComputePipelineState> nm_v2_get_ycbcr_to_rgb_pso(id<MTLDevice> devObj,
+                                                               NMV2DeviceState *st) {
+     if (!devObj || !st) return nil;
+@@ -47716,6 +48163,163 @@ static id<MTLComputePipelineState> nm_v2_get_p420_to_rgb_pso(id<MTLDevice> devOb
      }
  }
  
@@ -934,8 +962,8 @@ index 8787710..96d8bd9 100644
 +            NMV2YcbcrCscParams rows{};
 +            // A surface without a matrix is BT.601 for the decoding formats at every size.
 +            const BOOL sized = expand.decode == nm_v2_planar::Unorm;
-+            (void)nm_v2_ycbcr_csc_params_for_iosurface(tex->_iosurface, IOSurfaceGetPixelFormat(tex->_iosurface),
-+                                                       sized ? w : 0u, sized ? h : 0u, 0u, &rows);
++            (void)nm_v2_ycbcr_csc_params_ex(tex->_iosurface, sized ? w : 0u, sized ? h : 0u,
++                                            0u, nullptr, &rows);
 +            memcpy(expand.matrix, rows.rowR, sizeof(expand.matrix));
 +            if (tex->_blackLevelMatrix) memcpy(expand.matrix, nm_v2_planar::kBlackLevelRows, sizeof(expand.matrix));
 +        }
@@ -1067,29 +1095,28 @@ index 8787710..96d8bd9 100644
 +    }
 +}
 +
- static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer *callerCb) {
-     if (!tex || !tex->_ycbcrSourceTex || !tex->_ycbcrRgbEntry || !tex->_iosurface) return;
-     NMV2YcbcrRgbEntry *entry = (NMV2YcbcrRgbEntry *)tex->_ycbcrRgbEntry;
-@@ -45383,10 +45976,9 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer
-         tex->_iosurface, fourcc, entry->_width, entry->_height, entry->_eotfMode, &params);
- 
-     const BOOL isPacked10 = (tex->_ycbcrSourceTexPlane1 != nil);
--    id<MTLComputePipelineState> pso = isPacked10
--        ? nm_v2_get_p420_to_rgb_pso(devObj, st)
--        : nm_v2_get_ycbcr_to_rgb_pso(devObj, st);
--    if (!pso) return;
-+    id<MTLComputePipelineState> pso = entry->_packedFormat ? nil
-+        : (isPacked10 ? nm_v2_get_p420_to_rgb_pso(devObj, st) : nm_v2_get_ycbcr_to_rgb_pso(devObj, st));
-+    if (!pso && !entry->_packedFormat) return;
-     id<MTLCommandQueue> q = [st _internalUploadQueueForDevice:devObj];
-     if (!q) return;
- 
-@@ -45417,34 +46009,38 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer
+ // A previous sample can still overwrite rgbTex after a newer key was published.
+ // Check this under the same lock as the key, including on same-CB hits.
+ static bool nm_v2_ycbcr_can_reuse_locked(NMV2YcbcrRgbEntry *entry) {
+@@ -47747,7 +48351,7 @@ static void nm_v2_submit_ycbcr_conversion(NMV2DeviceState *st, NMV2Texture *tex,
          }
-         NMV2CommandBuffer *cb = (NMV2CommandBuffer *)[q commandBuffer];
-         if (!cb) return;
+     }
+     const BOOL isPacked10 = (tex->_ycbcrSourceTexPlane1 != nil);
+-    if (!pso) {
++    if (!pso && !entry->_packedFormat) {
+         pso = isPacked10
+             ? nm_v2_get_p420_to_rgb_pso(tex->_device, st)
+             : nm_v2_get_ycbcr_to_rgb_pso(tex->_device, st);
+@@ -47801,38 +48405,45 @@ static void nm_v2_submit_ycbcr_conversion(NMV2DeviceState *st, NMV2Texture *tex,
+             ++entry->_pendingConversions;
+         }
+ 
 -        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
--        if (!enc) return;
+-        if (!enc) {
+-            NMV2_LOCK_RAW(st->_ycbcrLock) { --entry->_pendingConversions; }
+-            nm_v2_oslog_err("YCbCr conversion failed to create a compute encoder");
+-            return;
+-        }
 -        [enc setComputePipelineState:pso];
 -        if (isPacked10) {
 -            NMV2P420CscParams p420{};
@@ -1105,7 +1132,10 @@ index 8787710..96d8bd9 100644
 -            [enc setTexture:entry->_rgbTex atIndex:2];
 -            [enc setBytes:&p420 length:sizeof(p420) atIndex:0];
 +        if (entry->_packedFormat) {
-+            if (!nm_v2_encode_packed_unpack((id<MTLCommandBuffer>)cb, tex)) return;
++            if (!nm_v2_encode_packed_unpack((id<MTLCommandBuffer>)cb, tex)) {
++                NMV2_LOCK_RAW(st->_ycbcrLock) { --entry->_pendingConversions; }
++                return;
++            }
          } else {
 -            [enc setTexture:tex->_ycbcrSourceTex atIndex:0];
 -            [enc setTexture:entry->_rgbTex atIndex:1];
@@ -1119,7 +1149,11 @@ index 8787710..96d8bd9 100644
 -            threadsPerThreadgroup:MTLSizeMake(tgW, tgH, 1u)];
 -        [enc endEncoding];
 +            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-+            if (!enc) return;
++            if (!enc) {
++                NMV2_LOCK_RAW(st->_ycbcrLock) { --entry->_pendingConversions; }
++                nm_v2_oslog_err("YCbCr conversion failed to create a compute encoder");
++                return;
++            }
 +            [enc setComputePipelineState:pso];
 +            if (isPacked10) {
 +                NMV2P420CscParams p420{};
@@ -1147,10 +1181,10 @@ index 8787710..96d8bd9 100644
 +                threadsPerThreadgroup:MTLSizeMake(tgW, tgH, 1u)];
 +            [enc endEncoding];
 +        }
-         // Submit synchronously to the kernel FIFO ring on the calling thread (ZERO GPU wait!)
-         // so the compute convert is guaranteed ahead of the caller's render pass in hardware order.
-         [(NMV2CommandQueue *)q _commitBuffer:cb preferInline:YES];
-@@ -47063,6 +47659,205 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+ 
+         // A new shadow can block even an inline commit after its last overlap
+         // check. Keep the cache lock free through both commit and submission.
+@@ -49478,6 +50089,205 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                      detail);
  }
  
@@ -1356,9 +1390,9 @@ index 8787710..96d8bd9 100644
  - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
      NM_CPUPROF_SCOPE(kNmProfNewTex);
      NMV2DeviceState *st = nm_v2_state(self);
-@@ -48114,9 +48909,11 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
- 
+@@ -50538,9 +51348,11 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
      const OSType surfFourCC = IOSurfaceGetPixelFormat(iosurface);
+ #endif
      const uint64_t rawMtlFmt = (uint64_t)desc.pixelFormat;
 -    // Apple 10-bit packed 4:2:0 ('p420' / 'pf20', e.g. MTLPixelFormatYCBCR10_420_2P_PACKED
 -    // 508 / 528 / 567) used by WallpaperAerialsExtension & 10-bit AVD outputs. Bind plane 0 (Y)
@@ -1371,7 +1405,7 @@ index 8787710..96d8bd9 100644
      if (planeCount == 2 && plane == 0 &&
          (surfFourCC == 0x70343230u /* 'p420' */ || surfFourCC == 0x70663230u /* 'pf20' */) &&
          (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || nm_v2_is_apple_ycbcr_mtl_format(rawMtlFmt))) {
-@@ -48159,12 +48956,19 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -50583,12 +51395,19 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
          else if (surfFourCC == 0x78343230u /* 'x420' */ ||
                   surfFourCC == 0x78663230u /* 'xf20' */) ycbcrFmt = NM_FMT_YCBCR_P010;
      }
@@ -1393,7 +1427,7 @@ index 8787710..96d8bd9 100644
          // Pure-GPU Mesa Turnip-standard 2-plane YCbCr -> BGRA8Unorm CSC (zero CPU pixel conversion):
          // keep supportsYCBCRFormats/supportsExtendedYUVFormats == NO and reject writable usages so
          // AVFoundation/WebKit inline video continues preferring zero-copy DPU9 / R8+RG8 planes,
-@@ -48334,7 +49138,22 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -50782,7 +51601,22 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
          nm_v2_xr10::scanout(NM_V2_XR10_PANEL_LAYOUT, surfFourCC, planeCount, plane,
                              desc.width, desc.height, planeHeight, planeRelToSurf, bpr, allocSize, planeBytes);
      const BOOL xr10Shadow = (!bindBiPlanarYCbCr && !xr10Panel && nm_v2_is_xr10_mtl_format(desc.pixelFormat));
@@ -1416,8 +1450,8 @@ index 8787710..96d8bd9 100644
 +    const uint16_t xr10MtlFmt = codecShadow ? (uint16_t)rawMtlFmt : 0u;
      const uint16_t fmt = bindBiPlanarYCbCr ? ycbcrFmt :
          nm_v2_map_mtl_pixel_format((xr10Panel || xr10Shadow) ? (uint64_t)MTLPixelFormatRGBA16Float : rawMtlFmt);
-     const uint32_t surfId = IOSurfaceGetID(iosurface);
-@@ -48388,7 +49207,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+ #ifdef NM_V2_HOST_TEST
+@@ -50841,7 +51675,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
          ? ((ycbcrFmt == NM_FMT_YCBCR_P010) ? 2u : 1u)
          : (xr10Shadow ? nm_v2_xr10_bytes_per_pixel(xr10MtlFmt) : nm_v2_bytes_per_pixel(fmt));
      const BOOL rotBppSupported = (p0Bpp == 1u || p0Bpp == 2u || p0Bpp == 4u || p0Bpp == 8u || p0Bpp == 16u);
@@ -1426,7 +1460,7 @@ index 8787710..96d8bd9 100644
          ? nm_v2_resolve_iosurface_rot_mode(rawDescRot, (size_t)desc.width, (size_t)desc.height,
                                             planeWidth, planeHeight)
          : 0u;
-@@ -48409,12 +49228,12 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -50862,12 +51696,12 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
      const BOOL p0GpuRotEligible =
          (p0RotMode != 0u) &&
          !bindBiPlanarYCbCr &&
@@ -1441,7 +1475,7 @@ index 8787710..96d8bd9 100644
      BOOL p1NeedsShadow = bindBiPlanarYCbCr && nm_v2_plane_needs_shadow((uint64_t)plane1Bpr, p1OffPage);
  
      // #510 P1 #10 / #11 / F4 / P5-10: Unconditionally validate subresource layout (single 2D level
-@@ -48437,8 +49256,12 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -50890,8 +51724,12 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
      {
          const NSUInteger valW = (p0RotMode == 1u || p0RotMode == 3u) ? desc.height : desc.width;
          const NSUInteger valH = (p0RotMode == 1u || p0RotMode == 3u) ? desc.width : desc.height;
@@ -1456,7 +1490,7 @@ index 8787710..96d8bd9 100644
              if (p0NeedsShadow || p1NeedsShadow) {
                  st->_diagShadowImportAttempts.fetch_add(1ULL, std::memory_order_relaxed);
                  st->_diagShadowImportFails.fetch_add(1ULL, std::memory_order_relaxed);
-@@ -48979,7 +49802,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -51432,7 +52270,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
              // Preserve macOS 500..505 cached RGBA16F/RGBA8 wrapper (nm_v2_wrap_ycbcr_rgb_texture)
              // which drains WindowServer's _rtSubmitExecutor before CSC and caches by surfId;
              // keep upstream Turnip CSC for MTLPixelFormatInvalid (iOS 27 camera/CoreVideo).
@@ -1465,7 +1499,7 @@ index 8787710..96d8bd9 100644
                  const uint64_t logicalBpr = ((uint64_t)desc.width * 4ULL + 63ULL) & ~63ULL;
                  const uint64_t alignedLogH = ((uint64_t)desc.height + 3ULL) & ~3ULL;
                  const uint64_t logicalBytes = logicalBpr * alignedLogH;
-@@ -49079,7 +49902,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -51533,7 +52371,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
              if (bindBiPlanarYCbCr && nm_v2_is_apple_ycbcr_mtl_format(rawMtlFmt)) {
                  return nm_v2_wrap_ycbcr_rgb_texture((id<MTLDevice>)self, st, desc, iosurface, ycbcrFmt, tex);
              }
@@ -1474,7 +1508,7 @@ index 8787710..96d8bd9 100644
          }
      }
  
-@@ -49659,9 +50482,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -52128,9 +52966,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                                             planeHeight:planeHeight
                                        lastRowCopyBytes:p0LastRowBytes
                                                 rotMode:p0RotMode
@@ -1488,17 +1522,17 @@ index 8787710..96d8bd9 100644
                                            shadowHeight:((p0RotMode || xr10Shadow) ? (uint32_t)desc.height : (uint32_t)planeHeight)
                                           xr10MtlFormat:xr10MtlFmt
                                                   outRc:&srRc];
-@@ -49750,7 +50574,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -52219,7 +53058,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
      }
  
- #if NM_V2_HAS_AIR_COMPILER
+ #if NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
 -    if (bindBiPlanarYCbCr && !nm_v2_is_apple_ycbcr_mtl_format(rawMtlFmt)) {
 +    if (bindBiPlanarYCbCr && !planarRgb && !nm_v2_is_apple_ycbcr_mtl_format(rawMtlFmt)) {
          const uint64_t logicalBpr = ((uint64_t)desc.width * 4ULL + 63ULL) & ~63ULL;
          const uint64_t alignedLogH = ((uint64_t)desc.height + 3ULL) & ~3ULL;
          const uint64_t logicalBytes = logicalBpr * alignedLogH;
-@@ -49847,7 +50671,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
-     if (bindBiPlanarYCbCr && nm_v2_is_apple_ycbcr_mtl_format(rawMtlFmt)) {
+@@ -52326,7 +53165,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+ #endif
          return nm_v2_wrap_ycbcr_rgb_texture((id<MTLDevice>)self, st, desc, iosurface, ycbcrFmt, tex);
      }
 -    return tex;
@@ -1506,7 +1540,7 @@ index 8787710..96d8bd9 100644
  }
  
  - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
-@@ -49857,6 +50681,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -52336,6 +53175,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
      if (slice == 0) {
          return [self newTextureWithDescriptor:desc iosurface:iosurface plane:plane];
      }
@@ -1517,7 +1551,7 @@ index 8787710..96d8bd9 100644
      NMV2DeviceState *st = nm_v2_state(self);
      if (!st || !st->_dev || !desc || !iosurface || desc.width == 0 || desc.height == 0 || desc.sampleCount > 1) {
          return nil;
-@@ -53849,7 +54677,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -56494,7 +57337,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
          MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[i];
          if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
          // Match the physical RGBA16Float storage used for all emulated XR10
@@ -1528,7 +1562,7 @@ index 8787710..96d8bd9 100644
          const uint16_t mapped = nm_v2_map_mtl_pixel_format((uint64_t)physical);
 diff --git a/objc/NativeAdrenoMetalV2/NativeMetalPlanar.h b/objc/NativeAdrenoMetalV2/NativeMetalPlanar.h
 new file mode 100644
-index 0000000..0131d09
+index 0000000000000000000000000000000000000000..0131d09c72b9a1cbab52a0753e22c137879be278
 --- /dev/null
 +++ b/objc/NativeAdrenoMetalV2/NativeMetalPlanar.h
 @@ -0,0 +1,232 @@
@@ -1765,10 +1799,10 @@ index 0000000..0131d09
 +
 +} // namespace nm_v2_planar
 diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
-index 5e13b3d..f0834a2 100644
+index b492e5880198472ee025a304e1b8fbc08ca55dd8..0dcd641c10bde9eb33d78d544479d6ee67b37f24 100644
 --- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
 +++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
-@@ -1344,6 +1344,11 @@ static inline uint16_t nm_v2_inline_map_mtl_pixel_format(uint64_t mtl_fmt) {
+@@ -1348,6 +1348,11 @@ static inline uint16_t nm_v2_inline_map_mtl_pixel_format(uint64_t mtl_fmt) {
          case 323: return 123;
          case 324: return 124;
          case 325: return 125;
@@ -1782,7 +1816,7 @@ index 5e13b3d..f0834a2 100644
  }
 diff --git a/objc/NativeAdrenoMetalV2/planar/NativeMetalPlanarAir.h b/objc/NativeAdrenoMetalV2/planar/NativeMetalPlanarAir.h
 new file mode 100644
-index 0000000..41d6e53
+index 0000000000000000000000000000000000000000..41d6e533c252b91e0361d407351b183e5b200ed3
 --- /dev/null
 +++ b/objc/NativeAdrenoMetalV2/planar/NativeMetalPlanarAir.h
 @@ -0,0 +1,1455 @@
@@ -3243,7 +3277,7 @@ index 0000000..41d6e53
 +    "AAAADgAAAG5tX3BhY2tlZF9sb2FkAABFTkRU";
 diff --git a/objc/NativeAdrenoMetalV2/planar/planar_transfer.metal b/objc/NativeAdrenoMetalV2/planar/planar_transfer.metal
 new file mode 100644
-index 0000000..60e0072
+index 0000000000000000000000000000000000000000..60e00728165c4536ece7d5aa7bf1a43f7456db17
 --- /dev/null
 +++ b/objc/NativeAdrenoMetalV2/planar/planar_transfer.metal
 @@ -0,0 +1,285 @@
@@ -3533,10 +3567,10 @@ index 0000000..60e0072
 +    rgb.write(float4(float3(c.g, float(packed_sample(luma, at.x, at.y)), c.r) / p.scale, 1.0f), at);
 +}
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index 4a67135..8be192e 100644
+index 7cc665ceaf76f9f973a8ed7c819eb167fe3df7ff..9aebc987cfbe2a2cf292deeaf55d641d9e9a1653 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
-@@ -14822,6 +14822,14 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
+@@ -15457,6 +15457,14 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
          123 => PixelFormat::Rgba32Uint as u16,          // MTLPixelFormatRGBA32Uint
          124 => PixelFormat::Rgba32Sint as u16,          // MTLPixelFormatRGBA32Sint
          125 => PixelFormat::Rgba32Float as u16,         // MTLPixelFormatRGBA32Float
@@ -3553,7 +3587,7 @@ index 4a67135..8be192e 100644
          132 => PixelFormat::Bc2Rgba as u16,             // MTLPixelFormatBC2_RGBA
 diff --git a/tools/nm-planar-airlib/build.sh b/tools/nm-planar-airlib/build.sh
 new file mode 100755
-index 0000000..7452cfb
+index 0000000000000000000000000000000000000000..7452cfb32075138c1078ad30f4992fd225bdcea9
 --- /dev/null
 +++ b/tools/nm-planar-airlib/build.sh
 @@ -0,0 +1,9 @@
@@ -3568,7 +3602,7 @@ index 0000000..7452cfb
 +    "$root/objc/NativeAdrenoMetalV2/planar/NativeMetalPlanarAir.h"
 diff --git a/tools/nm-planar-airlib/nm_planar_airlib.m b/tools/nm-planar-airlib/nm_planar_airlib.m
 new file mode 100644
-index 0000000..4a0a444
+index 0000000000000000000000000000000000000000..4a0a44419a5d78b644d427d6d653d2dfff784956
 --- /dev/null
 +++ b/tools/nm-planar-airlib/nm_planar_airlib.m
 @@ -0,0 +1,38 @@

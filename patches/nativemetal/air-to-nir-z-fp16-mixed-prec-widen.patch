@@ -1,5 +1,5 @@
 diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-index 6ead03a..b22ee93 100644
+index 08ed43238e7b5bc039e351693d33020b6ef99a2d..2b7c7831615cdd55d32e59348371312e2a70cf1e 100644
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 @@ -599,6 +599,8 @@ const char *nm_air_compiler_revision(void) {
@@ -20,7 +20,7 @@ index 6ead03a..b22ee93 100644
                            "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                            "w4i" + std::to_string(w128_w4i);
          const char *cs_nosalu_env = std::getenv("NM_AIR_CS_NOSALU");
-@@ -653,6 +655,7 @@ const char *nm_air_compiler_revision(void) {
+@@ -654,6 +656,7 @@ const char *nm_air_compiler_revision(void) {
          if (no_w8occ) tag += "-now8occ";
          if (no_txfinc) tag += "-notxfinc";
          if (no_f16div) tag += "-nof16div";
@@ -29,10 +29,10 @@ index 6ead03a..b22ee93 100644
          if (icache_unroll_cap != 0) tag += "-iuc" + std::to_string(icache_unroll_cap);
          if (icache_min_total != 900) tag += "-ium" + std::to_string(icache_min_total);
 diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
-index 9801105..df45b4a 100644
+index 79139ef8ce61786cda3cef35df2374718fce63dc..5f64544af10454cdc34fff51d2b882d349a109ec 100644
 --- a/cpp/air-to-nir/src/ir3_pipeline.cpp
 +++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
-@@ -10765,6 +10765,168 @@ bool widen_fp16_div_for_ftz(nir_shader *nir) {
+@@ -10784,6 +10784,168 @@ bool widen_fp16_div_for_ftz(nir_shader *nir) {
      return any_progress;
  }
  
@@ -201,7 +201,7 @@ index 9801105..df45b4a 100644
  // v440: Promote FP16 ALU chains seeded by subnormal or near-subnormal FP16 float constants
  // (0 < |c| < 2^-11 ≈ 4.88e-4, raw magnitude < 0x1000) to FP32 on Adreno A7xx.
  // Apple Silicon GPUs preserve IEEE-754 FP16 subnormals in hardware even under fast-math,
-@@ -11293,6 +11455,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+@@ -11334,6 +11496,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
          mark_nonuniform_bindless_accesses(s);
          if (!legacy_v34_mode() && compiler->gen < 8u) {
              widen_fp16_div_for_ftz(s);

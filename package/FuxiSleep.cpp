@@ -71,6 +71,7 @@ extern "C" __attribute__((weak, noinline)) void fuxi_sensors_sleep_quiesce(int s
     (void)sleeping;
 }
 extern "C" __attribute__((weak, noinline)) void fuxi_haptics_sleep_quiesce(void) {}
+extern "C" __attribute__((weak, noinline)) void fuxi_haptics_sleep_resume(void) {}
 extern "C" __attribute__((weak, noinline)) int qcom_qsh_proximity_state(void) {
     return 0;
 }
@@ -454,6 +455,7 @@ IOReturn fuxiSleepWake(void *, void *, natural_t message, IOService *, void *, v
         if (&sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(0);
         if (&sheng_bt_sleep_resume) sheng_bt_sleep_resume();
         if (&sheng_audio_sleep_resume) sheng_audio_sleep_resume();
+        fuxi_haptics_sleep_resume();
         break;
     }
     case kIOMessageSystemWillPowerOn: {
@@ -486,6 +488,7 @@ IOReturn fuxiSleepWake(void *, void *, natural_t message, IOService *, void *, v
         if (&sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(0);
         if (&sheng_bt_sleep_resume) sheng_bt_sleep_resume();
         if (&sheng_audio_sleep_resume) sheng_audio_sleep_resume();
+        fuxi_haptics_sleep_resume();
         sheng_sleep_stats[7] = sheng_sleep_stats[7] + 1;
 
         bool wakeDisplay = (wakeSource == FuxiWakePower || wakeSource == FuxiWakeRaise);

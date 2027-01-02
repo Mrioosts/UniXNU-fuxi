@@ -411,6 +411,17 @@ def build_apple_auth_store(device, work, pagesize):
                  daemons_dir / 'org.unixnu.anisetted.plist')
 
     built_bins = ['unixnu-anisetted']
+    if os.environ.get('UNIXNU_ENABLE_NACD', '1') == '1' and (auth_dir / 'nacd/scripts/build-nacd.py').is_file():
+        nacd_bin = bin_dir / 'unixnu-nacd'
+        run(sys.executable, auth_dir / 'nacd/scripts/build-nacd.py',
+            '--cache-dir', deps_cache / 'nacd',
+            '--unicorn-cache-dir', deps_cache / 'unicorn-ios',
+            '--output', nacd_bin,
+            '--pagesize', str(pagesize),
+            '--sign')
+        shutil.copy2(auth_dir / 'nacd/org.unixnu.nacd.plist',
+                     daemons_dir / 'org.unixnu.nacd.plist')
+        built_bins.append('unixnu-nacd')
     if os.environ.get('UNIXNU_ENABLE_SAPD', '1') == '1':
         sapd_bin = bin_dir / 'unixnu-sapd'
         fp_engines_dir = bin_dir / 'unixnu-fp-engines'

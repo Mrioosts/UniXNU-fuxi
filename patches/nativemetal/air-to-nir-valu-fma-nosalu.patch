@@ -1,8 +1,8 @@
 diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
-index dd5eaad..8ac9c49 100644
+index f6f66c855508267e4c78b9b10d9be6b8dbf53f37..52e833f195d8006a463faac3aaf9acd27be111f1 100644
 --- a/cpp/air-to-nir/src/air_cache.cpp
 +++ b/cpp/air-to-nir/src/air_cache.cpp
-@@ -582,6 +582,10 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
+@@ -496,6 +496,10 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
      put_lstr(buf, nm_air_compiler_revision());
      const char *ir3_dbg = std::getenv("IR3_SHADER_DEBUG");
      put_lstr(buf, ir3_dbg ? ir3_dbg : "");
@@ -14,7 +14,7 @@ index dd5eaad..8ac9c49 100644
      for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
      put_u32(buf, req->global_addr_buffer_mask);
 diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-index 8f29c63..e808bb2 100644
+index a503521a35483d420f5899ae3fa2164e3eaadd00..08ed43238e7b5bc039e351693d33020b6ef99a2d 100644
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 @@ -417,6 +417,8 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
@@ -26,11 +26,14 @@ index 8f29c63..e808bb2 100644
      }
      glsl_type_singleton_init_or_ref();
  #endif
-@@ -617,9 +619,17 @@ const char *nm_air_compiler_revision(void) {
+@@ -617,12 +619,17 @@ const char *nm_air_compiler_revision(void) {
          // v123: bump past both upstream PR#137 (v122) and local v536 (v122) so unified upstream
          // + Mesa ir3 passes (dedup-preamble, fuse-reduce, opt-hoist-simplify-imul) never collide
          // with pre-merge disk caches.
--        std::string tag = "air-to-nir-v123-tpcap" + std::to_string(fstpcap) +
+-        // v124: invalidate stale compute reflection entries after IR3 barrier residency checks.
+-        // v125: invalidate stale caches after simdgroup_matrix, LSR, and nonuniform bindless fixes.
+-        // v126: virtual 32-lane SIMD-groups for compute subgroup kernels.
+-        std::string tag = "air-to-nir-v126-tpcap" + std::to_string(fstpcap) +
 +        std::string tag = "air-to-nir-v127-valufma-nulltex-tpcap" + std::to_string(fstpcap) +
                            "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                            "w4i" + std::to_string(w128_w4i);
@@ -45,7 +48,7 @@ index 8f29c63..e808bb2 100644
          if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";
          if (env_off("NM_IR3_FUSE_REDUCE_CLUSTERS")) tag += "-nofusered";
          if (env_off("NM_IR3_OPT_IMUL_HOIST")) tag += "-noimulopt";
-@@ -2646,18 +2656,158 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+@@ -2650,18 +2657,158 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
          compiler->ir3_gfx != nullptr &&
          (entry->stage == nm::air::AirStage::Vertex || entry->stage == nm::air::AirStage::Fragment);
      bool use_cs_nosalu = false;
