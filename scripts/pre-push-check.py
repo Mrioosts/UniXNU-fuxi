@@ -354,6 +354,7 @@ def check_scripts():
     for path in py_scripts:
         py_compile.compile(str(path), doraise=True)
     run_cmd(['bash', '-n', DEVICE / 'scripts/package.sh'])
+    run_cmd([sys.executable, DEVICE / 'scripts/lock-sheng-ufs-dualboot.py', '--self-test'], cwd=DEVICE)
     run_cmd([sys.executable, DEVICE / 'scripts/stage-cmcapture-v57.py', '--self-test'], cwd=DEVICE)
     if (DEVICE / 'drivers/QcomDwc3/QcomDwc3.cpp').is_file():
         with tempfile.TemporaryDirectory(prefix='fuxi-usb-stage-') as td:
