@@ -1063,7 +1063,7 @@ index 1edf626d0661d1c2641032dc153300761f6d4a0d..768d6174297c362a85cefaba6389c35f
 +    if (uses.empty() || !cb->_queue) return;
 +    NMV2CommandQueue *queue = cb->_queue;
 +    [queue->_queueCond lock];
-+    enqueued = cb->_enqueuedInQueue;
++    enqueued = (cb->_enqueueSlot != nil);
 +    [queue->_queueCond unlock];
 +    BOOL ok = YES;
 +    NMV2CommandBuffer *fill = nil;
