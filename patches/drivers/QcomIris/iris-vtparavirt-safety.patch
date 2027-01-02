@@ -843,7 +843,7 @@ index 0000000..1fc0699
 +
 +} // namespace vtwire
 diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
-index 62d6a56..0c3125f 100644
+index 62d6a56..3f34a10 100644
 --- a/kernel/VtHost.cpp
 +++ b/kernel/VtHost.cpp
 @@ -7,6 +7,7 @@
@@ -1184,15 +1184,18 @@ index 62d6a56..0c3125f 100644
      // A frame to skip needs no OUTPUT buffer: one waiting for one would hold the 7 in 8 behind it that never go to the device.
      if (s->inputs[s->inputTail % MaxInputs].tid > keptLayer(s)) {
          const Session::Input input = s->inputs[s->inputTail++ % MaxInputs];
-@@ -1408,14 +1426,21 @@ int decoderCommand(Session *s, uint32_t command) {
+@@ -1408,14 +1426,24 @@ int decoderCommand(Session *s, uint32_t command) {
  
  void answerFinish(Session *s) {
      if (!s->finishWanted) return;
 -    // Every given frame fed and some still inside the codec: drain it (once per dfin).
 -    if (s->pendingFrames && !s->draining && s->inputHead == s->inputTail && mach_absolute_time() < s->finishDeadline) {
 +    // Every given frame fed and some still inside the codec: drain it (once per dfin) when capture is streaming.
-+    if (s->pendingFrames && !s->draining && !s->drcPending && s->captureStreaming && s->inputHead == s->inputTail &&
-+        mach_absolute_time() < s->finishDeadline) {
++    // In decode order (decodeOrder) the codec holds no reordered frames back; issuing DecCmdStop (HFI_CMD_DRAIN)
++    // would flush its DPB (smearing subsequent P/B-frames until the next IDR) and stall input feeding until EOS.
++    // Wait for the in-flight decode-order frames to finish naturally instead (matching idle drain and evictNow).
++    if (!s->decodeOrder && s->pendingFrames && !s->draining && !s->drcPending && s->captureStreaming &&
++        s->inputHead == s->inputTail && mach_absolute_time() < s->finishDeadline) {
          s->draining = true;
          IOLockUnlock(s->lock);
          const int r = decoderCommand(s, DecCmdStop);
@@ -1210,7 +1213,7 @@ index 62d6a56..0c3125f 100644
      }
      if (s->pendingFrames && mach_absolute_time() < s->finishDeadline) return;
      // The deadline is for a stuck device or guest, not a slow one: frames still coming out, another FinishMs. The player reads a
-@@ -1476,7 +1501,7 @@ void endDrain(Session *s) {
+@@ -1476,7 +1504,7 @@ void endDrain(Session *s) {
  // Whether the session has nothing to do: no frame waiting to be fed, no dfin, no event. Frames may still be inside the codec,
  // which keeps the last few of a stream until it is drained.
  bool sessionQuiet(const Session *s) {
@@ -1219,7 +1222,7 @@ index 62d6a56..0c3125f 100644
  }
  
  void closeDevice(Session *s);
-@@ -1518,6 +1543,8 @@ bool evictNow(Session *s) {
+@@ -1518,6 +1546,8 @@ bool evictNow(Session *s) {
  void workerMain(void *argument, wait_result_t) {
      Session *s = static_cast<Session *>(argument);
      bool idle = false;
@@ -1228,7 +1231,7 @@ index 62d6a56..0c3125f 100644
      for (;;) {
          IOLockLock(s->lock);
          for (;;) {
-@@ -1525,18 +1552,17 @@ void workerMain(void *argument, wait_result_t) {
+@@ -1525,18 +1555,17 @@ void workerMain(void *argument, wait_result_t) {
              if (feedInput(s)) continue;
              answerFinish(s);
              if (s->stopping || evictNow(s) || s->eventHead != s->eventTail) break;
@@ -1253,7 +1256,7 @@ index 62d6a56..0c3125f 100644
              if (!s->decodeOrder && sessionQuiet(s) && s->pendingFrames && s->captureStreaming && !s->idleDrained) {
                  uint64_t idleFor;
                  nanoseconds_to_absolutetime(uint64_t(IdleDrainMs) * 1000000, &idleFor);
-@@ -1577,19 +1603,89 @@ void workerMain(void *argument, wait_result_t) {
+@@ -1577,19 +1606,89 @@ void workerMain(void *argument, wait_result_t) {
              h.type = cc("dfin");
              memcpy(h.uuid, s->uuid, 16);
              h.request = s->finishRequest;
@@ -1345,7 +1348,7 @@ index 62d6a56..0c3125f 100644
          } else if (e.kind == MediaEvtDqbuf && e.type == TypeOutputMplane && e.index < OutputBuffers) {
              IOLockLock(s->lock);
              s->output[e.index].queued = false;
-@@ -1613,14 +1709,19 @@ void workerMain(void *argument, wait_result_t) {
+@@ -1613,14 +1712,19 @@ void workerMain(void *argument, wait_result_t) {
              }
              if (e.flags & BufFlagLast) endDrain(s);
              if (handedOver) dropSurface(s->capture[e.index]);
@@ -1373,7 +1376,7 @@ index 62d6a56..0c3125f 100644
                  }
              }
          } else if (e.kind == MediaEvtEvent && e.type == EventEos) {
-@@ -1657,12 +1758,15 @@ enum : uint32_t {
+@@ -1657,12 +1761,15 @@ enum : uint32_t {
      IocSParm = 22,
      CidBFrames = 0x009909ca, CidGopSize = 0x009909cb, CidBitrateMode = 0x009909ce, CidBitrate = 0x009909cf,
      CidBitratePeak = 0x009909d0, CidHeaderMode = 0x009909d8, CidForceKeyFrame = 0x009909e5,
@@ -1390,7 +1393,7 @@ index 62d6a56..0c3125f 100644
  uint64_t plistReadBE(const uint8_t *p, uint32_t bytes) {
      uint64_t v = 0;
      for (uint32_t i = 0; i < bytes; ++i) v = (v << 8) | p[i];
-@@ -1671,63 +1775,74 @@ uint64_t plistReadBE(const uint8_t *p, uint32_t bytes) {
+@@ -1671,63 +1778,74 @@ uint64_t plistReadBE(const uint8_t *p, uint32_t bytes) {
  
  bool plistMeta(const uint8_t *p, uint32_t n, uint32_t &offsetSize, uint32_t &refSize, uint64_t &objects, uint64_t &top, uint64_t &table) {
      if (n < 40 || memcmp(p, "bplist00", 8)) return false;
@@ -1497,7 +1500,7 @@ index 62d6a56..0c3125f 100644
      uint32_t offsetSize, refSize; uint64_t objects, top, table, off;
      if (!plistMeta(p, n, offsetSize, refSize, objects, top, table)) return false;
      if (!plistObjOffset(p, n, offsetSize, objects, table, top, off)) return false;
-@@ -1735,23 +1850,73 @@ bool plistDictBool(const uint8_t *p, uint32_t n, const char *key, bool &out) {
+@@ -1735,23 +1853,73 @@ bool plistDictBool(const uint8_t *p, uint32_t n, const char *key, bool &out) {
      uint64_t at = off + 1, count = 0;
      if (!plistLength(p, n, at, p[off], count)) return false;
      if (count > (n - 32 - at) / (2 * refSize)) return false;
@@ -1583,7 +1586,7 @@ index 62d6a56..0c3125f 100644
  }
  
  void setEncoderCtrl(Session *s, uint32_t cid, uint32_t val) {
-@@ -1759,57 +1924,181 @@ void setEncoderCtrl(Session *s, uint32_t cid, uint32_t val) {
+@@ -1759,57 +1927,181 @@ void setEncoderCtrl(Session *s, uint32_t cid, uint32_t val) {
      (void)ioctl(s, IocSCtrl, control, sizeof control, sizeof control);
  }
  
@@ -1807,7 +1810,7 @@ index 62d6a56..0c3125f 100644
  }
  #endif
  constexpr uint32_t MaxGuestMessage = 16384;
-@@ -1917,8 +2206,13 @@ uint32_t configurationRecord(const Session *s, uint8_t *out, uint32_t capacity)
+@@ -1917,8 +2209,13 @@ uint32_t configurationRecord(const Session *s, uint8_t *out, uint32_t capacity)
      out[at++] = 0xf0; out[at++] = 0x00;            // min_spatial_segmentation_idc 0
      out[at++] = 0xfc;                              // parallelismType 0
      out[at++] = 0xfd;                              // chroma_format_idc 1
@@ -1823,7 +1826,7 @@ index 62d6a56..0c3125f 100644
      out[at++] = 0; out[at++] = 0;                  // avgFrameRate 0
      out[at++] = 0x0f;                              // constantFrameRate 0, numTemporalLayers 1, temporalIdNested 1, length 4
      out[at++] = 3;
-@@ -1933,6 +2227,14 @@ uint32_t configurationRecord(const Session *s, uint8_t *out, uint32_t capacity)
+@@ -1933,6 +2230,14 @@ uint32_t configurationRecord(const Session *s, uint8_t *out, uint32_t capacity)
      return at;
  }
  
@@ -1838,7 +1841,7 @@ index 62d6a56..0c3125f 100644
  // Efds: the guest makes the stream's format description (and answers with it, which this host does not need).
  bool describeToGuest(Session *s) {
      uint8_t record[1024];
-@@ -1944,9 +2246,15 @@ bool describeToGuest(Session *s) {
+@@ -1944,9 +2249,15 @@ bool describeToGuest(Session *s) {
      if (p && message) {
          const int atomKeys[1] = {p->string(hevcSession(s) ? "hvcC" : "avcC")};
          const int atomValues[1] = {p->data(record, recordSize)};
@@ -1857,7 +1860,7 @@ index 62d6a56..0c3125f 100644
          const uint64_t request = __atomic_fetch_add(&s->nextHostRequest, 1, __ATOMIC_RELAXED);
          Writer w(message, 4096);
          w.header(cc("Efds"), FlagHostRequest, s->uuid, request);
-@@ -2002,6 +2310,20 @@ void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint3
+@@ -2002,6 +2313,20 @@ void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint3
          a.end(atomEntry);
          a.end(atoms);
          a.end(entry);
@@ -1878,7 +1881,7 @@ index 62d6a56..0c3125f 100644
          a.end(dict);
          a.end(extn);
          a.end(fdsc);
-@@ -2063,7 +2385,13 @@ void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint3
+@@ -2063,7 +2388,13 @@ void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint3
              s->replied = false;
              IOLockUnlock(s->lock);
              vt_host_replies = vt_host_replies + 1;
@@ -1893,7 +1896,7 @@ index 62d6a56..0c3125f 100644
              IOLockLock(s->lock);
              AbsoluteTime deadline;
              clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
-@@ -2077,7 +2405,10 @@ void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint3
+@@ -2077,7 +2408,10 @@ void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint3
              break;
          }
          vt_host_replies = vt_host_replies + 1;
@@ -1905,7 +1908,7 @@ index 62d6a56..0c3125f 100644
      }
      IOFree(sbuf, capacity);
      IOFree(message, MaxGuestMessage);
-@@ -2085,9 +2416,141 @@ void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint3
+@@ -2085,9 +2419,141 @@ void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint3
  
  #ifdef QCOM_IRIS_ENABLE_ENCODER
  void retireFrame(Session *s, Session::Frame *f);
@@ -2047,7 +2050,7 @@ index 62d6a56..0c3125f 100644
      unsigned index = OutputBuffers;
      for (unsigned i = 0; i < OutputBuffers; ++i) if (!s->output[i].queued) { index = i; break; }
      if (index == OutputBuffers) return false;
-@@ -2096,8 +2559,22 @@ bool feedFrame(Session *s) {
+@@ -2096,8 +2562,22 @@ bool feedFrame(Session *s) {
          if (!s->frames[i % 64].fed) { f = &s->frames[i % 64]; break; }
      if (!f) return false;
  #ifdef QCOM_IRIS_ENABLE_ENCODER
@@ -2072,7 +2075,7 @@ index 62d6a56..0c3125f 100644
      const bool needRangeChange = validFmt && s->encFullRange != frameFullRange;
      if (needRangeChange) {
          // Wait for any in-flight OUTPUT buffers to return before stopping/reconfiguring the raw port.
-@@ -2109,15 +2586,17 @@ bool feedFrame(Session *s) {
+@@ -2109,15 +2589,17 @@ bool feedFrame(Session *s) {
      f->fed = true;
      s->output[index].queued = true;
      const SurfaceView view = f->view;
@@ -2092,7 +2095,7 @@ index 62d6a56..0c3125f 100644
      const uint32_t stride = s->encStride ? s->encStride : w;
      const uint32_t scanline = s->encScanline ? s->encScanline : h;
      const uint32_t yBytes = stride * scanline, uvRows = scanline / 2, need = yBytes + stride * uvRows;
-@@ -2132,6 +2611,7 @@ bool feedFrame(Session *s) {
+@@ -2132,6 +2614,7 @@ bool feedFrame(Session *s) {
                            planeFits(view.plane[0].offset, view.plane[0].bytesPerRow, yRows) &&
                            planeFits(view.plane[1].offset, view.plane[1].bytesPerRow, uvInRows);
      bool copied = false;
@@ -2100,7 +2103,7 @@ index 62d6a56..0c3125f 100644
      if (formatOk && need <= out.length) {
          IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionInOut, s->client->task);
          IOMemoryMap *map = memory && memory->prepare() == kIOReturnSuccess ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
-@@ -2167,15 +2647,23 @@ bool feedFrame(Session *s) {
+@@ -2167,15 +2650,23 @@ bool feedFrame(Session *s) {
          out.queued = false;
          return true;
      }
@@ -2126,7 +2129,7 @@ index 62d6a56..0c3125f 100644
              fmt.num_planes = 1;
              fmt.planes[0].bytesperline = stride;
              fmt.planes[0].sizeimage = need;
-@@ -2213,7 +2701,7 @@ bool feedFrame(Session *s) {
+@@ -2213,7 +2704,7 @@ bool feedFrame(Session *s) {
  #endif
      V4l2Buffer b = {};
      b.index = index; b.type = TypeOutputMplane;
@@ -2135,7 +2138,7 @@ index 62d6a56..0c3125f 100644
      b.plane.bytesused = need;
      const int r = queueBuffer(s, b, out);
      IOLockLock(s->lock);
-@@ -2221,9 +2709,16 @@ bool feedFrame(Session *s) {
+@@ -2221,9 +2712,16 @@ bool feedFrame(Session *s) {
      return true;
  }
  
@@ -2155,7 +2158,7 @@ index 62d6a56..0c3125f 100644
      return nullptr;
  }
  
-@@ -2363,9 +2858,20 @@ void encoderWorkerMain(void *argument, wait_result_t) {
+@@ -2363,9 +2861,20 @@ void encoderWorkerMain(void *argument, wait_result_t) {
          IOLockLock(s->lock);
          for (;;) {
              if (s->stopping || s->eventHead != s->eventTail) break;
@@ -2176,7 +2179,7 @@ index 62d6a56..0c3125f 100644
              if (s->finishWanted) IOLockSleepDeadline(s->lock, &s->events, s->finishDeadline, THREAD_UNINT);
              else IOLockSleep(s->lock, &s->events, THREAD_UNINT);
          }
-@@ -2379,12 +2885,26 @@ void encoderWorkerMain(void *argument, wait_result_t) {
+@@ -2379,12 +2888,26 @@ void encoderWorkerMain(void *argument, wait_result_t) {
          } else if (e.kind == MediaEvtDqbuf && e.type == TypeCaptureMplane && e.index < s->captureCount) {
              s->capture[e.index].queued = false;
              if (e.bytesused && !(e.flags & BufFlagError)) handleCoded(s, e.index, e.bytesused, e.flags, e.sec);
@@ -2203,7 +2206,7 @@ index 62d6a56..0c3125f 100644
          }
      }
      s->workerRunning = false;
-@@ -2393,16 +2913,16 @@ void encoderWorkerMain(void *argument, wait_result_t) {
+@@ -2393,16 +2916,16 @@ void encoderWorkerMain(void *argument, wait_result_t) {
      thread_terminate(current_thread());
  }
  
@@ -2223,7 +2226,7 @@ index 62d6a56..0c3125f 100644
                             p->dict(nullptr, nullptr, 0)};
  #else
      const int format = p->integer(875704438);   // '420v'
-@@ -2419,7 +2939,7 @@ void encoderPixelBufferAttributes(Session *s) {
+@@ -2419,7 +2942,7 @@ void encoderPixelBufferAttributes(Session *s) {
      delete p;
  }
  
@@ -2232,7 +2235,7 @@ index 62d6a56..0c3125f 100644
  int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
      if (!VtEncoder) return -12906;
      Param size;
-@@ -2431,15 +2951,12 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
+@@ -2431,15 +2954,12 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
      s->height = height;
      s->spsSize = s->ppsSize = s->vpsSize = 0;
      s->describedToGuest = false;
@@ -2249,7 +2252,7 @@ index 62d6a56..0c3125f 100644
      registerSession(s);
      s->fast = true;
      uint32_t subscription[8] = {EventEos, 0, 0, 0, 0, 0, 0, 0};
-@@ -2450,99 +2967,36 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
+@@ -2450,99 +2970,36 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
      f.height = height;
      f.pixelformat = hevcSession(s) ? cc("CVEH") : cc("462H");
      f.num_planes = 1;
@@ -2360,7 +2363,7 @@ index 62d6a56..0c3125f 100644
      bool releaseAfterFeed = false;
      IOLockLock(s->surfaceLock);
      for (unsigned i = 0; i < s->knownCount && !surface; ++i) {
-@@ -2560,12 +3014,13 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
+@@ -2560,12 +3017,13 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
          if (!s->surfaces) s->surfaces = openSurfaceClient(s->client->task);
          IOReturn lookupErr = kIOReturnSuccess;
          surface = s->surfaces && lookupSurface(s->surfaces, surfaces[0], view, nullptr, &lookupErr);
@@ -2376,7 +2379,7 @@ index 62d6a56..0c3125f 100644
                  releaseSurface(s->surfaces, view.id);
                  IOLockUnlock(s->surfaceLock);
                  trace("encoder unsupported surface format %#x", view.format);
-@@ -2596,14 +3051,15 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
+@@ -2596,14 +3054,15 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
      }
      IOLockUnlock(s->surfaceLock);
      if (!surface) { failed(97, int32_t(surfaces[0])); return -12902; }
@@ -2397,7 +2400,7 @@ index 62d6a56..0c3125f 100644
      if (s->frameHead - s->frameTail >= 64) {
          IOLockUnlock(s->lock);
          if (releaseAfterFeed) {
-@@ -2624,6 +3080,13 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
+@@ -2624,6 +3083,13 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
      f.fed = false;
      f.forceKey = forceKey;
      f.releaseAfterFeed = releaseAfterFeed;
@@ -2411,7 +2414,7 @@ index 62d6a56..0c3125f 100644
      IOLockUnlock(s->lock);
  #else
      IOLockLock(s->surfaceLock);
-@@ -2674,7 +3137,7 @@ void closeDevice(Session *s) {
+@@ -2674,7 +3140,7 @@ void closeDevice(Session *s) {
          unregisterSession(s);
          iris_media_close(s->device, s->v4l2);
      }
@@ -2420,7 +2423,7 @@ index 62d6a56..0c3125f 100644
      s->captureCount = 0;
      // Drop cached IOSurface references when a decoder session idles out without dinv so lingering
      // aerial sessions do not pin retired 4K pool surfaces; resume re-opens s->surfaces on demand.
-@@ -2720,7 +3183,13 @@ void teardown(Session *s) {
+@@ -2720,7 +3186,13 @@ void teardown(Session *s) {
      s->steps = 0;
      s->skipLogged = false;
      s->frameHead = s->frameTail = 0;
@@ -2435,7 +2438,7 @@ index 62d6a56..0c3125f 100644
      if (s->surfaces) {
          IOLockLock(s->surfaceLock);
          s->surfaces->clientClose();
-@@ -2733,22 +3202,71 @@ void teardown(Session *s) {
+@@ -2733,22 +3205,71 @@ void teardown(Session *s) {
  
  // dsup/esup: the properties the codec has, by name, each {PropertyType, ReadWriteStatus} (as macOS's host lists its
  // hardware codecs'). VideoToolbox answers a property missing here itself (kVTPropertyNotSupportedErr) and sends no dcop/ecop
@@ -2521,7 +2524,7 @@ index 62d6a56..0c3125f 100644
  }
  
  bool hevcOffered() {
-@@ -2781,6 +3299,24 @@ bool av1Offered() {
+@@ -2781,6 +3302,24 @@ bool av1Offered() {
      return offered != 0;
  }
  
@@ -2546,7 +2549,7 @@ index 62d6a56..0c3125f 100644
  void decoderList(Client *c, const Header &h) {
      Plist *p = new Plist();
      uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(4096));
-@@ -2888,9 +3424,9 @@ void pixelBufferAttributes(Session *s) {
+@@ -2888,9 +3427,9 @@ void pixelBufferAttributes(Session *s) {
      Plist *p = new Plist();
      uint8_t buffer[512];
      if (!p) return;
@@ -2558,7 +2561,7 @@ index 62d6a56..0c3125f 100644
      // A 10-bit stream's surfaces as tall as the device's padded rows (P3): the reference decoder's P010 puts the chroma right after a luma
      // plane of the height aligned to 32 (2176 for 2160). The device's own number once its CAPTURE format is known
      // (setUpCapture sends Dpba again if it differs), this guess till then.
-@@ -2898,7 +3434,7 @@ void pixelBufferAttributes(Session *s) {
+@@ -2898,7 +3437,7 @@ void pixelBufferAttributes(Session *s) {
                           p->string("PlaneAlignment"), p->string("IOSurfaceProperties"), p->string("ExtendedPixelsBottom")};
      // Planes aligned to the host's pages for P3: CoreVideo puts the luma 512 bytes into the surface at 256, and the device takes
      // only page-aligned guest memory (udmabuf); at 4096 the luma starts at 4096 and the chroma right after its padded rows.
@@ -2567,7 +2570,7 @@ index 62d6a56..0c3125f 100644
                             p->integer(directLayout() ? 4096 : 256),
                             p->dict(nullptr, nullptr, 0), p->integer(s->extendBottom)};
      const int attributes = p->dict(keys, values, s->extendBottom ? 7 : 6);
-@@ -2911,6 +3447,59 @@ void pixelBufferAttributes(Session *s) {
+@@ -2911,6 +3450,59 @@ void pixelBufferAttributes(Session *s) {
  
  // What the decoder is not given, so that VideoToolbox decodes it in software instead: a picture outside the coded sizes
  // the device reports (ENUM_FRAMESIZES; Qualcomm's start at 96x96), or a stream that is not 4:2:0, since the CAPTURE queue is
@@ -2627,7 +2630,7 @@ index 62d6a56..0c3125f 100644
  // NV12 alone (H.264 High 10, 4:2:2 and 4:4:4 profiles, which the codec fails frame by frame; HEVC by the hvcC's chroma format
  // and bit depths: Main 10 comes out as 8-bit NV12, which the 420v pixel buffers VideoToolbox is given want anyway).
  bool decodableFormat(const ImageDescription &d) {
-@@ -2918,12 +3507,15 @@ bool decodableFormat(const ImageDescription &d) {
+@@ -2918,12 +3510,15 @@ bool decodableFormat(const ImageDescription &d) {
      if (find(d.extensions, d.extensionsSize, cc("avcC"), record)) {
          if (record.size < 4) return false;
          const uint8_t profile = record.body[1];
@@ -2645,7 +2648,7 @@ index 62d6a56..0c3125f 100644
      }
      if (find(d.extensions, d.extensionsSize, cc("vpcC"), record)) {
          if (record.size < 12 || record.body[0] != 1) return false;
-@@ -2947,7 +3539,8 @@ bool decodableSize(Session *s, uint32_t pixelformat) {
+@@ -2947,7 +3542,8 @@ bool decodableSize(Session *s, uint32_t pixelformat) {
      const int r = ioctl(s, IocEnumFramesizes, sizes, sizeof sizes, sizeof sizes);
      if (r) return true;   // a device that does not say lets the codec decide
      const uint32_t minWidth = sizes[3], maxWidth = sizes[4], minHeight = sizes[6], maxHeight = sizes[7];
@@ -2655,7 +2658,7 @@ index 62d6a56..0c3125f 100644
      if (!fits) trace("%ux%u outside %u..%u x %u..%u", s->width, s->height, minWidth, maxWidth, minHeight, maxHeight);
      return fits;
  }
-@@ -3146,11 +3739,15 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
+@@ -3146,11 +3742,15 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
          return -12911;
      }
      s->outputStreaming = true;
@@ -2671,7 +2674,7 @@ index 62d6a56..0c3125f 100644
      pixelBufferAttributes(s);
      IOLog("vt: session %u %ux%u %c%c%c%c\n", s->v4l2, s->width, s->height, d.codec >> 24, d.codec >> 16, d.codec >> 8, d.codec);
      return 0;
-@@ -3325,7 +3922,7 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
+@@ -3325,7 +3925,7 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
          s->resync = false;
      }
      if (!s->outputStreaming) return -12902;
@@ -2680,7 +2683,7 @@ index 62d6a56..0c3125f 100644
      uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(capacity));
      if (!bytes) return -12904;
      uint32_t at = 0;
-@@ -3442,10 +4039,6 @@ void *vt_host_client_open(void *transport, bool (*send)(void *, const uint8_t *,
+@@ -3442,10 +4042,6 @@ void *vt_host_client_open(void *transport, bool (*send)(void *, const uint8_t *,
          IOLock *lock = IOLockAlloc();
          if (!OSCompareAndSwapPtr(nullptr, lock, &gTableLock)) IOLockFree(lock);
      }
@@ -2691,7 +2694,7 @@ index 62d6a56..0c3125f 100644
      Client *c = new Client();
      if (!c) return nullptr;
      c->transport = transport;
-@@ -3583,16 +4176,13 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
+@@ -3583,16 +4179,13 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
      Session *s = findSession(c, h.uuid);
      switch (h.type) {
      case cc("decs"): decoderList(c, h); break;
@@ -2712,7 +2715,7 @@ index 62d6a56..0c3125f 100644
  #else
      case cc("eset"): case cc("emul"): case cc("epfr"):
          replyStatus(c, h, 0);
-@@ -3664,7 +4254,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
+@@ -3664,7 +4257,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
          break;
      }
      case cc("dsup"): case cc("esup"):
@@ -2721,7 +2724,7 @@ index 62d6a56..0c3125f 100644
          break;
      case cc("dcop"): case cc("ecop"): {
          // Properties the session asks of the codec. The one it has is that it runs on hardware; anything else (an HEVC encoder
-@@ -3685,9 +4275,25 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
+@@ -3685,9 +4278,25 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
                  sendToGuest(c, w, buffer);
              }
              delete p;
@@ -2749,7 +2752,7 @@ index 62d6a56..0c3125f 100644
          break;
      }
      case cc("dfrm"): {
-@@ -3711,14 +4317,19 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
+@@ -3711,14 +4320,19 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
          break;
      }
      case cc("dfin"):
@@ -2776,7 +2779,7 @@ index 62d6a56..0c3125f 100644
          } else {
              replyStatus(c, h, 0);
          }
-@@ -3727,6 +4338,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
+@@ -3727,6 +4341,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
          if (s) logEnd(s, "dinv");
          if (s) teardown(s);
          if (s) answerAllFrames(s, -12903);   // kVTInvalidSessionErr: never coming (not at startSession's teardown: a resume's)
@@ -3919,7 +3922,7 @@ index 6ab09ed..4a546b4 100644
      IOMemoryMap *createMappingInTask(task_t, uint64_t, IOOptionBits) {
          IOMemoryMap *m = new IOMemoryMap();
 diff --git a/tests/vthost_host.cpp b/tests/vthost_host.cpp
-index 0ba87b9..e6af6f1 100644
+index 0ba87b9..dc17c51 100644
 --- a/tests/vthost_host.cpp
 +++ b/tests/vthost_host.cpp
 @@ -24,6 +24,7 @@
@@ -3939,12 +3942,13 @@ index 0ba87b9..e6af6f1 100644
  extern volatile uint32_t iris_media_stats[14];
  }
  
-@@ -56,6 +59,25 @@ extern volatile uint32_t iris_media_stats[14];
+@@ -56,6 +59,26 @@ extern volatile uint32_t iris_media_stats[14];
  task_t kernel_task = reinterpret_cast<task_t>(0x1);
  task_t current_task(void) { return reinterpret_cast<task_t>(0x2); }
  extern "C" int proc_selfpid(void) { return 4242; }
 +static std::atomic<uint32_t> gSurfaceWritersCalls{0};
 +static std::atomic<uint32_t> gSurfaceWritersBusyLeft{0};
++static std::atomic<bool> gHoldDecOutput{false};
 +extern "C" IOReturn native_adreno_service_surface_writers(uint64_t first_pa, uint32_t state[3]) {
 +    CHECK(first_pa != 0 && (first_pa & 4095u) == 0 && state != nullptr);
 +    ++gSurfaceWritersCalls;
@@ -3965,7 +3969,7 @@ index 0ba87b9..e6af6f1 100644
  extern "C" ipc_space_t get_task_ipcspace(task_t) { return reinterpret_cast<ipc_space_t>(0x3); }
  extern "C" kern_return_t mach_port_deallocate(ipc_space_t, mach_port_name_t) { return 0; }
  
-@@ -158,7 +180,7 @@ public:
+@@ -158,7 +181,7 @@ public:
              uint32_t id = uint32_t(a->scalarInput[0]);
              auto it = gSurfaces.find(id);
              if (it == gSurfaces.end()) return kIOReturnBadArgument;
@@ -3974,7 +3978,11 @@ index 0ba87b9..e6af6f1 100644
              it->second.refCount++;
              fillLockResult(it->second, a->structureOutput);
              return kIOReturnSuccess;
-@@ -238,18 +260,26 @@ struct FwSession {
+@@ -235,21 +258,30 @@ struct FwSession {
+     bool inputStarted = false, outputStarted = false;
+     bool sentSettingsChange = false;
+     bool decodeOrder = false;
++    uint32_t drainCount = 0;
      bool sawPartialBuf = false, sawNonComvBuf = false, sawUbwcProp = false;
      bool sawFilmGrainOpsc = false, sawSuperBlockOpsc = false;
      uint32_t sawTierVal = 99;
@@ -4002,7 +4010,7 @@ index 0ba87b9..e6af6f1 100644
      std::vector<uint8_t> lastInputData;
      uint32_t lastInputBytes = 0;
      std::vector<FwBuf> pendingInputs;
-@@ -264,6 +294,7 @@ static std::map<uint32_t, FwSession> gFwSessions;
+@@ -264,6 +296,7 @@ static std::map<uint32_t, FwSession> gFwSessions;
  
  /* Configure test expectations for the next opened session */
  static uint32_t gNextDecBitDepth = (8u << 16) | 8u;
@@ -4010,7 +4018,7 @@ index 0ba87b9..e6af6f1 100644
  static bool gNextEmitNoshowOnce = false;
  static bool gNextLargeEnc = false;
  
-@@ -349,6 +380,9 @@ static void fwProcessPending(struct qcom_iris_session *s, FwSession &fw) {
+@@ -349,6 +382,9 @@ static void fwProcessPending(struct qcom_iris_session *s, FwSession &fw) {
              qcom_iris_hfi_add(&w, HFI_PROP_LUMA_CHROMA_BIT_DEPTH, 0, HFI_PAYLOAD_U32, HFI_PORT_BITSTREAM, 0, &fw.bitDepth, 4);
              qcom_iris_hfi_add(&w, HFI_PROP_CODED_FRAMES, 0, HFI_PAYLOAD_U32, HFI_PORT_BITSTREAM, 0, &frames, 4);
              qcom_iris_hfi_add(&w, HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT, 0, HFI_PAYLOAD_U32, HFI_PORT_BITSTREAM, 0, &minOut, 4);
@@ -4020,7 +4028,7 @@ index 0ba87b9..e6af6f1 100644
              if (fw.codec == HFI_CODEC_DECODE_AV1) {
                  qcom_iris_hfi_add(&w, HFI_PROP_AV1_FILM_GRAIN_PRESENT, 0, HFI_PAYLOAD_U32, HFI_PORT_BITSTREAM, 0, &fg, 4);
                  qcom_iris_hfi_add(&w, HFI_PROP_AV1_SUPER_BLOCK_ENABLED, 0, HFI_PAYLOAD_U32, HFI_PORT_BITSTREAM, 0, &sb, 4);
-@@ -358,6 +392,42 @@ static void fwProcessPending(struct qcom_iris_session *s, FwSession &fw) {
+@@ -358,6 +394,42 @@ static void fwProcessPending(struct qcom_iris_session *s, FwSession &fw) {
              return;
          }
          while (fw.outputStarted && !fw.pendingInputs.empty() && !fw.freeOutputs.empty()) {
@@ -4063,7 +4071,15 @@ index 0ba87b9..e6af6f1 100644
              if (fw.emitNoshowNext) {
                  fw.emitNoshowNext = false;
                  FwBuf ob = fw.freeOutputs.front();
-@@ -406,7 +476,13 @@ static void fwProcessPending(struct qcom_iris_session *s, FwSession &fw) {
+@@ -367,6 +439,7 @@ static void fwProcessPending(struct qcom_iris_session *s, FwSession &fw) {
+                                     fw.pendingInputs.front().timestamp, HFI_GEN2_PICTURE_NOSHOW | HFI_GEN2_PICTURE_I);
+                 continue;
+             }
++            if (gHoldDecOutput.load(std::memory_order_acquire)) break;
+             FwBuf ib = fw.pendingInputs.front();
+             fw.pendingInputs.erase(fw.pendingInputs.begin());
+             FwBuf ob = fw.freeOutputs.front();
+@@ -406,7 +479,13 @@ static void fwProcessPending(struct qcom_iris_session *s, FwSession &fw) {
                  }
              }
              if (isHevc) {
@@ -4078,7 +4094,7 @@ index 0ba87b9..e6af6f1 100644
              } else {
                  std::vector<uint8_t> slice(key ? kH264Idr : kH264NonIdr,
                                             (key ? kH264Idr : kH264NonIdr) + (key ? sizeof kH264Idr : sizeof kH264NonIdr));
-@@ -532,6 +608,7 @@ static void fwHandleCmd(const void *message, uint32_t size) {
+@@ -532,6 +611,7 @@ static void fwHandleCmd(const void *message, uint32_t size) {
              FwSession fw;
              fw.id = sid;
              fw.bitDepth = gNextDecBitDepth;
@@ -4086,7 +4102,7 @@ index 0ba87b9..e6af6f1 100644
              fw.emitNoshowNext = gNextEmitNoshowOnce;
              fw.largeNextBitstream = gNextLargeEnc;
              gFwSessions[sid] = fw;
-@@ -581,6 +658,9 @@ static void fwHandleCmd(const void *message, uint32_t size) {
+@@ -581,6 +661,9 @@ static void fwHandleCmd(const void *message, uint32_t size) {
          case HFI_PROP_PROFILE:
              fw.sawProfile = p->payload[0];
              break;
@@ -4096,7 +4112,7 @@ index 0ba87b9..e6af6f1 100644
          case HFI_PROP_MAX_B_FRAMES:
              fw.sawMaxBFrames = p->payload[0];
              break;
-@@ -605,13 +685,21 @@ static void fwHandleCmd(const void *message, uint32_t size) {
+@@ -605,13 +688,21 @@ static void fwHandleCmd(const void *message, uint32_t size) {
              fwProcessPending(s, fw);
              break;
          case HFI_CMD_RESUME:
@@ -4119,7 +4135,11 @@ index 0ba87b9..e6af6f1 100644
              uint8_t msg[128];
              struct qcom_iris_hfi_writer w;
              qcom_iris_hfi_begin(&w, msg, sizeof msg, s->session_id, 1);
-@@ -632,7 +720,8 @@ static void fwHandleCmd(const void *message, uint32_t size) {
+@@ -629,10 +720,12 @@ static void fwHandleCmd(const void *message, uint32_t size) {
+             break;
+         }
+         case HFI_CMD_DRAIN: {
++            ++fw.drainCount;
              uint8_t msg[256];
              struct qcom_iris_hfi_writer w;
              qcom_iris_hfi_begin(&w, msg, sizeof msg, s->session_id, 1);
@@ -4129,7 +4149,7 @@ index 0ba87b9..e6af6f1 100644
              fwDeliver(s, msg, qcom_iris_hfi_size(&w));
              fwProcessPending(s, fw);
              if (!fw.freeOutputs.empty()) {
-@@ -663,6 +752,9 @@ static void fwHandleCmd(const void *message, uint32_t size) {
+@@ -663,6 +756,9 @@ static void fwHandleCmd(const void *message, uint32_t size) {
                  fw.pendingInputs.push_back({b.index, b.base_address, b.buffer_size, b.data_size, b.timestamp});
                  fwProcessPending(s, fw);
              } else if (isClientOut) {
@@ -4139,7 +4159,7 @@ index 0ba87b9..e6af6f1 100644
                  fw.freeOutputs.push_back({b.index, b.base_address, b.buffer_size, 0, 0});
                  fwProcessPending(s, fw);
              }
-@@ -705,8 +797,9 @@ struct GuestHarness {
+@@ -705,8 +801,9 @@ struct GuestHarness {
      uint32_t nextPoolSurfaceId = 100;
      uint32_t poolFormat = 875704438; /* '420v' */
      uint32_t poolWidth = 1920, poolHeight = 1080;
@@ -4150,7 +4170,7 @@ index 0ba87b9..e6af6f1 100644
      std::vector<uint8_t> lastEfdsRecord;
      std::vector<uint8_t> assembledEemtSbuf;
      std::vector<uint8_t> lastEemtSbuf;
-@@ -716,8 +809,9 @@ struct GuestHarness {
+@@ -716,8 +813,9 @@ struct GuestHarness {
      void resetStats() {
          std::lock_guard<std::mutex> lk(mu);
          received.clear();
@@ -4161,7 +4181,7 @@ index 0ba87b9..e6af6f1 100644
          lastEfdsRecord.clear();
          assembledEemtSbuf.clear();
          lastEemtSbuf.clear();
-@@ -742,6 +836,10 @@ struct GuestHarness {
+@@ -742,6 +840,10 @@ struct GuestHarness {
                  self->epbaCount++;
                  self->lastEpbaRaw.assign(bytes, bytes + size);
              }
@@ -4172,7 +4192,7 @@ index 0ba87b9..e6af6f1 100644
              if (h.type == cc("Dbuf") && (h.flags & FlagHostRequest)) {
                  self->dbufCount++;
                  uint32_t sid = self->nextPoolSurfaceId++;
-@@ -920,7 +1018,7 @@ static void testDirectIrisEncoder() {
+@@ -920,7 +1022,7 @@ static void testDirectIrisEncoder() {
      CHECK(iris_media_open(IrisMediaEncoder, &sid) == 0 && sid);
      /* Enum framesizes for H264, HEVC, NV12; reject AV1 on encoder */
      uint32_t sz[11] = {0, 0x34363248};
@@ -4181,7 +4201,7 @@ index 0ba87b9..e6af6f1 100644
      sz[1] = 0x43564548;
      CHECK(iris_media_ioctl(IrisMediaEncoder, sid, 74, sz, sizeof sz, sizeof sz) == 0);
      sz[1] = 0x31305641;
-@@ -1167,7 +1265,7 @@ static void testVtDecode(GuestHarness &g, uint32_t codec, uint16_t w, uint16_t h
+@@ -1167,7 +1269,7 @@ static void testVtDecode(GuestHarness &g, uint32_t codec, uint16_t w, uint16_t h
          CHECK(fw.decodeOrder);
          if (codec == cc("av01")) {
              CHECK(fw.sawPartialBuf && !fw.sawNonComvBuf);
@@ -4190,7 +4210,7 @@ index 0ba87b9..e6af6f1 100644
              if (expectDupSeqSuppressed) CHECK(fw.lastInputBytes == frame1.size());
          } else if (codec == cc("hvc1")) {
              CHECK(fw.sawTierVal == 1);
-@@ -1191,11 +1289,18 @@ static void testVtDecode(GuestHarness &g, uint32_t codec, uint16_t w, uint16_t h
+@@ -1191,11 +1293,18 @@ static void testVtDecode(GuestHarness &g, uint32_t codec, uint16_t w, uint16_t h
          }
      }
  
@@ -4210,7 +4230,7 @@ index 0ba87b9..e6af6f1 100644
          const uint64_t rInv = g.sendSimple(cc("dinv"), uuid);
          GuestMsg repInv = g.waitReply(cc("dinv"), rInv);
          CHECK(paramS32(repInv.raw.data(), uint32_t(repInv.raw.size()), cc(",err"), err) && err == 0);
-@@ -1306,14 +1411,6 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
+@@ -1306,14 +1415,6 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
          int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
      };
      const bool isHevc = (codec == cc("hvc1"));
@@ -4225,7 +4245,7 @@ index 0ba87b9..e6af6f1 100644
  
      /* esta */
      {
-@@ -1335,32 +1432,38 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
+@@ -1335,32 +1436,38 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
          CHECK(containsBytes(g.lastEpbaRaw, fmt420f, sizeof fmt420f));
      }
  
@@ -4273,12 +4293,12 @@ index 0ba87b9..e6af6f1 100644
 +        CHECK(vt_host_message(g.host, msg.data(), uint32_t(msg.size()), nullptr, 0) == 0);
 +        GuestMsg rep = g.waitReply(cc("emul"), req);
 +        int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
-+    }
+     }
 +    if (isHevc) {
 +        sendEsetStr("ColorPrimaries", "P3_D65");
 +        sendEsetStr("TransferFunction", "ITU_R_709_2");
 +        sendEsetStr("YCbCrMatrix", "ITU_R_709_2");
-     }
++    }
 +    sendEsetBool("AllowFrameReordering", true);
 +    sendEsetStr("ProfileLevel", isHevc ? "HEVC_Main_AutoLevel" : "H264_High_4_1");
  
@@ -4287,7 +4307,7 @@ index 0ba87b9..e6af6f1 100644
      /* Create initial NV12 source surface: '420v' for H.264, '420f' (Camera full-range!) for HEVC Frame 1; requirePort=true tests XPC holder path too! */
      const uint32_t firstFmt = isHevc ? cc("420f") : cc("420v");
      FakeSurface *srcSurf = createSurface(500, firstFmt, w, h, !isHevc);
-@@ -1385,13 +1488,13 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
+@@ -1385,13 +1492,13 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
          appendRawPara(msg, cc(",uui"), cc("=uui"), fu, 16);
          if (forceKey) {
              Plist prp;
@@ -4303,7 +4323,7 @@ index 0ba87b9..e6af6f1 100644
          }
          CHECK(vt_host_message(g.host, msg.data(), uint32_t(msg.size()), &surfId, 1) == 0);
          GuestMsg rep = g.waitReply(cc("efrm"), req);
-@@ -1401,16 +1504,24 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
+@@ -1401,16 +1508,24 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
          sendEfrmExpect(fid, surfId, forceKey, 0);
      };
  
@@ -4334,7 +4354,7 @@ index 0ba87b9..e6af6f1 100644
  
      /* Verify firmware received NV12 with exact aligned stride/scanline chroma offset, matching color range, + CAPTURE DMA cache invalidation! */
      uint32_t colorCountAfterF1 = 0;
-@@ -1418,10 +1529,8 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
+@@ -1418,10 +1533,8 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
          IOLockLock(&gDeviceLock);
          const FwSession &fw = gFwSessions.begin()->second;
          const uint32_t yBytes = expectStride * expectScanline;
@@ -4346,7 +4366,7 @@ index 0ba87b9..e6af6f1 100644
          CHECK(fw.lastInputData.size() >= yBytes + expectStride * (expectScanline / 2));
          CHECK(fw.lastInputData[0] == 0x33 && fw.lastInputData[w - 1] == 0x33);
          CHECK(fw.lastInputData[yBytes] == 0xCC && fw.lastInputData[yBytes + w - 1] == 0xCC);
-@@ -1485,8 +1594,8 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
+@@ -1485,8 +1598,8 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
      /* Alternate range ('420f' <-> '420v') must reconfigure HFI_PROP_SIGNAL_COLOR_INFO cleanly! */
      {
          const uint32_t altFmt = isHevc ? cc("420v") : cc("420f");
@@ -4357,7 +4377,7 @@ index 0ba87b9..e6af6f1 100644
          FakeSurface *altSurf = createSurface(502, altFmt, w, h, false);
          for (uint32_t y = 0; y < h; ++y)
              memset(altSurf->mem + altSurf->plane0Off + y * altSurf->stride, 0x44, w);
-@@ -1737,6 +1846,429 @@ int main(void) {
+@@ -1737,6 +1850,524 @@ int main(void) {
          printf("vthost: concurrent decode + encode dual-sink isolation & zero-leak teardown: ok\n");
      }
  
@@ -4782,6 +4802,101 @@ index 0ba87b9..e6af6f1 100644
 +        const uint8_t fourcc420f[4] = {0x34, 0x32, 0x30, 0x66}; /* big-endian '420f' inside bplist integer */
 +        CHECK(g.dpbaCount >= 1 && containsBytes(g.lastDpbaRaw, fourcc420f, 4));
 +        printf("vthost: full-range 420f Dpba + interlaced/9-bit/VP9-8K refusal + 8K portrait accept: ok\n");
++    }
++
++    /* 6. Verify decodeOrder dfin while frames are in flight does NOT issue HFI_CMD_DRAIN (preserving DPB
++     * across subsequent P-frames, fixing smeared frames 1..59 on screen-recording playback). */
++    {
++        g.resetStats();
++        uint8_t uuid[16] = {0xDF, 0x10, 0xDE, 0x0C};
++        const uint8_t progSps[] = {0x67, 0x4d, 0x00, 0x28, 0xf4, 0xe0};
++        std::vector<uint8_t> avccProg = {1, 0x4d, 0x00, 0x28, 0xff, 0xe1, 0x00, sizeof progSps};
++        avccProg.insert(avccProg.end(), progSps, progSps + sizeof progSps);
++        avccProg.push_back(0);
++        std::vector<uint8_t> frame = {0, 0, 0, sizeof kH264Idr};
++        frame.insert(frame.end(), kH264Idr, kH264Idr + sizeof kH264Idr);
++        {
++            uint8_t buf[128];
++            const uint64_t req = g.nextReq++;
++            Writer wr(buf, sizeof buf);
++            wr.header(cc("+dec"), FlagRequest, uuid, req);
++            wr.s32(cc(",cod"), int32_t(cc("avc1")));
++            CHECK(vt_host_message(g.host, buf, wr.size(), nullptr, 0) == 0);
++            GuestMsg rep = g.waitReply(cc("+dec"), req);
++            int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
++        }
++        {
++            auto fds = makeImageDesc(cc("avc1"), 1206, 2622, cc("avcC"), avccProg.data(), uint32_t(avccProg.size()));
++            std::vector<uint8_t> msg(48, 0);
++            const uint64_t req = g.nextReq++;
++            put32(msg.data(), 48); put32(msg.data() + 4, cc("vtpv"));
++            put32(msg.data() + 8, cc("dsta")); put32(msg.data() + 12, FlagRequest);
++            memcpy(msg.data() + 16, uuid, 16); put64(msg.data() + 32, req);
++            appendRawPara(msg, cc(",fds"), cc("=fds"), fds.data(), uint32_t(fds.size()));
++            CHECK(vt_host_message(g.host, msg.data(), uint32_t(msg.size()), nullptr, 0) == 0);
++            GuestMsg rep = g.waitReply(cc("dsta"), req);
++            int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
++        }
++        auto sendDfrm = [&](int64_t fid) {
++            auto sbuf = makeSampleBuf(frame.data(), uint32_t(frame.size()));
++            std::vector<uint8_t> msg(48, 0);
++            const uint64_t req = g.nextReq++;
++            put32(msg.data(), 48); put32(msg.data() + 4, cc("vtpv"));
++            put32(msg.data() + 8, cc("dfrm")); put32(msg.data() + 12, FlagRequest);
++            memcpy(msg.data() + 16, uuid, 16); put64(msg.data() + 32, req);
++            uint8_t fb[8]; put64(fb, uint64_t(fid));
++            uint8_t fl[4]; put32(fl, 9); /* async + decode order */
++            appendRawPara(msg, cc(",frm"), cc("=s64"), fb, 8);
++            appendRawPara(msg, cc(",dfl"), cc("=s32"), fl, 4);
++            appendRawPara(msg, cc(",sbf"), cc("=sbf"), sbuf.data(), uint32_t(sbuf.size()));
++            CHECK(vt_host_message(g.host, msg.data(), uint32_t(msg.size()), nullptr, 0) == 0);
++            GuestMsg rep = g.waitReply(cc("dfrm"), req);
++            int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
++        };
++        /* First frame starts capture streaming; then hold frame 2 output in-flight while dfin arrives
++         * so answerFinish() runs with captureStreaming == true && pendingFrames == 1 && inputHead == inputTail. */
++        sendDfrm(1);
++        g.waitCondition([&] { return g.demtCount >= 1; });
++        CHECK(g.demtDropCount == 0);
++        gHoldDecOutput.store(true, std::memory_order_release);
++        sendDfrm(2);
++        /* Wait until firmware has received frame 2 input and is holding its output. */
++        for (int spin = 0; spin < 200; ++spin) {
++            IOLockLock(&gDeviceLock);
++            const bool held = !gFwSessions.empty() && !gFwSessions.begin()->second.pendingInputs.empty();
++            IOLockUnlock(&gDeviceLock);
++            if (held) break;
++            usleep(1000);
++        }
++        const uint64_t rFin = g.sendSimple(cc("dfin"), uuid);
++        usleep(40000);
++        {
++            IOLockLock(&gDeviceLock);
++            CHECK(gFwSessions.size() == 1);
++            CHECK(gFwSessions.begin()->second.decodeOrder);
++            CHECK(gFwSessions.begin()->second.drainCount == 0);
++            gHoldDecOutput.store(false, std::memory_order_release);
++            struct qcom_iris_session *s = findCoreSession(gFwSessions.begin()->first);
++            CHECK(s != nullptr);
++            fwProcessPending(s, gFwSessions.begin()->second);
++            IOLockUnlock(&gDeviceLock);
++        }
++        GuestMsg repFin = g.waitReply(cc("dfin"), rFin);
++        int32_t err = -1; CHECK(paramS32(repFin.raw.data(), uint32_t(repFin.raw.size()), cc(",err"), err) && err == 0);
++        CHECK(g.demtCount >= 2 && g.demtDropCount == 0);
++        {
++            IOLockLock(&gDeviceLock);
++            CHECK(gFwSessions.size() == 1 && gFwSessions.begin()->second.drainCount == 0);
++            IOLockUnlock(&gDeviceLock);
++        }
++        sendDfrm(3);
++        g.waitCondition([&] { return g.demtCount >= 3; });
++        CHECK(g.demtDropCount == 0);
++        const uint64_t rInv = g.sendSimple(cc("dinv"), uuid);
++        g.waitReply(cc("dinv"), rInv);
++        g.sendSimple(cc("-dec"), uuid);
++        destroyAllSurfaces();
++        printf("vthost: decodeOrder dfin skips HFI_CMD_DRAIN and preserves DPB: ok\n");
 +    }
 +
      vt_host_client_close(g.host);

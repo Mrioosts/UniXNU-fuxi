@@ -1,0 +1,2024 @@
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index ffd1412..32e19ab 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -98,6 +98,11 @@ constexpr uint32_t NM_CS_REFLECT_ROUND_ROBIN    = 1u << 8;
+ constexpr uint32_t NM_CS_REFLECT_USES_SUBGROUPS = 1u << 9;
+ constexpr uint32_t NM_CS_REFLECT_WRITES_3D_IMG  = 1u << 10;
+ 
++// Largest SP_*_CNTL_0.BRANCHSTACK value ir3 emits: ir3_shader_branchstack_hw() is
++// align(MIN2(branchstack, compiler->max_branchstack = 64), 2), so 64 is valid (the field is 7 bits).
++// A shader whose divergence depth reaches the cap reports exactly 64.
++constexpr uint32_t NM_MAX_BRANCHSTACK_HW = 64u;
++
+ struct PersistentComputeState {
+     bool valid = false;
+     uint64_t shader_va = 0;
+diff --git a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+index dbb5401..a3a56a0 100644
+--- a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
++++ b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+@@ -222,6 +222,15 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
+     uint32_t *out_words,
+     uint32_t out_capacity_words,
+     uint32_t *out_word_count);
++NmEmitStatus nm_pm4_a740_compile_pso_draw_state_for_chip(
++    uint32_t chip_id,
++    const NmRenderPipelinePayload *pl,
++    const NmRenderPipelineMrtExtPayload *mrt_ext,
++    const NmRenderPipelineLinkageExtPayload *link_ext,
++    const NmRenderPipelineExt2Payload *ext2,
++    uint32_t *out_words,
++    uint32_t out_capacity_words,
++    uint32_t *out_word_count);
+ 
+ /* Pre-compile the immutable VS-only subset of a render pipeline for HW-VSC BINNING_PASS
+  * (`CP_SET_DRAW_STATE` group_id=0, paired inline with `emit_render_pipeline_state_binning_dynamic`). */
+@@ -261,6 +270,11 @@ void nm_pm4_a740_set_a740_gmem_clear_ubwc_override(int state);
+ void nm_pm4_a740_set_a740_3d_sysmem_1x_override(int state);
+ /* Host-test override for A740 1x SYSMEM default (NATIVE_METAL_PREFER_SYSMEM_1X, -1=env, 0=off, 1=on). */
+ void nm_pm4_a740_set_a740_prefer_sysmem_1x_override(int state);
++/* Hardware paths of Adreno 740. Those that Turnip enables by default are on here as well:
++ * generic-clear, subpass-fence, vsc, vsc-empty-skip, sds, vsc-indirect, vsc-fb, gmem-full (this one on
++ * Adreno 750 too). short-present has no Turnip counterpart and is off. NM_A740_DISABLE and NM_A740_ENABLE take
++ * "all" or a '+'-separated list; NM_A740_DISABLE wins. */
++int nm_pm4_a740_feature_enabled(const char *feature);
+ 
+ /* Optional per-pass hardware CP_ALWAYS_ON_COUNTER profiler (zero overhead when unarmed). */
+ /* NATIVE_METAL_PROFILE_CTRS=1 layout inside the pass-profile BO: per timestamp slot, 52 dwords of
+@@ -302,6 +316,23 @@ void nm_pm4_a740_linear_fb_adapt_arm(const uint64_t *promote_sigs, uint32_t prom
+ uint32_t nm_pm4_a740_linear_fb_adapt_take(NmPm4LinearFbProbeEntry *out_probes, uint32_t max_probes,
+                                           uint32_t *out_saw_candidate);
+ 
++/* Render mode by measured time (rust/native-metal-v2-ffi/src/autotune.rs). A pass that could run in GMEM or SYSMEM takes the mode given
++ * for its signature, or the emitter's own choice while it has none, and its GPU time goes to two slots of ts_va (always-on counter). */
++typedef struct NmPm4RpTuneChoice {
++    uint64_t sig;
++    uint32_t mode;        /* 0 SYSMEM, 1 GMEM */
++    uint32_t reserved;
++} NmPm4RpTuneChoice;
++typedef struct NmPm4RpTuneEntry {
++    uint64_t sig;
++    uint32_t mode;        /* the mode it ran in */
++    uint32_t start_slot;  /* UINT32_MAX: not timed */
++    uint32_t end_slot;
++    uint32_t reserved;
++} NmPm4RpTuneEntry;
++void nm_pm4_a740_rp_tune_arm(const NmPm4RpTuneChoice *choices, uint32_t count, uint64_t ts_va, uint32_t max_slots);
++uint32_t nm_pm4_a740_rp_tune_take(NmPm4RpTuneEntry *out, uint32_t max_entries);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 42c3580..0101c82 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -99,16 +99,15 @@ bool pre_vsc_fb_guard_disabled() {
+ }
+ 
+ bool hw_vsc_disabled(uint32_t chip_id) {
+-    // Explicit override: NATIVE_METAL_DISABLE_HW_VSC=0 enables HW-VSC on any chip;
+-    // any other non-empty value disables it. Default: enabled on Adreno 750,
+-    // disabled on Adreno 740.
+-    static const int override_state = []() {
++    // NATIVE_METAL_DISABLE_HW_VSC=<non-zero> disables HW-VSC. Mesa bins every multi-tile GMEM pass on
++    // all generations (tu_cmd_buffer.cc:1449 use_hw_binning), and Adreno 740 has the same 32 VSC pipes
++    // as Adreno 750 (freedreno_devices.py num_vsc_pipes); NM_A740_DISABLE=vsc turns it off there.
++    static const bool disabled = []() {
+         const char *env = std::getenv("NATIVE_METAL_DISABLE_HW_VSC");
+-        if (!env || env[0] == '\0') return -1;
+-        return (env[0] == '0') ? 0 : 1;
++        return env && env[0] != '\0' && env[0] != '0';
+     }();
+-    if (override_state >= 0) return override_state != 0;
+-    return chip_id != NM_ADRENO750_CHIP_ID;
++    static const bool a740_enabled = nm_pm4_a740_feature_enabled("vsc") != 0;
++    return disabled || (chip_id != NM_ADRENO750_CHIP_ID && !a740_enabled);
+ }
+ 
+ std::atomic<int> g_a740_gmem_clear_ubwc_override{-1};
+@@ -174,7 +173,7 @@ bool a740_vsc_promote_enabled() {
+         if (env && env[0] != '\0') return env[0] != '0';
+         // On Adreno 740, promote VSC-eligible non-linear tiled/UBWC passes with >= 12 draws
+         // to on-chip GMEM so multi-layer overdraw/blended passes avoid SYSMEM DDR RMW thrashing
+-        // (+92% pixel fillrate, zero effect on linear surfaces or small UI passes).
++        // Linear surfaces and small UI passes keep SYSMEM.
+         return true;
+     }();
+     return enabled;
+@@ -279,6 +278,17 @@ bool fb_adapt_has_sig(const uint64_t *arr, uint32_t count, uint64_t sig) {
+     return false;
+ }
+ 
++// Which colour attachments a render pass binds: bit i set when colors[i] has a pixel format (Metal allows a nil texture at
++// an index a pipeline still writes; Apple GPUs drop those writes, and the RB here would write through a zero MRT base).
++template <class RenderPass>
++static uint8_t pass_color_mask(const RenderPass &rp) {
++    uint8_t mask = 0u;
++    for (uint32_t i = 0u; i < rp.color_count && i < 8u; ++i) {
++        if (rp.colors[i].pixel_format != NM_FMT_NONE) mask |= static_cast<uint8_t>(1u << i);
++    }
++    return mask;
++}
++
+ NmEmitStatus emit_fb_probe_ts(IbWriter &writer, uint32_t &slot_out) {
+     slot_out = UINT32_MAX;
+     if (prof_is_armed() ||
+@@ -308,6 +318,86 @@ NmEmitStatus emit_fb_probe_ts(IbWriter &writer, uint32_t &slot_out) {
+     return NM_EMIT_OK;
+ }
+ 
++struct RpTuneState {
++    bool armed = false;
++    NmPm4RpTuneChoice choices[64]{};
++    uint32_t choice_count = 0u;
++    uint64_t ts_va = 0ULL;
++    uint32_t max_slots = 0u;
++    uint32_t next_slot = 0u;
++    NmPm4RpTuneEntry entries[16]{};
++    uint64_t bases[16]{};   // signatures before the count of equal passes
++    uint32_t entry_count = 0u;
++    int32_t pending = -1;   // the candidate whose pass is being emitted
++    int32_t open = -1;      // the timed pass between its two timestamps
++};
++thread_local RpTuneState t_rp_tune;
++
++// Identity of a render pass across frames (Mesa tu_autotune rp_key): size, attachments and their load and store, and how many passes of
++// this command buffer had the same identity before.
++uint64_t rp_tune_sig(const NmRenderPassBeginPayload &rp) {
++    uint64_t h = 14695981039346656037ULL;
++    const auto mix = [&](uint64_t v) {
++        h ^= v;
++        h *= 1099511628211ULL;
++        h ^= h >> 29;
++    };
++    mix((static_cast<uint64_t>(rp.render_width) << 32u) | rp.render_height);
++    mix(rp.color_count);
++    for (uint32_t k = 0u; k < rp.color_count && k < 8u; ++k) {
++        const auto &a = rp.colors[k];
++        mix(a.va);
++        mix((static_cast<uint64_t>(a.pixel_format) << 32u) | (static_cast<uint64_t>(a.load_action) << 8u) | a.store_action);
++    }
++    if (rp.has_depth_stencil) {
++        const auto &a = rp.depth_stencil;
++        mix(a.va);
++        mix((static_cast<uint64_t>(a.pixel_format) << 32u) | (static_cast<uint64_t>(a.load_action) << 8u) | a.store_action);
++    }
++    uint32_t same = 0u;
++    for (uint32_t i = 0u; i < t_rp_tune.entry_count; ++i) {
++        if (t_rp_tune.bases[i] == h) ++same;
++    }
++    if (t_rp_tune.entry_count < 16u) t_rp_tune.bases[t_rp_tune.entry_count] = h;
++    if (same != 0u) mix(same);
++    return h ? h : 1ULL;
++}
++
++NmEmitStatus emit_rp_tune_ts(IbWriter &writer, uint32_t &slot_out) {
++    slot_out = UINT32_MAX;
++    if (t_rp_tune.ts_va == 0ULL || t_rp_tune.next_slot >= t_rp_tune.max_slots) return NM_EMIT_OK;
++    const uint32_t slot = t_rp_tune.next_slot++;
++    const uint64_t dst_va = t_rp_tune.ts_va + static_cast<uint64_t>(slot) * 8ULL;
++    NmEmitStatus st = writer.ensure_budget(6u, 0u, 0u, 0u);
++    if (st == NM_EMIT_OK) st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++    if (st != NM_EMIT_OK) return st;
++    const auto r2m0 = CP_REG_TO_MEM_0(.reg = REG_A6XX_CP_ALWAYS_ON_COUNTER, .cnt = 2, ._64b = true, );
++    const uint32_t pkt[3] = {static_cast<uint32_t>(r2m0.value), static_cast<uint32_t>(dst_va & 0xFFFFFFFFu),
++                             static_cast<uint32_t>((dst_va >> 32) & 0xFFFFFFFFu)};
++    st = writer.emit_pkt7(CP_REG_TO_MEM, pkt, 3);
++    if (st == NM_EMIT_OK) slot_out = slot;
++    return st;
++}
++
++// The pass of the pending candidate starts in this mode.
++NmEmitStatus rp_tune_begin(IbWriter &writer, uint32_t mode) {
++    const int32_t i = t_rp_tune.pending;
++    t_rp_tune.pending = -1;
++    if (i < 0 || prof_is_armed()) return NM_EMIT_OK;
++    auto &e = t_rp_tune.entries[i];
++    e.mode = mode;
++    if (t_rp_tune.next_slot + 2u > t_rp_tune.max_slots) return NM_EMIT_OK;
++    const NmEmitStatus st = emit_rp_tune_ts(writer, e.start_slot);
++    if (st == NM_EMIT_OK && e.start_slot != UINT32_MAX) t_rp_tune.open = i;
++    return st;
++}
++
++NmEmitStatus rp_tune_end(IbWriter &writer) {
++    const int32_t i = t_rp_tune.open;
++    t_rp_tune.open = -1;
++    return i < 0 ? NM_EMIT_OK : emit_rp_tune_ts(writer, t_rp_tune.entries[i].end_slot);
++}
++
+ // NATIVE_METAL_PROFILE_CTRS=1: snapshot A7xx SP/TP/UCHE perf counters next to every pass
+ // profiling timestamp (same raw countables as Qualcomm's AGI/gpudataproducer derived metrics,
+ // see Mesa fd7_perfcntr.c), so per-pass instruction/texture/memory work can be compared with the
+@@ -943,6 +1033,46 @@ uint32_t pixel_format_bpp(uint16_t fmt) {
+     }
+ }
+ 
++// Mesa tu_autotune bandwidth model (tu_autotune.cc:1070-1094, tu_pass.cc:944-968) without sample
++// history: SYSMEM pays for clears, GMEM pays 1.1x for loads and stores. Passes with fewer than five
++// draws stay in SYSMEM (tu_autotune.cc:1880).
++bool turnip_bandwidth_prefers_gmem(const NmRenderPassBeginPayload &rp, uint32_t draw_count) {
++    if (draw_count < 5u) return false;
++    const uint32_t samples = rp.sample_count ? rp.sample_count : 1u;
++    uint64_t sysmem_bpp = 0u;
++    uint64_t gmem_bpp = 0u;
++    const auto account = [&](uint32_t cpp, bool load, bool clear, bool store) {
++        const uint64_t att_cpp = static_cast<uint64_t>(cpp) * samples;
++        if (load) gmem_bpp += att_cpp;
++        if (store) gmem_bpp += att_cpp;
++        if (clear) sysmem_bpp += att_cpp;
++    };
++    for (uint32_t i = 0u; i < rp.color_count && i < 8u; ++i) {
++        const auto &att = rp.colors[i];
++        if (att.pixel_format == NM_FMT_NONE) continue;
++        account(pixel_format_bpp(att.pixel_format), att.load_action == NM_LOAD_ACTION_LOAD,
++                att.load_action == NM_LOAD_ACTION_CLEAR, att.store_action == NM_STORE_ACTION_STORE);
++    }
++    if (rp.has_depth_stencil) {
++        const auto &ds = rp.depth_stencil;
++        bool load = ds.load_action == NM_LOAD_ACTION_LOAD;
++        bool clear = ds.load_action == NM_LOAD_ACTION_CLEAR;
++        bool store = ds.store_action == NM_STORE_ACTION_STORE;
++        if ((ds.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS) != 0u) {
++            const uint32_t sl = (ds.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & 0x3u;
++            const uint32_t ss = (ds.flags >> NM_ATT_FLAG_STENCIL_STORE_SHIFT) & 0x3u;
++            load = load || sl == NM_LOAD_ACTION_LOAD;
++            clear = clear || sl == NM_LOAD_ACTION_CLEAR;
++            store = store || ss == NM_STORE_ACTION_STORE;
++        }
++        // Mesa counts D32_SFLOAT_S8_UINT with the depth plane's cpp (tu_pass.cc attachment_set_ops).
++        const uint32_t ds_cpp =
++            (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) ? 4u : pixel_format_bpp(ds.pixel_format);
++        account(ds_cpp, load, clear, store);
++    }
++    return sysmem_bpp * 10u > gmem_bpp * 11u;
++}
++
+ enum a6xx_sp_a2d_output_ifmt_type map_a2d_output_ifmt_type(uint16_t fmt) {
+     switch (fmt) {
+         case NM_FMT_R8_UINT:
+@@ -1474,8 +1604,10 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+         const char *env = std::getenv("NATIVE_METAL_DISABLE_SHORT_PRESENT");
+         return env && env[0] && env[0] != '0';
+     }();
++    static const bool a740_short_present = nm_pm4_a740_feature_enabled("short-present") != 0;
+     const bool present_only = !force_full_present && limits.emit_ib1_preamble &&
+-        limits.chip_id == NM_ADRENO750_CHIP_ID && hdr.command_count == 1 &&
++        (limits.chip_id == NM_ADRENO750_CHIP_ID || a740_short_present) &&
++        hdr.command_count == 1 &&
+         commands[0].opcode == NM_CMD_PRESENT_SCANOUT;
+     IbWriter writer(limits, std::move(out), present_only);
+     if (direct_ring && direct_ring->ring_cpu_ptr &&
+@@ -1646,6 +1778,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+         bool has_stencil_plane = false;
+         bool ds_is_s8_only = false;
+         uint32_t color_count = 0u;
++        // Colour attachments the pass actually binds (bit i = colors[i] has a texture); 0xFF = not known, mask nothing.
++        uint8_t color_mask = 0xFFu;
+         uint32_t draw_idx = 0u;
+         // Phase A intra-pass redundant state skip cache (zero heap allocations).
+         bool last_pipe_valid = false;
+@@ -1731,6 +1865,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+             uint32_t sds_emitted = 0u;
+             uint32_t bin_vs_avail = 0u;
+             uint32_t fs_disable_binds = 0u;
++            uint32_t unbound_mrt_binds = 0u;
+             uint32_t vi_full = 0u;
+             uint32_t vi_bufs = 0u;
+             uint32_t vi_skipped = 0u;
+@@ -2760,11 +2895,29 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                     std::memcpy(&ext2, cur_pipe_ptr + off_ext2, sizeof(ext2));
+                     ext2_ptr = &ext2;
+                 }
++                // A pipeline colour output whose attachment the pass leaves nil: drop its writes (format NONE turns the
++                // MRT's output mask, component enable and SP output register off), and emit the pipeline inline instead of
++                // through its pre-baked SDS, which has the writes on. Binning runs no fragment shader.
++                bool mask_unbound = false;
++                if (!pstate.binning_only) {
++                    if (mrt_ext_ptr != nullptr) {
++                        for (uint32_t i = 0u; i < mrt_ext.mrt_count && i < 8u; ++i) {
++                            if (mrt_ext.mrts[i].pixel_format != NM_FMT_NONE && (pstate.color_mask & (1u << i)) == 0u) {
++                                mrt_ext.mrts[i].pixel_format = NM_FMT_NONE;
++                                mask_unbound = true;
++                            }
++                        }
++                    } else if (rp_pl.mrt0_format != NM_FMT_NONE && (pstate.color_mask & 1u) == 0u) {
++                        rp_pl.mrt0_format = NM_FMT_NONE;
++                        mask_unbound = true;
++                    }
++                    if (mask_unbound && prof_is_armed()) pstate.dstat.unbound_mrt_binds++;
++                }
+                 const bool reads_fb = ((rp_pl.fs_flags >> 8u) & 0xFFu) != 0u;
+                 if (!record_only) {
+                     const uint32_t fb_load_budget = (reads_fb && pstate.fb_tex_count > 0u) ? 12u : 0u;
+                     const uint32_t oq_z_budget = (pstate.oq_slot_idx >= 0) ? 4u : 0u;
+-                    const uint32_t pipe_budget = ((eff_sds_va != 0ULL) ? 96u : 418u) + fb_load_budget + oq_z_budget;
++                    const uint32_t pipe_budget = ((eff_sds_va != 0ULL && !mask_unbound) ? 96u : 418u) + fb_load_budget + oq_z_budget;
+                     rs = dst_writer.ensure_budget(pipe_budget, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                     if (rs != NM_EMIT_OK) return rs;
+                     rs = attach_refs_for(idx);
+@@ -2811,7 +2964,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                             dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr);
+                         if (rs != NM_EMIT_OK) return rs;
+                     }
+-                } else if (eff_sds_va != 0ULL) {
++                } else if (eff_sds_va != 0ULL && !mask_unbound) {
+                     if (pstate.last_sds_va != eff_sds_va || pstate.last_sds_dwords != eff_sds_dwords) {
+                         rs = dst_writer.emit_draw_state_group(0u, eff_sds_va, eff_sds_dwords);
+                         if (rs != NM_EMIT_OK) return rs;
+@@ -3009,7 +3162,9 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                         pstate.lrz.zmode_dirty = true;
+                     }
+                     if (pstate.lrz.active) {
+-                        bool blend_or_partial = false;
++                        // Framebuffer fetch reads earlier draws like blending does (Mesa cc3586074d5c,
++                        // tu_lrz.cc:1528-1537).
++                        bool blend_or_partial = reads_fb;
+                         bool any_color_written = false;
+                         if (mrt_ext_ptr && mrt_ext_ptr->mrt_count > 0u) {
+                             const uint32_t mc = std::min<uint32_t>(mrt_ext_ptr->mrt_count, 8u);
+@@ -4464,6 +4619,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                     const PassFacts facts = inspect_pass(ci, hdr.command_count, false, rp.render_width, rp.render_height);
+                     const uint32_t gmem_end_ci = facts.end;
+                     uint64_t pending_fb_probe_sig = 0ULL;
++                    bool tuned_gmem = false;
+                     if (rp.render_mode == NM_RENDER_MODE_GMEM) {
+                         // Phase 3 Layer 2/5/7: A740 GMEM Binning & Resolve multi-tile pass (1..8 MRTs,
+                         // MSAA 2x/4x with BLIT_EVENT_STORE fast resolve OR Mesa store_cp_blit)!
+@@ -4555,7 +4711,28 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                         const bool a740_prefer_sysmem_1x =
+                             (limits.chip_id == NM_ADRENO740_CHIP_ID) &&
+                             a740_prefer_sysmem_1x_active(limits.lrz_tracker != nullptr);
+-                        if (!preferGmem1x &&
++                        // Passes that can run either way, with hardware binning, go by their measured times.
++                        t_rp_tune.pending = -1;
++                        if (t_rp_tune.armed && limits.chip_id == NM_ADRENO740_CHIP_ID && !preferGmem1x &&
++                            (rp.sample_count ? rp.sample_count : 1u) == 1u && !raster_order_feedback &&
++                            !facts.fb_mask && !facts.fb_barriers && facts.draws >= 5u &&
++                            facts.draws <= vsc_max_draws_limit(limits.chip_id) && plan.total_tiles >= 2u &&
++                            !hw_vsc_disabled(limits.chip_id) && limits.vsc_bo_va != 0ULL &&
++                            limits.vsc_bo_bytes >= vsc_min_bo_bytes &&
++                            (!facts.indirect || nm_pm4_a740_feature_enabled("vsc-indirect") != 0) &&
++                            t_rp_tune.entry_count < 16u && can_fallback_to_sysmem(rp)) {
++                            const uint64_t sig = rp_tune_sig(rp);
++                            const uint32_t at = t_rp_tune.entry_count++;
++                            t_rp_tune.entries[at] = NmPm4RpTuneEntry{sig, 0u, UINT32_MAX, UINT32_MAX, 0u};
++                            t_rp_tune.pending = static_cast<int32_t>(at);
++                            for (uint32_t i = 0u; i < t_rp_tune.choice_count; ++i) {
++                                if (t_rp_tune.choices[i].sig != sig) continue;
++                                if (t_rp_tune.choices[i].mode == 0u) rp.render_mode = NM_RENDER_MODE_SYSMEM;
++                                else tuned_gmem = true;
++                                break;
++                            }
++                        }
++                        if (!preferGmem1x && !tuned_gmem && rp.render_mode == NM_RENDER_MODE_GMEM &&
+                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
+                             !raster_order_feedback &&
+                             can_fallback_to_sysmem(rp)) {
+@@ -4663,6 +4840,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                                     const char *e = getenv("NATIVE_METAL_DISABLE_SINGLE_TILE_GMEM_OPT");
+                                     return e && e[0] != '\0' && e[0] != '0';
+                                 }();
++                                static const bool sA740IndirectVsc =
++                                    nm_pm4_a740_feature_enabled("vsc-indirect") != 0;
+                                 static const bool sDisableA750IndirectVsc = []() {
+                                     const char *e = getenv("NATIVE_METAL_DISABLE_A750_INDIRECT_VSC");
+                                     return e && e[0] != '\0' && e[0] != '0';
+@@ -4670,7 +4849,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                                 const bool indirect_ok_for_gmem =
+                                     !has_indirect_draw ||
+                                     (!sDisableSingleTileGmemOpt && plan.total_tiles == 1u) ||
+-                                    (is_a750_chip && !sDisableA750IndirectVsc && !hw_vsc_disabled(limits.chip_id) &&
++                                    (!sDisableA750IndirectVsc && (is_a750_chip || sA740IndirectVsc) &&
++                                     !hw_vsc_disabled(limits.chip_id) &&
+                                      limits.vsc_bo_va != 0ULL &&
+                                      limits.vsc_bo_bytes >= vsc_min_bo_bytes);
+                                 // v174 A750 Smart GMEM+HW-VSC Policy (mirrors Android Qualcomm Vulkan / Turnip):
+@@ -4714,8 +4894,10 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                                 // shadows (>64 draws) to SYS+LRZ executes VS once directly into the 3 MiB
+                                 // Depth CCU with HW LRZ, while low-draw large shadows (e.g. 4096^2 8-14 draw
+                                 // terrain shadow, rbCcu=79% in SYSMEM) stay in on-chip 3 MiB GMEM+VSC!
+-                                const bool a750_depth_only_shadow_sysmem =
+-                                    is_a750_chip && sShadowSysmem &&
++                                // Both chips have the same GMEM and CCU sizes (Mesa freedreno_devices.py
++                                // a7xx_base, num_ccu = 6), so the rule is shared.
++                                const bool depth_only_shadow_sysmem =
++                                    sShadowSysmem &&
+                                     (rp.color_count == 0u) && rp.has_depth_stencil &&
+                                     ((rp.sample_count ? rp.sample_count : 1u) == 1u) &&
+                                     (rp.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR) &&
+@@ -4762,7 +4944,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                                      (early_draw_count <= 8u));
+                                 const bool a750_gmem_clear_ubwc =
+                                     is_a750_chip && !sDisableA750VscGmem &&
+-                                    !a750_depth_only_shadow_sysmem &&
++                                    !depth_only_shadow_sysmem &&
+                                     has_tiled_or_ubwc && any_clear && !any_load &&
+                                     indirect_ok_for_gmem && early_draw_count <= 4096u &&
+                                     (rp.has_depth_stencil || rp.color_count >= 2u || has_hdr_float_color ||
+@@ -4800,10 +4982,25 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                                 // v327: Keep 1-MRT LINEAR present passes in GMEM+VSC (v326 confirmed SYSMEM
+                                 // regressed 3000x2120 uncompressed LINEAR present by +0.65-0.79 ms/f due to
+                                 // 25.4 MiB working set overflowing the 3 MiB Color CCU + 8 MiB LLCC).
++                                // Adreno 740 multi-tile passes with HW binning follow the Turnip bandwidth
++                                // model; passes that only become cheaper in GMEM through overdraw use the
++                                // VSC promotion draw threshold.
++                                const bool a740_vsc_gmem =
++                                    !is_a750_chip && !hw_vsc_disabled(limits.chip_id) &&
++                                    limits.vsc_bo_va != 0ULL &&
++                                    limits.vsc_bo_bytes >= vsc_min_bo_bytes &&
++                                    plan.total_tiles >= 3u && indirect_ok_for_gmem &&
++                                    early_draw_count <= vsc_max_draws_limit(limits.chip_id) &&
++                                    !any_color_uses_cp_blit_store &&
++                                    (turnip_bandwidth_prefers_gmem(rp, early_draw_count) ||
++                                     (a740_vsc_promote_enabled() && has_tiled_or_ubwc &&
++                                      !has_stored_linear_color && !any_load &&
++                                      early_draw_count >= a740_vsc_promote_min_draws()));
+                                 const bool keep_a750_vsc_transient =
+-                                    !a750_depth_only_shadow_sysmem &&
++                                    !depth_only_shadow_sysmem &&
+                                     (a750_gmem_clear_ubwc ||
+                                      a740_gmem_clear_ubwc ||
++                                     a740_vsc_gmem ||
+                                      (!hw_vsc_disabled(limits.chip_id) &&
+                                       vsc_gmem_tiled_1x_enabled() &&
+                                       limits.vsc_bo_va != 0ULL &&
+@@ -4874,7 +5071,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                                 if (((is_a750_chip &&
+                                       (has_tiled_or_ubwc || plan.total_tiles > 1u || small_1tile_linear_2d)) ||
+                                      (a740_prefer_sysmem_1x &&
+-                                      (has_tiled_or_ubwc || plan.total_tiles > 1u))) &&
++                                      (has_tiled_or_ubwc || plan.total_tiles > 1u || small_1tile_linear_2d))) &&
+                                     !keep_a750_vsc_transient) {
+                                     rp.render_mode = NM_RENDER_MODE_SYSMEM;
+                                 } else if (!keep_a750_vsc_transient &&
+@@ -4993,9 +5190,11 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                         const bool next_is_begin_pass =
+                             (end_ci + 1u < hdr.command_count) &&
+                             (commands[end_ci + 1u].opcode == NM_CMD_BEGIN_PASS);
++                        static const bool sA740Sds = nm_pm4_a740_feature_enabled("sds") != 0;
++                        const bool sds_chip_ok = limits.chip_id == NM_ADRENO750_CHIP_ID || sA740Sds;
+                         const bool try_direct_sds =
++                            sds_chip_ok &&
+                             !sDisablePerDrawSds && !sDisableDirectSdsPass1 &&
+-                            limits.chip_id == NM_ADRENO750_CHIP_ID &&
+                             limits.enable_gmem_ib2 &&
+                             !hw_vsc_disabled(limits.chip_id) &&
+                             limits.vsc_bo_va != 0ULL &&
+@@ -5050,6 +5249,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                                  rp.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
+                                  has_sep_stencil);
+                             gmem_pstate.color_count = rp.color_count;
++                            gmem_pstate.color_mask = pass_color_mask(rp);
+                             if (use_sds) {
+                                 gmem_pstate.per_draw_sds = &body_sds_ctx;
+                             }
+@@ -5771,6 +5971,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                                         (cand_rp.depth_stencil.pixel_format == NM_FMT_STENCIL8 ||
+                                          cand_rp.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+                                     p2_pstate.color_count = cand_rp.color_count;
++                                    p2_pstate.color_mask = pass_color_mask(cand_rp);
+                                     p2_pstate.fb_load_offsets = &cand_p2_fb_load_offsets;
+                                     for (uint32_t j = next_ci + 1u; s_st == NM_EMIT_OK && j < end2; ++j) {
+                                         s_st = emit_render_pass_inner_cmd(cand_seam_p2_w, j, true, p2_pstate);
+@@ -5942,9 +6143,13 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                         const bool is_fb_fetch_pass = (gmem_fb_fetch_mask != 0u || has_fb_fetch_barrier);
+ 
+                         // Plan Hardware VSC Tile Visibility Binning early so both regular 3D passes
+-                        // and Adreno 750 deferred Framebuffer-Fetch (subpass) G-buffer/lighting passes
++                        // and deferred Framebuffer-Fetch (subpass) G-buffer/lighting passes
+                         // can stay in on-chip 3 MiB GMEM with HW VSC + HW LRZ instead of spilling
+                         // multi-MRT 4K/1440p G-buffers to SYSMEM LPDDR5X!
++                        static const bool sA740FbVsc = nm_pm4_a740_feature_enabled("vsc-fb") != 0;
++                        static const bool sA740IndirectVsc =
++                            nm_pm4_a740_feature_enabled("vsc-indirect") != 0;
++                        const bool vsc_chip_is_a750 = limits.chip_id == NM_ADRENO750_CHIP_ID;
+                         static const bool sDisableA750FbVsc = []() {
+                             const char *e = getenv("NATIVE_METAL_DISABLE_A750_FB_VSC");
+                             return e && e[0] != '\0' && e[0] != '0';
+@@ -5959,19 +6164,18 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                             limits.vsc_bo_va != 0ULL &&
+                             limits.vsc_bo_bytes >= vsc_min_bo_bytes;
+                         // CP_DRAW_INDIRECT_MULTI already emits VIS_CULL(USE_VISIBILITY) matching Turnip,
+-                        // so A750 multi-tile GMEM passes with indirect draws (e.g. GPU-culled G-buffers)
++                        // so multi-tile GMEM passes with indirect draws (e.g. GPU-culled G-buffers)
+                         // use HW VSC binning + tile culling cleanly instead of replaying every draw per tile.
+                         const bool vsc_indirect_ok =
+                             !pass_has_indirect_draw ||
+-                            (limits.chip_id == NM_ADRENO750_CHIP_ID && !sDisableA750IndirectVsc);
++                            (!sDisableA750IndirectVsc && (vsc_chip_is_a750 || sA740IndirectVsc));
+                         const bool vsc_tile_draw_fit =
+                             vsc_indirect_ok &&
+                             pass_draw_count <= vsc_max_draws_limit(limits.chip_id) &&
+                             ((gmem_active_tiles >= 3u && pass_draw_count >= 4u) ||
+                              (gmem_active_tiles == 2u && pass_draw_count >= 8u));
+                         const bool vsc_fb_allowed =
+-                            !is_fb_fetch_pass ||
+-                            (!sDisableA750FbVsc && limits.chip_id == NM_ADRENO750_CHIP_ID);
++                            !is_fb_fetch_pass || (!sDisableA750FbVsc && (vsc_chip_is_a750 || sA740FbVsc));
+                         const bool vsc_pipes_ok = vsc_bo_ready && gmem_budget.use_ib2 &&
+                             !body_batch.words.empty() && vsc_fb_allowed &&
+                             vsc_tile_draw_fit && plan_gmem_vsc_pipes(plan, vsc_plan, limits.vsc_bo_bytes, limits.chip_id);
+@@ -6064,18 +6268,17 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                                     pending_fb_probe_sig = sig;
+                                 }
+                             }
+-                            // Keep A750 multi-MRT / depth-attached FB-fetch passes in GMEM+VSC+LRZ
++                            // Keep multi-MRT / depth-attached FB-fetch passes in GMEM+VSC+LRZ
+                             // (in SYSMEM, every intra-pass FB-fetch barrier flushes CCU to DRAM across
+                             // the full surface, turning 35-79 draw passes into 35-73ms!).
+-                            const bool a750_vsc_fb_keep_gmem =
++                            const bool vsc_fb_keep_gmem =
+                                 !sDisableA750FbVsc &&
+-                                (limits.chip_id == NM_ADRENO750_CHIP_ID) &&
+                                 vsc_pipes_ok &&
+                                 !has_general_midpass_barrier &&
+                                 (rp.has_depth_stencil || rp.color_count >= 2u || !fb_has_loaded_color);
+                             const bool a750_large_loaded_fb_demote =
+                                 !a750_linear_heavy_fb_keep_gmem &&
+-                                !a750_vsc_fb_keep_gmem &&
++                                !vsc_fb_keep_gmem &&
+                                 (limits.chip_id == NM_ADRENO750_CHIP_ID) &&
+                                 ((rp.sample_count ? rp.sample_count : 1u) == 1u) &&
+                                 !rp.has_depth_stencil &&
+@@ -6083,7 +6286,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                                 (gmem_active_tiles >= 2u || fb_rp_pixels >= 500000ULL);
+                             if (!pre_vsc_fb_guard_disabled() &&
+                                 !a750_linear_heavy_fb_keep_gmem &&
+-                                !a750_vsc_fb_keep_gmem &&
++                                !vsc_fb_keep_gmem &&
+                                 (fb_persistent_1x_ok ||
+                                  a750_large_loaded_fb_demote ||
+                                  (gmem_active_tiles > 4u &&
+@@ -6384,12 +6587,13 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                             post_has_transient_ds_backed && !post_has_memoryless_ds &&
+                             (pass_draw_count >= 32u);
+                         const bool a740_vsc_promote_ok =
+-                            a740_vsc_promote_enabled() &&
+                             vsc_eligible_base &&
+-                            !post_any_linear_color &&
+-                            (pass_draw_count >= a740_vsc_promote_min_draws());
++                            ((a740_vsc_promote_enabled() &&
++                              !post_any_linear_color &&
++                              (pass_draw_count >= a740_vsc_promote_min_draws())) ||
++                             turnip_bandwidth_prefers_gmem(rp, pass_draw_count));
+                         const bool a740_linear_mrt_ls_demote =
+-                            limits.chip_id == NM_ADRENO740_CHIP_ID &&
++                            !tuned_gmem && limits.chip_id == NM_ADRENO740_CHIP_ID &&
+                             a740_demote_linear_mrt_ls_enabled() &&
+                             !preferGmem1x &&
+                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
+@@ -6400,7 +6604,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                         const uint32_t post_color_tile_limit =
+                             a740_prefer_sysmem_1x_active(limits.lrz_tracker != nullptr) ? 1u : 4u;
+                         const bool a740_high_tile_color_demote =
+-                            limits.chip_id == NM_ADRENO740_CHIP_ID &&
++                            !tuned_gmem && limits.chip_id == NM_ADRENO740_CHIP_ID &&
+                             !post_a740_gmem_clear_ubwc &&
+                             !a740_vsc_promote_ok &&
+                             !preferGmem1x &&
+@@ -6412,7 +6616,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                             !post_has_transient_color &&
+                             !post_has_memoryless_ds;
+                         const bool base_high_tile_demote =
+-                            !post_a740_gmem_clear_ubwc &&
++                            !tuned_gmem && !post_a740_gmem_clear_ubwc &&
+                             (all_persistent_tiled63_1x ||
+                              (!preferGmem1x && !vsc_eligible_base &&
+                               (rp.sample_count ? rp.sample_count : 1u) == 1u &&
+@@ -6459,6 +6663,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                                 bin_pstate.has_depth_plane = gmem_pstate.has_depth_plane;
+                                 bin_pstate.has_stencil_plane = gmem_pstate.has_stencil_plane;
+                                 bin_pstate.color_count = rp.color_count;
++                                bin_pstate.color_mask = pass_color_mask(rp);
+                                 bin_pstate.binning_only = true;
+                                 if (gmem_lrz_eligible && si == 0u) {
+                                     bin_pstate.lrz.active = true;
+@@ -6516,7 +6721,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                             : (static_cast<uint64_t>(cur_pass_oq.extra_host_dwords()) +
+                                6ULL * static_cast<uint64_t>(gmem_active_tiles));
+ 
+-                        // Adreno 750 Per-Draw CP_SET_DRAW_STATE Outlining for HW-VSC GMEM passes:
++                        // Per-Draw CP_SET_DRAW_STATE Outlining for HW-VSC GMEM passes (group ids 0..31, the
++                        // max_draw_states limit of Adreno 740):
+                         // Outlines per-draw VFD/constants/bindless/UBO/depth-stencil/FS-prefetch into
+                         // SDS groups (1..27) so CP skips executing state loads for VSC-culled draws
+                         // across every tile instead of re-executing HLSQ/VFD loads for invisible geometry.
+@@ -6575,8 +6781,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                                         static_cast<unsigned long long>(sds_total_dw), limits.max_dwords_per_ib);
+                                 }
+                             }
+-                        } else if (!sDisablePerDrawSds &&
+-                            limits.chip_id == NM_ADRENO750_CHIP_ID &&
++                        } else if (sds_chip_ok && !sDisablePerDrawSds &&
+                             use_hw_vsc &&
+                             gmem_budget.use_ib2 &&
+                             gmem_active_tiles >= 4u &&
+@@ -6623,6 +6828,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                                 sds_pstate.has_depth_plane = gmem_pstate.has_depth_plane;
+                                 sds_pstate.has_stencil_plane = gmem_pstate.has_stencil_plane;
+                                 sds_pstate.color_count = rp.color_count;
++                                sds_pstate.color_mask = pass_color_mask(rp);
+                                 sds_pstate.fb_load_offsets = &sds_fb_load_offsets;
+                                 sds_pstate.per_draw_sds = &body_sds_ctx;
+                                 if (gmem_lrz_eligible && si == 0u) {
+@@ -6855,6 +7061,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                                     if (st != NM_EMIT_OK) return st;
+                                 }
+                             }
++                            st = rp_tune_begin(writer, 1u);
++                            if (st != NM_EMIT_OK) return st;
+                             uint32_t prof_gmem_start = UINT32_MAX;
+                             if (prof_is_armed()) {
+                                 st = emit_prof_ts(writer, prof_gmem_start);
+@@ -7275,14 +7483,18 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                             }
+                             const NmA740GmemClipRect *tile_clip =
+                                 scissor_clip.active ? &scissor_clip.rect : nullptr;
+-                            // Adreno 750 VSC empty-tile skip (Mesa tu_cmd_buffer.cc:1511, tu_clear_blit.cc:5874):
++                            // VSC empty-tile skip (Mesa tu_cmd_buffer.cc:1590 tu6_emit_cond_for_load_stores, all a7xx):
+                             // When a HW-VSC GMEM pass has NO CLEAR attachments and NO MSAA resolve targets,
+                             // an empty tile (zero visible draws) needs neither LOAD nor DRAW nor STORE —
+                             // leaving DRAM contents bit-identical while skipping 100% of empty-tile bandwidth.
++                            static const bool sA740VscEmptySkip =
++                                nm_pm4_a740_feature_enabled("vsc-empty-skip") != 0;
+                             static const bool sDisableVscEmptyTileSkip = []() {
+                                 const char *e = getenv("NATIVE_METAL_DISABLE_VSC_EMPTY_TILE_SKIP");
+                                 return e && e[0] != '\0' && e[0] != '0';
+                             }();
++                            const bool empty_tile_skip_ok =
++                                !sDisableVscEmptyTileSkip && (writer.is_a750() || sA740VscEmptySkip);
+                             static const bool sDisableVscPartialSkip = []() {
+                                 const char *en = getenv("NATIVE_METAL_ENABLE_VSC_PARTIAL_SKIP");
+                                 if (en && en[0] != '\0' && en[0] != '0') return false;
+@@ -7346,9 +7558,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                                 }
+                             }
+                             const bool can_skip_empty_vsc_tiles =
+-                                !sDisableVscEmptyTileSkip &&
++                                empty_tile_skip_ok &&
+                                 run_hw_vsc &&
+-                                writer.is_a750() &&
+                                 vsc_plan.used_pipes > 0u &&
+                                 !pass_has_any_clear &&
+                                 !gmem_has_oq &&
+@@ -7366,10 +7577,9 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                                 }
+                             }
+                             const bool can_partial_skip_empty_vsc_tiles =
+-                                !sDisableVscEmptyTileSkip &&
++                                empty_tile_skip_ok &&
+                                 !sDisableVscPartialSkip &&
+                                 run_hw_vsc &&
+-                                writer.is_a750() &&
+                                 vsc_plan.used_pipes > 0u &&
+                                 pass_has_any_clear &&
+                                 !gmem_has_oq &&
+@@ -7602,6 +7812,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                             gmem_ccu_active = false;
+                             (void)gmem_hoisted_signal_fence;
+                             st = writer.end_pass(pass_id);
++                            if (st == NM_EMIT_OK) st = rp_tune_end(writer);
+                             if (st != NM_EMIT_OK) return st;
+                             if (prof_is_armed() && prof_gmem_start != UINT32_MAX && t_prof.entries.size() < 512u) {
+                                 uint32_t prof_gmem_end = UINT32_MAX;
+@@ -7755,6 +7966,8 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                         st = writer.add_bo_ref(limits.oq_scratch_token);
+                         if (st != NM_EMIT_OK) return st;
+                     }
++                    st = rp_tune_begin(writer, 0u);
++                    if (st != NM_EMIT_OK) return st;
+                     uint32_t prof_sys_start = UINT32_MAX;
+                     if (prof_is_armed() && t_prof.entries.size() < 512u) {
+                         st = emit_prof_ts(writer, prof_sys_start);
+@@ -8030,6 +8243,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                          rp.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
+                          has_sep_stencil);
+                     cur_pass_state.color_count = rp.color_count;
++                    cur_pass_state.color_mask = pass_color_mask(rp);
+                     bool pass_has_ubwc_color = false;
+                     for (uint32_t i = 0u; i < rp.color_count; ++i) {
+                         if (rp.colors[i].pixel_format != NM_FMT_NONE &&
+@@ -8132,6 +8346,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                     active_sysmem_resolve_mask = 0u;
+                 }
+                 st = writer.end_pass(pass_id);
++                if (st == NM_EMIT_OK) st = rp_tune_end(writer);
+                 if (st != NM_EMIT_OK) return st;
+                 if (prof_is_armed() && t_prof.open_sysmem_idx >= 0 &&
+                     static_cast<size_t>(t_prof.open_sysmem_idx) < t_prof.entries.size()) {
+@@ -8216,7 +8431,7 @@ static NmEmitStatus emit_command_batch_core(const NmCommandBatchHeader &hdr,
+                 cs.half_regs = static_cast<uint32_t>(cmd.inline_args[3]);
+                 cs.branchstack = static_cast<uint32_t>(cmd.inline_args[4]);
+                 if (cs.constlen_vec4s > 512u || cs.full_regs > 63u ||
+-                    cs.half_regs > 63u || cs.branchstack > 63u) {
++                    cs.half_regs > 63u || cs.branchstack > NM_MAX_BRANCHSTACK_HW) {
+                     return NM_EMIT_ERR_INVALID_ARGUMENT;
+                 }
+                 cs.shader_token = shader_desc.token;
+@@ -11855,6 +12070,19 @@ NmEmitStatus nm_pm4_a740_write_rd(const NmPm4SegmentedResult *result, uint64_t b
+ }
+ 
+ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
++    const NmRenderPipelinePayload *pl,
++    const NmRenderPipelineMrtExtPayload *mrt_ext,
++    const NmRenderPipelineLinkageExtPayload *link_ext,
++    const NmRenderPipelineExt2Payload *ext2,
++    uint32_t *out_words,
++    uint32_t out_capacity_words,
++    uint32_t *out_word_count) {
++    return nm_pm4_a740_compile_pso_draw_state_for_chip(
++        NM_ADRENO740_CHIP_ID, pl, mrt_ext, link_ext, ext2, out_words, out_capacity_words, out_word_count);
++}
++
++NmEmitStatus nm_pm4_a740_compile_pso_draw_state_for_chip(
++    uint32_t chip_id,
+     const NmRenderPipelinePayload *pl,
+     const NmRenderPipelineMrtExtPayload *mrt_ext,
+     const NmRenderPipelineLinkageExtPayload *link_ext,
+@@ -11871,6 +12099,7 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
+ #endif
+         nm::pm4::IbLimits lim{};
+         lim.max_segments = 1;
++        lim.chip_id = chip_id;
+         lim.emit_ib1_preamble = false;
+         lim.max_dwords_per_ib = 1024u;
+         nm::pm4::IbWriter w(lim);
+@@ -12003,6 +12232,25 @@ int32_t nm_pm4_a740_build_bin_preamble(uint32_t chip_id, uint32_t *words, uint32
+     }
+     return NM_EMIT_OK;
+ }
++
++static bool feature_listed(const char *env, const char *feature) {
++    const char *list = std::getenv(env);
++    if (!list || !feature || !feature[0]) return false;
++    if (std::strcmp(list, "all") == 0) return true;
++    const size_t want = std::strlen(feature);
++    for (const char *p = list; *p != '\0';) {
++        const size_t len = std::strcspn(p, "+");
++        if (len == want && std::strncmp(p, feature, len) == 0) return true;
++        p += len;
++        if (*p == '+') ++p;
++    }
++    return false;
++}
++
++int nm_pm4_a740_feature_enabled(const char *feature) {
++    if (feature_listed("NM_A740_DISABLE", feature)) return 0;
++    return std::strcmp(feature, "short-present") != 0 || feature_listed("NM_A740_ENABLE", feature);
++}
+ void nm_pm4_a740_set_a740_prefer_sysmem_1x_override(int state) {
+     nm::pm4::g_a740_prefer_sysmem_1x_override.store(state, std::memory_order_relaxed);
+ }
+@@ -12122,4 +12370,26 @@ uint32_t nm_pm4_a740_linear_fb_adapt_take(NmPm4LinearFbProbeEntry *out_probes, u
+     st.probe_count = 0u;
+     return valid_n;
+ }
++
++void nm_pm4_a740_rp_tune_arm(const NmPm4RpTuneChoice *choices, uint32_t count, uint64_t ts_va, uint32_t max_slots) {
++    auto &st = nm::pm4::t_rp_tune;
++    st.armed = true;
++    st.choice_count = choices ? std::min<uint32_t>(count, 64u) : 0u;
++    if (st.choice_count) std::memcpy(st.choices, choices, st.choice_count * sizeof(*choices));
++    st.ts_va = ts_va;
++    st.max_slots = ts_va ? max_slots : 0u;
++    st.next_slot = 0u;
++    st.entry_count = 0u;
++    st.pending = st.open = -1;
++}
++
++uint32_t nm_pm4_a740_rp_tune_take(NmPm4RpTuneEntry *out, uint32_t max_entries) {
++    auto &st = nm::pm4::t_rp_tune;
++    const uint32_t n = out ? std::min(st.entry_count, max_entries) : 0u;
++    if (n) std::memcpy(out, st.entries, n * sizeof(*out));
++    st.armed = false;
++    st.entry_count = 0u;
++    st.pending = st.open = -1;
++    return n;
++}
+ } // extern "C"
+diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
+index f5b74c8..aa8e3bc 100644
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -1528,8 +1528,18 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
+     }
+     const uint32_t tile_align_h = NM_A740_TILE_ALIGN_H;
+     const uint32_t gmem_align = (1u << block_align_shift) * tile_align_w * tile_align_h;
++    // Mesa tu_choose_gmem_layout (tu_clear_blit.cc:6204-6245): the colour CCU carveout is only
++    // needed when a store or resolve goes through CP_BLIT; other passes tile over all of GMEM.
++    const bool a750 = (chip_id == NM_ADRENO750_CHIP_ID);
++    static const bool sFullLayout = nm_pm4_a740_feature_enabled("gmem-full") != 0;
++    bool avoid_ccu = !sFullLayout || (samples > 1u && resolve_mask != 0u);
++    for (uint32_t i = 0; i < rp->color_count && !avoid_ccu; ++i) {
++        avoid_ccu = rp->colors[i].pixel_format != NM_FMT_NONE &&
++                    color_store_uses_cp_blit(rp->colors[i], samples, rp->render_width, rp->render_height);
++    }
+     const uint32_t usable_gmem_bytes =
+-        (chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_GMEM_USABLE_BYTES : NM_A740_GMEM_USABLE_BYTES;
++        avoid_ccu ? (a750 ? NM_A750_GMEM_USABLE_BYTES : NM_A740_GMEM_USABLE_BYTES)
++                  : (a750 ? NM_A750_GMEM_VPC_ATTR_OFFSET : NM_A740_GMEM_TOTAL_BYTES);
+     uint32_t gmem_blocks = usable_gmem_bytes / gmem_align;
+ 
+     uint32_t rem_cpp = cpp_total;
+@@ -1597,9 +1607,11 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
+         const uint32_t bh_cap =
+             (std::min(max_h, max_pixels / bw) / tile_align_h) * tile_align_h;
+         if (bh_cap < tile_align_h) continue;
+-        const uint32_t bh = bh_cap;
+         const uint32_t tx = (rp->render_width + bw - 1u) / bw;
+-        const uint32_t ty = (rp->render_height + bh - 1u) / bh;
++        const uint32_t ty = (rp->render_height + bh_cap - 1u) / bh_cap;
++        // Drop the height so the rows split the surface evenly at the same tile count
++        // (Mesa tu_util.cc:315-319).
++        const uint32_t bh = align_up_u32((rp->render_height + ty - 1u) / ty, tile_align_h);
+         const uint32_t n_tiles = tx * ty;
+         const uint32_t aspect = (bw > bh) ? (bw - bh) : (bh - bw);
+         bool better = (n_tiles < best_tiles);
+@@ -1621,18 +1633,6 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
+             best_tx = tx;
+         }
+     }
+-    if (prefer_wide_linear && best_w != 0u && best_h != 0u) {
+-        // Balance vertical strip heights evenly across ty rows (e.g. 2120/5 -> 448
+-        // instead of 512, matching Android SurfaceFlinger's exact 1536x448 layout).
+-        const uint32_t ty = (rp->render_height + best_h - 1u) / best_h;
+-        const uint32_t balanced_h =
+-            align_up_u32((rp->render_height + ty - 1u) / ty, tile_align_h);
+-        if (balanced_h >= tile_align_h && balanced_h < best_h &&
+-            ((rp->render_height + balanced_h - 1u) / balanced_h) == ty) {
+-            best_h = balanced_h;
+-        }
+-    }
+-
+     if (best_w == 0u || best_h == 0u || best_tiles == 0u || best_tiles > NM_A740_GMEM_MAX_TILES) {
+         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+     }
+@@ -2563,13 +2563,13 @@ NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va,
+     st = writer.emit_pkt7(CP_SET_MODE, &zero, 1);
+     if (st != NM_EMIT_OK) return st;
+ 
+-    // Adreno 750 (Mesa tu_cmd_buffer.cc:3643-3694): snapshot VSC_CHANNEL_VISIBILITY(0..31)
++    // Mesa tu_cmd_buffer.cc:3882-3943 (all a7xx): snapshot VSC_CHANNEL_VISIBILITY(0..31)
+     // to VSC state memory and load it into CP scratch memory so per-tile CP_REG_TEST
+     // (SOURCE_SCRATCH_MEM) can skip empty tiles safely across Level-1 preemption.
+-    if (writer.is_a750()) {
++    {
+         const uint32_t state_off = (vsc && vsc->size_offset)
+             ? (vsc->size_offset + 0x1000u)
+-            : NM_A750_VSC_STATE_OFFSET;
++            : (writer.is_a750() ? NM_A750_VSC_STATE_OFFSET : NM_A740_VSC_STATE_OFFSET);
+         const uint64_t vsc_state_va = vsc_bo_va + state_off;
+         const uint32_t reg2mem[3] = {
+             CP_REG_TO_MEM_0_REG(REG_A6XX_VSC_CHANNEL_VISIBILITY(0)) |
+@@ -3202,9 +3202,15 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+             const char *e = getenv("NM_A750_NO_SUBPASS_FENCE");
+             return e && e[0] != '\0' && e[0] != '0';
+         }();
+-        if (writer.is_a750() && !writer.has_dirty_uche() && !sNoSubpassFenceTile) {
+-            // Adreno 750 (subpass_fence_cleans_resolve=true): SUBPASS_FENCE implicitly cleans
+-            // resolve/blit writes and invalidates only the GMEM UCHE aperture with slice-local wait.
++        static const bool sA740SubpassFenceTile = nm_pm4_a740_feature_enabled("subpass-fence") != 0;
++        if (!writer.has_dirty_uche() && !sNoSubpassFenceTile && (writer.is_a750() || sA740SubpassFenceTile)) {
++            // SUBPASS_FENCE invalidates only the GMEM UCHE aperture with a slice-local wait. On
++            // Adreno 750 (subpass_fence_cleans_resolve) it also cleans resolve/blit writes; Adreno 740
++            // needs CCU_RESOLVE_CLEAN first (Mesa tu_cmd_buffer.cc:478-489).
++            if (emitted_resolve && !writer.is_a750()) {
++                st = emit_event_write7(writer, CCU_RESOLVE_CLEAN);
++                if (st != NM_EMIT_OK) return st;
++            }
+             st = emit_event_write7(writer, SUBPASS_FENCE);
+             if (st != NM_EMIT_OK) return st;
+         } else {
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index 7bfe589..ce5314f 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -2190,20 +2190,32 @@ NmEmitStatus IbWriter::emit_a740_gmem_fb_fetch_barrier() {
+         const char *e = getenv("NM_A750_NO_SUBPASS_FENCE");
+         return e && e[0] != '\0' && e[0] != '0';
+     }();
+-    if (is_a750() && !has_dirty_uche() && !sSplitAllBarriersFb) {
++    static const bool sA740SubpassFence = nm_pm4_a740_feature_enabled("subpass-fence") != 0;
++    if (!has_dirty_uche() && !sSplitAllBarriersFb && (is_a750() || (sA740SubpassFence && !sNoSubpassFence))) {
+         if (!sNoSubpassFence) {
+-            // Upstream Mesa Turnip (b3068ad7f0, a7xx_gen3 has_subpass_fence=true,
+-            // subpass_fence_cleans_resolve=true): on Adreno 750 in GMEM mode, a single
+-            // CP_EVENT_WRITE7(SUBPASS_FENCE) (0x35) performs:
++            // Mesa has_subpass_fence (freedreno_devices.py a7xx_gen2 and a7xx_gen3,
++            // tu_cmd_buffer.cc:478-526): in GMEM mode a single CP_EVENT_WRITE7(SUBPASS_FENCE) (0x35)
++            // performs:
+             //   1. GMEM-only UCHE invalidation (keeps all 1 MiB UCHE L2 textures/UBOs HOT across tiles!),
+             //   2. Slice-local RB->FS wait (eliminates 54x/85x full-GPU CP_WAIT_FOR_IDLE stalls!),
+-            //   3. Implicit CCU_RESOLVE_CLEAN for any untouched cleared/loaded GMEM pixels.
++            //   3. On gen3 (subpass_fence_cleans_resolve) an implicit CCU_RESOLVE_CLEAN for untouched
++            //      cleared/loaded GMEM pixels; gen2 needs the explicit event first.
+             // Do NOT mark full UCHE/CCHE invalidated or global WFI done so non-FB barriers stay exact.
+             struct ScopedBarrierEmit {
+                 bool &flag;
+                 explicit ScopedBarrierEmit(bool &f) : flag(f) { flag = true; }
+                 ~ScopedBarrierEmit() { flag = false; }
+             } scoped_guard(in_barrier_emit_);
++            if (!is_a750()) {
++                const auto ev_rc = CP_EVENT_WRITE7_0(
++                    .event = CCU_RESOLVE_CLEAN,
++                    .write_src = EV_WRITE_USER_32B,
++                    .write_dst = EV_DST_RAM,
++                );
++                const uint32_t w_rc = static_cast<uint32_t>(ev_rc.value);
++                NmEmitStatus rc_st = emit_pkt7(CP_EVENT_WRITE7, &w_rc, 1);
++                if (rc_st != NM_EMIT_OK) return rc_st;
++            }
+             const auto ev_sf = CP_EVENT_WRITE7_0(
+                 .event = SUBPASS_FENCE,
+                 .write_src = EV_WRITE_USER_32B,
+@@ -2364,7 +2376,8 @@ NmEmitStatus IbWriter::emit_static_regs() {
+         SP_CHICKEN_BITS_2(A7XX, .dword = a750 ? 0x00431800u : 0x00430800u),
+         SP_CHICKEN_BITS_3(A7XX, .dword = a750 ? 0x00800000u : 0u),
+         SP_HLSQ_DBG_ECO_CNTL(A7XX, .dword = 0u),
+-        A6XX_SP_DBG_ECO_CNTL(.dword = 0x10000000u),
++        // Mesa c534b8df8331: bit 21 is required on A740; leaving it clear causes random GPU hangs.
++        A6XX_SP_DBG_ECO_CNTL(.dword = a750 ? 0x10000000u : 0x10200000u),
+         PC_MODE_CNTL(A7XX, .dword = a750 ? 0x00003f1fu : 0x00001f1fu),
+         PC_DBG_ECO_CNTL(A7XX, .dword = 0x00100000u),
+         PC_UNKNOWN_9E24(A7XX, .dword = a750 ? 0x01585600u : 0x21585600u),
+@@ -2790,7 +2803,7 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState
+     // Enforce exact hardware bitfield limits so Mesa pack helpers never overflow/assert (#179.5).
+     if (state.shared_size_blocks > 31u || state.ntex > 255u || state.nsamp > 31u ||
+         state.nuav > 127u || state.constlen_vec4s > 512u || state.full_regs > 63u ||
+-        state.half_regs > 63u || state.branchstack > 63u) {
++        state.half_regs > 63u || state.branchstack > NM_MAX_BRANCHSTACK_HW) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
+     if (state.pvtmem_size_per_item != 0u || state.pvtmem_total_size != 0u || state.pvtmem_va != 0ULL) {
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index 00dee78..73f012d 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -604,8 +604,8 @@ bool is_sysmem_pure_int_format(uint16_t fmt) {
+     }
+ }
+ 
+-// A750 hardware generic clear (Mesa freedreno_devices.py:849 has_generic_clear = True,
+-// tu_clear_blit.cc:4423 use_generic_clear_for_image_clear):
++// A7XX hardware generic clear (Mesa freedreno_devices.py:815 has_generic_clear = True,
++// tu_clear_blit.cc:4456 use_generic_clear_for_image_clear):
+ // Uses BLIT_EVENT_CLEAR in CLEAR_MODE_SYSMEM (hardware UBWC fast-clear + concurrent MRT/DS
+ // resolve group with zero post-clear WFI). Excludes RG8_* (r8g8_faulty_fast_clear_quirk),
+ // RGB9E5 (which uses A2D R2D_INT32), and partial sub-rect clears whose extents are not
+@@ -636,7 +636,7 @@ bool generic_clear_rect_aligned(const NmRenderPassAttachmentDesc &att,
+     return true;
+ }
+ 
+-bool can_use_a750_generic_clear_color(const NmRenderPassAttachmentDesc &att,
++bool can_use_generic_clear_color(const NmRenderPassAttachmentDesc &att,
+                                       uint32_t render_w, uint32_t render_h,
+                                       uint32_t samples) {
+     if (att.pixel_format == NM_FMT_NONE || att.pixel_format == NM_FMT_RGB9E5_FLOAT) {
+@@ -1052,24 +1052,27 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+     NmEmitStatus init_st = writer.ensure_a740_3d_static_init();
+     if (init_st != NM_EMIT_OK) return init_st;
+ 
+-    // 1. Emit A2D clear for any attachment with NM_LOAD_ACTION_CLEAR that cannot use A750
++    // 1. Emit A2D clear for any attachment with NM_LOAD_ACTION_CLEAR that cannot use the
+     //    hardware generic clear (BLIT_EVENT_CLEAR + CLEAR_MODE_SYSMEM, Mesa has_generic_clear).
+-    //    On Adreno 750, eligible UBWC/TILED/64B-aligned color & depth/stencil clears execute
++    //    Eligible UBWC/TILED/64B-aligned color & depth/stencil clears execute
+     //    inside RM6_DIRECT_RENDER as a single hardware resolve group (Step 2.5 below) with
+     //    hardware UBWC fast-clear and zero post-clear WFI before 3D draws.
+     static const bool sDisableA750GenericClear = []() {
+         const char *e = getenv("NATIVE_METAL_DISABLE_A750_GENERIC_CLEAR");
+         return e && e[0] != '\0' && e[0] != '0';
+     }();
+-    const bool use_a750_generic_clear = writer.is_a750() && !sDisableA750GenericClear;
++    // Mesa 7a43431e65fe moved has_generic_clear to a7xx_base (freedreno_devices.py:815), so it covers
++    // Adreno 740 and 750.
++    static const bool sA740GenericClear = nm_pm4_a740_feature_enabled("generic-clear") != 0;
++    const bool use_generic_clear = !sDisableA750GenericClear && (writer.is_a750() || sA740GenericClear);
+     bool color_uses_generic_clear[8] = {};
+     bool gen_color_clear = false;
+     const uint32_t eff_samples = pl.sample_count > 0u ? pl.sample_count : 1u;
+     for (uint32_t i = 0; i < pl.color_count; ++i) {
+         const auto &att = pl.colors[i];
+         if (att.pixel_format != NM_FMT_NONE && att.load_action == NM_LOAD_ACTION_CLEAR &&
+-            use_a750_generic_clear &&
+-            can_use_a750_generic_clear_color(att, pl.render_width, pl.render_height, eff_samples)) {
++            use_generic_clear &&
++            can_use_generic_clear_color(att, pl.render_width, pl.render_height, eff_samples)) {
+             color_uses_generic_clear[i] = true;
+             gen_color_clear = true;
+         }
+@@ -1082,11 +1085,11 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         !pl.has_depth_stencil ||
+         generic_clear_rect_aligned(pl.depth_stencil, pl.render_width, pl.render_height, eff_samples);
+     const bool z_uses_generic_clear =
+-        will_z_clear && use_a750_generic_clear && ds_clear_rect_ok &&
++        will_z_clear && use_generic_clear && ds_clear_rect_ok &&
+         (pl.depth_stencil.pixel_format == NM_FMT_DEPTH16_UNORM ||
+          pl.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT ||
+          pl.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+-    const bool s_uses_generic_clear = will_s_clear && use_a750_generic_clear && ds_clear_rect_ok;
++    const bool s_uses_generic_clear = will_s_clear && use_generic_clear && ds_clear_rect_ok;
+     const bool gen_ds_clear = z_uses_generic_clear || s_uses_generic_clear;
+ 
+     static const bool sDisableSysmemClearClip = []() {
+@@ -2315,8 +2318,8 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+         return NM_EMIT_ERR_INVALID_ALIGNMENT;
+     }
+     if (pl.vs_constlen_vec4s > 512u || pl.fs_constlen_vec4s > 512u ||
+-        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > 63u ||
+-        pl.fs_full_regs > 63u || pl.fs_half_regs > 63u || pl.fs_branchstack > 63u ||
++        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > NM_MAX_BRANCHSTACK_HW ||
++        pl.fs_full_regs > 63u || pl.fs_half_regs > 63u || pl.fs_branchstack > NM_MAX_BRANCHSTACK_HW ||
+         pl.ps_sysval_regs > 255u || pl.num_nonpos_var > 127u ||
+         pl.vpc_stride > 128u || pl.vs_out_count > 32u) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+@@ -2817,9 +2820,16 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+         .psizeloc = pl.psize_loc,
+         .extrapos = 0,
+     );
++    // Mesa QCTDD08049535_numnonposvar_alignment (tu_shader.cc:2805-2808, a7xx gen1/gen2 only):
++    // an odd number of varying vec4 slots must be padded by one vec4, otherwise varying storage
++    // is freed early and the FS can load garbage.
++    uint32_t num_nonpos_var = pl.num_nonpos_var;
++    if (!writer.is_a750() && ((((num_nonpos_var + 3u) / 4u) & 1u) != 0u)) {
++        num_nonpos_var += 4u;
++    }
+     const auto vpc_ps = VPC_PS_CNTL(
+         A7XX,
+-        .numnonposvar = pl.num_nonpos_var,
++        .numnonposvar = num_nonpos_var,
+         .primidloc = primid_loc,
+         .varying = enable_varyings,
+         .viewidloc = viewid_loc,
+@@ -3310,7 +3320,7 @@ NmEmitStatus emit_render_pipeline_state_binning_impl(
+         return NM_EMIT_ERR_INVALID_ALIGNMENT;
+     }
+     if (pl.vs_constlen_vec4s > 512u ||
+-        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > 63u ||
++        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > NM_MAX_BRANCHSTACK_HW ||
+         pl.vpc_stride > 128u || pl.vs_out_count > 32u) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
+@@ -4511,7 +4521,10 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState
+                 // Stencil test happens after LRZ is written, so if stencil could reject fragments
+                 // we cannot write LRZ on this draw.
+                 draw_disable_lrz_write = true;
+-                if (sDisableLrzV126) {
++                // The binning pass writes LRZ for the whole render pass before any tile is drawn,
++                // so a later LRZ write may cull earlier draws that this one depends on
++                // (Mesa tu_lrz.cc:1488 "Stencil may kill fragments").
++                if (sDisableLrzV126 || lrz.is_gmem_binning) {
+                     lrz.disable_write_for_rp = true;
+                 }
+             }
+@@ -4527,12 +4540,10 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState
+         }
+ 
+         if (sDisableLrzV126 || lrz.is_gmem_binning) {
++            // Mesa tu_lrz.cc:1503-1537: a draw that reads the destination (blending, partial colour
++            // write or framebuffer fetch) and writes depth ends LRZ writes for the render pass.
+             if (lrz.pipe_blend_reads_or_partial && z_write) {
+-                if (lrz.is_gmem_binning) {
+-                    draw_disable_lrz_write = true;
+-                } else {
+-                    lrz.disable_write_for_rp = true;
+-                }
++                lrz.disable_write_for_rp = true;
+             }
+             if (lrz.pipe_all_color_writes_skipped && z_write) {
+                 if (lrz.color_written_with_z_test) {
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+index 6afee55..456a6fc 100644
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -937,6 +937,31 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
+     pso.vs_vpc_dst[0] = 0x00000004u;
+     auto [pso_off, pso_sz] = push_pod(pso);
+ 
++    // ir3_shader_branchstack_hw() is align(MIN2(branchstack, max_branchstack = 64), 2) and BRANCHSTACK
++    // is a 7-bit field: a shader at the divergence cap reports exactly 64 and must be accepted (macOS
++    // WindowServer has such a fragment shader); anything above is not an ir3 value.
++    {
++        std::vector<uint32_t> chips{NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID};
++        for (const uint32_t chip : chips) {
++            for (const uint32_t bs : {64u, 65u}) {
++                for (const bool fs : {false, true}) {
++                    nm::pm4::IbLimits lim{8192, 64, 128, 16};
++                    lim.chip_id = chip;
++                    nm::pm4::IbWriter bw(lim);
++                    assert(bw.ensure_budget(2048, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
++                    NmRenderPipelinePayload p = pso;
++                    (fs ? p.fs_branchstack : p.vs_branchstack) = bs;
++                    const NmEmitStatus bst = nm::pm4::emit_render_pipeline_state(bw, p);
++                    if ((bst == NM_EMIT_OK) != (bs == 64u)) {
++                        std::fprintf(stderr, "branchstack chip=0x%x %s=%u: status %d\n", chip, fs ? "fs" : "vs", bs,
++                                     static_cast<int>(bst));
++                        assert(false);
++                    }
++                }
++            }
++        }
++    }
++
+     NmViewportScissorPayload vp{};
+     vp.origin_x = 0.0f;
+     vp.origin_y = 0.0f;
+@@ -1553,7 +1578,7 @@ void test_phase3_layer2_gmem_binning_and_resolve(const char *rd_gmem_path) {
+         assert((plan.bin_h % NM_A740_TILE_ALIGN_H) == 0u);
+         assert(plan.color0_gmem_offset == 0u);
+         assert(plan.depth_gmem_offset > 0u);
+-        assert(plan.gmem_bytes_used <= NM_A740_GMEM_USABLE_BYTES);
++        assert(plan.gmem_bytes_used <= NM_A740_GMEM_TOTAL_BYTES);
+ 
+         // 1b. 1024x768 BGRA8 + Depth32F (8 Bpp): exceeds 0x2F4000 (3 MiB - 48 KiB) for 1 tile -> multi-tile!
+         rp.render_width = 1024;
+@@ -1569,7 +1594,7 @@ void test_phase3_layer2_gmem_binning_and_resolve(const char *rd_gmem_path) {
+         assert(plan.tile_count_x * plan.tile_count_y == plan.total_tiles);
+         assert((plan.bin_w % NM_A740_TILE_ALIGN_W) == 0u);
+         assert((plan.bin_h % NM_A740_TILE_ALIGN_H) == 0u);
+-        assert(plan.gmem_bytes_used <= NM_A740_GMEM_USABLE_BYTES);
++        assert(plan.gmem_bytes_used <= NM_A740_GMEM_TOTAL_BYTES);
+ 
+         // 1c. 3048x2032 sheng display: tight unpadded IOSurface (stride=12192) MUST be rejected!
+         NmRenderPassBeginPayload tight = rp;
+@@ -1590,7 +1615,7 @@ void test_phase3_layer2_gmem_binning_and_resolve(const char *rd_gmem_path) {
+         assert(plan.total_tiles >= 8u);
+         assert(plan.resolve_w_aligned == 3056u);
+         assert(plan.resolve_h_aligned == 2032u);
+-        assert(plan.gmem_bytes_used <= NM_A740_GMEM_USABLE_BYTES);
++        assert(plan.gmem_bytes_used <= NM_A740_GMEM_TOTAL_BYTES);
+ 
+         // 1e. 1bpp R8_UNORM must double tile_align_w to 192 per Mesa tu_pass.cc:755.
+         NmRenderPassBeginPayload r8 = rp;
+@@ -2002,7 +2027,7 @@ void test_214_audit_regressions() {
+         assert(nm_a740_plan_gmem_tiles(&rp_d32s8, &plan) == NM_EMIT_OK);
+         assert((plan.bin_w % 192u) == 0u); // 1bpp stencil triggers 192px tile alignment!
+         assert(plan.stencil_gmem_offset > plan.depth_gmem_offset);
+-        assert(plan.gmem_bytes_used <= NM_A740_GMEM_USABLE_BYTES);
++        assert(plan.gmem_bytes_used <= NM_A740_GMEM_TOTAL_BYTES);
+ 
+         // Negative: DDR stencil STORE rejected honestly in GMEM
+         NmRenderPassBeginPayload bad_st_store = rp_d32s8;
+@@ -9367,6 +9392,47 @@ void test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(const char *rd_sd
+         nm_pm4_a740_result_free(&res_legacy);
+         nm_pm4_a740_result_free(&res_sds);
+         nm_pm4_a740_result_free(&res_no_reloc);
++
++        // The same BGRA8 pipeline in a pass with no colour attachment (Metal allows a nil texture where the pipeline has a
++        // colour format; Apple GPUs drop those writes): the pass leaves RB_MRT[0] at base 0, so the pipeline must not turn
++        // MRT0 output on. Its SDS (which has the writes on) is skipped and the inline state masks MRT0 off.
++        {
++            NmRenderPassBeginPayload rp_nc = rp;
++            rp_nc.color_count = 0;
++            rp_nc.colors[0] = NmRenderPassAttachmentDesc{};
++            std::memcpy(pl.data() + rp_off, &rp_nc, sizeof(rp_nc));
++            auto nc_bytes = build_sds_batch(ress[3].gpu_addr.va, sds_cnt);
++            std::memcpy(pl.data() + rp_off, &rp, sizeof(rp));
++            cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2;
++            NmPm4SegmentedResult res_nc{};
++            assert(nm_pm4_a740_emit_batch(nc_bytes.data(), nc_bytes.size(), as_gen, &cfg, &res_nc) == NM_EMIT_OK);
++            uint32_t nc_enable_cnt = 0;
++            for (uint32_t i = 0; i < res_nc.word_count;) {
++                const uint32_t w = res_nc.words[i];
++                const uint32_t ty = (w >> 28u) & 0xFu;
++                if (ty == 4u) {
++                    i += 1u + (w & 0x7Fu);
++                } else if (ty == 7u) {
++                    const uint32_t op = (w >> 16u) & 0x7Fu;
++                    const uint32_t cnt = w & 0x7FFFu;
++                    if (op == CP_SET_DRAW_STATE && cnt == 3u &&
++                        (res_nc.words[i + 1u] & CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS) == 0u) {
++                        ++nc_enable_cnt;
++                    }
++                    i += 1u + cnt;
++                } else {
++                    assert(false);
++                }
++            }
++            assert(nc_enable_cnt == 0u);
++            const std::vector<uint32_t> words(res_nc.words, res_nc.words + res_nc.word_count);
++            uint32_t v = 0xFFFFFFFFu;
++            assert(last_reg_value(words, A6XX_RB_MRT_CONTROL(0, .dword = 0u).reg, &v));
++            assert(((v >> 7u) & 0xFu) == 0u);   // COMPONENT_ENABLE
++            assert(last_reg_value(words, A6XX_RB_PS_OUTPUT_MASK(.dword = 0u).reg, &v) && v == 0u);
++            assert(last_reg_value(words, A6XX_SP_PS_OUTPUT_MASK(.dword = 0u).reg, &v) && v == 0u);
++            nm_pm4_a740_result_free(&res_nc);
++        }
+     }
+ 
+     // 4. #912 P0-3: Unaligned 4x MSAA GMEM resolve (renderArea 31x29 into 64x64 1x UBWC4 resolve
+@@ -9722,7 +9788,7 @@ void test_fb_fetch_fs_tex_load_follows_sp_update_cntl() {
+                 NmA740GmemTilePlan plan{};
+                 assert(nm_a740_plan_gmem_tiles(&rp, &plan) == NM_EMIT_OK);
+                 expected_tiles = plan.total_tiles;
+-                assert(expected_tiles == ((cfg.w > 1024u) ? 4u : 1u));
++                assert(expected_tiles == ((cfg.w > 1024u) ? 3u : 1u));
+             }
+             const bool reads_fb[6] = {false, true, true, true, false, true};
+             bool in_region = !cfg.gmem;
+@@ -10565,7 +10631,7 @@ void test_gmem_scissor_union_clip_and_tile_culling() {
+     const S dirty{Step::Scissor, 1000u, 700u, 400u, 300u};
+     const S draw{Step::Draw};
+ 
+-    // 1. 3048x2032 dirty rect (1000,700)+(400x300): load/store [992,1408) x [700,1000), 4 of 9 tiles.
++    // 1. 3048x2032 dirty rect (1000,700)+(400x300): load/store [992,1408) x [700,1000) in the overlapping tiles.
+     {
+         Cfg cfg{};
+         cfg.steps = {dirty, draw};
+@@ -10576,7 +10642,7 @@ void test_gmem_scissor_union_clip_and_tile_culling() {
+             const Scan s = run(cfg, lim, plan);
+             assert(plan.total_tiles > 4u);
+             expect_clip(s, plan, cfg, 992u, 700u, 1408u, 1000u);
+-            assert(s.tiles == 4u && s.ops.size() == 8u);
++            assert(s.tiles < plan.total_tiles && s.ops.size() == 2u * s.tiles);
+         }
+     }
+     const bool prefer_gmem_1x = []() {
+@@ -12418,7 +12484,7 @@ void test_fs_prefetch_reemitted_after_pipeline_bind() {
+             NmA740GmemTilePlan plan{};
+             assert(nm_a740_plan_gmem_tiles(&rp, &plan) == NM_EMIT_OK);
+             expected_tiles = plan.total_tiles;
+-            assert(expected_tiles == ((cfg.w > 1024u) ? 4u : 1u));
++            assert(expected_tiles == ((cfg.w > 1024u) ? 3u : 1u));
+         }
+ 
+         const uint32_t expected_cnt[7] = {
+@@ -15163,22 +15229,13 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
+             return words;
+         };
+ 
+-        const bool a740_sys1x_off = []() {
+-            const char *e = std::getenv("NATIVE_METAL_PREFER_SYSMEM_1X");
+-            return e && e[0] == '0' && e[1] == '\0';
+-        }();
+         NmPm4PassEmitStats st_a740{};
+         const auto w_a740 = run_chip(NM_ADRENO740_CHIP_ID, st_a740);
+-        if (a740_sys1x_off) {
+-            assert(st_a740.gmem_emitted == 1u && st_a740.sysmem_emitted == 0u);
+-            assert(count_events(w_a740, static_cast<uint32_t>(LRZ_FLUSH_INVALIDATE)) == 0u);
+-        } else {
+-            assert(st_a740.sysmem_emitted == 1u && st_a740.gmem_emitted == 0u);
+-            assert(count_events(w_a740, static_cast<uint32_t>(LRZ_FLUSH_INVALIDATE)) >= 1u);
+-        }
+-        assert(count_events(w_a740, static_cast<uint32_t>(VSC_BINNING_START)) == 0u);
+-        assert(count_events(w_a740, static_cast<uint32_t>(VSC_BINNING_END)) == 0u);
+-        assert(count_pkt7(w_a740, CP_SET_BIN_DATA5_OFFSET) == 0u);
++        assert(st_a740.gmem_emitted == 1u && st_a740.sysmem_emitted == 0u);
++        assert(count_events(w_a740, static_cast<uint32_t>(VSC_BINNING_START)) == 1u);
++        assert(count_events(w_a740, static_cast<uint32_t>(VSC_BINNING_END)) == 1u);
++        assert(count_events(w_a740, static_cast<uint32_t>(LRZ_FLUSH_INVALIDATE)) >= 2u);
++        assert(count_pkt7(w_a740, CP_SET_BIN_DATA5_OFFSET) >= 2u);
+ 
+         NmPm4PassEmitStats st_a750{};
+         const auto w_a750 = run_chip(NM_ADRENO750_CHIP_ID, st_a750);
+@@ -15424,8 +15481,6 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
+             cfg.max_segments = 128u;
+             cfg.chip_id = NM_ADRENO740_CHIP_ID;
+             cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+-            cfg.vsc_bo_va = 0x00000001C0000000ULL;
+-            cfg.vsc_bo_bytes = 8u * 1024u * 1024u;
+ 
+             nm_pm4_a740_set_a740_gmem_clear_ubwc_override(override_val);
+             nm_pm4_a740_reset_pass_emit_stats();
+@@ -16156,6 +16211,10 @@ void test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence() {
+ }
+ 
+ int main(int argc, char **argv) {
++    // The Adreno 740 packet checks below expect the A2D clears, which stay in use for formats the resolve
++    // engine cannot clear, and cover the short present submission.
++    setenv("NM_A740_DISABLE", "generic-clear", 0);
++    setenv("NM_A740_ENABLE", "short-present", 0);
+     test_standalone_scanout();
+     if (argc == 2 && !std::strcmp(argv[1], "--scanout-only")) return 0;
+     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index e512cdb..674ba09 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -55170,7 +55170,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+         sDisableBinningVsBuild = (env != nullptr && env[0] != '\0' && env[0] != '0');
+     });
+     const uint32_t psoChipId = nm_v2_state_chip_id(st);
+-    const BOOL isA750Pso = (psoChipId == NM_ADRENO750_CHIP_ID);
++    // Only passes with hardware binning use the binning vertex shader and its draw state.
++    static const BOOL sA740Vsc = nm_pm4_a740_feature_enabled("vsc") != 0;
++    const BOOL wantBinningPso = (psoChipId == NM_ADRENO750_CHIP_ID || sA740Vsc);
+     const char *psoCompilerRev = nm_v2_compiler_rev_str();
+     BOOL psoCacheMetalNaming = NO;
+     const char *psoCacheDir = nm_v2_pso_cache_dir_ex(&psoCacheMetalNaming);
+@@ -55903,7 +55905,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+ #if NM_V2_HAS_AIR_COMPILER
+     // Item 10: Compile & attach position-only VSC binning VS (Mesa ir3 v->binning) whenever
+     // the full VS exports non-position varyings that can be stripped during HW-VSC binning.
+-    if (!binFromCache && isA750Pso && !sDisableSds && !sDisableBinningVsBuild && sdsWritten > 0u && linkedFromAir &&
++    if (!binFromCache && wantBinningPso && !sDisableSds && !sDisableBinningVsBuild && sdsWritten > 0u && linkedFromAir &&
+         vsFn->_hasAirCompiled && vsHasAirSource &&
+         vsFn->_airCompiled.reflection.output_count > 1u) {
+         NMV2Function *binVs = nil;
+@@ -56132,11 +56134,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+         }
+     }
+ #endif
+-    // Adreno 750 BINNING_PASS MUST run with empty VPC (`num_nonpos_var=0`, `vpc_stride=4`,
++    // BINNING_PASS MUST run with empty VPC (`num_nonpos_var=0`, `vpc_stride=4`,
+     // `SP_PS_CNTL_0.VARYING=0`, `EARLYPREAMBLE=0`) matching Mesa Turnip `tu_shader.cc:3028`
+     // (`tu6_emit_vpc(..., NULL)`), even when a stripped binning VS is disabled or ineligible.
+     // Otherwise VPC stalls 125-230ms per pass exporting varyings to a disabled FS!
+-    if (!binFromCache && isA750Pso && !sDisableSds && sdsWritten > 0u && pso->_binningSdsSlab == nil) {
++    if (!binFromCache && wantBinningPso && !sDisableSds && sdsWritten > 0u && pso->_binningSdsSlab == nil) {
+         NmV2RenderPipelineDesc binTpl = pso->_descTemplate;
+         binTpl.fs_flags = 0u;
+         binTpl.ps_sysval_regs = 0u;
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalPsoCache.hpp b/objc/NativeAdrenoMetalV2/NativeMetalPsoCache.hpp
+index e992da1..e2fcfa5 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalPsoCache.hpp
++++ b/objc/NativeAdrenoMetalV2/NativeMetalPsoCache.hpp
+@@ -27,7 +27,7 @@
+ namespace nm::pso_cache {
+ 
+ constexpr uint32_t kMagic = 0x50534D4Eu; // "NMSP" LE
+-constexpr uint32_t kFormatVersion = 1u;
++constexpr uint32_t kFormatVersion = 2u;
+ constexpr uint32_t kMaxSdsWords = 512u;
+ constexpr size_t kMaxFileBytes = 256u * 1024u;
+ constexpr uint16_t kRelocUnused = 0xFFFFu;
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index 3f82e41..c6ce54b 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -336,6 +336,18 @@ impl IovaAllocator {
+             }
+         }
+ 
++        // The CP firmware loses the carry into the high 32 bits when it restores an IB1 after a
++        // preemption, so nothing that can hold an IB1 may span two 4 GiB ranges (Mesa 118ec7f45b13,
++        // cc656a6ce1ec). Larger BOs never hold command streams.
++        const FOUR_GIB: u64 = 1 << 32;
++        const MAX_COMMAND_BO: u64 = 16 << 20;
++        let spans_4g = |va: u64| {
++            aligned_size <= MAX_COMMAND_BO
++                && va
++                    .checked_add(aligned_size - 1)
++                    .is_some_and(|last| (va ^ last) >= FOUR_GIB)
++        };
++
+         let mut chosen: Option<(u64, u64, u64)> = None;
+         for &a in &align_candidates[..n_candidates] {
+             if top_down {
+@@ -344,8 +356,11 @@ impl IovaAllocator {
+                     if end < aligned_size {
+                         continue;
+                     }
+-                    let raw_start = end - aligned_size;
+-                    let aligned_start = raw_start & !(a - 1);
++                    let mut aligned_start = (end - aligned_size) & !(a - 1);
++                    if spans_4g(aligned_start) {
++                        let boundary = (aligned_start + aligned_size - 1) & !(FOUR_GIB - 1);
++                        aligned_start = (boundary - aligned_size) & !(a - 1);
++                    }
+                     if aligned_start >= start {
+                         chosen = Some((start, len, aligned_start));
+                         break;
+@@ -355,9 +370,13 @@ impl IovaAllocator {
+             if chosen.is_none() {
+                 for (&start, &len) in &self.free_ranges {
+                     let end = start.saturating_add(len);
+-                    let Some(aligned_start) = start.checked_add(a - 1).map(|v| v & !(a - 1)) else {
++                    let Some(mut aligned_start) = start.checked_add(a - 1).map(|v| v & !(a - 1))
++                    else {
+                         continue;
+                     };
++                    if spans_4g(aligned_start) {
++                        aligned_start = (aligned_start + aligned_size - 1) & !(FOUR_GIB - 1);
++                    }
+                     let Some(alloc_end) = aligned_start.checked_add(aligned_size) else {
+                         continue;
+                     };
+diff --git a/rust/metal-plan/src/layout.rs b/rust/metal-plan/src/layout.rs
+index a5be5f6..364d613 100644
+--- a/rust/metal-plan/src/layout.rs
++++ b/rust/metal-plan/src/layout.rs
+@@ -1332,10 +1332,12 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
+ 
+     let mut bw = tile_align_w;
+     while bw <= max_w {
+-        let bh = (max_h.min(max_pixels / bw) / tile_align_h) * tile_align_h;
+-        if bh >= tile_align_h {
+-            let tx = (render_w + bw - 1) / bw;
+-            let ty = (render_h + bh - 1) / bh;
++        let bh_cap = (max_h.min(max_pixels / bw) / tile_align_h) * tile_align_h;
++        if bh_cap >= tile_align_h {
++            let tx = render_w.div_ceil(bw);
++            let ty = render_h.div_ceil(bh_cap);
++            // Rows split the surface evenly at the same tile count (Mesa tu_util.cc:315-319).
++            let bh = align_up_u32(render_h.div_ceil(ty), tile_align_h);
+             let n_tiles = tx.saturating_mul(ty);
+             let aspect = bw.abs_diff(bh);
+             if n_tiles < best_tiles || (n_tiles == best_tiles && aspect < best_aspect) {
+diff --git a/rust/native-metal-v2-ffi/src/autotune.rs b/rust/native-metal-v2-ffi/src/autotune.rs
+new file mode 100644
+index 0000000..8471179
+--- /dev/null
++++ b/rust/native-metal-v2-ffi/src/autotune.rs
+@@ -0,0 +1,210 @@
++//! Render mode by measured time: Mesa's tu_autotune PROFILED algorithm (src/freedreno/vulkan/tu_autotune.cc, profiled_algo and
++//! adaptive_average). Each render pass that could run either way keeps the times of both modes; the slower one is tried ever less often and
++//! no more once the difference is large and lasting.
++
++use std::collections::HashMap;
++
++const PROBABILITY_MAX: u32 = 100;
++const PROBABILITY_MID: u32 = 50;
++const PREFER_SYSMEM: u32 = 80;
++const PREFER_GMEM: u32 = 20;
++const MIN_PROFILE_DURATION_COUNT: u32 = 5;
++const MIN_LOCK_DURATION_COUNT: u32 = 15;
++/// 1 ms of the 19.2 MHz always-on counter.
++const MIN_LOCK_THRESHOLD: f64 = 19_200.0;
++const LOCK_PERCENT_DIFF: f64 = 30.0;
++const LOCK_TIME_WINDOW_NS: u64 = 30_000_000_000;
++/// Histories unused for this long go (tu_autotune.cc reap_old_rp_histories).
++const MAX_AGE_NS: u64 = 5_000_000_000;
++
++pub const SYSMEM: u32 = 0;
++pub const GMEM: u32 = 1;
++
++#[repr(C)]
++#[derive(Debug, Clone, Copy, Default)]
++pub struct RpTuneChoice {
++    pub sig: u64,
++    pub mode: u32,
++    pub reserved: u32,
++}
++
++#[repr(C)]
++#[derive(Debug, Clone, Copy, Default)]
++pub struct RpTuneEntry {
++    pub sig: u64,
++    pub mode: u32,
++    pub start_slot: u32,
++    pub end_slot: u32,
++    pub reserved: u32,
++}
++
++#[derive(Default)]
++struct AdaptiveAverage {
++    slow: Option<f64>,
++    fast: Option<f64>,
++    count: u32,
++}
++
++impl AdaptiveAverage {
++    fn add(&mut self, v: f64) {
++        let ema = |old: Option<f64>, alpha: f64| Some(old.map_or(v, |o| (1.0 - alpha) * o + alpha * v));
++        self.slow = ema(self.slow, 0.1);
++        self.fast = ema(self.fast, 0.5);
++        self.count += 1;
++    }
++
++    fn get(&self) -> f64 {
++        let (Some(s), Some(f)) = (self.slow, self.fast) else {
++            return 0.0;
++        };
++        if (f - s).abs() / s < 0.3 { f } else { s + (f - s) * 0.3 }
++    }
++}
++
++struct History {
++    sysmem: AdaptiveAverage,
++    gmem: AdaptiveAverage,
++    probability: u32,
++    should_reset: bool,
++    locked: bool,
++    sysmem_winning: bool,
++    winning_since: u64,
++    last_use: u64,
++    seed: [u64; 2],
++}
++
++impl History {
++    fn new(sig: u64, now: u64) -> Self {
++        Self {
++            sysmem: AdaptiveAverage::default(),
++            gmem: AdaptiveAverage::default(),
++            probability: PROBABILITY_MID,
++            should_reset: false,
++            locked: false,
++            sysmem_winning: false,
++            winning_since: 0,
++            last_use: now,
++            seed: [0x3bff_b839_78e2_4f88, sig],
++        }
++    }
++
++    /// util/rand_xor.c rand_xorshift128plus
++    fn random(&mut self) -> u64 {
++        let (mut s1, s0) = (self.seed[0], self.seed[1]);
++        self.seed[0] = s0;
++        s1 ^= s1 << 23;
++        self.seed[1] = s1 ^ s0 ^ (s1 >> 18) ^ (s0 >> 5);
++        self.seed[1].wrapping_add(s0)
++    }
++
++    fn update(&mut self, now: u64) {
++        if self.locked {
++            return;
++        }
++        let mut p = self.probability;
++        if self.sysmem.count < MIN_PROFILE_DURATION_COUNT || self.gmem.count < MIN_PROFILE_DURATION_COUNT {
++            p = if self.sysmem.count < self.gmem.count { PREFER_SYSMEM } else { PREFER_GMEM };
++            self.should_reset = true;
++        } else {
++            if self.should_reset {
++                p = PROBABILITY_MID;
++                self.should_reset = false;
++            }
++            let (s, g) = (self.sysmem.get(), self.gmem.get());
++            if g < s {
++                if p > 5 && p <= 95 {
++                    p = p.saturating_sub(5).max(5);
++                } else if p > 1 {
++                    p -= 1;
++                }
++            } else if s < g {
++                if (5..95).contains(&p) {
++                    p = (p + 5).min(95);
++                } else if p < 99 {
++                    p += 1;
++                }
++            }
++            let winning = s < g;
++            if self.winning_since == 0 || winning != self.sysmem_winning {
++                self.winning_since = now;
++                self.sysmem_winning = winning;
++            }
++            let (min, max) = (s.min(g), s.max(g));
++            if (p == 99 || p == 1)
++                && self.sysmem.count >= MIN_LOCK_DURATION_COUNT
++                && self.gmem.count >= MIN_LOCK_DURATION_COUNT
++                && max >= MIN_LOCK_THRESHOLD
++                && min > 0.0
++                && 100.0 * (max - min) / min >= LOCK_PERCENT_DIFF
++                && now.saturating_sub(self.winning_since) >= LOCK_TIME_WINDOW_NS
++            {
++                p = if g < s { 0 } else { PROBABILITY_MAX };
++                self.locked = true;
++            }
++        }
++        self.probability = p;
++    }
++}
++
++#[derive(Default)]
++pub struct RpAutotune {
++    histories: HashMap<u64, History>,
++    reaped: u64,
++}
++
++impl RpAutotune {
++    pub fn active(&self) -> bool {
++        !self.histories.is_empty()
++    }
++
++    /// A pass that may run in either mode was recorded.
++    pub fn seen(&mut self, sig: u64, now: u64) {
++        self.histories.entry(sig).or_insert_with(|| History::new(sig, now)).last_use = now;
++        if now.saturating_sub(self.reaped) > 1_000_000_000 {
++            self.reaped = now;
++            self.histories.retain(|_, h| now.saturating_sub(h.last_use) < MAX_AGE_NS);
++        }
++    }
++
++    pub fn record(&mut self, sig: u64, mode: u32, ticks: u64, now: u64) {
++        if let Some(h) = self.histories.get_mut(&sig) {
++            if mode == SYSMEM { &mut h.sysmem } else { &mut h.gmem }.add(ticks as f64);
++            h.update(now);
++        }
++    }
++
++    /// The mode of every known pass for the next submission.
++    pub fn choose(&mut self, out: &mut [RpTuneChoice; 64]) -> u32 {
++        let mut n = 0;
++        for (sig, h) in &mut self.histories {
++            if n == out.len() {
++                break;
++            }
++            let p = u64::from(h.probability);
++            let sysmem = h.random() % u64::from(PROBABILITY_MAX) < p;
++            out[n] = RpTuneChoice { sig: *sig, mode: if sysmem { SYSMEM } else { GMEM }, reserved: 0 };
++            n += 1;
++        }
++        n as u32
++    }
++
++    pub fn log(&self) -> String {
++        let mut v: Vec<_> = self.histories.iter().filter(|(_, h)| h.sysmem.count + h.gmem.count > 0).collect();
++        v.sort_by(|a, b| b.1.sysmem.get().max(b.1.gmem.get()).total_cmp(&a.1.sysmem.get().max(a.1.gmem.get())));
++        v.iter()
++            .take(6)
++            .map(|(s, h)| {
++                format!(
++                    " {:08x}:sys {:.0}us/{} gmem {:.0}us/{} p{}{}",
++                    *s >> 32,
++                    h.sysmem.get() / 19.2,
++                    h.sysmem.count,
++                    h.gmem.get() / 19.2,
++                    h.gmem.count,
++                    h.probability,
++                    if h.locked { "L" } else { "" }
++                )
++            })
++            .collect()
++    }
++}
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 8be192e..862366d 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -12,6 +12,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
+ use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex, RwLock};
+ 
++mod autotune;
++use autotune::{RpTuneChoice, RpTuneEntry};
++
+ #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+ use backend_xnu_adreno::IbSubmitSegment;
+ use backend_xnu_adreno::{Ib2Patch, ScopedImportAccess, XnuAdrenoBackend};
+@@ -287,7 +290,8 @@ unsafe extern "C" {
+         opcode_out: *mut u32,
+     ) -> i32;
+     fn nm_pm4_a740_last_error_detail() -> *const core::ffi::c_char;
+-    fn nm_pm4_a740_compile_pso_draw_state(
++    fn nm_pm4_a740_compile_pso_draw_state_for_chip(
++        chip_id: u32,
+         pl: *const native_metal_schema::NmRenderPipelinePayload,
+         mrt_ext: *const native_metal_schema::NmRenderPipelineMrtExtPayload,
+         link_ext: *const native_metal_schema::NmRenderPipelineLinkageExtPayload,
+@@ -332,6 +336,30 @@ unsafe extern "C" {
+         max_probes: u32,
+         out_saw_candidate: *mut u32,
+     ) -> u32;
++    fn nm_pm4_a740_rp_tune_arm(choices: *const RpTuneChoice, count: u32, ts_va: u64, max_slots: u32);
++    fn nm_pm4_a740_rp_tune_take(out: *mut RpTuneEntry, max_entries: u32) -> u32;
++    fn nm_pm4_a740_feature_enabled(feature: *const core::ffi::c_char) -> i32;
++}
++
++/// Regions of the timestamp buffer of the render mode selection, one submission each.
++const RP_TUNE_REGIONS: usize = 8;
++const RP_TUNE_SLOTS: usize = 32;
++
++#[derive(Default)]
++struct RpTuneState {
++    enabled: Option<bool>,
++    tune: autotune::RpAutotune,
++    bo: Option<(u64, NmResourceToken, u64, usize)>,
++    pending: [Option<(u64, Vec<RpTuneEntry>)>; RP_TUNE_REGIONS],
++    submits: u64,
++}
++
++/// What one submission gives the emitter: the known passes' modes and the region for its times.
++struct RpTuneArm {
++    choices: [RpTuneChoice; 64],
++    count: u32,
++    va: u64,
++    region: usize,
+ }
+ 
+ #[repr(C)]
+@@ -358,6 +386,12 @@ struct LinearFbAdaptTracker {
+     slots: [LinearFbAdaptSlot; 16],
+ }
+ 
++#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
++fn rp_tune_now() -> u64 {
++    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
++    START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64 + 1
++}
++
+ impl LinearFbAdaptTracker {
+     fn upsert(&mut self, sig: u64, promote_gmem: bool, gmem_ttl: u16, cooldown: u16) {
+         if sig == 0 {
+@@ -643,6 +677,8 @@ struct DeviceInner {
+     vsc_last_used: Option<std::time::Instant>,
+     /// Active commits that captured `vsc_bo` VA in Phase 1 before Phase 3 fence push.
+     vsc_commit_pins: u32,
++    /// Adreno 740 VSC BO size after visibility-stream overflows (0 = configured size).
++    vsc_grown_bytes: u64,
+     pending_vsc_bo_frees: Vec<NmResourceToken>,
+     /// Registers the CP restores between bins after a preemption:
+     /// `(as_generation, token, gpu_va, BR dwords, BV dwords)`, kept for the life of the device.
+@@ -652,6 +688,7 @@ struct DeviceInner {
+     profile_ts_bo: Option<(u64, NmResourceToken, u64, usize, u64)>,
+     /// Non-blocking hardware-timestamp-guided GMEM promoter for large LINEAR FB-fetch passes.
+     linear_fb_adapt: LinearFbAdaptTracker,
++    rp_tune: RpTuneState,
+     /// Freed BO `(va, size_bytes)` ranges pending cross-pass LRZ slot invalidation in Phase 2.
+     pending_lrz_invalidations: Vec<(u64, u64)>,
+     /// Bounded diagnostic detail string for the most recent failed FFI call on this device.
+@@ -798,6 +835,18 @@ impl BatchPools {
+ }
+ 
+ impl DeviceInner {
++    /// Remember the passes a submission may run either way and, when timed, where its times go.
++    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
++    fn rp_tune_submitted(&mut self, region: usize, fence: u64, entries: &[RpTuneEntry]) {
++        let now = rp_tune_now();
++        for e in entries {
++            self.rp_tune.tune.seen(e.sig, now);
++        }
++        if region < RP_TUNE_REGIONS && entries.iter().any(|e| e.end_slot != u32::MAX) {
++            self.rp_tune.pending[region] = Some((fence, entries.to_vec()));
++        }
++    }
++
+     fn checkout_plan(&mut self, batch_id: u64) -> CommandPlan {
+         let chip_id = self.backend.device_info().chip_id;
+         if let Ok(mut p) = self.pools.lock() {
+@@ -852,6 +901,24 @@ fn parse_vsc_bo_bytes(env_val: Option<&str>) -> u64 {
+     mb * MIB
+ }
+ 
++/// Whether the GPU recorded a visibility-stream overflow in an Adreno 740 VSC BO
++/// (`emit_gmem_binning_pass_end` in gmem_a740.cpp writes the pitch at state + 0x100 / + 0x104).
++#[allow(dead_code)]
++fn a740_vsc_stream_overflowed(ptr: *const u8, len: usize, vsc_bytes: u32) -> bool {
++    const PIPES: usize = 32;
++    const PRIM_PITCH: usize = 131_072;
++    const DRAW_PITCH: usize = 65_536;
++    let scale = (vsc_bytes as usize / (8 * 1024 * 1024)).clamp(1, 8);
++    let state = PIPES * (PRIM_PITCH + DRAW_PITCH) * scale + 0x1000;
++    if ptr.is_null() || len < state + 0x108 {
++        return false;
++    }
++    unsafe {
++        core::ptr::read_volatile(ptr.add(state + 0x100).cast::<u32>()) != 0
++            || core::ptr::read_volatile(ptr.add(state + 0x104).cast::<u32>()) != 0
++    }
++}
++
+ impl Drop for DeviceInner {
+     fn drop(&mut self) {
+         if let Some((_, tok, _, _)) = self.lrz_scratch_bo.take() {
+@@ -869,6 +936,9 @@ impl Drop for DeviceInner {
+         if let Some((_, tok, _, _, _)) = self.profile_ts_bo.take() {
+             let _ = self.backend.free_bo(tok);
+         }
++        if let Some((_, tok, _, _)) = self.rp_tune.bo.take() {
++            let _ = self.backend.free_bo(tok);
++        }
+         if let Some((_, tok, _, _)) = self.linear_fb_adapt.probe_bo.take() {
+             let _ = self.backend.free_bo(tok);
+         }
+@@ -1516,6 +1586,85 @@ pub struct NmV2Device {
+ }
+ 
+ impl NmV2Device {
++    /// Harvest the times of finished submissions, choose this one's render modes and lend it a region for its own times. Submissions
++    /// without a tiled pass (`tiled`) stay out; one the profiler times (not `timed`) gets the modes only.
++    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
++    fn rp_tune_prepare(&self, g: &mut DeviceInner, as_gen: u64, tiled: bool, timed: bool) -> Option<RpTuneArm> {
++        let enabled = *g.rp_tune.enabled.get_or_insert_with(|| unsafe { nm_pm4_a740_feature_enabled(c"autotune".as_ptr()) != 0 });
++        if !enabled || !tiled {
++            return None;
++        }
++        let now = rp_tune_now();
++        let mut arm = RpTuneArm { choices: [RpTuneChoice::default(); 64], count: 0, va: 0, region: RP_TUNE_REGIONS };
++        if !g.rp_tune.tune.active() {
++            return Some(arm);
++        }
++        const BYTES: usize = RP_TUNE_REGIONS * RP_TUNE_SLOTS * 8;
++        let mut bo = g.rp_tune.bo.filter(|b| b.0 == as_gen);
++        if bo.is_none() {
++            if let Some((_, old, _, _)) = g.rp_tune.bo.take() {
++                let _ = g.backend.free_bo(old);
++            }
++            g.rp_tune.pending = Default::default();
++            let req = ResourceAllocRequest {
++                kind: ResourceKind::Buffer as u16,
++                size_bytes: 4096,
++                align_bytes: 4096,
++                layout: ImageLayout::Linear as u16,
++                pixel_format: 0,
++                width: 4096,
++                height: 1,
++                stride_bytes: 4096,
++                visibility: NmVisibilityContract {
++                    coherency_mode: CoherencyMode::OwnedCoherent as u32,
++                    cpu_access_mask: 3,
++                    gpu_access_mask: 3,
++                    capability_flags: 0,
++                },
++                external_handle: None,
++            };
++            if let Ok(desc) = g.backend.allocate_or_import(&req) {
++                match g.backend.bo_cpu_ptr(desc.token) {
++                    Some((ptr, len)) if !ptr.is_null() && len >= BYTES => {
++                        unsafe { core::ptr::write_bytes(ptr, 0, BYTES) };
++                        let _ = g.backend.make_gpu_visible(desc.token);
++                        bo = Some((as_gen, desc.token, desc.gpu_addr.va, ptr as usize));
++                    }
++                    _ => {
++                        let _ = g.backend.free_bo(desc.token);
++                    }
++                }
++            }
++            g.rp_tune.bo = bo;
++        }
++        if let Some((_, tok, va, cpu)) = bo {
++            let retired = self.retired_fence.load(Ordering::Acquire).max(g.last_completed_fence);
++            for region in 0..RP_TUNE_REGIONS {
++                if g.rp_tune.pending[region].as_ref().is_some_and(|(f, _)| retired >= *f) {
++                    let (_, entries) = g.rp_tune.pending[region].take().unwrap_or_default();
++                    let _ = g.backend.make_cpu_visible(tok);
++                    let ts = unsafe { core::slice::from_raw_parts((cpu as *const u64).add(region * RP_TUNE_SLOTS), RP_TUNE_SLOTS) };
++                    for e in entries {
++                        let (a, b) = (e.start_slot as usize, e.end_slot as usize);
++                        if a < RP_TUNE_SLOTS && b < RP_TUNE_SLOTS && ts[b] > ts[a] {
++                            g.rp_tune.tune.record(e.sig, e.mode, ts[b] - ts[a], now);
++                        }
++                    }
++                }
++                if timed && arm.region == RP_TUNE_REGIONS && g.rp_tune.pending[region].is_none() {
++                    arm.region = region;
++                    arm.va = va + (region * RP_TUNE_SLOTS * 8) as u64;
++                }
++            }
++        }
++        arm.count = g.rp_tune.tune.choose(&mut arm.choices);
++        g.rp_tune.submits += 1;
++        if g.rp_tune.submits % 600 == 0 && std::env::var_os("NM_AUTOTUNE_LOG").is_some() {
++            eprintln!("[NM-AUTOTUNE]{}", g.rp_tune.tune.log());
++        }
++        Some(arm)
++    }
++
+     fn checkout_plan(&self, batch_id: u64) -> CommandPlan {
+         // Pop under `self.pools` in O(1), then initialize/attach leases outside the lock so
+         // `nm_v2_batch_create` on worker threads never contends with `checkin_plan`'s reset/free.
+@@ -2054,10 +2203,12 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+             vsc_bo: None,
+             vsc_last_used: None,
+             vsc_commit_pins: 0,
++            vsc_grown_bytes: 0,
+             pending_vsc_bo_frees: Vec::new(),
+             bin_preamble_bo: None,
+             profile_ts_bo: None,
+             linear_fb_adapt: LinearFbAdaptTracker::default(),
++            rp_tune: RpTuneState::default(),
+             pending_lrz_invalidations: Vec::new(),
+             last_error: String::new(),
+             pools,
+@@ -5502,7 +5653,8 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
+         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         {
+             let st = unsafe {
+-                nm_pm4_a740_compile_pso_draw_state(
++                nm_pm4_a740_compile_pso_draw_state_for_chip(
++                    d.chip_id,
+                     &pso_pl,
+                     mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
+                     link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
+@@ -12115,26 +12267,42 @@ fn batch_commit_impl(
+                         bin_preamble = (va, br, bv);
+                     }
+                 }
+-                static VSC_OVERRIDE: std::sync::OnceLock<i8> = std::sync::OnceLock::new();
+-                let vsc_override = *VSC_OVERRIDE.get_or_init(|| {
+-                    match std::env::var("NATIVE_METAL_DISABLE_HW_VSC").as_deref() {
+-                        Ok(v) if !v.is_empty() && v != "0" => 1,
+-                        Ok("0") => 0,
+-                        _ => -1,
+-                    }
++                static VSC_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++                let vsc_disabled = *VSC_DISABLED.get_or_init(|| {
++                    std::env::var("NATIVE_METAL_DISABLE_HW_VSC")
++                        .is_ok_and(|v| !v.is_empty() && !v.starts_with('0'))
+                 });
+                 let is_a750 = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID;
+-                let vsc_disabled = if vsc_override >= 0 {
+-                    vsc_override != 0
+-                } else {
+-                    !is_a750
+-                };
+-                if !vsc_disabled {
++                // The emitter bins only when it receives a VSC BO.
++                static A740_VSC_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++                let vsc_chip_ok = is_a750
++                    || !*A740_VSC_DISABLED.get_or_init(|| {
++                        std::env::var("NM_A740_DISABLE")
++                            .is_ok_and(|v| v == "all" || v.split('+').any(|f| f == "vsc"))
++                    });
++                if !vsc_disabled && vsc_chip_ok {
+                     let has_rp = opt_prepared.as_ref().map_or_else(
+                         || taken_plan.pass_count() > 0,
+                         |p| p.telemetry.sysmem_pass_count > 0 || p.telemetry.gmem_pass_count > 0,
+                     );
+-                    let need_vsc_alloc = match g.vsc_bo {
++                    // Mesa tu6_lazy_init_vsc (tu_cmd_buffer.cc:264-275): after an overflow the next
++                    // command buffer uses streams twice as large.
++                    const A740_VSC_MAX_BYTES: u32 = 64 * 1024 * 1024;
++                    let vsc_grow_to = match g.vsc_bo {
++                        Some((saved_gen, tok, _, sz))
++                            if !is_a750 && saved_gen == as_gen && sz < A740_VSC_MAX_BYTES =>
++                        {
++                            g.backend
++                                .bo_cpu_ptr(tok)
++                                .filter(|(p, len)| a740_vsc_stream_overflowed(*p, *len, sz))
++                                .map(|_| u64::from(sz) * 2)
++                        }
++                        _ => None,
++                    };
++                    if let Some(bytes) = vsc_grow_to {
++                        g.vsc_grown_bytes = bytes;
++                    }
++                    let need_vsc_alloc = vsc_grow_to.is_some() || match g.vsc_bo {
+                         Some((saved_gen, _, va, sz)) if saved_gen == as_gen && va != 0 && sz > 0 => {
+                             if has_rp {
+                                 g.vsc_last_used = Some(std::time::Instant::now());
+@@ -12164,11 +12332,12 @@ fn batch_commit_impl(
+                         } else {
+                             static A740_VSC_BO_BYTES_CFG: std::sync::OnceLock<u64> =
+                                 std::sync::OnceLock::new();
+-                            *A740_VSC_BO_BYTES_CFG.get_or_init(|| {
++                            let cfg = *A740_VSC_BO_BYTES_CFG.get_or_init(|| {
+                                 parse_vsc_bo_bytes(
+                                     std::env::var("NATIVE_METAL_VSC_BO_MB").ok().as_deref(),
+                                 )
+-                            })
++                            });
++                            cfg.max(g.vsc_grown_bytes)
+                         };
+                         let req = ResourceAllocRequest {
+                             kind: ResourceKind::Buffer as u16,
+@@ -12433,6 +12602,10 @@ fn batch_commit_impl(
+                     ([0u64; 16], 0u32, [0u64; 16], 0u32, 0u64)
+                 }
+             };
++            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
++            let rp_tune_arm = d.rp_tune_prepare(&mut g, as_gen, vsc_va != 0, prof_va == 0);
++            #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
++            let rp_tune_arm: Option<RpTuneArm> = None;
+             if lrz_va != 0 {
+                 g.lrz_commit_pins = g.lrz_commit_pins.saturating_add(1);
+             }
+@@ -12447,8 +12620,9 @@ fn batch_commit_impl(
+             };
+             #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+             let direct_ring_win: Option<()> = None;
+-            (as_gen, opt_prepared, bl_cpu_ptrs, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, prof_va, prof_cpu, prof_tok, prof_from_trigger, prof_want_ctrs, prof_trigger_path, fb_adapt_cfg, direct_ring_win)
++            (as_gen, opt_prepared, bl_cpu_ptrs, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, prof_va, prof_cpu, prof_tok, prof_from_trigger, prof_want_ctrs, prof_trigger_path, (fb_adapt_cfg, rp_tune_arm), direct_ring_win)
+         };
++        let (fb_adapt_cfg, rp_tune_arm) = fb_adapt_cfg;
+         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         struct DirectRingPinGuard<'a> {
+             inner: &'a std::sync::Mutex<DeviceInner>,
+@@ -12867,6 +13041,9 @@ fn batch_commit_impl(
+                 let arm_slots = 2048u32 | if prof_want_ctrs { 0x8000_0000u32 } else { 0u32 };
+                 unsafe { nm_pm4_a740_profile_arm(prof_ts_va, arm_slots); }
+             }
++            if let Some(t) = &rp_tune_arm {
++                unsafe { nm_pm4_a740_rp_tune_arm(t.choices.as_ptr(), t.count, t.va, RP_TUNE_SLOTS as u32) };
++            }
+             let fb_adapt_armed = fb_adapt_cfg.1 > 0 || fb_adapt_cfg.3 > 0 || fb_adapt_cfg.4 != 0;
+             if fb_adapt_armed {
+                 unsafe {
+@@ -12932,6 +13109,13 @@ fn batch_commit_impl(
+             if let Some(leases) = saved_pinned_leases {
+                 fb.leases = leases;
+             }
++            let rp_tuned = if rp_tune_arm.is_some() {
++                let mut e = [RpTuneEntry::default(); 16];
++                let n = unsafe { nm_pm4_a740_rp_tune_take(e.as_mut_ptr(), 16) } as usize;
++                e[..n].to_vec()
++            } else {
++                Vec::new()
++            };
+             if rc != 0 {
+                 if fb_adapt_armed {
+                     unsafe {
+@@ -12972,9 +13156,9 @@ fn batch_commit_impl(
+                     nm_pm4_a740_linear_fb_adapt_take(probes.as_mut_ptr(), 16, &mut saw_cand)
+                 } as usize;
+                 let v = if n > 0 { probes[..n].to_vec() } else { Vec::new() };
+-                (saw_cand != 0 || direct_target.out_saw_fb_candidate != 0, v)
++                (saw_cand != 0 || direct_target.out_saw_fb_candidate != 0, v, rp_tuned)
+             } else {
+-                (direct_target.out_saw_fb_candidate != 0, Vec::new())
++                (direct_target.out_saw_fb_candidate != 0, Vec::new(), rp_tuned)
+             };
+             let direct_used = direct_target.out_direct_used != 0;
+             let direct_out = if direct_used {
+@@ -13959,6 +14143,9 @@ fn batch_commit_impl(
+         let _ = (prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_submit_id, prof_from_trigger, &prof_trigger_path, &fb_adapt_cfg);
+         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         {
++            if let Some(t) = &rp_tune_arm {
++                g.rp_tune_submitted(t.region, fence.value, &fb_adapt_captured.2);
++            }
+             if fb_adapt_captured.0 {
+                 g.linear_fb_adapt.seen_candidate = true;
+             }

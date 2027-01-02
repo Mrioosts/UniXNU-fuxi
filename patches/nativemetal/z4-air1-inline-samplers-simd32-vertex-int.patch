@@ -1,0 +1,2521 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h
+index bc37951..0ab5e04 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h
+@@ -10,7 +10,7 @@
+ extern "C" {
+ #endif
+ 
+-#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(13) /* v13: widen NmAirFuncConstInfo::name to 256 bytes for C++-namespaced Metal FCs */
++#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(14) /* v14: 256B FC names + vertex input numeric class */
+ #define NM_AIR_CACHE_KEY_BYTES      UINT32_C(32)
+ #define NM_AIR_CACHE_KEY_HEX_LEN    UINT32_C(65) /* 64 lowercase hex chars + NUL */
+ 
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+index dd7b1ec..ab82662 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+@@ -114,6 +114,7 @@ struct LoweredReflectionMeta {
+     std::vector<NmAirFuncConstInfo> func_constants;
+     std::vector<NmAirInlineSamplerInfo> inline_samplers;
+     std::unordered_map<uint32_t, uint32_t> output_compmask_by_slot;
++    std::unordered_map<uint32_t, uint32_t> vertex_float_input_by_slot;
+     std::unordered_map<uint32_t, std::string> input_name_by_slot;
+     std::unordered_map<uint32_t, std::string> output_name_by_slot;
+     std::unordered_map<uint32_t, uint32_t> input_interp_by_slot;
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index 5bea694..4203e7a 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -14,7 +14,7 @@ extern "C" {
+ 
+ #define NM_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)
+ #define NM_AIR_CHIP_ADRENO_750      UINT32_C(0x43051401)
+-#define NM_AIR_CABI_VERSION         UINT32_C(6) /* v6: runtime UBO integer-divisor specialization + global_addr_buffer_mask + is_constant_buffer */
++#define NM_AIR_CABI_VERSION         UINT32_C(7) /* v7: vertex input numeric class in NmAirIoSlot */
+ #define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
+ #define NM_AIR_MAX_UBO_DIV_SPECS    UINT32_C(8)
+ #define NM_AIR_INVALID_REGID        UINT32_C(0xFC)
+@@ -90,7 +90,7 @@ enum NmAirReflectionFlags {
+     NM_AIR_REFL_FS_NO_SIDE_EFFECTS = 1u << 23, /* FS has no memory/UAV writes (!writes_memory) */
+     NM_AIR_REFL_FS_EMPTY           = 1u << 24, /* FS is empty (no outputs/prefetch/side/DS effects) */
+     NM_AIR_REFL_CS_WRITES_3D_IMAGE = 1u << 25, /* CS writes 3D/array image (Mesa 38c71656 Z-first opt) */
+-    NM_AIR_REFL_USES_SIMDGROUP_MATRIX = 1u << 26, /* Uses simdgroup_matrix_8x8 / async_copy (virtual 32-lane simdgroup) */
++    NM_AIR_REFL_USES_SIMDGROUP_MATRIX = 1u << 26, /* Compute kernel sees virtual 32-lane simdgroups (any subgroup op) */
+     NM_AIR_REFL_CS_WGS_IDIV        = 1u << 27, /* Compute divides by workgroup_size */
+     NM_AIR_REFL_CS_WGS_LOOP        = 1u << 28, /* Compute loop step/bound depends on workgroup_size */
+ };
+@@ -267,6 +267,7 @@ typedef struct NmAirIoSlot {
+     uint32_t bary;               /* FS input: 1 if fetched varying via bary.f */
+     uint32_t flat;               /* FS input: 1 if flat varying */
+     uint32_t aliased_components; /* FS output: aliased component mask */
++    uint32_t float_input;        /* VS input: VFD must produce floating-point values */
+     char     name[64];
+ } NmAirIoSlot;
+ 
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index 8ac9c49..7583bd6 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -850,6 +850,7 @@ NmAirCacheStatus nm_air_cache_store_ex(const char *cache_dir,
+         put_u32(payload, x.bary);
+         put_u32(payload, x.flat);
+         put_u32(payload, x.aliased_components);
++        put_u32(payload, x.float_input);
+         put_fixed_str(payload, x.name, sizeof(x.name));
+     }
+     for (uint32_t i = 0; i < r.output_count; ++i) {
+@@ -865,6 +866,7 @@ NmAirCacheStatus nm_air_cache_store_ex(const char *cache_dir,
+         put_u32(payload, x.bary);
+         put_u32(payload, x.flat);
+         put_u32(payload, x.aliased_components);
++        put_u32(payload, x.float_input);
+         put_fixed_str(payload, x.name, sizeof(x.name));
+     }
+     for (uint32_t i = 0; i < r.func_constant_count; ++i) {
+@@ -1099,7 +1101,7 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
+         if (!(rd.get_u32(x.location) && rd.get_u32(x.slot) && rd.get_u32(x.regid) &&
+               rd.get_u32(x.inloc) && rd.get_u32(x.compmask) && rd.get_u32(x.half) &&
+               rd.get_u32(x.sysval) && rd.get_u32(x.interp_mode) && rd.get_u32(x.bary) &&
+-              rd.get_u32(x.flat) && rd.get_u32(x.aliased_components) &&
++              rd.get_u32(x.flat) && rd.get_u32(x.aliased_components) && rd.get_u32(x.float_input) &&
+               rd.get_fixed_str(x.name, sizeof(x.name)))) {
+             return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+         }
+@@ -1112,7 +1114,7 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
+         if (!(rd.get_u32(x.location) && rd.get_u32(x.slot) && rd.get_u32(x.regid) &&
+               rd.get_u32(x.inloc) && rd.get_u32(x.compmask) && rd.get_u32(x.half) &&
+               rd.get_u32(x.sysval) && rd.get_u32(x.interp_mode) && rd.get_u32(x.bary) &&
+-              rd.get_u32(x.flat) && rd.get_u32(x.aliased_components) &&
++              rd.get_u32(x.flat) && rd.get_u32(x.aliased_components) && rd.get_u32(x.float_input) &&
+               rd.get_fixed_str(x.name, sizeof(x.name)))) {
+             return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+         }
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index b179422..8635c9d 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -460,6 +460,75 @@ static bool ptr_same_storage_base(const PointerRef &a, const PointerRef &b) {
+     }
+ }
+ 
++static uint32_t pow2_align_of_u64(uint64_t v, uint32_t max_align) {
++    if (v == 0ull) return max_align;
++    const uint64_t low = v & (0ull - v);
++    return (low >= max_align) ? max_align : static_cast<uint32_t>(std::max<uint64_t>(1ull, low));
++}
++
++static uint32_t prove_def_pow2_align(nir_def *d, uint32_t max_align, int depth) {
++    if (!d || max_align <= 1u) return 1u;
++    nir_instr *ins = nir_def_instr(d);
++    if (!ins) return 1u;
++    if (ins->type == nir_instr_type_load_const) {
++        nir_load_const_instr *lc = nir_instr_as_load_const(ins);
++        return pow2_align_of_u64(nir_const_value_as_uint(lc->value[0], lc->def.bit_size), max_align);
++    }
++    if (depth >= 8) return 1u;
++    if (ins->type == nir_instr_type_alu) {
++        nir_alu_instr *alu = nir_instr_as_alu(ins);
++        switch (alu->op) {
++        case nir_op_u2u32:
++        case nir_op_i2i32:
++        case nir_op_u2u64:
++        case nir_op_i2i64:
++            return prove_def_pow2_align(alu->src[0].src.ssa, max_align, depth + 1);
++        case nir_op_iadd:
++        case nir_op_isub:
++        case nir_op_ior:
++            return std::min(prove_def_pow2_align(alu->src[0].src.ssa, max_align, depth + 1),
++                            prove_def_pow2_align(alu->src[1].src.ssa, max_align, depth + 1));
++        case nir_op_imul: {
++            const uint64_t a = prove_def_pow2_align(alu->src[0].src.ssa, max_align, depth + 1);
++            const uint64_t b = prove_def_pow2_align(alu->src[1].src.ssa, max_align, depth + 1);
++            return static_cast<uint32_t>(std::min<uint64_t>(max_align, a * b));
++        }
++        case nir_op_ishl: {
++            const uint32_t a = prove_def_pow2_align(alu->src[0].src.ssa, max_align, depth + 1);
++            nir_instr *s1 = nir_def_instr(alu->src[1].src.ssa);
++            if (s1 && s1->type == nir_instr_type_load_const) {
++                nir_load_const_instr *lc = nir_instr_as_load_const(s1);
++                const uint64_t k = nir_const_value_as_uint(lc->value[0], lc->def.bit_size);
++                return static_cast<uint32_t>(
++                    std::min<uint64_t>(max_align, uint64_t(a) << std::min<uint64_t>(k, 16ull)));
++            }
++            return a;
++        }
++        case nir_op_iand:
++            return std::max(prove_def_pow2_align(alu->src[0].src.ssa, max_align, depth + 1),
++                            prove_def_pow2_align(alu->src[1].src.ssa, max_align, depth + 1));
++        case nir_op_bcsel:
++            return std::min(prove_def_pow2_align(alu->src[1].src.ssa, max_align, depth + 1),
++                            prove_def_pow2_align(alu->src[2].src.ssa, max_align, depth + 1));
++        default:
++            return 1u;
++        }
++    }
++    return 1u;
++}
++
++// Clamp threadgroup align_mul above scalar element size unless both the slot base
++// and byte offset prove that alignment.
++static uint32_t shared_align_mul(const PointerRef &ptr, nir_def *off,
++                                 uint32_t requested, uint32_t elem_bytes) {
++    const uint32_t req = std::max(1u, requested);
++    const uint32_t eb = std::max(1u, elem_bytes);
++    if (req <= eb) return req;
++    const uint32_t base_align = ptr.dyn_shared_base ? 16u : pow2_align_of_u64(ptr.shared_base, 64u);
++    const uint32_t off_align = off ? prove_def_pow2_align(off, 64u, 0) : 64u;
++    return std::min(req, std::max(eb, std::min(base_align, off_align)));
++}
++
+ static bool collect_ptr_active_bases(const PointerRef &p,
+                                      std::vector<PointerRef> &out,
+                                      size_t max_bases = 64u,
+@@ -652,6 +721,7 @@ public:
+         }
+         in_static_init_ = false;
+ 
++        cs_simd32_ = entry_.stage == AirStage::Compute && cs_simd32_enabled();
+         scan_entry_uses_sgm(*entry_fn);
+         if (func_uses_sgm_) {
+             meta_.uses_subgroups = true;
+@@ -715,6 +785,9 @@ public:
+             meta_.bindings.push_back(mb);
+         }
+ 
++        // threadExecutionWidth is derived from this flag and must match what the kernel computes with.
++        if (cs_simd32_ && meta_.uses_subgroups) meta_.uses_simdgroup_matrix = true;
++
+         out.status = NM_AIR_OK;
+         out.nir = b_.shader;
+         out.meta = std::move(meta_);
+@@ -740,6 +813,7 @@ private:
+     uint32_t dynamic_cf_depth_ = 0;
+     bool in_static_init_ = false;
+     bool func_uses_sgm_ = false;
++    bool cs_simd32_ = false;
+     struct LocalPtrSlot {
+         nir_variable *base_id_var = nullptr;
+         nir_variable *offset_var = nullptr;
+@@ -2793,6 +2867,50 @@ private:
+         return et.kind == TypeKind::Opaque && contains(et.name, "simdgroup_event");
+     }
+ 
++    // Apple GPUs always run 32-wide compute SIMD-groups, and MPS / MPSGraph kernels hardcode that
++    // (e.g. one partial result per 32 threads in threadgroup memory). Adreno waves are 64 or 128
++    // wide, so every compute kernel sees each wave as 2 or 4 virtual 32-lane SIMD-groups. Compute
++    // subgroup kernels dispatch linearly, so lanes [32k, 32k + 32) are consecutive thread indices.
++    bool simd32() const { return func_uses_sgm_ || cs_simd32_; }
++
++    static bool cs_simd32_enabled() {
++        static const bool s = []() {
++            const char *e = std::getenv("NM_AIR_CS_SIMD32");
++            return !e || e[0] != '0';
++        }();
++        return s && !legacy_v34_mode();
++    }
++
++    // Runs a full-wave reduce/scan once per virtual SIMD-group, with the other lanes holding the
++    // identity, and keeps the result of the caller's own group.
++    nir_def *simd32_masked(nir_op rop, nir_def *c, const std::function<nir_def *(nir_def *)> &wave_op) {
++        const nir_const_value id = nir_alu_binop_identity(rop, c->bit_size);
++        nir_def *identity = nir_build_imm(&b_, 1, c->bit_size, &id);
++        nir_def *group = nir_ushr_imm(&b_, nir_load_subgroup_invocation(&b_), 5);
++        const uint32_t groups = compiler_->info->props.supports_double_threadsize ? 4u : 2u;
++        nir_def *res = nullptr;
++        for (uint32_t g = 0; g < groups; ++g) {
++            nir_def *mine = nir_ieq_imm(&b_, group, g);
++            nir_def *r = wave_op(nir_bcsel(&b_, mine, c, identity));
++            res = res ? nir_bcsel(&b_, mine, r, res) : r;
++        }
++        return res;
++    }
++
++    // 32-bit ballot of the caller's virtual SIMD-group.
++    nir_def *simd32_ballot(nir_def *cond) {
++        nir_def *wave = _nir_build_ballot(&b_, 4, 32, cond);
++        return nir_vector_extract(&b_, wave, nir_ushr_imm(&b_, nir_load_subgroup_invocation(&b_), 5));
++    }
++
++    nir_def *simd32_first_lane() {
++        return nir_find_lsb(&b_, simd32_ballot(nir_imm_true(&b_)));
++    }
++
++    nir_def *simd32_vote_all(nir_def *cond) {
++        return simd32() ? nir_ieq_imm(&b_, simd32_ballot(nir_inot(&b_, cond)), 0) : _nir_build_vote_all(&b_, 1, cond);
++    }
++
+     void scan_entry_uses_sgm(const AirFunction &entry_fn) {
+         if (!cur_mod_) return;
+         std::vector<const AirFunction *> work{&entry_fn};
+@@ -3140,7 +3258,11 @@ private:
+         uint32_t tex_dim = p.tex_dim;
+         bool is_array = p.tex_array;
+         if (p.kind == PtrKind::GlobalAddr || p.is_promoted_tp_argbuf) parse_tex_dim_from_intrinsic(name, tex_dim, is_array);
+-        const enum glsl_sampler_dim dim = tex_dim_to_glsl(tex_dim);
++        return nir_ieq_imm(&b_, nir_channel(&b_, tex_base_size(p, tex_dim_to_glsl(tex_dim), is_array), 0), 0);
++    }
++
++    // The size of the texture's first level (and its layers), as integers.
++    nir_def *tex_base_size(const PointerRef &p, enum glsl_sampler_dim dim, bool is_array) {
+         nir_tex_instr *tex = nir_tex_instr_create(b_.shader, opts_.bindless ? 2u : 1u);
+         tex->op = nir_texop_txs;
+         tex->sampler_dim = (opts_.single_sample && dim == GLSL_SAMPLER_DIM_MS) ? GLSL_SAMPLER_DIM_2D : dim;
+@@ -3155,7 +3277,29 @@ private:
+         tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b_, 0));
+         nir_def_init(&tex->instr, &tex->def, nir_tex_instr_dest_size(tex), 32);
+         nir_builder_instr_insert(&b_, &tex->instr);
+-        return nir_ieq_imm(&b_, nir_channel(&b_, &tex->def, 0), 0);
++        return &tex->def;
++    }
++
++    // Apple GPUs round a gather's coordinate to the nearest 1/256 of a texel before they take the four texels: on an M1 Pro the
++    // footprint of a coordinate at a texel's centre changes 1/512 of a texel below it. Shaders rely on that (NRFV4 gathers 5x5 windows
++    // at the centre of the pixel), while an interpolated coordinate can lie an ulp below the centre, which would take the texels one
++    // row or column before. So half of that step is added.
++    nir_def *round_gather_coord(nir_def *coord, const PointerRef &tex, const PointerRef &smp, enum glsl_sampler_dim dim, bool is_array,
++                                uint32_t spatial) {
++        bool pixels = false;
++        if (smp.kind == PtrKind::InlineSampler) {
++            for (const auto &si : meta_.inline_samplers) pixels = pixels || (si.desc_slot == smp.desc_slot && si.unnormalized_coords);
++        }
++        nir_def *size = pixels ? nullptr : tex_base_size(tex, dim, is_array);
++        nir_def *lanes[4];
++        for (uint32_t i = 0; i < coord->num_components && i < 4u; ++i) {
++            lanes[i] = nir_channel(&b_, coord, i);
++            if (i >= spatial) continue;
++            nir_def *step = nir_imm_float(&b_, 1.0f / 512.0f);
++            if (size) step = nir_fdiv(&b_, step, nir_u2f32(&b_, nir_umax_imm(&b_, nir_channel(&b_, size, i), 1)));
++            lanes[i] = nir_fadd(&b_, lanes[i], step);
++        }
++        return nir_vec(&b_, lanes, coord->num_components);
+     }
+ 
+     // Adreno A6xx/A7xx `stib.b.typed` ignores NIR `image_store` src[4] (`lod`) and always writes
+@@ -3856,27 +4000,27 @@ private:
+             case AirArgKind::ThreadIndexInSimdgroup:
+                 meta_.uses_subgroups = true;
+                 av.ssa = cast_sysval_to_type(
+-                    func_uses_sgm_ ? nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 31)
++                    simd32() ? nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 31)
+                                    : nir_load_subgroup_invocation(&b_),
+                     tid);
+                 break;
+             case AirArgKind::SimdgroupIndexInThreadgroup:
+                 meta_.uses_subgroups = true;
+                 av.ssa = cast_sysval_to_type(
+-                    func_uses_sgm_ ? nir_ushr_imm(&b_, nir_load_local_invocation_index(&b_), 5)
++                    simd32() ? nir_ushr_imm(&b_, nir_load_local_invocation_index(&b_), 5)
+                                    : nir_load_subgroup_id(&b_),
+                     tid);
+                 break;
+             case AirArgKind::ThreadsPerSimdgroup:
+                 meta_.uses_subgroups = true;
+                 av.ssa = cast_sysval_to_type(
+-                    func_uses_sgm_ ? nir_imm_int(&b_, 32)
++                    simd32() ? nir_imm_int(&b_, 32)
+                                    : nir_load_subgroup_size(&b_),
+                     tid);
+                 break;
+             case AirArgKind::SimdgroupsPerThreadgroup:
+                 meta_.uses_subgroups = true;
+-                if (func_uses_sgm_) {
++                if (simd32()) {
+                     nir_def *wgs = nir_load_workgroup_size(&b_);
+                     nir_def *tot = nir_imul(&b_, nir_channel(&b_, wgs, 0),
+                                             nir_imul(&b_, nir_channel(&b_, wgs, 1), nir_channel(&b_, wgs, 2)));
+@@ -3928,6 +4072,7 @@ private:
+                 get_vec_info(tid, nc, bs, fp);
+                 const uint32_t loc = arg.has_location_index ? arg.location_index : next_vert_attr;
+                 next_vert_attr = std::max(next_vert_attr, loc + 1);
++                meta_.vertex_float_input_by_slot[VERT_ATTRIB_GENERIC0 + loc] = fp ? 1u : 0u;
+                 // On Adreno A6XX/A7XX, VFD_DEST_CNTL_INSTR has no HALF_PRECISION bit — VFD always
+                 // unpacks vertex attributes into 32-bit full registers (rN.c). Always load 32-bit
+                 // in NIR and narrow to the target AIR type afterwards (v8 / #403).
+@@ -4489,6 +4634,20 @@ private:
+             return av;
+         }
+         if (c.kind == ValueKind::ConstExprCast && !c.elems.empty()) {
++            // AIR 1.x encodes constexpr sampler descriptors directly as
++            // `inttoptr (i64 <bit63=1 | sampler_bits> to ptr addrspace(2))`.
++            // Bit 63 distinguishes inline sampler handles from dead null-GEP constant offsets
++            // (e.g. VideoToolbox VTMTSComputeFunction `inttoptr (i64 0x04..0xd0 to ptr addrspace(2))`).
++            uint64_t air1_smp_raw = 0;
++            if (is_air1_inline_sampler_const_cast(&fn, c, air1_smp_raw)) {
++                AirVal sv;
++                sv.is_ptr = true;
++                sv.type_id = c.type_id;
++                sv.ptr = alloc_inline_sampler_ptr(
++                    air1_smp_raw, 0ULL, cur_mod_->types[c.type_id].elem_type,
++                    "$air1_inline_sampler", /*from_inttoptr=*/true);
++                return sv;
++            }
+             // Apple AIR folds GEP off a null constant/device pointer in dead/FC-guarded branches
+             // (e.g. VideoToolbox VTMTSComputeFunction) into `inttoptr (i64 offset to ptr addrspace(2))`.
+             if (c.opcode == 10u && c.type_id < cur_mod_->types.size() &&
+@@ -4522,6 +4681,102 @@ private:
+         return make_zero_val(c.type_id);
+     }
+ 
++    bool is_air1_inline_sampler_const_cast(const AirFunction *fn, const AirConstant &c, uint64_t &raw_out) const {
++        if (c.kind != ValueKind::ConstExprCast || c.opcode != 10u || c.elems.empty()) return false;
++        if (c.type_id >= cur_mod_->types.size()) return false;
++        const AirType &pt = cur_mod_->types[c.type_id];
++        if (pt.kind != TypeKind::Pointer || pt.addr_space != 2u) return false;
++        const AirConstant *ic = cur_mod_->lookup_constant(fn, c.elems[0]);
++        if (!ic || ic->kind != ValueKind::ConstInt) return false;
++        if ((ic->int_val & (1ULL << 63)) == 0ULL) return false;
++        raw_out = ic->int_val;
++        return true;
++    }
++
++    PointerRef alloc_inline_sampler_ptr(uint64_t raw0, uint64_t raw1, uint32_t pointee_tid,
++                                        const std::string &name, bool from_inttoptr) {
++        // Normalize AIR 1.x inttoptr inline sampler defaults before deduplication:
++        // - AIR < 1.8 (Metal 1.0/1.1) had no compare_func field, leaving bits 16..19 == 0;
++        //   map 0 -> 8 (disabled) so runtime does not program NM_COMPARE_NEVER.
++        // - AIR 1.x omits default lod_clamp [0, FLT_MAX] (bits 24..55 == 0); restore
++        //   lod_max = 65504.0f (fp16 0x7bff, matching AIR 2.x default) so mipmaps are not clamped to 0.
++        uint32_t cmp_func = static_cast<uint32_t>((raw0 >> 16) & 0xFu);
++        float lod_min = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 24) & 0xFFFFu));
++        float lod_max = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 40) & 0xFFFFu));
++        uint64_t norm_raw0 = raw0;
++        if (from_inttoptr) {
++            const bool is_pre18 = (cur_mod_->air_version[0] == 1u && cur_mod_->air_version[1] < 8u);
++            if (is_pre18 && cmp_func == 0u) {
++                cmp_func = 8u;
++                norm_raw0 = (norm_raw0 & ~(0xFULL << 16)) | (8ULL << 16);
++            }
++            if (((raw0 >> 24) & 0xFFFFFFFFULL) == 0ULL) {
++                lod_max = fp16_bits_to_float32(0x7bffu);
++                norm_raw0 = (norm_raw0 & ~(0xFFFFULL << 40)) | (0x7bffULL << 40);
++            }
++        }
++        const std::pair<uint64_t, uint64_t> raw_key{norm_raw0, raw1};
++        uint32_t slot = 0;
++        uint32_t stage_idx = 0;
++        if (auto rkit = inline_sampler_slot_by_raw_.find(raw_key); rkit != inline_sampler_slot_by_raw_.end()) {
++            slot = rkit->second;
++            for (uint32_t i = 0; i < meta_.inline_samplers.size(); ++i) {
++                if (meta_.inline_samplers[i].desc_slot == slot) {
++                    stage_idx = i;
++                    break;
++                }
++            }
++        } else {
++            stage_idx = static_cast<uint32_t>(meta_.inline_samplers.size());
++            if (stage_idx >= 16u) {
++                fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
++                     "shader exceeds 16 distinct inline constexpr sampler slots (176..191)");
++                return PointerRef{};
++            }
++            slot = 176u + stage_idx;
++            if (compact_slots_enabled_) {
++                const uint32_t cs = alloc_compact_cat5_slot(2);
++                if (cs != UINT32_MAX) slot = cs;
++            }
++            mark_compact_slot_used(slot);
++            inline_sampler_slot_by_raw_[raw_key] = slot;
++
++            NmAirInlineSamplerInfo si{};
++            si.desc_slot = slot;
++            si.desc_set = stage_desc_set();
++            si.address_s = static_cast<uint32_t>(norm_raw0 & 0x7u);
++            si.address_t = static_cast<uint32_t>((norm_raw0 >> 3) & 0x7u);
++            si.address_r = static_cast<uint32_t>((norm_raw0 >> 6) & 0x7u);
++            si.mag_filter = static_cast<uint32_t>((norm_raw0 >> 9) & 0x3u);
++            si.min_filter = static_cast<uint32_t>((norm_raw0 >> 11) & 0x3u);
++            si.mip_filter = static_cast<uint32_t>((norm_raw0 >> 13) & 0x3u);
++            si.unnormalized_coords = static_cast<uint32_t>((norm_raw0 >> 15) & 0x1u);
++            si.compare_func = cmp_func;
++            si.max_anisotropy = static_cast<uint32_t>(((norm_raw0 >> 20) & 0xFu) + 1u);
++            si.lod_min = lod_min;
++            si.lod_max = lod_max;
++            si.border_color = static_cast<uint32_t>((norm_raw0 >> 56) & 0x3u);
++            si.raw_state[0] = norm_raw0;
++            si.raw_state[1] = raw1;
++            std::snprintf(si.global_name, sizeof(si.global_name), "%s", name.c_str());
++            meta_.inline_samplers.push_back(si);
++
++            AirArgMeta fake_arg{};
++            fake_arg.location_index = stage_idx;
++            fake_arg.address_space = 2;
++            fake_arg.arg_name = name;
++            record_binding(NM_AIR_BIND_INLINE_SAMPLER, fake_arg, slot);
++        }
++
++        PointerRef pr;
++        pr.kind = PtrKind::InlineSampler;
++        pr.metal_index = stage_idx;
++        pr.desc_slot = slot;
++        pr.pointee_tid = pointee_tid;
++        pr.byte_offset = nir_imm_int(&b_, 0);
++        return pr;
++    }
++
+     PointerRef materialize_global_ptr(uint32_t val_id, const AirGlobalVar &gv) {
+         auto fc_it = cur_mod_->global_to_fc_index.find(val_id);
+         if (fc_it != cur_mod_->global_to_fc_index.end()) {
+@@ -4556,60 +4811,8 @@ private:
+                     raw1 = static_cast<uint64_t>(words[2]) | (static_cast<uint64_t>(words[3]) << 32);
+                 }
+             }
+-            const std::pair<uint64_t, uint64_t> raw_key{raw0, raw1};
+-            uint32_t slot = 0;
+-            uint32_t stage_idx = 0;
+-            if (auto rkit = inline_sampler_slot_by_raw_.find(raw_key); rkit != inline_sampler_slot_by_raw_.end()) {
+-                slot = rkit->second;
+-            } else {
+-                stage_idx = static_cast<uint32_t>(meta_.inline_samplers.size());
+-                if (stage_idx >= 16u) {
+-                    fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+-                         "shader exceeds 16 distinct inline constexpr sampler slots (176..191)");
+-                    return PointerRef{};
+-                }
+-                slot = 176u + stage_idx;
+-                if (compact_slots_enabled_) {
+-                    const uint32_t cs = alloc_compact_cat5_slot(2);
+-                    if (cs != UINT32_MAX) slot = cs;
+-                }
+-                mark_compact_slot_used(slot);
+-                inline_sampler_slot_by_raw_[raw_key] = slot;
+-
+-                NmAirInlineSamplerInfo si{};
+-                si.desc_slot = slot;
+-                si.desc_set = stage_desc_set();
+-                si.address_s = static_cast<uint32_t>(raw0 & 0x7u);
+-                si.address_t = static_cast<uint32_t>((raw0 >> 3) & 0x7u);
+-                si.address_r = static_cast<uint32_t>((raw0 >> 6) & 0x7u);
+-                si.mag_filter = static_cast<uint32_t>((raw0 >> 9) & 0x3u);
+-                si.min_filter = static_cast<uint32_t>((raw0 >> 11) & 0x3u);
+-                si.mip_filter = static_cast<uint32_t>((raw0 >> 13) & 0x3u);
+-                si.unnormalized_coords = static_cast<uint32_t>((raw0 >> 15) & 0x1u);
+-                si.compare_func = static_cast<uint32_t>((raw0 >> 16) & 0xFu);
+-                si.max_anisotropy = static_cast<uint32_t>(((raw0 >> 20) & 0xFu) + 1u);
+-                si.lod_min = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 24) & 0xFFFFu));
+-                si.lod_max = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 40) & 0xFFFFu));
+-                si.border_color = static_cast<uint32_t>((raw0 >> 56) & 0x3u);
+-                si.raw_state[0] = raw0;
+-                si.raw_state[1] = raw1;
+-                std::snprintf(si.global_name, sizeof(si.global_name), "%s", gv.name.c_str());
+-                meta_.inline_samplers.push_back(si);
+-
+-                AirArgMeta fake_arg{};
+-                fake_arg.location_index = stage_idx;
+-                fake_arg.address_space = 2;
+-                fake_arg.arg_name = gv.name;
+-                record_binding(NM_AIR_BIND_INLINE_SAMPLER, fake_arg, slot);
+-            }
+-
+-            PointerRef pr;
+-            pr.kind = PtrKind::InlineSampler;
+-            pr.metal_index = stage_idx;
+-            pr.desc_slot = slot;
+-            pr.pointee_tid = gv.value_type_id;
+-            pr.byte_offset = nir_imm_int(&b_, 0);
+-
++            PointerRef pr = alloc_inline_sampler_ptr(raw0, raw1, gv.value_type_id, gv.name, /*from_inttoptr=*/false);
++            if (pr.kind == PtrKind::Invalid) return pr;
+             const_global_ptrs_[gkey] = pr;
+             return pr;
+         }
+@@ -5436,7 +5639,7 @@ private:
+                 nir_def *sh_off = threadgroup_offset(ptr, off);
+                 struct _nir_load_shared_indices idx{};
+                 idx.base = 0;
+-                idx.align_mul = std::max(4u, align);
++                idx.align_mul = shared_align_mul(ptr, off, std::max(4u, align), 4u);
+                 idx.align_offset = 0;
+                 nir_def *pair = _nir_build_load_shared(&b_, 2, 32, sh_off, idx);
+                 va64 = nir_pack_64_2x32(&b_, pair);
+@@ -5775,7 +5978,7 @@ private:
+             nir_def *sh_off = threadgroup_offset(ptr, off);
+             struct _nir_load_shared_indices idx{};
+             idx.base = 0;
+-            idx.align_mul = eff_align;
++            idx.align_mul = shared_align_mul(ptr, off, eff_align, std::max(1u, load_bs / 8u));
+             idx.align_offset = 0;
+             nir_def *v = nullptr;
+             if (ptr.address_space == 4 && ptr.null_tex_cond) {
+@@ -6076,7 +6279,7 @@ private:
+                 struct _nir_store_shared_indices idx{};
+                 idx.base = 0;
+                 idx.write_mask = 0x3u;
+-                idx.align_mul = std::max(4u, align);
++                idx.align_mul = shared_align_mul(ptr, off, std::max(4u, align), 4u);
+                 idx.align_offset = 0;
+                 _nir_build_store_shared(&b_, pair, sh_off, idx);
+                 return true;
+@@ -6268,7 +6471,7 @@ private:
+             struct _nir_store_shared_indices idx{};
+             idx.base = 0;
+             idx.write_mask = wrmask;
+-            idx.align_mul = eff_align;
++            idx.align_mul = shared_align_mul(ptr, off, eff_align, std::max(1u, bs / 8u));
+             idx.align_offset = 0;
+             _nir_build_store_shared(&b_, sv, sh_off, idx);
+             return true;
+@@ -6355,6 +6558,17 @@ private:
+         }
+         if (opcode == 10 && src.ssa &&
+             dst_tid < cur_mod_->types.size() && cur_mod_->types[dst_tid].kind == TypeKind::Pointer) { // IntToPtr
++            if (cur_mod_->types[dst_tid].addr_space == 2u &&
++                nir_def_instr(src.ssa) && nir_def_instr(src.ssa)->type == nir_instr_type_load_const) {
++                const uint64_t raw0 = nir_instr_as_load_const(nir_def_instr(src.ssa))->value[0].u64;
++                if ((raw0 & (1ULL << 63)) != 0ULL) {
++                    out.is_ptr = true;
++                    out.ptr = alloc_inline_sampler_ptr(
++                        raw0, 0ULL, cur_mod_->types[dst_tid].elem_type,
++                        "$air1_inline_sampler", /*from_inttoptr=*/true);
++                    return out.ptr.kind != PtrKind::Invalid;
++                }
++            }
+             out.is_ptr = true;
+             out.ptr = PointerRef{};
+             out.ptr.kind = PtrKind::GlobalAddr;
+@@ -6669,6 +6883,11 @@ private:
+         if (ptr.kind != PtrKind::DeviceBuffer) {
+             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "atomic RMW on non-device/non-threadgroup pointer");
+         }
++        for (auto &b : meta_.bindings) {
++            if (b.kind == NM_AIR_BIND_BUFFER_DEVICE && b.desc_slot == ptr.desc_slot) {
++                b.access |= NM_AIR_ACCESS_WRITE;
++            }
++        }
+         nir_def *buf = opts_.bindless ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
+                                       : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
+         struct _nir_ssbo_atomic_indices idx{};
+@@ -6781,12 +7000,16 @@ private:
+             }
+             const bool t_valid = is_valid_tex_or_smp(*sp.sel_true);
+             const bool f_valid = is_valid_tex_or_smp(*sp.sel_false);
+-            if (t_valid && !f_valid) {
++            const bool t_null_or_off = (sp.sel_true->kind == PtrKind::PredicatedOff) ||
++                                       (sp.sel_true->kind == PtrKind::Texture && sp.sel_true->is_null_tex);
++            const bool f_null_or_off = (sp.sel_false->kind == PtrKind::PredicatedOff) ||
++                                       (sp.sel_false->kind == PtrKind::Texture && sp.sel_false->is_null_tex);
++            if (t_valid && !f_valid && !(arg_idx == 0 && sp.sel_cond && f_null_or_off)) {
+                 std::vector<AirVal> next_args = args;
+                 next_args[arg_idx].ptr = *sp.sel_true;
+                 return lower_texture_call(name, inst, next_args, out);
+             }
+-            if (!t_valid && f_valid) {
++            if (!t_valid && f_valid && !(arg_idx == 0 && sp.sel_cond && t_null_or_off)) {
+                 std::vector<AirVal> next_args = args;
+                 next_args[arg_idx].ptr = *sp.sel_false;
+                 return lower_texture_call(name, inst, next_args, out);
+@@ -6964,7 +7187,25 @@ private:
+ 
+         // 1. Write texture -> image_store / bindless_image_store
+         if (starts_with(name, "air.write_texture_")) {
+-            if (args.size() < 3 || !args[1].ssa || !args[2].ssa) {
++            auto coerce_write_ssa = [&](const AirVal &av) -> nir_def * {
++                if (av.ssa) return av.ssa;
++                if (av.is_agg && !av.agg.empty()) {
++                    nir_def *lanes[4] = {};
++                    uint32_t cnt = 0;
++                    for (const auto &el : av.agg) {
++                        if (!el.ssa) continue;
++                        for (uint32_t c = 0; c < el.ssa->num_components && cnt < 4u; ++c) {
++                            lanes[cnt++] = (el.ssa->num_components == 1u) ? el.ssa : nir_channel(&b_, el.ssa, c);
++                        }
++                    }
++                    if (cnt == 1u) return lanes[0];
++                    if (cnt > 1u) return nir_vec(&b_, lanes, cnt);
++                }
++                return nullptr;
++            };
++            nir_def *arg1_ssa = args.size() >= 2 ? coerce_write_ssa(args[1]) : nullptr;
++            nir_def *arg2_ssa = args.size() >= 3 ? coerce_write_ssa(args[2]) : nullptr;
++            if (args.size() < 3 || !arg1_ssa || !arg2_ssa) {
+                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " malformed write args");
+             }
+             // Metal write_texture args:
+@@ -6974,16 +7215,16 @@ private:
+             //   2d_ms     : (tex, coord[, array_idx], color, sample_idx)
+             const bool is_ms_write = (dim == GLSL_SAMPLER_DIM_MS) || contains(name, "2d_ms");
+             const bool is_cube_write = (dim == GLSL_SAMPLER_DIM_CUBE);
+-            nir_def *coord = args[1].ssa;
++            nir_def *coord = arg1_ssa;
+             nir_def *color = nullptr;
+             nir_def *lod = nir_imm_int(&b_, 0);
+             nir_def *sample_idx = nir_imm_int(&b_, 0);
+             size_t color_arg_idx = 2u;
+             if (is_cube_write && is_array && args.size() >= 5 &&
+-                args[2].ssa && args[3].ssa && args[4].ssa && args[2].ssa->num_components == 1) {
++                arg2_ssa && args[3].ssa && args[4].ssa && arg2_ssa->num_components == 1) {
+                 nir_def *cx = as_u32(nir_channel(&b_, coord, 0));
+                 nir_def *cy = as_u32(coord->num_components > 1 ? nir_channel(&b_, coord, 1) : nir_imm_int(&b_, 0));
+-                nir_def *face = as_u32(args[2].ssa);
++                nir_def *face = as_u32(arg2_ssa);
+                 nir_def *slice = as_u32(args[3].ssa);
+                 nir_def *layer = nir_iadd(&b_, face, nir_imul_imm(&b_, slice, 6));
+                 nir_def *lanes[4] = {cx, cy, layer, nir_imm_int(&b_, 0)};
+@@ -6992,21 +7233,21 @@ private:
+                 color = args[4].ssa;
+                 if (args.size() >= 6 && args[5].ssa) lod = as_u32(args[5].ssa);
+             } else if (is_cube_write && !is_array && args.size() >= 4 &&
+-                       args[2].ssa && args[3].ssa && args[2].ssa->num_components == 1) {
++                       arg2_ssa && args[3].ssa && arg2_ssa->num_components == 1) {
+                 nir_def *cx = as_u32(nir_channel(&b_, coord, 0));
+                 nir_def *cy = as_u32(coord->num_components > 1 ? nir_channel(&b_, coord, 1) : nir_imm_int(&b_, 0));
+-                nir_def *face = as_u32(args[2].ssa);
++                nir_def *face = as_u32(arg2_ssa);
+                 nir_def *lanes[4] = {cx, cy, face, nir_imm_int(&b_, 0)};
+                 coord = nir_vec(&b_, lanes, 4);
+                 color_arg_idx = 3u;
+                 color = args[3].ssa;
+                 if (args.size() >= 5 && args[4].ssa) lod = as_u32(args[4].ssa);
+-            } else if (is_array && args.size() >= 4 && args[2].ssa && args[3].ssa) {
++            } else if (is_array && args.size() >= 4 && arg2_ssa && args[3].ssa) {
+                 nir_def *lanes[4];
+                 for (uint32_t i = 0; i < ccomps - 1; ++i) {
+                     lanes[i] = as_u32(nir_channel(&b_, coord, std::min<uint32_t>(i, coord->num_components - 1u)));
+                 }
+-                lanes[ccomps - 1] = as_u32(args[2].ssa);
++                lanes[ccomps - 1] = as_u32(arg2_ssa);
+                 coord = nir_vec(&b_, lanes, ccomps);
+                 color_arg_idx = 3u;
+                 color = args[3].ssa;
+@@ -7017,7 +7258,7 @@ private:
+             } else {
+                 coord = resize_vec(as_u32(coord), 4);
+                 color_arg_idx = 2u;
+-                color = args[2].ssa;
++                color = arg2_ssa;
+                 if (args.size() >= 4 && args[3].ssa) {
+                     if (is_ms_write) sample_idx = as_u32(args[3].ssa);
+                     else lod = as_u32(args[3].ssa);
+@@ -7586,6 +7827,9 @@ private:
+                 lanes[spatial_c] = arr;
+                 coord = nir_vec(&b_, lanes, ccomps);
+             }
++            if (is_gather && dim != GLSL_SAMPLER_DIM_CUBE) {
++                coord = round_gather_coord(coord, stex_ptr, smp_ptr, dim, is_array, spatial_c);
++            }
+             nir_def *cmp_val = nullptr;
+             if (is_compare && ai < args.size() && args[ai].ssa && is_fp_type(args[ai].type_id)) {
+                 cmp_val = args[ai++].ssa;
+@@ -7640,10 +7884,11 @@ private:
+                     }
+                 }
+             } else {
+-                // Apple AIR 2.x non-grad/non-gather optional offset + trailing operands:
++                // Apple AIR non-grad/non-gather optional offset + trailing operands:
+                 //   Optional offset (non-cube): i1 is_offset_const, <N x i32> offset
+                 //   AIR 2.2+ trailing (4 args): i1 is_lod, f32 lod_or_bias, f32 min_lod_clamp, i32 clamp_mode
+                 //   AIR 2.0  trailing (3 args): i1 is_lod, f32 lod_or_bias, i32 clamp_mode (no min_lod_clamp)
++                //   AIR 1.x  trailing (2 args): i1 is_lod, f32 lod_or_bias (no min_lod_clamp or clamp_mode)
+                 if (dim != GLSL_SAMPLER_DIM_CUBE && ai + 3 < args.size() &&
+                     args[ai].ssa && args[ai].ssa->bit_size == 1 && args[ai + 1].ssa &&
+                     !is_fp_type(args[ai + 1].type_id)) {
+@@ -7651,7 +7896,7 @@ private:
+                     nir_def *ov = as_i32_sext(args[ai++].ssa);
+                     if (!is_const_zero_vec(ov)) offset_val = resize_vec(ov, spatial_c);
+                 }
+-                if (ai + 2 < args.size() && args[ai].ssa && args[ai].ssa->bit_size == 1 &&
++                if (ai + 1 < args.size() && args[ai].ssa && args[ai].ssa->bit_size == 1 &&
+                     args[ai + 1].ssa && is_fp_type(args[ai + 1].type_id)) {
+                     const size_t is_lod_idx = ai;
+                     const size_t val_idx = ai + 1;
+@@ -8101,7 +8346,7 @@ private:
+             decode_air_barrier_args(is_simd ? SCOPE_SUBGROUP : SCOPE_WORKGROUP, modes, sem, mscope);
+             idx.execution_scope = is_simd ? SCOPE_SUBGROUP : SCOPE_WORKGROUP;
+             if (modes != 0 && sem != 0 && mscope > SCOPE_INVOCATION) {
+-                idx.memory_scope = (is_simd && func_uses_sgm_ && mscope < SCOPE_WORKGROUP)
++                idx.memory_scope = (is_simd && simd32() && mscope < SCOPE_WORKGROUP)
+                                        ? SCOPE_WORKGROUP
+                                        : mscope;
+                 idx.memory_semantics = sem;
+@@ -9221,7 +9466,10 @@ private:
+             struct _nir_reduce_indices ridx{};
+             ridx.reduction_op = static_cast<unsigned>(rop);
+             ridx.cluster_size = is_quad ? 4u : 0u;
+-            out.ssa = apply_per_comp(v, [&](nir_def *c) { return _nir_build_reduce(&b_, c, ridx); });
++            auto reduce = [&](nir_def *c) { return _nir_build_reduce(&b_, c, ridx); };
++            out.ssa = apply_per_comp(v, [&](nir_def *c) {
++                return (!is_quad && simd32()) ? simd32_masked(rop, c, reduce) : reduce(c);
++            });
+             return true;
+         }
+         // 2. Subgroup prefix scans: simd_prefix_{inclusive,exclusive}_{sum,product}
+@@ -9229,10 +9477,6 @@ private:
+              starts_with(op, "air.simd_prefix_exclusive_sum.") ||
+              starts_with(op, "air.simd_prefix_inclusive_product.") ||
+              starts_with(op, "air.simd_prefix_exclusive_product.")) && a0()) {
+-            if (func_uses_sgm_) {
+-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
+-            }
+             meta_.uses_subgroups = true;
+             nir_def *v = a0();
+             const bool is_inc = contains(op, "_inclusive_");
+@@ -9243,11 +9487,13 @@ private:
+             if (is_inc) {
+                 struct _nir_inclusive_scan_indices sidx{};
+                 sidx.reduction_op = static_cast<unsigned>(rop);
+-                out.ssa = apply_per_comp(v, [&](nir_def *c) { return _nir_build_inclusive_scan(&b_, c, sidx); });
++                auto scan = [&](nir_def *c) { return _nir_build_inclusive_scan(&b_, c, sidx); };
++                out.ssa = apply_per_comp(v, [&](nir_def *c) { return simd32() ? simd32_masked(rop, c, scan) : scan(c); });
+             } else {
+                 struct _nir_exclusive_scan_indices sidx{};
+                 sidx.reduction_op = static_cast<unsigned>(rop);
+-                out.ssa = apply_per_comp(v, [&](nir_def *c) { return _nir_build_exclusive_scan(&b_, c, sidx); });
++                auto scan = [&](nir_def *c) { return _nir_build_exclusive_scan(&b_, c, sidx); };
++                out.ssa = apply_per_comp(v, [&](nir_def *c) { return simd32() ? simd32_masked(rop, c, scan) : scan(c); });
+             }
+             return true;
+         }
+@@ -9259,14 +9505,14 @@ private:
+         if (starts_with(op, "air.simd_shuffle.") && a0() && a1()) {
+             meta_.uses_subgroups = true;
+             nir_def *lane = as_u32(a1());
+-            if (func_uses_sgm_) lane = sgm_mask_lane(lane);
++            if (simd32()) lane = sgm_mask_lane(lane);
+             out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, lane); });
+             return true;
+         }
+         if (starts_with(op, "air.simd_shuffle_down.") && a0() && a1()) {
+             meta_.uses_subgroups = true;
+             nir_def *delta = as_u32(a1());
+-            if (func_uses_sgm_) {
++            if (simd32()) {
+                 nir_def *hw = nir_load_subgroup_invocation(&b_);
+                 nir_def *tgt = sgm_mask_lane(nir_iadd(&b_, nir_iand_imm(&b_, hw, 31), delta));
+                 out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, tgt); });
+@@ -9278,7 +9524,7 @@ private:
+         if (starts_with(op, "air.simd_shuffle_up.") && a0() && a1()) {
+             meta_.uses_subgroups = true;
+             nir_def *delta = as_u32(a1());
+-            if (func_uses_sgm_) {
++            if (simd32()) {
+                 nir_def *hw = nir_load_subgroup_invocation(&b_);
+                 nir_def *tgt = sgm_mask_lane(nir_isub(&b_, nir_iand_imm(&b_, hw, 31), delta));
+                 out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, tgt); });
+@@ -9290,7 +9536,7 @@ private:
+         if (starts_with(op, "air.simd_shuffle_xor.") && a0() && a1()) {
+             meta_.uses_subgroups = true;
+             nir_def *mask = as_u32(a1());
+-            if (func_uses_sgm_) mask = nir_iand_imm(&b_, mask, 31);
++            if (simd32()) mask = nir_iand_imm(&b_, mask, 31);
+             out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle_xor(&b_, c, mask); });
+             return true;
+         }
+@@ -9385,7 +9631,7 @@ private:
+             nir_def *inv = nir_load_subgroup_invocation(&b_);
+             nir_def *d = as_u32(a1());
+             nir_def *target = nullptr;
+-            if (func_uses_sgm_) {
++            if (simd32()) {
+                 nir_def *sg = nir_iand_imm(&b_, inv, 31);
+                 target = sgm_mask_lane(is_down ? nir_iadd(&b_, sg, d) : nir_isub(&b_, sg, d));
+             } else {
+@@ -9398,7 +9644,7 @@ private:
+         if (starts_with(op, "air.simd_broadcast.") && a0() && a1()) {
+             meta_.uses_subgroups = true;
+             nir_def *lane = as_u32(a1());
+-            if (func_uses_sgm_) {
++            if (simd32()) {
+                 nir_def *tgt = sgm_mask_lane(lane);
+                 out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, tgt); });
+             } else {
+@@ -9407,65 +9653,48 @@ private:
+             return true;
+         }
+         if (starts_with(op, "air.simd_broadcast_first.") && a0()) {
+-            if (func_uses_sgm_) {
+-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
+-            }
+             meta_.uses_subgroups = true;
+-            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_read_first_invocation(&b_, c); });
++            if (simd32()) {
++                nir_def *first = sgm_mask_lane(simd32_first_lane());
++                out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, first); });
++            } else {
++                out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_read_first_invocation(&b_, c); });
++            }
+             return true;
+         }
+         // 4. Subgroup votes, ballot, active_threads_mask, elect
+         if (op == "air.simd_all" && a0()) {
+-            if (func_uses_sgm_) {
+-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
+-            }
+             meta_.uses_subgroups = true;
+             nir_def *cond = (a0()->bit_size == 1) ? a0() : nir_ine_imm(&b_, a0(), 0);
+-            out.ssa = _nir_build_vote_all(&b_, 1, cond);
++            out.ssa = simd32_vote_all(cond);
+             return true;
+         }
+         if (op == "air.simd_any" && a0()) {
+-            if (func_uses_sgm_) {
+-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
+-            }
+             meta_.uses_subgroups = true;
+             nir_def *cond = (a0()->bit_size == 1) ? a0() : nir_ine_imm(&b_, a0(), 0);
+-            out.ssa = _nir_build_vote_any(&b_, 1, cond);
++            out.ssa = simd32() ? nir_ine_imm(&b_, simd32_ballot(cond), 0) : _nir_build_vote_any(&b_, 1, cond);
+             return true;
+         }
+         if (starts_with(op, "air.simd_ballot") && a0()) {
+-            if (func_uses_sgm_) {
+-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
+-            }
+             meta_.uses_subgroups = true;
+             uint32_t dnc = 1, dbs = 64; bool dfp = false;
+             get_vec_info(inst.type_id, dnc, dbs, dfp);
+             nir_def *cond = (a0()->bit_size == 1) ? a0() : nir_ine_imm(&b_, a0(), 0);
+-            out.ssa = _nir_build_ballot(&b_, 1, dbs, cond);
++            out.ssa = simd32() ? nir_u2uN(&b_, simd32_ballot(cond), dbs) : _nir_build_ballot(&b_, 1, dbs, cond);
+             return true;
+         }
+         if (starts_with(op, "air.simd_active_threads_mask")) {
+-            if (func_uses_sgm_) {
+-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
+-            }
+             meta_.uses_subgroups = true;
+             uint32_t dnc = 1, dbs = 64; bool dfp = false;
+             get_vec_info(inst.type_id, dnc, dbs, dfp);
+-            out.ssa = _nir_build_ballot(&b_, 1, dbs, nir_imm_true(&b_));
++            out.ssa = simd32() ? nir_u2uN(&b_, simd32_ballot(nir_imm_true(&b_)), dbs)
++                               : _nir_build_ballot(&b_, 1, dbs, nir_imm_true(&b_));
+             return true;
+         }
+         if (op == "air.simd_is_first") {
+-            if (func_uses_sgm_) {
+-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
+-            }
+             meta_.uses_subgroups = true;
+-            out.ssa = _nir_build_elect(&b_, 1);
++            out.ssa = simd32() ? nir_ieq(&b_, nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 31), simd32_first_lane())
++                               : _nir_build_elect(&b_, 1);
+             return true;
+         }
+         if (op == "air.simd_is_helper_thread") {
+@@ -9478,22 +9707,20 @@ private:
+             return true;
+         }
+         if (starts_with(op, "air.is_uniform.") && a0()) {
+-            if (func_uses_sgm_) {
+-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+-                            op + " is unsupported in virtual 32-lane simdgroup_matrix kernel");
+-            }
+             meta_.uses_subgroups = true;
++            nir_def *first_lane = simd32() ? sgm_mask_lane(simd32_first_lane()) : nullptr;
+             nir_def *v = a0();
+             const unsigned nc = std::min<unsigned>(v->num_components, 16u);
+             nir_def *all_eq = nullptr;
+             for (unsigned ci = 0; ci < nc; ++ci) {
+                 nir_def *c = nir_channel(&b_, v, ci);
+                 if (c->bit_size == 1) c = nir_b2i32(&b_, c);
+-                nir_def *first = _nir_build_read_first_invocation(&b_, c);
++                nir_def *first = first_lane ? _nir_build_shuffle(&b_, c, first_lane)
++                                            : _nir_build_read_first_invocation(&b_, c);
+                 nir_def *eq = nir_ieq(&b_, c, first);
+                 all_eq = all_eq ? nir_iand(&b_, all_eq, eq) : eq;
+             }
+-            nir_def *voted = _nir_build_vote_all(&b_, 1, all_eq ? all_eq : nir_imm_true(&b_));
++            nir_def *voted = simd32_vote_all(all_eq ? all_eq : nir_imm_true(&b_));
+             uint32_t dnc = 1, dbs = 1; bool dfp = false;
+             get_vec_info(inst.type_id, dnc, dbs, dfp);
+             out.ssa = (dbs == 1) ? voted : nir_b2iN(&b_, voted, dbs);
+@@ -9502,7 +9729,7 @@ private:
+         if (starts_with(op, "air.get_simdgroup_size")) {
+             meta_.uses_subgroups = true;
+             out.ssa = cast_sysval_to_type(
+-                func_uses_sgm_ ? nir_imm_int(&b_, 32) : nir_load_subgroup_size(&b_),
++                simd32() ? nir_imm_int(&b_, 32) : nir_load_subgroup_size(&b_),
+                 inst.type_id);
+             return true;
+         }
+@@ -10687,7 +10914,23 @@ private:
+                 AirVal v1 = get_val(fn, vals, inst.operands[0]);
+                 AirVal v2 = get_val(fn, vals, inst.operands[1]);
+                 if (!v1.ssa && !(v1.is_agg && !v1.agg.empty())) {
+-                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ShuffleVector missing v1");
++                    if (v2.ssa) {
++                        v1.ssa = nir_undef(&b_, v2.ssa->num_components, v2.ssa->bit_size);
++                    } else if (v2.is_agg && !v2.agg.empty()) {
++                        v1.is_agg = true;
++                        v1.agg.reserve(v2.agg.size());
++                        for (const auto &el : v2.agg) {
++                            AirVal uv;
++                            uv.type_id = el.type_id;
++                            uv.ssa = el.ssa ? nir_undef(&b_, el.ssa->num_components, el.ssa->bit_size) : nir_undef(&b_, 1, 32);
++                            v1.agg.push_back(std::move(uv));
++                        }
++                    } else {
++                        uint32_t unc = 4, ubs = 32;
++                        bool ufp = false;
++                        get_vec_info(inst.type_id, unc, ubs, ufp);
++                        v1.ssa = nir_undef(&b_, std::max<uint32_t>(1u, std::min<uint32_t>(unc, 4u)), ubs);
++                    }
+                 }
+                 const AirConstant *mc = cur_mod_->lookup_constant(&fn, inst.operands[2]);
+                 const uint32_t n1 = v1.is_agg ? static_cast<uint32_t>(v1.agg.size()) : v1.ssa->num_components;
+@@ -12237,6 +12480,23 @@ private:
+                 ++alloca_state.mutations;
+             }
+         };
++        // Offset of a load or store within the object that a chain starts from. The start can be a parameter of an inlined
++        // function whose argument already points into the object, at a constant or run-time offset. The offset within a
++        // resource array has to be known: every element has its own descriptor slot.
++        auto trace_chain = [&](uint32_t start_vid, uint32_t fallback_pointee_tid, uint64_t &out_bo, bool &out_is_const,
++                               uint32_t &out_root_vid) {
++            trace_const_ptr_chain(fn, start_vid, fallback_pointee_tid, out_bo, out_is_const, out_root_vid);
++            if (!out_is_const) return;
++            auto it = an.ptr_templates.find(out_root_vid);
++            if (it == an.ptr_templates.end()) return;
++            uint64_t start = 0u;
++            if (it->second.byte_offset) {
++                if (eval_const_u64(it->second.byte_offset, start)) out_bo += start;
++                else out_is_const = false;
++            } else if (it->second.is_resource_array_ptr) {
++                out_is_const = false;
++            }
++        };
+         std::unordered_set<uint32_t> known_alloca_roots;
+         std::unordered_set<uint32_t> known_argbuf_roots;
+         for (const auto &[vid, pr] : an.ptr_templates) {
+@@ -12264,11 +12524,13 @@ private:
+         auto is_vid_maybe_null = [&](uint32_t vid) -> bool {
+             if (an.ptr_maybe_null.count(vid)) return true;
+             if (const AirConstant *c = cur_mod_->lookup_constant(&fn, vid)) {
++                uint64_t dummy_smp = 0;
+                 if (c->kind == ValueKind::ConstNull || c->kind == ValueKind::ConstUndef ||
+                     c->kind == ValueKind::ConstPoison ||
+                     (c->kind == ValueKind::ConstExprCast && c->opcode == 10u &&
+                      c->type_id < cur_mod_->types.size() &&
+-                     cur_mod_->types[c->type_id].kind == TypeKind::Pointer)) {
++                     cur_mod_->types[c->type_id].kind == TypeKind::Pointer &&
++                     !is_air1_inline_sampler_const_cast(&fn, *c, dummy_smp))) {
+                     return true;
+                 }
+             }
+@@ -12491,7 +12753,7 @@ private:
+                         uint64_t dst_bo = 0u;
+                         bool is_const_off = false;
+                         uint32_t root_vid = 0u;
+-                        trace_const_ptr_chain(fn, dst_vid, 0u, dst_bo, is_const_off, root_vid);
++                        trace_chain(dst_vid, 0u, dst_bo, is_const_off, root_vid);
+                         const bool exact_off = is_const_off && (known_alloca_roots.count(root_vid) != 0u);
+ 
+                         for (const auto &dp : dst_bases) {
+@@ -12558,8 +12820,8 @@ private:
+                                 uint64_t dst_bo = 0u, src_bo = 0u;
+                                 bool dst_const = false, src_const = false;
+                                 uint32_t dst_root = 0u, src_root = 0u;
+-                                trace_const_ptr_chain(fn, inst.operands[0], 0u, dst_bo, dst_const, dst_root);
+-                                trace_const_ptr_chain(fn, inst.operands[1], 0u, src_bo, src_const, src_root);
++                                trace_chain(inst.operands[0], 0u, dst_bo, dst_const, dst_root);
++                                trace_chain(inst.operands[1], 0u, src_bo, src_const, src_root);
+                                 const bool dst_exact = dst_const && (known_alloca_roots.count(dst_root) != 0u);
+                                 for (const auto &dp : dst_bases) {
+                                     if (dp.kind != PtrKind::LocalAlloca) continue;
+@@ -12760,7 +13022,7 @@ private:
+                                 uint64_t load_bo = 0u;
+                                 bool is_const_off = false;
+                                 uint32_t root_vid = 0u;
+-                                trace_const_ptr_chain(fn, inst.operands[0], 0u, load_bo, is_const_off, root_vid);
++                                trace_chain(inst.operands[0], 0u, load_bo, is_const_off, root_vid);
+                                 const bool exact_off = is_const_off && (known_alloca_roots.count(root_vid) != 0u);
+                                 for (const auto &base_p : src_bases) {
+                                     if (base_p.kind != PtrKind::LocalAlloca) continue;
+@@ -12902,7 +13164,7 @@ private:
+                         uint64_t load_bo = 0u;
+                         bool is_const_off = false;
+                         uint32_t root_vid = 0u;
+-                        trace_const_ptr_chain(fn, inst.operands[0], 0u, load_bo, is_const_off, root_vid);
++                        trace_chain(inst.operands[0], 0u, load_bo, is_const_off, root_vid);
+                         const bool exact_alloca_off = is_const_off && (known_alloca_roots.count(root_vid) != 0u);
+                         for (const auto &base_p : src_bases) {
+                             if (base_p.kind == PtrKind::BufferArray) {
+@@ -12983,7 +13245,7 @@ private:
+                                 bool ab_const = is_const_off;
+                                 uint32_t ab_root = root_vid;
+                                 if (!ab_const && base_p.pointee_tid != 0u) {
+-                                    trace_const_ptr_chain(fn, inst.operands[0], base_p.pointee_tid, ab_bo, ab_const, ab_root);
++                                    trace_chain(inst.operands[0], base_p.pointee_tid, ab_bo, ab_const, ab_root);
+                                 }
+                                 const bool ab_exact = ab_const && (known_argbuf_roots.count(ab_root) != 0u);
+                                 bool matched_any_ab = false;
+@@ -13067,7 +13329,7 @@ private:
+                                     bool ab_const = is_const_off;
+                                     uint32_t ab_root = root_vid;
+                                     if (!ab_const && base_p.pointee_tid != 0u) {
+-                                        trace_const_ptr_chain(fn, inst.operands[0], base_p.pointee_tid, ab_bo, ab_const, ab_root);
++                                        trace_chain(inst.operands[0], base_p.pointee_tid, ab_bo, ab_const, ab_root);
+                                     }
+                                     if (ab_const && ab_bo <= 0xFFFFu &&
+                                         an.ptr_templates.count(ab_root) != 0u &&
+@@ -13197,11 +13459,13 @@ private:
+                                     if (sub_an.ptr_maybe_null.count(rvid)) {
+                                         rsum.maybe_null = true;
+                                     } else if (const AirConstant *rc = cur_mod_->lookup_constant(icallee, rvid)) {
++                                        uint64_t dummy_smp = 0;
+                                         if (rc->kind == ValueKind::ConstNull || rc->kind == ValueKind::ConstUndef ||
+                                             rc->kind == ValueKind::ConstPoison ||
+                                             (rc->kind == ValueKind::ConstExprCast && rc->opcode == 10u &&
+                                              rc->type_id < cur_mod_->types.size() &&
+-                                             cur_mod_->types[rc->type_id].kind == TypeKind::Pointer)) {
++                                             cur_mod_->types[rc->type_id].kind == TypeKind::Pointer &&
++                                             !is_air1_inline_sampler_const_cast(icallee, *rc, dummy_smp))) {
+                                             rsum.maybe_null = true;
+                                         }
+                                     }
+@@ -13434,11 +13698,13 @@ private:
+         auto is_vid_maybe_null = [&](uint32_t vid) -> bool {
+             if (ptr_maybe_null.count(vid)) return true;
+             if (const AirConstant *c = cur_mod_->lookup_constant(&fn, vid)) {
++                uint64_t dummy_smp = 0;
+                 if (c->kind == ValueKind::ConstNull || c->kind == ValueKind::ConstUndef ||
+                     c->kind == ValueKind::ConstPoison ||
+                     (c->kind == ValueKind::ConstExprCast && c->opcode == 10u &&
+                      c->type_id < cur_mod_->types.size() &&
+-                     cur_mod_->types[c->type_id].kind == TypeKind::Pointer)) {
++                     cur_mod_->types[c->type_id].kind == TypeKind::Pointer &&
++                     !is_air1_inline_sampler_const_cast(&fn, *c, dummy_smp))) {
+                     return true;
+                 }
+             }
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index f29226a..11447af 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -35,6 +35,14 @@ bool preamble_consts_disabled() {
+     return sDisabled;
+ }
+ 
++// The recorded Mesa patches work around QCTDD11168486 (a draw loses its constants when ldc.k in an early
++// preamble reaches c256, Mesa c6032750c902) and keep alias.tex out of predicated blocks (Mesa 84f090168c2e).
++#ifdef FD_HAS_EP_LDC_K_SYNC_QUIRK
++constexpr bool kA740ErrataFixed = true;
++#else
++constexpr bool kA740ErrataFixed = false;
++#endif
++
+ bool early_preamble_disabled() {
+     static const bool sDisabled = []() {
+         const char *e = std::getenv("NM_AIR_DISABLE_EARLY_PREAMBLE");
+@@ -46,11 +54,23 @@ bool early_preamble_disabled() {
+ bool a740_early_preamble_enabled() {
+     static const bool sEnabled = []() {
+         const char *e = std::getenv("NM_AIR_A740_EARLY_PREAMBLE");
+-        return e && e[0] != '\0' && e[0] != '0';
++        if (e && e[0] != '\0') return e[0] != '0';
++        return kA740ErrataFixed;
+     }();
+     return sEnabled;
+ }
+ 
++// Turnip predicates short branches on every a7xx (ir3_compiler.c:321). Adreno 750 showed corruption and a
++// hang with it (v276), so there it stays opt-in.
++bool predication_enabled(uint32_t chip_id) {
++    static const int sOverride = []() {
++        const char *e = std::getenv("NM_AIR_ENABLE_PREDICATION");
++        return (e && e[0] != '\0') ? (e[0] != '0' ? 1 : 0) : -1;
++    }();
++    if (sOverride >= 0) return sOverride != 0;
++    return chip_id == NM_AIR_CHIP_ADRENO_740 && kA740ErrataFixed;
++}
++
+ bool a740_preamble_consts_enabled() {
+     static const bool sEnabled = []() {
+         const char *e = std::getenv("NM_AIR_ENABLE_A740_PREAMBLE_CONSTS");
+@@ -293,9 +313,9 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+         ctx->dev_info.props.has_early_preamble = !early_preamble_disabled();
+     } else if (chip_id == NM_AIR_CHIP_ADRENO_740 &&
+                (!a740_early_preamble_enabled() || early_preamble_disabled())) {
+-        // On Adreno 740 (a7xx_gen2), keep standard wave-0 preambles (`has_early_preamble = false`)
+-        // unless opted in via NM_AIR_A740_EARLY_PREAMBLE=1 (HW-VSC culled draws trigger the A740
+-        // early-preamble HW erratum). Both dev_info and dev_info_gfx inherit this setting.
++        // Turnip uses early preambles on Adreno 740 (freedreno_devices.py:803). They need the
++        // QCTDD11168486 workaround; NM_AIR_A740_EARLY_PREAMBLE=0/1 overrides. Both dev_info and
++        // dev_info_gfx inherit this setting.
+         ctx->dev_info.props.has_early_preamble = false;
+     }
+     ctx->dev_info_gfx = ctx->dev_info;
+@@ -390,11 +410,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+                 ctx->ir3_nosalu->delay_slots.cat3_src2_read = 0;
+             }
+         }
+-        // Keep hardware predt/predf predication disabled by default on A750 (v276 verified
+-        // 0% FPS gain on 3DMark WLE/SNL plus top-half white corruption & hang on SNL); allow
+-        // opt-in testing via NM_AIR_ENABLE_PREDICATION=1.
+-        const char *en_pred = std::getenv("NM_AIR_ENABLE_PREDICATION");
+-        if (!en_pred || en_pred[0] == '\0' || en_pred[0] == '0') {
++        if (!predication_enabled(chip_id)) {
+             ctx->ir3->has_predication = false;
+             ctx->ir3_safe->has_predication = false;
+             if (ctx->ir3_gfx) ctx->ir3_gfx->has_predication = false;
+@@ -618,10 +634,7 @@ const char *nm_air_compiler_revision(void) {
+             return e && e[0] != '\0' && e[0] != '0';
+         };
+         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
+-        // v123: bump past both upstream PR#137 (v122) and local v536 (v122) so unified upstream
+-        // + Mesa ir3 passes (dedup-preamble, fuse-reduce, opt-hoist-simplify-imul) never collide
+-        // with pre-merge disk caches.
+-        std::string tag = "air-to-nir-v128-f16mix-valufma-nulltex-tpcap" + std::to_string(fstpcap) +
++        std::string tag = "air-to-nir-v142-air1smp-simd32-f16mix-valufma-nulltex-tpcap" + std::to_string(fstpcap) +
+                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
+                           "w4i" + std::to_string(w128_w4i);
+         const char *cs_nosalu_env = std::getenv("NM_AIR_CS_NOSALU");
+@@ -647,6 +660,7 @@ const char *nm_air_compiler_revision(void) {
+         if (env_off("NM_AIR_ADDR_IMUL24")) tag += "-noimul24";
+         if (env_off("NM_AIR_SINK_LOOP_SFU")) tag += "-nosinksfu";
+         if (env_off("NM_AIR_UBO_DIV_SPEC")) tag += "-noubodiv";
++        if (env_off("NM_AIR_CS_SIMD32")) tag += "-nosimd32";
+         if (env_off("NM_AIR_PROMOTE_RO_SSBO_TO_UBO")) tag += "-noroubo";
+         if (env_off("NM_AIR_SMALL_TPG_SINGLE")) tag += "-nosmtpg";
+         if (env_off("NM_AIR_CS_SINGLE_LOW_OCC")) tag += "-nolowocc";
+@@ -712,6 +726,8 @@ const char *nm_air_compiler_revision(void) {
+         if (early_preamble_disabled()) tag += "-noep";
+         if (a740_early_preamble_enabled() && !early_preamble_disabled()) tag += "-a740ep";
+         if (a740_preamble_consts_enabled() && !no_pre) tag += "-a740pre";
++        if (predication_enabled(NM_AIR_CHIP_ADRENO_740)) tag += "-a740pred";
++        if (predication_enabled(NM_AIR_CHIP_ADRENO_750)) tag += "-a750pred";
+         const size_t pos = base.find("-a750r3");
+         return (pos != std::string::npos) ? (tag + base.substr(pos)) : (tag + "-" + base);
+     }();
+@@ -3194,11 +3210,12 @@ NmAirStatus nm_air_compile_ycbcr_csc_cs(NmAirCompiler *compiler,
+                                         NmAirCompiledShader *out_shader) {
+     if (!compiler || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
+     std::memset(out_shader, 0, sizeof(*out_shader));
+-#ifdef NM_AIR_HAS_MESA
+-    void *ir3_handle = compiler->ir3;
++#ifndef NM_AIR_HAS_MESA
++    (void)matrix; (void)full_range; (void)is_p010;
++    out_shader->error_detail_utf8 = dup_string("Mesa NIR/IR3 backend not linked into libair_to_nir");
++    return NM_AIR_ERR_BACKEND_UNAVAILABLE;
+ #else
+-    void *ir3_handle = nullptr;
+-#endif
++    void *ir3_handle = compiler->ir3;
+     nm::air::LoweringResult res = nm::air::compile_ycbcr_csc_cs(
+         ir3_handle, compiler->chip_id, matrix, full_range != 0, is_p010 != 0);
+     if (res.status != NM_AIR_OK) {
+@@ -3223,6 +3240,7 @@ NmAirStatus nm_air_compile_ycbcr_csc_cs(NmAirCompiler *compiler,
+         return NM_AIR_ERR_OUT_OF_MEMORY;
+     }
+     return NM_AIR_OK;
++#endif
+ }
+ 
+ } // extern "C"
+diff --git a/cpp/air-to-nir/src/bitcode_reader.cpp b/cpp/air-to-nir/src/bitcode_reader.cpp
+index cf2184a..775804a 100644
+--- a/cpp/air-to-nir/src/bitcode_reader.cpp
++++ b/cpp/air-to-nir/src/bitcode_reader.cpp
+@@ -63,6 +63,15 @@ enum ModuleCode : uint32_t {
+     MOD_SOURCE_FILENAME = 16,
+ };
+ 
++// Decode LLVM bitcode alignment encoding (0 = unspecified, k > 0 = 2^(k-1)).
++// LLVM 15+ allows MaxAlignmentExponent=32 (align_enc=33); cap at 2^29 so uint32_t
++// shifts never overflow and signed NIR align_mul stays positive.
++static inline uint32_t decode_bitcode_alignment(uint32_t align_enc) {
++    if (align_enc == 0u) return 0u;
++    const uint32_t exp = align_enc - 1u;
++    return (exp >= 29u) ? (1u << 29) : (1u << exp);
++}
++
+ enum ConstantsCode : uint32_t {
+     CST_SETTYPE = 1,
+     CST_NULL = 2,
+@@ -110,6 +119,7 @@ enum FunctionCode : uint32_t {
+     FN_INST_PHI = 16,
+     FN_INST_ALLOCA = 19,
+     FN_INST_LOAD = 20,
++    FN_INST_STORE_OLD = 24,
+     FN_INST_EXTRACTVAL = 26,
+     FN_INST_INSERTVAL = 27,
+     FN_INST_CMP2 = 28,
+@@ -1397,7 +1407,7 @@ private:
+                         inst.kind = InstKind::Alloca;
+                         inst.type_id = ptr_tid;
+                         inst.aux_type_id = alloc_tid;
+-                        inst.alignment = align_enc ? (1u << (align_enc - 1u)) : 0;
++                        inst.alignment = decode_bitcode_alignment(align_enc);
+                         inst.operands = {size_val};
+                         return emit_inst(std::move(inst), true, false);
+                     }
+@@ -1419,11 +1429,32 @@ private:
+                         AirInst inst;
+                         inst.kind = InstKind::Load;
+                         inst.type_id = res_tid;
+-                        inst.alignment = align_enc ? (1u << (align_enc - 1u)) : 0;
++                        inst.alignment = decode_bitcode_alignment(align_enc);
+                         inst.is_volatile = is_vol;
+                         inst.operands = {ptr};
+                         return emit_inst(std::move(inst), true, false);
+                     }
++                    case FN_INST_STORE_OLD: {
++                        // LLVM 3.x FUNC_CODE_INST_STORE_OLD (24): [ptr, (ptr_ty if fwd), val, align, isvolatile].
++                        // Value type is implicit (element type of ptr) — no explicit type follows val.
++                        size_t idx = 0;
++                        uint32_t ptr = 0, ptr_tid = 0;
++                        if (!pop_val_and_type(rec.vals, idx, cur_vid, ptr, ptr_tid) ||
++                            idx >= rec.vals.size()) {
++                            e = "INST_STORE_OLD malformed"; return false;
++                        }
++                        bool val_fwd = false;
++                        const uint32_t val = resolve_rel_val(cur_vid, rec.vals[idx++], val_fwd);
++                        const uint32_t align_enc = idx < rec.vals.size() ? static_cast<uint32_t>(rec.vals[idx++]) : 0;
++                        const bool is_vol = idx < rec.vals.size() ? (rec.vals[idx++] != 0) : false;
++                        AirInst inst;
++                        inst.kind = InstKind::Store;
++                        inst.type_id = 0;
++                        inst.alignment = decode_bitcode_alignment(align_enc);
++                        inst.is_volatile = is_vol;
++                        inst.operands = {ptr, val};
++                        return emit_inst(std::move(inst), false, false);
++                    }
+                     case FN_INST_STORE: {
+                         size_t idx = 0;
+                         uint32_t ptr = 0, ptr_tid = 0, val = 0, val_tid = 0;
+@@ -1436,7 +1467,7 @@ private:
+                         AirInst inst;
+                         inst.kind = InstKind::Store;
+                         inst.type_id = 0;
+-                        inst.alignment = align_enc ? (1u << (align_enc - 1u)) : 0;
++                        inst.alignment = decode_bitcode_alignment(align_enc);
+                         inst.is_volatile = is_vol;
+                         inst.operands = {ptr, val};
+                         return emit_inst(std::move(inst), false, false);
+@@ -1837,7 +1868,7 @@ private:
+                         gv.addr_space = addr_space;
+                         gv.is_const = is_const;
+                         gv.init_val_id = init_id;
+-                        gv.alignment = align_enc ? (1u << (align_enc - 1u)) : 0;
++                        gv.alignment = decode_bitcode_alignment(align_enc);
+                         if (sec_idx > 0 && sec_idx <= mod_.sections.size()) {
+                             gv.section = mod_.sections[sec_idx - 1];
+                         }
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index df45b4a..a33fc0e 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -3598,9 +3598,12 @@ bool opt_loop_strength_reduction(nir_shader *nir) {
+                     } else {
+                         if (new_phi_count >= 2u) continue;
+                         b.cursor = nir_after_block_before_jump(pre_blk);
+-                        nir_def *base = c.off_def ? nir_iadd(&b, c.init_def, c.off_def) : c.init_def;
+-                        nir_def *acc_init = nir_imul(&b, base, c.stride_def);
+-                        nir_def *acc_step = nir_imul(&b, c.step_def, c.stride_def);
++                        // The candidates read component 0 of these, which may be vectors: a phi of one component
++                        // cannot take the sum of a vector.
++                        nir_def *stride = nir_channel(&b, c.stride_def, 0);
++                        nir_def *base = c.off_def ? nir_iadd(&b, c.init_def, nir_channel(&b, c.off_def, 0)) : c.init_def;
++                        nir_def *acc_init = nir_imul(&b, base, stride);
++                        nir_def *acc_step = nir_imul(&b, nir_channel(&b, c.step_def, 0), stride);
+ 
+                         nir_phi_instr *acc_phi = nir_phi_instr_create(nir);
+                         nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+@@ -5788,6 +5791,9 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
+     mark_readonly_global_loads(nir);
+     nir_lower_global_vars_to_local(nir);
+     nir_opt_deref(nir);
++    // A constant table arrives as one store per word. ir3_nir_lower_variant lifts what is left of it into the shader's constant data, but
++    // nir_opt_copy_prop_vars compares every pair of those stores before that: a table of 2 KiB and more is lifted here.
++    nir_opt_large_constants(nir, glsl_get_vec4_size_align_bytes, 2048 * 4);
+     nir_opt_find_array_copies(nir);
+     nir_opt_copy_prop_vars(nir);
+     nir_opt_dead_write_vars(nir);
+@@ -6789,6 +6795,7 @@ void mark_nonuniform_bindless_accesses(nir_shader *nir) {
+         bool changed = false;
+ 
+         nir_foreach_function_impl (impl, nir) {
++            bool impl_changed = false;
+             nir_foreach_block (block, impl) {
+                 nir_foreach_instr (instr, block) {
+                     if (instr->type == nir_instr_type_tex) {
+@@ -6801,13 +6808,13 @@ void mark_nonuniform_bindless_accesses(nir_shader *nir) {
+                                  s.src_type == nir_tex_src_texture_offset) &&
+                                 !tex->texture_non_uniform) {
+                                 tex->texture_non_uniform = true;
+-                                changed = true;
++                                impl_changed = true;
+                             } else if ((s.src_type == nir_tex_src_sampler_handle ||
+                                         s.src_type == nir_tex_src_sampler_2_handle ||
+                                         s.src_type == nir_tex_src_sampler_offset) &&
+                                        !tex->sampler_non_uniform) {
+                                 tex->sampler_non_uniform = true;
+-                                changed = true;
++                                impl_changed = true;
+                             }
+                         }
+                     } else if (instr->type == nir_instr_type_intrinsic) {
+@@ -6846,11 +6853,15 @@ void mark_nonuniform_bindless_accesses(nir_shader *nir) {
+                             nir_intrinsic_set_access(
+                                 intr,
+                                 static_cast<enum gl_access_qualifier>(acc | ACCESS_NON_UNIFORM));
+-                            changed = true;
++                            impl_changed = true;
+                         }
+                     }
+                 }
+             }
++            // What such an access returns differs between the lanes, which the analysis above did not know, and it runs
++            // again only if its result is given up. A texture that is chosen by the content of another needs this.
++            if (impl_changed) nir_progress(true, impl, nir_metadata_control_flow);
++            changed |= impl_changed;
+         }
+         if (!changed) break;
+     }
+@@ -6991,8 +7002,19 @@ bool nm_licm_feeds_inv_efu(nir_def *def, uint32_t pred_idx, uint32_t last_idx, u
+ }
+ 
+ bool nm_licm_filter_common(nir_instr *instr, nir_loop *loop, bool dominates_exit, NmLicmMode mode) {
+-    // v304/v307: Restrict LICM strictly to pure ALU/EFU instructions (zero load_ubo/load_ssbo/tex
+-    // hoisting across loop headers).
++    // Allow hoisting dominating static-offset UBO loads from constant descriptors (read-only,
++    // bounds-checked by hardware) so uniform trig/math ops (e.g. ANGLE-Metal u_t in raymarch loops)
++    // become loop-invariant and lift into the shader preamble. Never hoist SSBO/global/tex loads.
++    if (instr->type == nir_instr_type_intrinsic) {
++        if (!dominates_exit) return false;
++        nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++        if (intr->intrinsic == nir_intrinsic_load_ubo ||
++            intr->intrinsic == nir_intrinsic_load_ubo_vec4) {
++            uint32_t slot = 0u;
++            return extract_const_ssbo_slot(intr->src[0], slot) && nir_src_is_const(intr->src[1]);
++        }
++        return false;
++    }
+     if (instr->type != nir_instr_type_alu) return false;
+     nir_alu_instr *alu = nir_instr_as_alu(instr);
+     if (!dominates_exit) {
+@@ -13188,6 +13210,10 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     for (unsigned i = 0; i < v->inputs_count; ++i) {
+         NmAirIoSlot slot{};
+         slot.slot = v->inputs[i].slot;
++        if (auto it = res.meta.vertex_float_input_by_slot.find(slot.slot);
++            it != res.meta.vertex_float_input_by_slot.end()) {
++            slot.float_input = it->second;
++        }
+         slot.regid = v->inputs[i].regid;
+         slot.inloc = v->inputs[i].inloc;
+         slot.compmask = v->inputs[i].compmask;
+diff --git a/cpp/air-to-nir/tests/test_air_v6_unit.cpp b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+index 8403648..1b4770e 100644
+--- a/cpp/air-to-nir/tests/test_air_v6_unit.cpp
++++ b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+@@ -5410,6 +5410,63 @@ bool test_v23_quadgroup_sysvals_metadata_and_lowering(struct ir3_compiler *ir3)
+     return true;
+ }
+ 
++// Compute kernels see 32-lane SIMD-groups on every chip (MPS hardcodes 32): reductions run once per virtual
++// SIMD-group of the wave, votes and first-lane tests stay inside it, and the reflection reports it.
++bool test_compute_simd32_subgroups(struct ir3_compiler *ir3) {
++    ModBuilder mb;
++    const uint32_t tv = mb.t_void();
++    const uint32_t ti32 = mb.t_int(32);
++    const uint32_t ti1 = mb.t_int(1);
++    const uint32_t tp_i32 = mb.t_ptr(ti32, 1);
++    const uint32_t fidx = mb.add_func("simd32_cs", mb.t_fn(tv, {tp_i32, ti32, ti32}), false);
++    const uint32_t f_sum = mb.add_func("air.simd_sum.u.i32", mb.t_fn(ti32, {ti32}), true);
++    const uint32_t f_first = mb.add_func("air.simd_is_first", mb.t_fn(ti1, {}), true);
++    mb.begin_func_body(fidx, 1);
++    const auto &args = mb.mod.functions[fidx].arg_value_ids;
++    AirInst sum{}; sum.kind = InstKind::Call; sum.type_id = ti32;
++    sum.callee_val_id = mb.mod.functions[f_sum].value_id; sum.operands = {args[1]};
++    const uint32_t vs = mb.emit(fidx, 0, sum);
++    AirInst first{}; first.kind = InstKind::Call; first.type_id = ti1;
++    first.callee_val_id = mb.mod.functions[f_first].value_id;
++    const uint32_t vf = mb.emit(fidx, 0, first);
++    AirInst z{}; z.kind = InstKind::Cast; z.opcode = 1; z.type_id = ti32; z.operands = {vf}; // zext
++    const uint32_t vz = mb.emit(fidx, 0, z);
++    AirInst a0{}; a0.kind = InstKind::BinOp; a0.opcode = 0; a0.type_id = ti32; a0.operands = {vs, vz};
++    const uint32_t s0 = mb.emit(fidx, 0, a0);
++    AirInst a1{}; a1.kind = InstKind::BinOp; a1.opcode = 0; a1.type_id = ti32; a1.operands = {s0, args[2]};
++    const uint32_t s1 = mb.emit(fidx, 0, a1);
++    AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {args[0], s1};
++    mb.emit(fidx, 0, st, false);
++    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
++    mb.emit(fidx, 0, ret, false);
++
++    AirEntryPointMeta ep;
++    ep.stage = AirStage::Compute;
++    ep.func_val_id = mb.mod.functions[fidx].value_id;
++    ep.func_name = "simd32_cs";
++    ep.inputs = {
++        make_buf_arg(0, 0, 1, 0, 4),
++        make_sys_arg(1, AirArgKind::ThreadIndexInSimdgroup),
++        make_sys_arg(2, AirArgKind::SimdgroupIndexInThreadgroup),
++    };
++    LoweringOptions opts;
++    opts.capture_nir = true;
++    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
++    size_t reduces = 0;
++    for (size_t at = res.nir_text.find("@reduce"); at != std::string::npos; at = res.nir_text.find("@reduce", at + 1))
++        ++reduces;
++    const bool flags_ok = (res.reflection.flags & NM_AIR_REFL_USES_SIMDGROUP_MATRIX) &&
++                          (res.reflection.flags & NM_AIR_REFL_CS_FORCE_LINEAR);
++    if (res.status != NM_AIR_OK || res.ir3_bytes.empty() || !flags_ok || reduces < 2 ||
++        res.nir_text.find("@elect") != std::string::npos) {
++        std::fprintf(stderr, "[FAIL] compute simd32: st=%d flags=0x%x reduces=%zu err=%s\n", res.status,
++                     res.reflection.flags, reduces, res.error_detail.c_str());
++        if (std::getenv("NM_AIR_TEST_VERBOSE")) std::fprintf(stderr, "%s\n", res.nir_text.c_str());
++        return false;
++    }
++    std::printf("[PASS] compute subgroup ops use virtual 32-lane SIMD-groups (%zu reduces)\n", reduces);
++    return true;
++}
+ // 32. v24: Steam/Chromium ANGLE empty inline asm (`__asm__("")`) no-op lowering + Contract 7 rejection
+ bool test_v24_inline_asm_noop_and_contract7_guard(struct ir3_compiler *ir3) {
+     auto run_case = [&](const std::string &asm_str, const std::string &constr_str,
+@@ -5951,7 +6008,7 @@ static bool test_sha256_two_part_parity() {
+ }
+ 
+ static bool test_fc_cache_and_v12_cache_key_guards() {
+-    if (NM_AIR_CABI_VERSION != 6u || NM_AIR_CACHE_FORMAT_VERSION != 13u ||
++    if (NM_AIR_CABI_VERSION != 7u || NM_AIR_CACHE_FORMAT_VERSION != 14u ||
+         NM_AIR_MAX_UBO_DIV_SPECS != 8u) {
+         std::fprintf(stderr, "[FAIL] unexpected ABI/cache versions: cabi=%u cache=%u max_ubo=%u\n",
+                      NM_AIR_CABI_VERSION, NM_AIR_CACHE_FORMAT_VERSION, NM_AIR_MAX_UBO_DIV_SPECS);
+@@ -8612,12 +8669,605 @@ static bool test_v130_camera_imageblock_blockread_fatomic_and_intrinsics(struct
+     return true;
+ }
+ 
++static bool test_bitcode_alignment_shift_cap() {
++    struct BitWriter {
++        std::vector<uint8_t> bytes;
++        uint32_t bitpos = 0;
++
++        void write(unsigned n, uint64_t val) {
++            for (unsigned i = 0; i < n; ++i) {
++                const size_t bi = bitpos >> 3;
++                const unsigned bo = bitpos & 7u;
++                if (bi >= bytes.size()) bytes.push_back(0);
++                if ((val >> i) & 1ull) bytes[bi] |= static_cast<uint8_t>(1u << bo);
++                ++bitpos;
++            }
++        }
++        void write_vbr(unsigned w, uint64_t val) {
++            const uint64_t mask = (1ull << (w - 1u)) - 1u;
++            const uint64_t hi = 1ull << (w - 1u);
++            while (val > mask) {
++                write(w, (val & mask) | hi);
++                val >>= (w - 1u);
++            }
++            write(w, val);
++        }
++        void align32() {
++            while (bitpos & 31u) write(1, 0);
++        }
++        size_t enter_subblock(unsigned cur_aw, uint32_t block_id, unsigned new_aw) {
++            write(cur_aw, 1u);
++            write_vbr(8, block_id);
++            write_vbr(4, new_aw);
++            align32();
++            const size_t off = bytes.size();
++            write(32, 0u);
++            return off;
++        }
++        void exit_block(unsigned cur_aw, size_t len_off) {
++            write(cur_aw, 0u);
++            align32();
++            const uint32_t words = static_cast<uint32_t>((bytes.size() - (len_off + 4u)) / 4u);
++            bytes[len_off + 0] = static_cast<uint8_t>(words & 0xFFu);
++            bytes[len_off + 1] = static_cast<uint8_t>((words >> 8) & 0xFFu);
++            bytes[len_off + 2] = static_cast<uint8_t>((words >> 16) & 0xFFu);
++            bytes[len_off + 3] = static_cast<uint8_t>((words >> 24) & 0xFFu);
++        }
++        void unabbrev_record(unsigned cur_aw, uint32_t code, const std::vector<uint64_t> &ops) {
++            write(cur_aw, 3u);
++            write_vbr(6, code);
++            write_vbr(6, ops.size());
++            for (uint64_t v : ops) write_vbr(6, v);
++        }
++    };
++
++    BitWriter bw;
++    bw.write(32, 0xdec04342u);
++    const size_t mod_len = bw.enter_subblock(2, 8u /*BLK_MODULE*/, 3);
++    bw.unabbrev_record(3, 1u /*MOD_VERSION*/, {1u});
++
++    // TYPE_BLOCK_NEW (17): 0=i32, 1=ptr(i32, as=1), 2=void, 3=fn void(ptr), 4=ptr(fn)
++    const size_t ty_len = bw.enter_subblock(3, 17u, 3);
++    bw.unabbrev_record(3, 1u /*TYPE_NUMENTRY*/, {5u});
++    bw.unabbrev_record(3, 7u /*TYPE_INTEGER*/, {32u});
++    bw.unabbrev_record(3, 8u /*TYPE_POINTER*/, {0u, 1u});
++    bw.unabbrev_record(3, 2u /*TYPE_VOID*/, {});
++    bw.unabbrev_record(3, 21u /*TYPE_FUNCTION*/, {0u, 2u, 1u});
++    bw.unabbrev_record(3, 8u /*TYPE_POINTER*/, {3u, 0u});
++    bw.exit_block(3, ty_len);
++
++    // MOD_GLOBALVAR (7): val 0 -> ptr(i32, as=1), align_enc=33 (2^32 in LLVM 15+, must cap to 2^29)
++    bw.unabbrev_record(3, 7u /*MOD_GLOBALVAR*/, {1u, 1u, 0u, 0u, 33u, 0u});
++    // MOD_FUNCTION (8): val 1 -> ptr(fn void(ptr)), non-proto
++    bw.unabbrev_record(3, 8u /*MOD_FUNCTION*/, {4u, 0u, 0u, 0u});
++
++    // FUNCTION_BLOCK (12): load i32 from arg 0 with align_enc=33, then ret void
++    const size_t fn_len = bw.enter_subblock(3, 12u, 3);
++    bw.unabbrev_record(3, 1u /*FUNC_DECLAREBLOCKS*/, {1u});
++    // INST_LOAD (20): rel_id=1 -> arg0 (val_id 2, cur_val 3), align_enc=33, is_vol=0
++    bw.unabbrev_record(3, 20u /*INST_LOAD*/, {1u, 33u, 0u});
++    bw.unabbrev_record(3, 10u /*INST_RET*/, {});
++    bw.exit_block(3, fn_len);
++
++    bw.exit_block(3, mod_len);
++
++    AirModule mod;
++    std::string err;
++    if (!parse_air_bitcode(bw.bytes.data(), bw.bytes.size(), mod, err)) {
++        std::fprintf(stderr, "[FAIL] test_bitcode_alignment_shift_cap parse failed: %s\n", err.c_str());
++        return false;
++    }
++    if (mod.globals.empty() || mod.globals[0].alignment != (1u << 29)) {
++        std::fprintf(stderr, "[FAIL] test_bitcode_alignment_shift_cap global align=%u expected=%u\n",
++                     mod.globals.empty() ? 0u : mod.globals[0].alignment, (1u << 29));
++        return false;
++    }
++    bool saw_load = false;
++    for (const auto &fn : mod.functions) {
++        for (const auto &bb : fn.blocks) {
++            for (const auto &in : bb.insts) {
++                if (in.kind == InstKind::Load) {
++                    if (in.alignment != (1u << 29)) {
++                        std::fprintf(stderr, "[FAIL] test_bitcode_alignment_shift_cap load align=%u expected=%u\n",
++                                     in.alignment, (1u << 29));
++                        return false;
++                    }
++                    saw_load = true;
++                }
++            }
++        }
++    }
++    if (!saw_load) {
++        std::fprintf(stderr, "[FAIL] test_bitcode_alignment_shift_cap missing parsed load instruction\n");
++        return false;
++    }
++    std::printf("[PASS] test_bitcode_alignment_shift_cap (align_enc=33 capped to 2^29 without UB)\n");
++    return true;
++}
++
++static bool test_fn_inst_store_old_bitcode() {
++    // Verify LLVM 3.x FUNC_CODE_INST_STORE_OLD (record code 24) used by AIR 1.x metallibs
++    // (ByteDance hydra.metallib, ttplayer.metallib): [ptr, val (implicit type), align, isVolatile].
++    struct BitWriter {
++        std::vector<uint8_t> bytes;
++        uint32_t cur = 0;
++        unsigned bits = 0;
++        void write(unsigned n, uint64_t v) {
++            for (unsigned i = 0; i < n; ++i) {
++                cur |= static_cast<uint32_t>(((v >> i) & 1u) << bits);
++                if (++bits == 8) { bytes.push_back(static_cast<uint8_t>(cur)); cur = 0; bits = 0; }
++            }
++        }
++        void align32() {
++            if (bits) { bytes.push_back(static_cast<uint8_t>(cur)); cur = 0; bits = 0; }
++            while (bytes.size() & 3u) bytes.push_back(0);
++        }
++        void write_vbr(unsigned w, uint64_t v) {
++            const uint64_t mask = (1ull << (w - 1u)) - 1ull;
++            while (v > mask) {
++                write(w, (v & mask) | (1ull << (w - 1u)));
++                v >>= (w - 1u);
++            }
++            write(w, v);
++        }
++        size_t enter_subblock(unsigned cur_aw, uint32_t bid, unsigned new_aw) {
++            write(cur_aw, 1u);
++            write_vbr(8, bid);
++            write_vbr(4, new_aw);
++            align32();
++            const size_t pos = bytes.size();
++            for (int i = 0; i < 4; ++i) bytes.push_back(0);
++            return pos;
++        }
++        void exit_block(unsigned cur_aw, size_t len_pos) {
++            write(cur_aw, 0u);
++            align32();
++            const uint32_t words = static_cast<uint32_t>((bytes.size() - (len_pos + 4)) / 4);
++            bytes[len_pos + 0] = static_cast<uint8_t>(words & 0xffu);
++            bytes[len_pos + 1] = static_cast<uint8_t>((words >> 8) & 0xffu);
++            bytes[len_pos + 2] = static_cast<uint8_t>((words >> 16) & 0xffu);
++            bytes[len_pos + 3] = static_cast<uint8_t>((words >> 24) & 0xffu);
++        }
++        void unabbrev_record(unsigned cur_aw, uint32_t code, const std::vector<uint64_t> &ops) {
++            write(cur_aw, 3u);
++            write_vbr(6, code);
++            write_vbr(6, ops.size());
++            for (uint64_t v : ops) write_vbr(6, v);
++        }
++    };
++
++    BitWriter bw;
++    bw.write(32, 0xdec04342u);
++    const size_t mod_len = bw.enter_subblock(2, 8u /*BLK_MODULE*/, 3);
++    bw.unabbrev_record(3, 1u /*MOD_VERSION*/, {1u});
++    // TYPE_BLOCK_NEW (17): 0=i32, 1=ptr(i32, as=1), 2=void, 3=fn void(ptr, i32), 4=ptr(fn)
++    const size_t ty_len = bw.enter_subblock(3, 17u, 3);
++    bw.unabbrev_record(3, 1u /*TYPE_NUMENTRY*/, {5u});
++    bw.unabbrev_record(3, 7u /*TYPE_INTEGER*/, {32u});
++    bw.unabbrev_record(3, 8u /*TYPE_POINTER*/, {0u, 1u});
++    bw.unabbrev_record(3, 2u /*TYPE_VOID*/, {});
++    bw.unabbrev_record(3, 21u /*TYPE_FUNCTION*/, {0u, 2u, 1u, 0u});
++    bw.unabbrev_record(3, 8u /*TYPE_POINTER*/, {3u, 0u});
++    bw.exit_block(3, ty_len);
++
++    // MOD_FUNCTION (8): val 0 -> ptr(fn void(ptr, i32))
++    bw.unabbrev_record(3, 8u /*MOD_FUNCTION*/, {4u, 0u, 0u, 0u});
++
++    // FUNCTION_BLOCK (12): args are val 1 (ptr) and val 2 (i32); cur_vid = 3.
++    const size_t fn_len = bw.enter_subblock(3, 12u, 3);
++    bw.unabbrev_record(3, 1u /*FUNC_DECLAREBLOCKS*/, {1u});
++    // INST_STORE_OLD (24): rel_ptr=2 (val 1), rel_val=1 (val 2), align_enc=3 (4B), is_vol=1
++    bw.unabbrev_record(3, 24u /*FN_INST_STORE_OLD*/, {2u, 1u, 3u, 1u});
++    bw.unabbrev_record(3, 10u /*INST_RET*/, {});
++    bw.exit_block(3, fn_len);
++    bw.exit_block(3, mod_len);
++
++    AirModule mod;
++    std::string err;
++    if (!parse_air_bitcode(bw.bytes.data(), bw.bytes.size(), mod, err)) {
++        std::fprintf(stderr, "[FAIL] test_fn_inst_store_old_bitcode parse failed: %s\n", err.c_str());
++        return false;
++    }
++    bool saw_store = false;
++    for (const auto &fn : mod.functions) {
++        for (const auto &bb : fn.blocks) {
++            for (const auto &in : bb.insts) {
++                if (in.kind == InstKind::Store) {
++                    if (in.operands.size() != 2 || in.operands[0] != 1u || in.operands[1] != 2u ||
++                        in.alignment != 4u || !in.is_volatile) {
++                        std::fprintf(stderr, "[FAIL] test_fn_inst_store_old_bitcode wrong store decoded\n");
++                        return false;
++                    }
++                    saw_store = true;
++                }
++            }
++        }
++    }
++    if (!saw_store) {
++        std::fprintf(stderr, "[FAIL] test_fn_inst_store_old_bitcode missing Store inst\n");
++        return false;
++    }
++    std::printf("[PASS] test_fn_inst_store_old_bitcode\n");
++    return true;
++}
++
++#ifdef NM_AIR_HAS_MESA
++static bool test_atomic_rmw_write_access_and_shared_align_and_null_tex_select(struct ir3_compiler *ir3) {
++    // Part 1: atomic RMW on a DeviceBuffer whose AIR metadata only declares NM_AIR_ACCESS_READ
++    // must promote reflected binding access to include NM_AIR_ACCESS_WRITE.
++    {
++        ModBuilder mb;
++        const uint32_t tv = mb.t_void();
++        const uint32_t ti1 = mb.t_int(1);
++        const uint32_t ti32 = mb.t_int(32);
++        const uint32_t tp_i32 = mb.t_ptr(ti32, 1);
++        const uint32_t rmw_t = mb.t_fn(ti32, {tp_i32, ti32, ti32, ti32, ti1});
++        const uint32_t rmw_idx = mb.add_func("air.atomic.global.add.u.i32", rmw_t, true);
++        const uint32_t main_t = mb.t_fn(tv, {tp_i32, ti32});
++        const uint32_t fidx = mb.add_func("atomic_rmw_ro_meta_cs", main_t, false);
++
++        const uint32_t c1 = mb.add_const_int(ti32, 1);
++        const uint32_t c4 = mb.add_const_int(ti32, 4);
++        const uint32_t c2 = mb.add_const_int(ti32, 2);
++        const uint32_t ct = mb.add_const_int(ti1, 1);
++
++        mb.begin_func_body(fidx, 1);
++        const auto &args = mb.mod.functions[fidx].arg_value_ids;
++        AirInst gep{}; gep.kind = InstKind::Gep; gep.type_id = tp_i32; gep.aux_type_id = ti32;
++        gep.operands = {args[0], args[1]};
++        const uint32_t p = mb.emit(fidx, 0, gep);
++        AirInst call{}; call.kind = InstKind::Call; call.type_id = ti32;
++        call.callee_val_id = mb.mod.functions[rmw_idx].value_id;
++        call.operands = {p, c1, c4, c2, ct};
++        mb.emit(fidx, 0, call);
++        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
++        mb.emit(fidx, 0, ret, false);
++
++        AirEntryPointMeta ep{};
++        ep.stage = AirStage::Compute;
++        ep.func_val_id = mb.mod.functions[fidx].value_id;
++        ep.func_name = "atomic_rmw_ro_meta_cs";
++        AirArgMeta buf0 = make_buf_arg(0, 0, 1, 0, 4);
++        buf0.access = NM_AIR_ACCESS_READ;
++        ep.inputs = {buf0, make_sys_arg(1, AirArgKind::ThreadPosInGrid)};
++
++        LoweringOptions opts{};
++        opts.bindless = true;
++        NirBuildOutput out = lower_air_to_nir(ir3, mb.mod, ep, opts);
++        if (out.status != NM_AIR_OK || !out.nir) {
++            std::fprintf(stderr, "[FAIL] atomic_rmw_write_access lower failed: st=%d err=%s\n",
++                         out.status, out.error_detail.c_str());
++            return false;
++        }
++        bool found_write = false;
++        for (const auto &b : out.meta.bindings) {
++            if (b.kind == NM_AIR_BIND_BUFFER_DEVICE && b.metal_index == 0u &&
++                (b.access & NM_AIR_ACCESS_WRITE) != 0u) {
++                found_write = true;
++            }
++        }
++        ralloc_free(out.nir);
++        if (!found_write) {
++            std::fprintf(stderr, "[FAIL] atomic_rmw_write_access did not promote NM_AIR_ACCESS_WRITE\n");
++            return false;
++        }
++    }
++
++    // Part 2: Threadgroup load_shared with unaligned dynamic byte offset (tid * 4) and over-aligned
++    // metadata (alignment=16) must clamp align_mul to scalar element size (4).
++    {
++        ModBuilder mb;
++        const uint32_t tv = mb.t_void();
++        const uint32_t ti32 = mb.t_int(32);
++        const uint32_t tf32 = mb.t_float();
++        const uint32_t tv4f = mb.t_vec(tf32, 4);
++        const uint32_t tp_tg_f = mb.t_ptr(tf32, 3);
++        const uint32_t tp_tg_v4 = mb.t_ptr(tv4f, 3);
++        const uint32_t tp_dev_v4 = mb.t_ptr(tv4f, 1);
++        const uint32_t main_t = mb.t_fn(tv, {tp_tg_f, tp_dev_v4, ti32});
++        const uint32_t fidx = mb.add_func("shared_align_clamp_cs", main_t, false);
++
++        mb.begin_func_body(fidx, 1);
++        const auto &args = mb.mod.functions[fidx].arg_value_ids;
++        AirInst gep{}; gep.kind = InstKind::Gep; gep.type_id = tp_tg_f; gep.aux_type_id = tf32;
++        gep.operands = {args[0], args[2]};
++        const uint32_t pf = mb.emit(fidx, 0, gep);
++        AirInst bc{}; bc.kind = InstKind::Cast; bc.opcode = 11; /* BitCast */ bc.type_id = tp_tg_v4;
++        bc.operands = {pf};
++        const uint32_t pv4 = mb.emit(fidx, 0, bc);
++        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = tv4f; ld.operands = {pv4}; ld.alignment = 16;
++        const uint32_t v = mb.emit(fidx, 0, ld);
++        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {args[1], v}; st.alignment = 16;
++        mb.emit(fidx, 0, st, false);
++        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
++        mb.emit(fidx, 0, ret, false);
++
++        AirEntryPointMeta ep{};
++        ep.stage = AirStage::Compute;
++        ep.func_val_id = mb.mod.functions[fidx].value_id;
++        ep.func_name = "shared_align_clamp_cs";
++        ep.inputs = {make_buf_arg(0, 0, 3, 256, 4), make_buf_arg(1, 0, 1, 0, 16),
++                     make_sys_arg(2, AirArgKind::ThreadPosInGrid)};
++
++        LoweringOptions opts{};
++        opts.bindless = true;
++        NirBuildOutput out = lower_air_to_nir(ir3, mb.mod, ep, opts);
++        if (out.status != NM_AIR_OK || !out.nir) {
++            std::fprintf(stderr, "[FAIL] shared_align_clamp lower failed: st=%d err=%s\n",
++                         out.status, out.error_detail.c_str());
++            return false;
++        }
++        bool saw_load_shared = false;
++        uint32_t got_align = 0u;
++        nir_function_impl *impl = nir_shader_get_entrypoint(out.nir);
++        nir_foreach_block(block, impl) {
++            nir_foreach_instr(instr, block) {
++                if (instr->type != nir_instr_type_intrinsic) continue;
++                nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++                if (intrin->intrinsic == nir_intrinsic_load_shared) {
++                    saw_load_shared = true;
++                    got_align = nir_intrinsic_align_mul(intrin);
++                }
++            }
++        }
++        ralloc_free(out.nir);
++        if (!saw_load_shared || got_align != 4u) {
++            std::fprintf(stderr, "[FAIL] shared_align_clamp expected align_mul=4, got saw=%d align=%u\n",
++                         saw_load_shared ? 1 : 0, got_align);
++            return false;
++        }
++    }
++
++    // Part 3: Dynamic Select between a valid texture2d and ConstNull must keep conditional control
++    // flow instead of collapsing unconditionally to the valid texture.
++    {
++        ModBuilder mb;
++        const uint32_t tv = mb.t_void();
++        const uint32_t ti1 = mb.t_int(1);
++        const uint32_t ti8 = mb.t_int(8);
++        const uint32_t ti32 = mb.t_int(32);
++        const uint32_t tf32 = mb.t_float();
++        const uint32_t tv2f = mb.t_vec(tf32, 2);
++        const uint32_t tv4f = mb.t_vec(tf32, 4);
++        const uint32_t t_tex = mb.t_opaque("struct._texture_2d_t");
++        const uint32_t tp_tex = mb.t_ptr(t_tex, 1);
++        const uint32_t t_smp = mb.t_opaque("struct._sampler_t");
++        const uint32_t tp_smp = mb.t_ptr(t_smp, 2);
++        const uint32_t tp_out = mb.t_ptr(tv4f, 1);
++        const uint32_t t_ret_samp = mb.t_struct({tv4f, ti8});
++        const uint32_t samp_t = mb.t_fn(t_ret_samp, {tp_tex, tp_smp, tv2f, ti1, ti32, ti32, ti1, tf32, ti32});
++        const uint32_t samp_idx = mb.add_func("air.sample_texture_2d.v4f32", samp_t, true);
++        const uint32_t main_t = mb.t_fn(tv, {tp_tex, tp_smp, tp_out, ti32});
++        const uint32_t fidx = mb.add_func("dynamic_null_tex_select_cs", main_t, false);
++
++        const uint32_t c0_32 = mb.add_const_int(ti32, 0);
++        const uint32_t c0_1 = mb.add_const_int(ti1, 0);
++        const uint32_t cf0 = mb.add_const_float(tf32, 0.0f);
++        const uint32_t c_uv = mb.add_const_null(tv2f);
++        const uint32_t c_null_tex = mb.add_const_null(tp_tex);
++
++        mb.begin_func_body(fidx, 1);
++        const auto &args = mb.mod.functions[fidx].arg_value_ids;
++        AirInst cmp{}; cmp.kind = InstKind::Cmp; cmp.opcode = 33; /* ICmp NE */ cmp.type_id = ti1;
++        cmp.operands = {args[3], c0_32};
++        const uint32_t cond = mb.emit(fidx, 0, cmp);
++        AirInst sel{}; sel.kind = InstKind::Select; sel.type_id = tp_tex;
++        sel.operands = {cond, args[0], c_null_tex};
++        const uint32_t picked = mb.emit(fidx, 0, sel);
++        AirInst call{}; call.kind = InstKind::Call; call.type_id = t_ret_samp;
++        call.callee_val_id = mb.mod.functions[samp_idx].value_id;
++        call.operands = {picked, args[1], c_uv, c0_1, c0_32, c0_32, c0_1, cf0, c0_32};
++        const uint32_t res_agg = mb.emit(fidx, 0, call);
++        AirInst ext{}; ext.kind = InstKind::ExtractValue; ext.type_id = tv4f;
++        ext.operands = {res_agg}; ext.indices = {0};
++        const uint32_t col = mb.emit(fidx, 0, ext);
++        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {args[2], col}; st.alignment = 16;
++        mb.emit(fidx, 0, st, false);
++        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
++        mb.emit(fidx, 0, ret, false);
++
++        AirArgMeta tex_arg{};
++        tex_arg.arg_index = 0; tex_arg.kind = AirArgKind::Texture;
++        tex_arg.location_index = 0; tex_arg.has_location_index = true;
++        tex_arg.tex_dim = 2; tex_arg.access = NM_AIR_ACCESS_READ;
++        AirArgMeta smp_arg{};
++        smp_arg.arg_index = 1; smp_arg.kind = AirArgKind::Sampler;
++        smp_arg.location_index = 0; smp_arg.has_location_index = true;
++
++        AirEntryPointMeta ep{};
++        ep.stage = AirStage::Compute;
++        ep.func_val_id = mb.mod.functions[fidx].value_id;
++        ep.func_name = "dynamic_null_tex_select_cs";
++        ep.inputs = {tex_arg, smp_arg, make_buf_arg(2, 0, 1, 0, 16),
++                     make_sys_arg(3, AirArgKind::ThreadPosInGrid)};
++
++        LoweringOptions opts{};
++        opts.bindless = true;
++        NirBuildOutput out = lower_air_to_nir(ir3, mb.mod, ep, opts);
++        if (out.status != NM_AIR_OK || !out.nir) {
++            std::fprintf(stderr, "[FAIL] dynamic_null_tex_select lower failed: st=%d err=%s\n",
++                         out.status, out.error_detail.c_str());
++            return false;
++        }
++        bool saw_if = false;
++        nir_function_impl *impl = nir_shader_get_entrypoint(out.nir);
++        foreach_list_typed(nir_cf_node, node, node, &impl->body) {
++            if (node->type == nir_cf_node_if) saw_if = true;
++        }
++        ralloc_free(out.nir);
++        if (!saw_if) {
++            std::fprintf(stderr, "[FAIL] dynamic_null_tex_select dropped null texture guard (no nir_if)\n");
++            return false;
++        }
++    }
++
++    std::printf("[PASS] test_atomic_rmw_write_access_and_shared_align_and_null_tex_select\n");
++    return true;
++}
++
++static bool test_air1_inline_samplers_and_7arg_sample(struct ir3_compiler *ir3) {
++    // Part 1: AIR 1.6 inttoptr inline sampler (0x8000000000000a49) with 7-arg air.sample_texture_2d
++    // must decode linear filtering, compare_func=8 (disabled), lod_max=65504.0f, non-zero bindless
++    // sampler slot, and lower 7-arg (is_lod=1, lod=2.0f) to nir_texop_txl.
++    {
++        ModBuilder mb;
++        mb.mod.air_version[0] = 1u;
++        mb.mod.air_version[1] = 6u;
++        const uint32_t ti1 = mb.t_int(1);
++        const uint32_t ti32 = mb.t_int(32);
++        const uint32_t ti64 = mb.t_int(64);
++        const uint32_t tf32 = mb.t_float();
++        const uint32_t tv2i = mb.t_vec(ti32, 2);
++        const uint32_t tv2f = mb.t_vec(tf32, 2);
++        const uint32_t tv4f = mb.t_vec(tf32, 4);
++        const uint32_t t_tex = mb.t_opaque("struct._texture_2d_t");
++        const uint32_t tp_tex = mb.t_ptr(t_tex, 1);
++        const uint32_t t_smp = mb.t_opaque("struct._sampler_t");
++        const uint32_t tp_smp = mb.t_ptr(t_smp, 2);
++        const uint32_t samp_t = mb.t_fn(tv4f, {tp_tex, tp_smp, tv2f, ti1, tv2i, ti1, tf32});
++        const uint32_t samp_idx = mb.add_func("air.sample_texture_2d.v4f32", samp_t, true);
++        const uint32_t main_t = mb.t_fn(tv4f, {tp_tex, tv2f});
++        const uint32_t fidx = mb.add_func("air16_inline_smp_fs", main_t, false);
++
++        const uint32_t c_raw = mb.add_const_int(ti64, 0x8000000000000a49ULL);
++        AirConstant ce{};
++        ce.kind = ValueKind::ConstExprCast;
++        ce.type_id = tp_smp;
++        ce.opcode = 10u; /* IntToPtr */
++        ce.elems = {c_raw};
++        const uint32_t c_smp = static_cast<uint32_t>(mb.mod.values.size());
++        mb.mod.values.push_back({ValueKind::ConstExprCast, tp_smp, static_cast<uint32_t>(mb.mod.constants.size())});
++        mb.mod.constants.push_back(ce);
++
++        const uint32_t c_off_const = mb.add_const_int(ti1, 1);
++        const uint32_t c_off = mb.add_const_null(tv2i);
++        const uint32_t c_is_lod = mb.add_const_int(ti1, 1);
++        const uint32_t c_lod = mb.add_const_float(tf32, 2.0f);
++
++        mb.begin_func_body(fidx, 1);
++        const auto &args = mb.mod.functions[fidx].arg_value_ids;
++        AirInst call{};
++        call.kind = InstKind::Call;
++        call.type_id = tv4f;
++        call.callee_val_id = mb.mod.functions[samp_idx].value_id;
++        call.operands = {args[0], c_smp, args[1], c_off_const, c_off, c_is_lod, c_lod};
++        const uint32_t col = mb.emit(fidx, 0, call);
++        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4f; ret.operands = {col};
++        mb.emit(fidx, 0, ret, false);
++
++        AirEntryPointMeta ep{};
++        ep.stage = AirStage::Fragment;
++        ep.func_val_id = mb.mod.functions[fidx].value_id;
++        ep.func_name = "air16_inline_smp_fs";
++        AirArgMeta tex_arg{}; tex_arg.arg_index = 0; tex_arg.kind = AirArgKind::Texture;
++        tex_arg.location_index = 0; tex_arg.has_location_index = true; tex_arg.access = 1u; tex_arg.tex_dim = 2;
++        AirArgMeta uv_arg{}; uv_arg.arg_index = 1; uv_arg.kind = AirArgKind::FragmentInput;
++        uv_arg.location_index = 0; uv_arg.has_location_index = true; uv_arg.type_name = "float2";
++        ep.inputs = {tex_arg, uv_arg};
++        AirOutputMeta out_arg{}; out_arg.struct_elem_index = 0; out_arg.kind = AirOutputKind::RenderTarget;
++        out_arg.rt_index = 0; out_arg.type_name = "float4";
++        ep.outputs = {out_arg};
++
++        LoweringOptions opts{};
++        opts.bindless = true;
++        NirBuildOutput out = lower_air_to_nir(ir3, mb.mod, ep, opts);
++        if (out.status != NM_AIR_OK || !out.nir) {
++            std::fprintf(stderr, "[FAIL] air16_inline_smp lower failed: st=%d err=%s\n",
++                         out.status, out.error_detail.c_str());
++            return false;
++        }
++        bool saw_txl = false;
++        nir_function_impl *impl = nir_shader_get_entrypoint(out.nir);
++        nir_foreach_block(block, impl) {
++            nir_foreach_instr(instr, block) {
++                if (instr->type == nir_instr_type_tex && nir_instr_as_tex(instr)->op == nir_texop_txl) {
++                    saw_txl = true;
++                }
++            }
++        }
++        ralloc_free(out.nir);
++        if (out.meta.inline_samplers.size() != 1u || !saw_txl) {
++            std::fprintf(stderr, "[FAIL] air16_inline_smp expected 1 inline sampler & txl, got smps=%zu txl=%d\n",
++                         out.meta.inline_samplers.size(), saw_txl ? 1 : 0);
++            return false;
++        }
++        const auto &si = out.meta.inline_samplers[0];
++        if (si.desc_slot == 0u || si.address_s != 1u || si.address_t != 1u ||
++            si.mag_filter != 1u || si.min_filter != 1u || si.compare_func != 8u ||
++            si.lod_max < 65000.0f) {
++            std::fprintf(stderr, "[FAIL] air16_inline_smp bad fields slot=%u addr=%u/%u filt=%u/%u cmp=%u lod_max=%f\n",
++                         si.desc_slot, si.address_s, si.address_t, si.mag_filter, si.min_filter,
++                         si.compare_func, si.lod_max);
++            return false;
++        }
++    }
++
++    // Part 2: AIR 2.9 dead null-GEP inttoptr (bit 63 == 0, e.g. 0x40) must NOT allocate an inline sampler.
++    {
++        ModBuilder mb;
++        mb.mod.air_version[0] = 2u;
++        mb.mod.air_version[1] = 9u;
++        const uint32_t tv = mb.t_void();
++        const uint32_t ti32 = mb.t_int(32);
++        const uint32_t ti64 = mb.t_int(64);
++        const uint32_t tp_c = mb.t_ptr(ti32, 2);
++        const uint32_t tp_out = mb.t_ptr(ti32, 1);
++        const uint32_t main_t = mb.t_fn(tv, {tp_out});
++        const uint32_t fidx = mb.add_func("air29_dead_null_gep_cs", main_t, false);
++
++        const uint32_t c_off = mb.add_const_int(ti64, 0x40ULL);
++        AirConstant ce{};
++        ce.kind = ValueKind::ConstExprCast;
++        ce.type_id = tp_c;
++        ce.opcode = 10u; /* IntToPtr */
++        ce.elems = {c_off};
++        const uint32_t c_ptr = static_cast<uint32_t>(mb.mod.values.size());
++        mb.mod.values.push_back({ValueKind::ConstExprCast, tp_c, static_cast<uint32_t>(mb.mod.constants.size())});
++        mb.mod.constants.push_back(ce);
++
++        mb.begin_func_body(fidx, 1);
++        const auto &args = mb.mod.functions[fidx].arg_value_ids;
++        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = ti32; ld.operands = {c_ptr}; ld.alignment = 4;
++        const uint32_t v = mb.emit(fidx, 0, ld);
++        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {args[0], v}; st.alignment = 4;
++        mb.emit(fidx, 0, st, false);
++        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
++        mb.emit(fidx, 0, ret, false);
++
++        AirEntryPointMeta ep{};
++        ep.stage = AirStage::Compute;
++        ep.func_val_id = mb.mod.functions[fidx].value_id;
++        ep.func_name = "air29_dead_null_gep_cs";
++        ep.inputs = {make_buf_arg(0, 0, 1, 0, 4)};
++        LoweringOptions opts{};
++        opts.bindless = true;
++        NirBuildOutput out = lower_air_to_nir(ir3, mb.mod, ep, opts);
++        if (out.status != NM_AIR_OK || !out.nir) {
++            std::fprintf(stderr, "[FAIL] air29_dead_null_gep lower failed: st=%d err=%s\n",
++                         out.status, out.error_detail.c_str());
++            return false;
++        }
++        ralloc_free(out.nir);
++        if (!out.meta.inline_samplers.empty()) {
++            std::fprintf(stderr, "[FAIL] air29_dead_null_gep wrongly allocated %zu inline samplers\n",
++                         out.meta.inline_samplers.size());
++            return false;
++        }
++    }
++
++    std::printf("[PASS] test_air1_inline_samplers_and_7arg_sample\n");
++    return true;
++}
++#endif
++
+ int main() {
+ #ifndef NM_AIR_HAS_MESA
+     int failures = 0;
+     if (!test_sha256_two_part_parity()) ++failures;
+     if (!test_fc_cache_and_v12_cache_key_guards()) ++failures;
+     if (!test_air_constant_metadata_and_refl_struct()) ++failures;
++    if (!test_bitcode_alignment_shift_cap()) ++failures;
++    if (!test_fn_inst_store_old_bitcode()) ++failures;
+     std::printf("test_air_v6_unit (non-Mesa subset): failures=%d\n", failures);
+     return failures == 0 ? 0 : 1;
+ #else
+@@ -8952,6 +9602,7 @@ int main() {
+     if (!test_air_mad_intrinsics(ir3)) ++failures;
+     if (!test_v23_abs_diff_signed_and_unsigned_all_widths(ir3)) ++failures;
+     if (!test_v23_quadgroup_sysvals_metadata_and_lowering(ir3)) ++failures;
++    if (!test_compute_simd32_subgroups(ir3)) ++failures;
+     if (!test_v24_inline_asm_noop_and_contract7_guard(ir3)) ++failures;
+     if (!test_v24_bitcode_inlineasm_and_old_mdnode()) ++failures;
+     if (!test_v24_mtlb_v22_without_mdsz()) ++failures;
+@@ -8972,6 +9623,10 @@ int main() {
+     if (!test_v118_fp16_ftz_div_widening(ir3)) ++failures;
+     if (!test_v129_simd_and_quad_shuffle_and_fill(ir3)) ++failures;
+     if (!test_v130_camera_imageblock_blockread_fatomic_and_intrinsics(ir3)) ++failures;
++    if (!test_bitcode_alignment_shift_cap()) ++failures;
++    if (!test_fn_inst_store_old_bitcode()) ++failures;
++    if (!test_atomic_rmw_write_access_and_shared_align_and_null_tex_select(ir3)) ++failures;
++    if (!test_air1_inline_samplers_and_7arg_sample(ir3)) ++failures;
+ 
+     glsl_type_singleton_decref();
+     ir3_compiler_destroy(ir3);
+diff --git a/cpp/air-to-nir/tests/test_vertex_input_class.cpp b/cpp/air-to-nir/tests/test_vertex_input_class.cpp
+new file mode 100644
+index 0000000..3f3acd2
+--- /dev/null
++++ b/cpp/air-to-nir/tests/test_vertex_input_class.cpp
+@@ -0,0 +1,43 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "air_to_nir/air_cache_cabi.h"
++#include <cstdio>
++#include <fstream>
++#include <iterator>
++#include <vector>
++
++int main(int argc, char **argv) {
++    if (argc != 3) return 2; // fixture metallib, empty cache directory
++    std::ifstream file(argv[1], std::ios::binary);
++    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(file)), {});
++    if (bytes.empty()) return 2;
++    NmAirCompiler *compiler = nullptr;
++    if (nm_air_compiler_create(NM_AIR_CHIP_ADRENO_740, &compiler) != NM_AIR_OK) return 1;
++    const char *names[] = {"float_input_vs", "half_input_vs", "uint_input_vs", "int_input_vs"};
++    for (unsigned i = 0; i < 4; ++i) {
++        NmAirCompileRequest req{};
++        req.metallib_bytes = bytes.data(); req.metallib_size = bytes.size();
++        req.function_name = names[i];
++        req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
++        for (int warm = 0; warm < 2; ++warm) {
++            NmAirCompiledShader shader{};
++            int hit = -1;
++            if (nm_air_compile_cached(compiler, argv[2], &req, &shader, &hit) != NM_AIR_OK || hit != warm) {
++                std::fprintf(stderr, "FAIL compile/cache %s warm=%d hit=%d\n", names[i], warm, hit);
++                return 1;
++            }
++            bool found = false;
++            for (uint32_t j = 0; j < shader.reflection.input_count; ++j) {
++                const auto &in = shader.reflection.inputs[j];
++                if (!in.sysval && in.location == 3) {
++                    if (in.float_input != (i < 2 ? 1u : 0u)) return 1;
++                    found = true;
++                }
++            }
++            nm_air_shader_free(&shader);
++            if (!found) return 1;
++        }
++        std::printf("PASS %s: numeric class survives compile and warm cache\n", names[i]);
++    }
++    nm_air_compiler_destroy(compiler);
++    return 0;
++}
+diff --git a/cpp/air-to-nir/tests/vertex_input_class.metal b/cpp/air-to-nir/tests/vertex_input_class.metal
+new file mode 100644
+index 0000000..ed881c5
+--- /dev/null
++++ b/cpp/air-to-nir/tests/vertex_input_class.metal
+@@ -0,0 +1,11 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include <metal_stdlib>
++using namespace metal;
++struct F { float2 value [[attribute(3)]]; };
++struct H { half2 value [[attribute(3)]]; };
++struct U { uint2 value [[attribute(3)]]; };
++struct I { int2 value [[attribute(3)]]; };
++vertex float4 float_input_vs(F in [[stage_in]]) { return float4(in.value, 0, 1); }
++vertex float4 half_input_vs(H in [[stage_in]]) { return float4(float2(in.value), 0, 1); }
++vertex float4 uint_input_vs(U in [[stage_in]]) { return float4(float2(in.value), 0, 1); }
++vertex float4 int_input_vs(I in [[stage_in]]) { return float4(float2(in.value), 0, 1); }
+diff --git a/cpp/air-to-nir/tools/run_vertex_input_tests.py b/cpp/air-to-nir/tools/run_vertex_input_tests.py
+new file mode 100644
+index 0000000..c423b3e
+--- /dev/null
++++ b/cpp/air-to-nir/tools/run_vertex_input_tests.py
+@@ -0,0 +1,60 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++"""Compile real float/half/int/uint vertex AIR and check cold/warm input reflection."""
++import argparse
++import concurrent.futures
++from pathlib import Path
++import subprocess
++import tempfile
++
++
++def run(cmd):
++    subprocess.run([str(x) for x in cmd], check=True)
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('--mesa-src', required=True, type=Path)
++    parser.add_argument('--mesa-build', required=True, type=Path)
++    args = parser.parse_args()
++    root = Path(__file__).resolve().parents[1]
++    mesa, build = args.mesa_src.resolve(), args.mesa_build.resolve()
++    archives = [
++        'src/freedreno/ir3/libfreedreno_ir3.a', 'src/freedreno/isa/libir3encode.a',
++        'src/freedreno/isa/libir3decode.a',
++        'src/freedreno/common/libfreedreno_common.a', 'src/compiler/nir/libnir.a',
++        'src/compiler/isaspec/libisaspec.a', 'src/compiler/libcompiler.a',
++        'src/util/libmesa_util.a', 'src/c11/impl/libmesa_util_c11.a',
++        'src/util/libmesa_util_simd.a', 'src/util/blake3/libblake3.a',
++    ]
++    flags = ['xcrun', 'clang++', '-std=c++20', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
++             '-fsanitize=address,undefined', '-DNM_AIR_HAS_MESA=1', '-DNDEBUG',
++             '-DHAVE_FUNC_ATTRIBUTE_PACKED=1', '-DUTIL_ARCH_LITTLE_ENDIAN=1',
++             '-DUTIL_ARCH_BIG_ENDIAN=0', '-DHAVE_PTHREAD=1', '-DHAVE_TIMESPEC_GET=1',
++             '-DHAVE_STRUCT_TIMESPEC=1', '-I', root / 'include', '-I', root / 'src']
++    for base, paths in ((mesa, ['include', 'src', 'src/compiler', 'src/compiler/nir',
++                                'src/freedreno', 'src/freedreno/common', 'src/freedreno/ir3']),
++                        (build, ['src', 'src/compiler', 'src/compiler/nir',
++                                 'src/freedreno/ir3', 'src/freedreno/isa'])):
++        for path in paths:
++            flags.extend(['-isystem', base / path])
++    with tempfile.TemporaryDirectory(prefix='nm-vertex-input-') as folder:
++        out = Path(folder)
++        sources = sorted((root / 'src').glob('*.cpp'))
++        def compile_one(source):
++            obj = out / (source.stem + '.o')
++            run(flags + ['-c', source, '-o', obj])
++            return obj
++        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
++            objects = list(pool.map(compile_one, sources))
++        run(['xcrun', '-sdk', 'macosx', 'metal', '-c', root / 'tests/vertex_input_class.metal',
++             '-o', out / 'vertex.air'])
++        run(['xcrun', '-sdk', 'macosx', 'metallib', out / 'vertex.air', '-o', out / 'vertex.metallib'])
++        binary = out / 'test_vertex_input_class'
++        run(flags + [root / 'tests/test_vertex_input_class.cpp', *objects,
++                     *[build / a for a in archives], '-lpthread', '-lz', '-o', binary])
++        run([binary, out / 'vertex.metallib', out / 'cache'])
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index eee0c7a..00dee78 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -3933,7 +3933,7 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
+         const auto &a = pl.attrs[i];
+         const uint32_t dst_reg = a.dst_regid & 0xFFu;
+         const uint32_t shader_wrmask = (a.dst_regid >> 8u) & 0xFu;
+-        if (a.buffer_index >= pl.binding_count || a.offset > 0xFFFu || (a.dst_regid & ~0xFFFu) != 0u) {
++        if (a.buffer_index >= pl.binding_count || a.offset > 0xFFFu || (a.dst_regid & ~(0xFFFu | NM_VTX_DST_FLOAT_INPUT)) != 0u) {
+             return NM_EMIT_ERR_INVALID_ARGUMENT;
+         }
+         bool is_float = true;
+@@ -3943,6 +3943,9 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
+         if (hw_vfmt == FMT6_NONE) {
+             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+         }
++        // Integer storage may feed a floating-point AIR input (legacy GL).
++        // VFD FLOAT requests numeric conversion, while UINT/SINT retain signedness.
++        is_float = is_float || (a.dst_regid & NM_VTX_DST_FLOAT_INPUT) != 0u;
+         const bool instanced = pl.bindings[a.buffer_index].step_function != 0;
+         // Golden A740 Turnip sets VFD_FETCH_INSTR.UNK30 = 1 on 2,378/2,378 (100%) fetches
+         // (Mesa tu_pipeline.cc:1985) and emits all VFD regs via PKT4 (never CRB).
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+index ac047e2..6afee55 100644
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -5337,6 +5337,36 @@ void test_stage_b_run3_blend_and_vertex_formats() {
+     assert(saw_stride0_vfd);
+     assert(saw_sysmem_ccu_cache);
+     nm_pm4_a740_result_free(&res);
++
++    // Legacy GL integer storage -> float inputs must set VFD FLOAT without
++    // changing format/signedness. Integer shader inputs must leave it clear.
++    const uint32_t integer_formats[] = {
++        NM_VTX_FMT_UCHAR2, NM_VTX_FMT_CHAR2, NM_VTX_FMT_USHORT2,
++        NM_VTX_FMT_SHORT2, NM_VTX_FMT_UINT2, NM_VTX_FMT_INT2,
++    };
++    for (uint32_t fmt : integer_formats) {
++        for (bool fp : {false, true}) {
++            vi.attrs[5].vertex_format = fmt;
++            vi.attrs[5].dst_regid = 20u | (0x3u << 8u) |
++                (fp ? NM_VTX_DST_FLOAT_INPUT : 0u);
++            std::memcpy(pl.data() + vi_off, &vi, sizeof(vi));
++            auto converted = build_batch(as_gen, cmds, ress, {}, {}, pl);
++            NmPm4SegmentedResult out{};
++            assert(nm_pm4_a740_emit_batch(converted.data(), converted.size(), as_gen, &cfg, &out) == NM_EMIT_OK);
++            bool saw = false;
++            for (const auto &[reg, val] : extract_reg_writes(out.words, out.word_count)) {
++                if (reg == REG_A6XX_VFD_FETCH_INSTR_INSTR(5)) {
++                    assert(((val >> 31u) != 0u) == fp);
++                    saw = true;
++                }
++                if (reg == REG_A6XX_VFD_DEST_CNTL_INSTR(5)) {
++                    assert(val == static_cast<uint32_t>(A6XX_VFD_DEST_CNTL_INSTR(5, .writemask = 3u, .regid = 20u).value));
++                }
++            }
++            assert(saw);
++            nm_pm4_a740_result_free(&out);
++        }
++    }
+ }
+ 
+ void test_stage_b_run4_br_bv_init_and_bgr10a2() {
+@@ -8098,9 +8128,9 @@ void test_vfd_dest_cntl_shader_compmask() {
+         static_cast<uint32_t>(A6XX_VFD_DEST_CNTL_INSTR(1, .writemask = 0x3u, .regid = 4u).value),
+         static_cast<uint32_t>(A6XX_VFD_DEST_CNTL_INSTR(2, .writemask = 0x7u, .regid = 8u).value));
+ 
+-    // Negative: bits above [11:8] must still be rejected.
++    // Negative: bits above the float-input flag must still be rejected.
+     NmVertexInputPayload bad_vi = vi;
+-    bad_vi.attrs[0].dst_regid = 0x1000u;
++    bad_vi.attrs[0].dst_regid = 0x2000u;
+     emit_vfd(bad_vi, NM_EMIT_ERR_INVALID_ARGUMENT, 0u, 0u, 0u);
+ }
+ 
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index ae143c4..e512cdb 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -54635,7 +54635,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+                 for (uint32_t k = 0; k < vr.input_count && vr.inputs != nullptr; ++k) {
+                     if (!vr.inputs[k].sysval && vr.inputs[k].location == (uint32_t)a) {
+                         const uint32_t cmask = vr.inputs[k].compmask & 0xFu;
+-                        attrDstRegid = (vr.inputs[k].regid & 0xFFu) | (cmask << 8u);
++                        attrDstRegid = (vr.inputs[k].regid & 0xFFu) | (cmask << 8u) |
++                            (vr.inputs[k].float_input ? NM_VTX_DST_FLOAT_INPUT : 0u);
+                         foundAttr = YES;
+                         break;
+                     }
+@@ -54704,6 +54705,19 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+             parsedAttrs[attrCount].offset = (uint32_t)ad.offset;
+             parsedAttrs[attrCount].vertex_format = vfmt;
+             parsedAttrs[attrCount].dst_regid = attrDstRegid;
++            static const bool traceVertexConversion = [] {
++                const char *env = getenv("NM_TRACE_VERTEX_CONVERSION");
++                return env && strcmp(env, "1") == 0;
++            }();
++            if (traceVertexConversion) {
++                static std::atomic<uint32_t> traceCount{0};
++                if (traceCount.fetch_add(1u, std::memory_order_relaxed) < 128u) {
++                    nm_v2_diag_logf("vertex-conversion attr=%lu mtl_format=%lu vfmt=%u dst=0x%x float_input=%u vs=%s",
++                        (unsigned long)a, (unsigned long)ad.format, vfmt, attrDstRegid,
++                        (attrDstRegid & NM_VTX_DST_FLOAT_INPUT) ? 1u : 0u,
++                        vsFn->_name.UTF8String ?: "");
++                }
++            }
+             parsedAttrMetalLoc[attrCount] = (uint32_t)a;
+             attrCount += 1;
+         }
+@@ -56067,7 +56081,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+                                         const uint32_t rId = bvr.inputs[k].regid & 0xFFu;
+                                         if (rId != 0xFCu) {
+                                             const uint32_t cmask = bvr.inputs[k].compmask & 0xFu;
+-                                            bReg = (uint16_t)(rId | (cmask << 8u));
++                                            bReg = (uint16_t)(rId | (cmask << 8u) |
++                                                (bvr.inputs[k].float_input ? NM_VTX_DST_FLOAT_INPUT : 0u));
+                                             binActiveAttrs += 1u;
+                                         }
+                                         break;
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index f0834a2..93a9555 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -446,7 +446,7 @@ typedef struct NmV2VertexAttrDesc {
+     uint32_t buffer_index;
+     uint32_t offset;
+     uint32_t vertex_format;
+-    uint32_t dst_regid;
++    uint32_t dst_regid; /* register [7:0], compmask [11:8], float input [12] */
+ } NmV2VertexAttrDesc;
+ 
+ typedef struct NmV2ViewportScissorEntry {
+diff --git a/rust/metal-plan/src/render_pass.rs b/rust/metal-plan/src/render_pass.rs
+index daf1786..40e07a6 100644
+--- a/rust/metal-plan/src/render_pass.rs
++++ b/rust/metal-plan/src/render_pass.rs
+@@ -341,6 +341,7 @@ pub struct VertexAttributeSpec {
+     pub buffer_index: u32,
+     pub offset: u32,
+     pub format: VertexFormat,
++    /// Packed register (0..7), component mask (8..11), float-input flag (12).
+     pub dst_regid: u32,
+ }
+ 
+diff --git a/schema/include/native_metal/command_batch.h b/schema/include/native_metal/command_batch.h
+index a678c55..582411d 100644
+--- a/schema/include/native_metal/command_batch.h
++++ b/schema/include/native_metal/command_batch.h
+@@ -453,6 +453,9 @@ typedef struct NmVertexBufferBinding {
+     uint32_t step_function;
+ } NmVertexBufferBinding;
+ 
++#define NM_VTX_DST_FLOAT_INPUT UINT32_C(0x1000)
++
++/* dst_regid: bits 0..7 register, 8..11 component mask, 12 float input. */
+ typedef struct NmVertexAttributeDesc {
+     uint32_t buffer_index;
+     uint32_t offset;
+diff --git a/tools/nm-vertex-conversion/README.md b/tools/nm-vertex-conversion/README.md
+new file mode 100644
+index 0000000..2ec78f3
+--- /dev/null
++++ b/tools/nm-vertex-conversion/README.md
+@@ -0,0 +1,41 @@
++# Legacy GL vertex conversion probe
++
++This probe tests numeric vertex input conversion without Skia, fonts or textures.
++It prints the actual renderer and checks all 16 output pixels for each draw.
++
++Build on macOS:
++
++```sh
++clang++ -std=c++17 -Wall -Wextra -Werror -Wno-deprecated-declarations \
++  main.cpp -framework OpenGL -o vertex-conversion
++./vertex-conversion
++./vertex-conversion software
++```
++
++Both runs must pass all six cases: unsigned short, float, signed short with a
++negative value, unsigned int, normalized unsigned short, and unsigned short again.
++The first, second, fourth and sixth cases must read RG=(41,42), the negative case
++RG=(23,106), and the normalized case RG=(0,255), with at most one byte of rounding.
++All GL errors must be zero. Run with the original and candidate driver on Adreno;
++a pass on an Apple GPU only validates the probe's reference behavior.
++
++The candidate preserves AIR float/half input classification in reflection and
++sets VFD FLOAT for integer storage consumed by floating-point inputs. Integer
++shader inputs keep the original VFD mode. Shader cache format 13 / AIR C ABI 7
++prevent old entries from supplying reflection without this classification.
++`NM_TRACE_VERTEX_CONVERSION=1` enables a bounded pipeline-creation diagnostic
++showing the Metal attribute, format, packed destination and float-input flag.
++Binning shaders receive their own reflection-derived flag.
++
++Host compiler/cache regression (from the NativeMetal repository):
++
++```sh
++python3 cpp/air-to-nir/tools/run_vertex_input_tests.py \
++  --mesa-src "$NM_MESA_SRC" --mesa-build "$NM_MESA_BUILD"
++```
++
++Set these two variables to the pinned Mesa source and host compiler build.
++The test requires Xcode's Metal Toolchain. It checks real float, half, uint and
++int stage inputs at attribute 3 through AIR-to-IR3 compilation and a warm disk
++cache under ASan/UBSan. PM4 emission tests also cover both input classes with
++signed and unsigned 8-, 16- and 32-bit storage.
+diff --git a/tools/nm-vertex-conversion/main.cpp b/tools/nm-vertex-conversion/main.cpp
+new file mode 100644
+index 0000000..12e056a
+--- /dev/null
++++ b/tools/nm-vertex-conversion/main.cpp
+@@ -0,0 +1,72 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// clang++ main.cpp -framework OpenGL -Wno-deprecated-declarations -o vertex-conversion
++#include <OpenGL/OpenGL.h>
++#include <OpenGL/gl.h>
++#include <OpenGL/glext.h>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++
++static GLuint shader(GLenum stage, const char *source) {
++    GLuint sh = glCreateShader(stage);
++    glShaderSource(sh, 1, &source, nullptr);
++    glCompileShader(sh);
++    GLint ok = 0;
++    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
++    if (!ok) { char log[4096]; glGetShaderInfoLog(sh, sizeof(log), nullptr, log); std::fprintf(stderr, "%s\n", log); return 0; }
++    return sh;
++}
++int main(int argc, char **argv) {
++    bool software = argc == 2 && std::strcmp(argv[1], "software") == 0;
++    CGLPixelFormatAttribute hw[] = {kCGLPFAAccelerated, static_cast<CGLPixelFormatAttribute>(0)};
++    CGLPixelFormatAttribute sw[] = {kCGLPFARendererID, static_cast<CGLPixelFormatAttribute>(0x20400), static_cast<CGLPixelFormatAttribute>(0)};
++    CGLPixelFormatObj pf = nullptr;
++    CGLContextObj ctx = nullptr;
++    GLint count = 0;
++    if (CGLChoosePixelFormat(software ? sw : hw, &pf, &count) || !count ||
++        CGLCreateContext(pf, nullptr, &ctx) || CGLSetCurrentContext(ctx)) return 2;
++    std::printf("Renderer: %s; GL: %s\n", glGetString(GL_RENDERER), glGetString(GL_VERSION));
++    const char *vs = "#version 110\nattribute vec2 position; attribute vec2 value; varying vec2 v; uniform float scale; uniform float bias; void main(){gl_Position=vec4(position,0.,1.);v=(value+vec2(bias))*scale;}";
++    const char *fs = "#version 110\nvarying vec2 v; void main(){gl_FragColor=vec4(v,0.,1.);}";
++    GLuint a = shader(GL_VERTEX_SHADER, vs), b = shader(GL_FRAGMENT_SHADER, fs);
++    if (!a || !b) return 2;
++    GLuint p = glCreateProgram(); glAttachShader(p, a); glAttachShader(p, b);
++    glBindAttribLocation(p, 0, "position"); glBindAttribLocation(p, 1, "value"); glLinkProgram(p);
++    GLint linked = 0; glGetProgramiv(p, GL_LINK_STATUS, &linked); if (!linked) return 2;
++    glUseProgram(p);
++    GLuint tex, fb; glGenTextures(1, &tex); glBindTexture(GL_TEXTURE_2D, tex);
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++    glGenFramebuffersEXT(1, &fb); glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, fb);
++    glFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_TEXTURE_2D, tex, 0);
++    if (glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT) != GL_FRAMEBUFFER_COMPLETE_EXT) return 2;
++    glViewport(0, 0, 4, 4); glDisable(GL_BLEND); glDisable(GL_DITHER);
++    float pos[] = {-1,-1, 3,-1, -1,3};
++    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, pos); glEnableVertexAttribArray(0); glEnableVertexAttribArray(1);
++    uint16_t us[] = {41,42,41,42,41,42}; int16_t si[] = {-41,42,-41,42,-41,42};
++    uint32_t ui[] = {41,42,41,42,41,42}; float fl[] = {41,42,41,42,41,42};
++    uint16_t norm[] = {0,65535,0,65535,0,65535};
++    struct Case { const char *name; GLenum type; GLboolean normalized; const void *data; float scale, bias; int r, g; };
++    const Case cases[] = {
++        {"ushort",GL_UNSIGNED_SHORT,GL_FALSE,us,1.f/255,0,41,42},
++        {"float",GL_FLOAT,GL_FALSE,fl,1.f/255,0,41,42},
++        {"short-negative",GL_SHORT,GL_FALSE,si,1.f/255,64,23,106},
++        {"uint",GL_UNSIGNED_INT,GL_FALSE,ui,1.f/255,0,41,42},
++        {"ushort-normalized",GL_UNSIGNED_SHORT,GL_TRUE,norm,1,0,0,255},
++        {"ushort-again",GL_UNSIGNED_SHORT,GL_FALSE,us,1.f/255,0,41,42},
++    };
++    int failures = 0;
++    for (const auto &c : cases) {
++        glUniform1f(glGetUniformLocation(p,"scale"), c.scale); glUniform1f(glGetUniformLocation(p,"bias"), c.bias);
++        glVertexAttribPointer(1,2,c.type,c.normalized,0,c.data);
++        glClearColor(1,0,1,1); glClear(GL_COLOR_BUFFER_BIT); glDrawArrays(GL_TRIANGLES,0,3);
++        uint8_t pixels[64]; glReadPixels(0,0,4,4,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
++        GLenum error = glGetError(); bool ok = error == GL_NO_ERROR;
++        for (int i=0;i<16;++i) ok = ok && std::abs(int(pixels[i*4])-c.r)<=1 && std::abs(int(pixels[i*4+1])-c.g)<=1 && pixels[i*4+2]==0 && pixels[i*4+3]==255;
++        std::printf("%s %s RG=%u,%u expected=%d,%d GL=0x%x\n",ok?"PASS":"FAIL",c.name,pixels[0],pixels[1],c.r,c.g,error);
++        failures += !ok;
++    }
++    glDeleteFramebuffersEXT(1,&fb); glDeleteTextures(1,&tex); glDeleteProgram(p); glDeleteShader(a); glDeleteShader(b);
++    CGLSetCurrentContext(nullptr); CGLDestroyContext(ctx); CGLDestroyPixelFormat(pf);
++    return failures ? 1 : 0;
++}
